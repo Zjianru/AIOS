@@ -183,7 +183,7 @@ function buildAdvancing(
         ...facts(members.map((member) => member.id)),
         waiting,
         troubled,
-        progress: progressOf(graph),
+        progress: graph.progress ? progressOf(graph) : '没分步',
       });
     } else {
       const stuck =

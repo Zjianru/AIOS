@@ -86,6 +86,17 @@ pub struct WorkGraphFact {
     /// 总任务标题。
     pub title: String,
     pub edges: Vec<WorkEdgeFact>,
+    /// T105：最底层子任务 closed/全部；没有子任务为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "progress")]
+    pub progress: Option<GraphProgress>,
+}
+
+/// T105：总任务做到几成（最底层叶子口径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphProgress {
+    pub done: u32,
+    pub total: u32,
 }
 
 /// 图里的一条线；从上游指向下游（或门指向下游）。
@@ -500,7 +511,11 @@ fn edge_runtime(
     (None, None)
 }
 
-fn project_graphs(all: &[Task], by_id: &HashMap<String, Task>) -> Vec<WorkGraphFact> {
+fn project_graphs(
+    all: &[Task],
+    by_id: &HashMap<String, Task>,
+    facts: &[TaskFact],
+) -> Vec<WorkGraphFact> {
     let mut graphs = Vec::new();
     for root in all.iter().filter(|task| {
         task.is_graph_root()
@@ -599,10 +614,42 @@ fn project_graphs(all: &[Task], by_id: &HashMap<String, Task>) -> Vec<WorkGraphF
                 right.kind.as_str(),
             ))
         });
+        let parent_of: HashMap<&str, Option<&str>> = facts
+            .iter()
+            .map(|fact| (fact.id.as_str(), fact.parent.as_deref()))
+            .collect();
+        let mut under: Vec<&TaskFact> = Vec::new();
+        for fact in facts {
+            let mut cursor = Some(fact.id.as_str());
+            while let Some(id) = cursor {
+                if id == root.id.as_str() {
+                    under.push(fact);
+                    break;
+                }
+                cursor = parent_of.get(id).copied().flatten();
+            }
+        }
+        let child_parents: std::collections::HashSet<&str> = under
+            .iter()
+            .filter_map(|fact| fact.parent.as_deref())
+            .collect();
+        let leaves: Vec<&&TaskFact> = under
+            .iter()
+            .filter(|fact| !child_parents.contains(fact.id.as_str()))
+            .collect();
+        let progress = if leaves.is_empty() {
+            None
+        } else {
+            Some(GraphProgress {
+                done: leaves.iter().filter(|fact| fact.stage == "closed").count() as u32,
+                total: leaves.len() as u32,
+            })
+        };
         graphs.push(WorkGraphFact {
             id: root.id.as_str().to_owned(),
             title: root.title.clone(),
             edges,
+            progress,
         });
     }
     graphs.sort_by(|left, right| left.id.cmp(&right.id));
@@ -911,11 +958,12 @@ pub(crate) fn snapshot(
             .then_with(|| right.at.cmp(&left.at))
             .then_with(|| left.title.cmp(&right.title))
     });
+    let graphs = project_graphs(&all, &by_id, &facts);
     Ok(WorkResponse {
         generated_at: now,
         tasks: facts,
         wait,
-        graphs: project_graphs(&all, &by_id),
+        graphs,
     })
 }
 
