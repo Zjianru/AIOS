@@ -1065,7 +1065,17 @@ impl ActionKind for NotificationUpdateAction {
 
     fn details(&self, raw: &Value) -> Result<Value, String> {
         let (system, decide, know) = Self::patch(raw)?;
-        Ok(json!({"system": system, "decide": decide, "know": know}))
+        let mut out = serde_json::Map::new();
+        if let Some(value) = system {
+            out.insert("system".to_owned(), Value::Bool(value));
+        }
+        if let Some(value) = decide {
+            out.insert("decide".to_owned(), Value::Bool(value));
+        }
+        if let Some(value) = know {
+            out.insert("know".to_owned(), Value::Bool(value));
+        }
+        Ok(Value::Object(out))
     }
 
     fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
