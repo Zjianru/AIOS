@@ -78,7 +78,7 @@ export interface TaskDetail {
   /** 叶子任务的节点层（§4.2）；有子任务时为 null。 */
   nodeLayer: { tier: string; steps: TaskNodeStep[]; handover: { at: string; who: string; what: string }[]; machineCheck: string } | null;
   artifacts: { name: string; version: string; size: string; status: 'acc' | 'pend' | 'none' }[];
-  ledger: { model: string; elapsed: string; eta: string; etaNote: string; tokens: string; cost: string };
+  ledger: { model: string; elapsed: string; tokens: string; cost: string };
   milestone: { id: string; name: string; state: string; due?: string; criteria: [string, 'ok' | 'no' | 'todo', string?][] } | null;
   /** 能暂停/取消的只有根任务和中间层；叶子完成以后不提供。 */
   canControl: boolean;
@@ -108,23 +108,6 @@ export function taskDetail(taskId: string): TaskDetail | null {
   const models = [...new Set(leaves.map((leaf) => leaf.model).filter(Boolean) as string[])];
   const tokens = leaves.reduce((sum, leaf) => sum + (leaf.tokens ?? 0), 0);
   const elapsedSeconds = leaves.reduce((sum, leaf) => sum + secondsOf(leaf), 0);
-  const doneLeaves = leaves.filter((leaf) => stateOf(leaf) === 'done');
-  const remainingLeaves = leaves.filter((leaf) => stateOf(leaf) !== 'done');
-  const doneSeconds = doneLeaves.reduce((sum, leaf) => sum + secondsOf(leaf), 0);
-  const avgSeconds = doneLeaves.length ? doneSeconds / doneLeaves.length : 0;
-
-  // §4.4：预计还需必须附依据；依据不足就写「未知」并说明。
-  let eta = '未知';
-  let etaNote = '已完成的项太少，没有可靠依据估算。';
-  if (!remainingLeaves.length) {
-    eta = '—';
-    etaNote = '所有子任务都已完成。';
-  } else if (doneLeaves.length >= 2) {
-    eta = '≈ ' + formatDurationSeconds(Math.round(avgSeconds * remainingLeaves.length));
-    etaNote =
-      '按已完成 ' + doneLeaves.length + ' 项、平均每项约 ' + Math.round(avgSeconds / 60) + ' 分钟估算，不含等你的时间。';
-  }
-
   const milestoneId = task.ms;
   const milestone = milestoneId
     ? project.milestones.find((item) => item.id === milestoneId) ?? null
@@ -185,8 +168,6 @@ export function taskDetail(taskId: string): TaskDetail | null {
     ledger: {
       model: models.length > 1 ? models[0] + ' 等 ' + models.length + ' 个' : models[0] ?? '—',
       elapsed: formatDurationSeconds(elapsedSeconds),
-      eta,
-      etaNote,
       tokens: shortNumber(tokens) + ' tokens',
       cost: '¥' + ((tokens / 1000) * COST_PER_1K).toFixed(2),
     },
