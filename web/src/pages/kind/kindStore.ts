@@ -15,6 +15,7 @@ import { eventSelectionEffort, serviceSelectionEffort } from './effortSelection'
 
 import { EMPTY_STATS } from './types';
 import type { AgentFrame, KindState } from './types';
+import type { ContextBlocksView } from '@/data/generated/ContextBlocksView';
 import { applyAcceptEligibility, applyCardSignals, rememberCardSignals } from './cardSignals';
 import { FIRST_INDEX_BASE, canvasTitleOf, decorate, indexOf } from './viewUtils';
 import { addUnsentView, removeView, unsentSends } from './unsent';
@@ -247,6 +248,8 @@ function applyLiveEvent(event: ServiceEvent): void {
     }
     return;
   }
+  const blocks = (event.data as { contextParts?: { blocks?: ContextBlocksView | null } } | undefined)?.contextParts?.blocks;
+  if (blocks) useKindStore.setState({ contextBlocks: blocks });
   if (event.type === 'memory/changed') {
     // 记忆库变了（记忆页里删/改/允许/撤销等）：seq=0 合成事件，不进日志；
     // 让对话里的小卡按 ref 重读状态。
@@ -490,6 +493,7 @@ function applyFrame(frame: Frame): void {
       usage,
       contextWindow: frame.context.window,
       contextUsed: frame.context.used,
+      contextBlocks: frame.context.blocks ?? null,
     });
     return;
   }
@@ -536,6 +540,7 @@ export const useKindStore = create<KindState>()((set, get) => ({
   usage: 0,
   contextWindow: 0,
   contextUsed: 0,
+  contextBlocks: null,
   compacting: false,
   modelNames: {},
   modelWindows: {},

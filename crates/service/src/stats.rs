@@ -808,6 +808,7 @@ mod tests {
                 effort_wanted: None,
                 request_at,
                 context_parts: Some(session::ContextParts {
+                    blocks: None,
                     fixed_block: 100,
                     tool_definitions: 50,
                     task_book_messages: 0,

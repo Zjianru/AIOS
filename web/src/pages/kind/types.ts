@@ -1,6 +1,7 @@
 //! Kind 会话的 store 状态与统计类型。
 
 import type { AskAnswer, Frame } from '@/data/service';
+import type { ContextBlocksView } from '@/data/generated/ContextBlocksView';
 import type { GateDetail, GateState } from './KernelGate';
 import type { CanvasTrack, TurnViewData } from './turnViews';
 import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
@@ -74,6 +75,7 @@ export interface KindState {
   contextWindow: number;
  /** 上下文已用 token 数（ready 帧给；0=旧服务没给）。 */
   contextUsed: number;
+  contextBlocks: ContextBlocksView | null;
   compacting: boolean;
  /** 演示用：下一条消息送不到。 */
  /** ：模型 id → 显示名（来自模型设置；拿不到就用 id）。 */
