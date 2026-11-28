@@ -34,7 +34,7 @@ impl RootHost {
         request: ExaKeySaveRequest,
     ) -> Result<credentials::ToolKeyView, ServiceError> {
         let view = self.keyring()?.save_exa_key(&request.key)?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["web_search"]);
         self.notify_keyring_changed();
         Ok(view)
     }
@@ -45,7 +45,7 @@ impl RootHost {
         let existed = keyring.exa_key_view()?.key.saved;
         let view = keyring.delete_exa_key()?;
         if existed {
-            self.emit_settings_changed();
+            self.emit_settings_changed(&["web_search"]);
             self.notify_keyring_changed();
         }
         Ok(view)
@@ -66,7 +66,7 @@ impl RootHost {
             Err(reason) => credentials::CheckResult::Fail { at, reason },
         };
         let view = keyring.record_exa_check(result)?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["web_search"]);
         self.notify_keyring_changed();
         Ok(view)
     }

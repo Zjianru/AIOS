@@ -236,10 +236,15 @@ function resetLiveStream(turn: number | null): void {
 
 /** 日志事件 live：追加进本轮事件，重建 view；turn/end 时收掉流式文本。 */
 function applyLiveEvent(event: ServiceEvent): void {
-  if (event.type === 'keyring/changed') {
-    // 设置变化是 seq=0 的合成事件：不进日志、不动 lastSeq；只把屏蔽表重读一遍，
-    // 让选择器的「已屏蔽」立刻跟上（不用刷新页面）。
+  if (event.type === 'settings/changed') {
+    // 设置变化是 seq=0 的合成事件：带改了哪些键；不进日志、不动 lastSeq。
+    const keys = (event.data as { keys?: string[] } | undefined)?.keys ?? [];
     void useSettingsState.getState().refreshMasks();
+    if (keys.some((key) => key.startsWith('model.') || key === 'exec' || key === 'vision')) {
+      // 价格/窗口/连接变了，模型目录缓存必须重读；否则选择器还拿旧价和旧窗口。
+      catalogCache.clear();
+      useKindStore.setState({ modelWindows: {} });
+    }
     return;
   }
   if (event.type === 'memory/changed') {

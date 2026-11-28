@@ -2,6 +2,7 @@
 
 import { go } from '@/app/navigate';
 import { SETTINGS_GROUPS } from '@/app/route';
+import { useSettingsEvents } from '@/data/settingsEvents';
 import { useRouteStore } from '@/app/routeStore';
 import { cn } from '@/lib/utils';
 import { ModelSettings } from './ModelSettings';
@@ -16,6 +17,7 @@ import { PageKind } from '@/components/kind/PageKind';
 const GROUPS = SETTINGS_GROUPS;
 
 export function SettingsScene() {
+  useSettingsEvents();
   const route = useRouteStore((state) => state.route);
   const groups = GROUPS;
   const current = groups.find((group) => group.id === route.id) ?? groups[0];

@@ -32,7 +32,7 @@ impl RootHost {
         }
         crate::settings::save(&self.options.data_dir, &settings)
             .map_err(ServiceError::SettingsInvalid)?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["notifications"]);
         Ok(self.notification_read())
     }
 

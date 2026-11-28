@@ -417,7 +417,7 @@ async fn 屏蔽表整表替换规范化保存并发设置变化事件() {
         "settings.json 里是规范化后的整表"
     );
     let event = events.try_recv().expect("存好后发设置变化事件");
-    assert_eq!(event.event_type, "keyring/changed", "设置变化事件");
+    assert_eq!(event.event_type, "settings/changed", "设置变化事件");
     assert_eq!(request_count(&server).await, 0, "设置变更不出站");
 }
 

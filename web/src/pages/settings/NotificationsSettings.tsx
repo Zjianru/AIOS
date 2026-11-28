@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { NotificationSettingsResponse } from '@/data/generated/NotificationSettingsResponse';
 import { notificationPermissionCheck, notificationSettingsRead, notificationSettingsUpdate } from '@/data/service';
 import { toast } from 'sonner';
+import { useSettingsChanged } from '@/data/settingsEvents';
 
 function permissionLabel(view: NotificationSettingsResponse | null): string {
   if (!view) return '读取中';
@@ -18,10 +19,11 @@ function permissionLabel(view: NotificationSettingsResponse | null): string {
 export function NotificationsSettings() {
   const [view, setView] = useState<NotificationSettingsResponse | null>(null);
   const [busy, setBusy] = useState(false);
-  const load = async () => {
+  const load = useCallback(async () => {
     try { setView(await notificationSettingsRead()); } catch (error) { toast.error((error as Error).message); }
-  };
-  useEffect(() => { void load(); }, []);
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  useSettingsChanged(['notifications'], load);
   const update = async (patch: { system?: boolean; decide?: boolean; know?: boolean }) => {
     setBusy(true);
     try { setView(await notificationSettingsUpdate(patch)); } catch (error) { toast.error((error as Error).message); } finally { setBusy(false); }
