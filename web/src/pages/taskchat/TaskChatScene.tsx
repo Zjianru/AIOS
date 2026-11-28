@@ -15,7 +15,7 @@ import { toast } from 'sonner';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
 import { useTaskChromeStore } from '@/app/taskChrome';
-import { actionAct, actionDescribe, connectTaskSession, displayPath, getWork, taskDelivery, taskInterrupt, taskRead, taskSay, taskStop } from '@/data/service';
+import { actionAct, actionDescribe, connectTaskSession, displayPath, taskDelivery, taskInterrupt, taskRead, taskSay, taskStop } from '@/data/service';
 import type { Frame, SendAttachmentRef, ServiceEvent } from '@/data/service';
 import type { DeliveryRecord } from '@/data/generated/DeliveryRecord';
 import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
@@ -44,7 +44,6 @@ import { NO_CANVAS, NO_COUNTS, reasonOf } from './parts/helpers';
 import { subscribeRootFrames } from '@/data/liveRoot';
 import { usageResumeLine } from '@/data/usageWait.ts';
 import { reconnectDelayMs } from '@/data/reconnect';
-import { deriveGraphs, progressOf } from '@/pages/work/graphModel';
 import { useTaskChatSideData } from './parts/useTaskChatSideData';
 import { releaseTaskSocketRefs } from './parts/taskStream';
 
@@ -60,21 +59,6 @@ export function TaskChatScene() {
   const [upstreamOpen, setUpstreamOpen] = useState(false);
   // T051：统计由服务端 task-read 给（和 Kind status 同一个 session_stats），页面只显示。
   const [attemptStats, setAttemptStats] = useState<SessionStats | null>(null);
-  const [progress, setProgress] = useState('没分步');
-  useEffect(() => {
-    let live = true;
-    void getWork().then((work) => {
-      if (!live) return;
-      const graph = deriveGraphs(work).graphs.find((item) =>
-        item.nodes.some((node) => node.task.id === taskId),
-      );
-      setProgress(graph ? progressOf(graph) : '没分步');
-    });
-    return () => {
-      live = false;
-    };
-  }, [taskId]);
-
   const [winding, setWinding] = useState(false);
   const [events, setEvents] = useState<ServiceEvent[]>([]);
   const [error, setError] = useState('');
@@ -759,7 +743,20 @@ export function TaskChatScene() {
                 <span data-kind="task-cwd-source">项目默认目录</span>
               ) : null}
             </span>
-            <span data-kind="task-progress">{progress}</span>
+            {task.parentId ? (
+              <button
+                type="button"
+                data-kind="task-progress"
+                onClick={() => go('taskchat:' + task.parentId)}
+                className="underline decoration-line/60 underline-offset-2 hover:text-ink-2"
+              >
+                {task.parentTitle ? '总任务「' + task.parentTitle + '」' : '总任务'}
+              </button>
+            ) : (
+              <span data-kind="task-progress">
+                {task.progress ? '做到 ' + task.progress.done + '/' + task.progress.total : '没分步'}
+              </span>
+            )}
             <span>{program ? '程序门 · 自动检查' : 'ThinAgent · ' + task.model}</span>
             {!program && task.attempts > 1 ? (
               <span data-kind="task-attempt">第 {task.attempts} 次 Attempt</span>
