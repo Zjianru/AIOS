@@ -101,15 +101,12 @@ export function navOf(route: ParsedRoute): string | null {
 /** 面包屑文字（第 1 期的占位页也要面包屑）。 */
 /** 设置的分组（照 v13）；设置页左栏和顶栏面包屑共用。 */
 export const SETTINGS_GROUPS: { id: string; name: string }[] = [
-  { id: 'look', name: '外观' },
   { id: 'model', name: '模型与连接' },
-  { id: 'kind', name: 'Kind' },
   { id: 'exec', name: '执行' },
   { id: 'plugins', name: '插件' },
   { id: 'rules', name: '规则' },
   { id: 'notify', name: '通知' },
-  { id: 'privacy', name: '隐私与更新' },
-  { id: 'monitor', name: '监控' },
+  { id: 'look', name: '外观' },
   { id: 'about', name: '关于' },
 ];
 

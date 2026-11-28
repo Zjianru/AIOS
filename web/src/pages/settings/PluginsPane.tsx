@@ -122,12 +122,6 @@ export function PluginsPane() {
         <p className="py-4 text-2 text-ink-3">还没有可用的官方插件。</p>
       ) : null}
 
-      <div className="py-4" data-kind="content-packs-empty">
-        <div className="text-3 text-ink">内容包</div>
-        <p className="mt-1 text-2 leading-5 text-ink-3">
-          还没有导入的包。内容包导入这一版没有实现，这里先留位置。
-        </p>
-      </div>
     </div>
   );
 }

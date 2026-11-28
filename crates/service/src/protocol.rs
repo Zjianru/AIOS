@@ -2894,12 +2894,10 @@ pub struct PluginView {
     pub data_dir: String,
 }
 
-/// 插件列表；内容包第一刀没有实现，空表由页面写空态。
+/// 插件列表。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PluginListResponse {
     pub plugins: Vec<PluginView>,
-    #[serde(default)]
-    pub content_packs: Vec<String>,
 }
 
 /// 读一个 Office 文件字节；路径与附件 id 二选一。

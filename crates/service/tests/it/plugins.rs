@@ -30,7 +30,6 @@ async fn plugin_list_defaults_off_and_has_office_card() {
     assert_eq!(office.name, "Office");
     assert!(office.skill_summary.contains("Office 文件"));
     assert!(office.data_dir.ends_with("plugins/office"));
-    assert!(list.content_packs.is_empty());
     assert!(!plugins::switches_for(dir.path()).is_on(PluginId::Office));
 }
 
