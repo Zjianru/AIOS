@@ -1209,6 +1209,10 @@ impl TaskRuntime {
                 cwd: task.cwd.to_string_lossy().into_owned(),
                 write_scope: crate::result_cards::write_scope_display(&task),
                 bash: task.bash,
+                rules_version: task
+                    .latest_attempt()
+                    .and_then(|attempt| attempt.meta.as_ref())
+                    .map(|meta| meta.rules_version),
                 cancelled_at: task.cancelled.as_ref().map(|cancelled| cancelled.at),
                 project_id: task.project_id.clone(),
                 cwd_source: task.cwd_source.clone(),

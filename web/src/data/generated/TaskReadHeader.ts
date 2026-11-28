@@ -17,7 +17,7 @@ writeScope?: string | null,
 /**
  * 创建任务时冻结的 bash 开关；旧任务行按 false 读。
  */
-bash: boolean,
+bash: boolean, rulesVersion?: number | null,
 /**
  * 任务取消时间；None = 没取消。
  */

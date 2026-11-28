@@ -832,6 +832,13 @@ pub struct TaskReadHeader {
     /// 创建任务时冻结的 bash 开关；旧任务行按 false 读。
     #[serde(default)]
     pub bash: bool,
+    /// 最近 Attempt 开跑时记下的 rules.version；旧任务/未记录为 None。
+    #[serde(
+        default,
+        rename = "rulesVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rules_version: Option<u64>,
     /// 任务取消时间；None = 没取消。
     #[serde(
         default,
@@ -2368,7 +2375,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 44;
+pub const PROTOCOL_VERSION: u64 = 45;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

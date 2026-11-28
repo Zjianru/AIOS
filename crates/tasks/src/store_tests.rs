@@ -296,3 +296,29 @@ fn refuses_an_empty_accept_key() {
         Err(TaskError::EmptyAcceptKey)
     ));
 }
+
+#[test]
+fn attempt_meta_records_rules_version_and_old_attempts_are_none() {
+    let (_directory, store) = open_store();
+    let task = store.create_task(draft(), T0).unwrap();
+    let attempt = store.begin_attempt(&task.id, T0 + 1).unwrap();
+    let loaded = store.task(&task.id).unwrap().unwrap();
+    assert!(
+        loaded.latest_attempt().unwrap().meta.is_none(),
+        "旧 Attempt 未记录为 None"
+    );
+    store
+        .set_attempt_meta(
+            &task.id,
+            attempt,
+            Some(crate::AttemptMeta {
+                rules_version: 7,
+                rules: vec!["r1@2".to_owned(), "r2@1".to_owned()],
+            }),
+        )
+        .unwrap();
+    let loaded = store.task(&task.id).unwrap().unwrap();
+    let meta = loaded.latest_attempt().unwrap().meta.as_ref().unwrap();
+    assert_eq!(meta.rules_version, 7);
+    assert_eq!(meta.rules, vec!["r1@2".to_owned(), "r2@1".to_owned()]);
+}

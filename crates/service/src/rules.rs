@@ -82,6 +82,19 @@ pub fn conflicts(rules: &[Rule]) -> Vec<RuleConflict> {
     out
 }
 
+/// 运行开始时写进 Attempt.meta 的规则事实：version + id@rev，不复制全文。
+pub fn attempt_meta(data_dir: &Path) -> tasks::AttemptMeta {
+    let file = load(data_dir);
+    tasks::AttemptMeta {
+        rules_version: file.version,
+        rules: file
+            .rules
+            .iter()
+            .map(|rule| format!("{}@{}", rule.id, rule.rev))
+            .collect(),
+    }
+}
+
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("rules.json")
 }
