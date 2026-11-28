@@ -2,7 +2,7 @@
  * 首页「现在」（照原型做全）。
  *
  * 三组：等你决定（工作页同一份 Work.wait）/ 出了问题 / 在推进（按总任务一张卡：站点链、卡在哪句、
- * 模型·已用·token·花费；「做到几成」「还需」内核没有，空着不写）。
+ * 模型·做到 N/M·已用·token·花费；不写「还需」）。
  * 摘要显示成纯文字；顶上是通知说明，页尾两句说明。数据只用现有事实：Work 快照 + graphModel + 监控快照。
  */
 
@@ -10,7 +10,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useProjectStore } from '@/pages/project/projectStore';
-import { deriveGraphs } from '@/pages/work/graphModel';
+import { deriveGraphs, progressOf } from '@/pages/work/graphModel';
 import type { TaskGraph } from '@/pages/work/graphModel';
 import { WaitRow } from '@/pages/work/WaitList';
 import { advancingOf, boardOf, problemsOf, stageLabel, weekDone } from '@/pages/work/workModel';
@@ -102,6 +102,7 @@ interface AdvancingCard {
   waiting: number;
   /** 卡里有没有出了问题的站（等待处理且没等你）。 */
   troubled: boolean;
+  progress?: string;
 }
 
 function buildAdvancing(
@@ -182,6 +183,7 @@ function buildAdvancing(
         ...facts(members.map((member) => member.id)),
         waiting,
         troubled,
+        progress: progressOf(graph),
       });
     } else {
       const stuck =
@@ -201,6 +203,7 @@ function buildAdvancing(
         ...facts([task.id]),
         waiting: waitCount.get(task.id) ?? 0,
         troubled: task.stage === 'needs_conditions',
+        progress: '没分步',
       });
     }
   }
@@ -256,7 +259,7 @@ function AdvancingRow({ card }: { card: AdvancingCard }) {
         <span>·</span>
         <span>已用 {card.usedMs != null && card.usedMs > 0 ? fmtDur(card.usedMs) : '没采到'}</span>
         <span>·</span>
-        <span>还需 —</span>
+        <span data-kind="now-progress">{card.progress ?? '没分步'}</span>
         <span>·</span>
         <span>{card.tokens != null ? fmtTokens(card.tokens) + ' token' : 'token 没采到'}</span>
         <span>·</span>
@@ -451,7 +454,6 @@ export function NowScene() {
             {doneThisWeek.names.length ? <>：{doneThisWeek.names.join('、')}</> : null}
             <span className="ml-auto shrink-0 text-1 text-ink-3">查看 ›</span>
           </button>
-          <p className="mt-3 text-1 leading-4 text-ink-3">「还需」带 ≈ 的是估算：按这件事已完成的几站平均用时推算，不含等你的时间。</p>
           <p className="mt-1 text-1 leading-4 text-ink-3">
             AIOS 概念 · 现在：你不在时发生的事汇总在这里；问题默认由 Kind 先处理，只有要你拍板的才冒成「等你决定」。
           </p>

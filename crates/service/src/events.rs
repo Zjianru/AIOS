@@ -110,3 +110,45 @@ pub(crate) fn context_used(event: &ServiceEvent) -> Option<u64> {
     };
     Some(field("inputTokens") + field("cacheReadTokens") + field("cacheWriteTokens"))
 }
+
+/// 从一条服务事件里读八块上下文（assistant/message 的 contextParts.blocks）。
+pub(crate) fn context_blocks(event: &ServiceEvent) -> Option<crate::protocol::ContextBlocksView> {
+    if event.event_type != "assistant/message" {
+        return None;
+    }
+    let blocks = event.data.get("contextParts")?.get("blocks")?;
+    Some(crate::protocol::ContextBlocksView {
+        basic: blocks
+            .get("basic")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        capability: blocks
+            .get("capability")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        role: blocks
+            .get("role")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        memory: blocks
+            .get("memory")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        material: blocks
+            .get("material")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        annotations: blocks
+            .get("annotations")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        history: blocks
+            .get("history")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        tool_results: blocks
+            .get("toolResults")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+    })
+}

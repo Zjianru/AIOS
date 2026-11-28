@@ -233,7 +233,8 @@ pub(super) async fn prepare_step(
         tools: tool_schemas,
         history: tool_history,
     };
-    let context_parts = estimate_context_parts(&messages, &tool_request);
+    let context_parts =
+        estimate_context_parts(&messages, &tool_request, inner.identity_prompt.as_deref());
     // 取消令牌共用 agent 的 abort 标志 + Notify：等响应头阶段也能被打断。
     let cancel = CancelToken::new(Arc::clone(abort), Arc::clone(&inner.cancel_notify));
     Ok(Some(StepContext {
@@ -259,9 +260,66 @@ fn is_task_book_rpc(id: &str) -> bool {
     .any(|prefix| id.starts_with(prefix))
 }
 
+fn estimate_context_blocks(
+    messages: &[Message],
+    tool_request: &model::ToolRequest,
+    identity_prompt: Option<&str>,
+) -> session::ContextBlocks {
+    let mut blocks = session::ContextBlocks::default();
+    for message in messages {
+        let cost = crate::compaction::estimate_message(message);
+        match message.role {
+            model::Role::Assistant => blocks.history += cost,
+            model::Role::Tool => blocks.tool_results += cost,
+            model::Role::System | model::Role::Developer => blocks.basic += cost,
+            model::Role::User => match &message.source {
+                model::MessageSource::SystemPrompt
+                | model::MessageSource::AgentInstructions { .. } => blocks.basic += cost,
+                model::MessageSource::MemoryContext { .. } => blocks.memory += cost,
+                model::MessageSource::CompactCheckpoint { .. } => blocks.history += cost,
+                model::MessageSource::SkillCatalog { .. }
+                | model::MessageSource::SkillInvocation { .. } => blocks.capability += cost,
+                model::MessageSource::User { rpc_id: Some(id) } if is_task_book_rpc(id) => {
+                    blocks.history += cost
+                }
+                _ => {
+                    // 同一消息混多种块时分别入桶，不整条重复计。
+                    let mut special = 0_u64;
+                    for block in &message.content {
+                        match block {
+                            model::ContentBlock::File { .. }
+                            | model::ContentBlock::ObjectRef { .. }
+                            | model::ContentBlock::Image { .. } => {
+                                special += crate::compaction::estimate_block(block);
+                                blocks.material += crate::compaction::estimate_block(block);
+                            }
+                            model::ContentBlock::Quote { .. } => {
+                                special += crate::compaction::estimate_block(block);
+                                blocks.annotations += crate::compaction::estimate_block(block);
+                            }
+                            _ => {}
+                        }
+                    }
+                    blocks.history += cost.saturating_sub(special);
+                }
+            },
+        }
+    }
+    let role = identity_prompt
+        .map(|prompt| tools::estimate_text_tokens(prompt) as u64)
+        .unwrap_or(0);
+    blocks.role = role;
+    blocks.basic = blocks.basic.saturating_sub(role);
+    blocks.capability += serde_json::to_string(&tool_request.tools)
+        .map(|text| tools::estimate_text_tokens(&text) as u64)
+        .unwrap_or(0);
+    blocks
+}
+
 fn estimate_context_parts(
     messages: &[Message],
     tool_request: &model::ToolRequest,
+    identity_prompt: Option<&str>,
 ) -> session::ContextParts {
     let mut parts = session::ContextParts::default();
     for message in messages {
@@ -282,6 +340,11 @@ fn estimate_context_parts(
     parts.tool_definitions = serde_json::to_string(&tool_request.tools)
         .map(|text| tools::estimate_text_tokens(&text) as u64)
         .unwrap_or(0);
+    parts.blocks = Some(estimate_context_blocks(
+        messages,
+        tool_request,
+        identity_prompt,
+    ));
     parts
 }
 
@@ -931,7 +994,7 @@ mod context_parts_tests {
             tools,
             history: None,
         };
-        assert_close(&estimate_context_parts(&messages, &request), usage);
+        assert_close(&estimate_context_parts(&messages, &request, None), usage);
     }
 
     #[test]
@@ -986,7 +1049,82 @@ mod context_parts_tests {
             tools,
             history: None,
         };
-        assert_close(&estimate_context_parts(&messages, &request), usage);
+        assert_close(&estimate_context_parts(&messages, &request, None), usage);
+    }
+
+    #[test]
+    fn eight_blocks_split_sources_and_role() {
+        let mut messages = vec![
+            message(
+                Role::System,
+                MessageSource::SystemPrompt,
+                "You are AIOS. ".repeat(10).as_str(),
+            ),
+            message(
+                Role::User,
+                MessageSource::AgentInstructions {
+                    form: "instructions".to_owned(),
+                    baseline: true,
+                    baseline_identity: None,
+                    changes: Vec::new(),
+                },
+                "项目规则：".repeat(10).as_str(),
+            ),
+            message(
+                Role::User,
+                MessageSource::MemoryContext {
+                    identity: "m1".to_owned(),
+                },
+                "记忆：".repeat(10).as_str(),
+            ),
+            message(Role::User, MessageSource::User { rpc_id: None }, "用户话"),
+            Message::assistant(
+                vec![ContentBlock::text("回答")],
+                "deepseek",
+                "deepseek-flash",
+            ),
+            Message::tool_result("call-1", "工具结果", false),
+        ];
+        messages.push(Message {
+            id: model::MessageId::generate(),
+            role: Role::User,
+            content: vec![
+                ContentBlock::File {
+                    name: "a.txt".to_owned(),
+                    path: Some("/tmp/a.txt".to_owned()),
+                    attachment_id: "att-1".to_owned(),
+                    bytes: 3,
+                    mime: None,
+                },
+                ContentBlock::Quote {
+                    text: "引用".to_owned(),
+                    source: None,
+                },
+            ],
+            source: MessageSource::User { rpc_id: None },
+            tool_call_id: None,
+            is_error: None,
+        });
+        let request = model::ToolRequest {
+            tools: vec![tool("read", "Read a file", json!({"type": "object"}))],
+            history: None,
+        };
+        let parts = estimate_context_parts(&messages, &request, Some("You are AIOS."));
+        let blocks = parts.blocks.expect("八块");
+        for value in [
+            blocks.basic,
+            blocks.role,
+            blocks.memory,
+            blocks.material,
+            blocks.annotations,
+            blocks.history,
+            blocks.tool_results,
+            blocks.capability,
+        ] {
+            assert!(value > 0);
+        }
+        let no_identity = estimate_context_parts(&messages, &request, None);
+        assert_eq!(no_identity.blocks.unwrap().role, 0);
     }
 }
 

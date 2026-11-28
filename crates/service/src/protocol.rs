@@ -2375,7 +2375,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 45;
+pub const PROTOCOL_VERSION: u64 = 46;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2585,6 +2585,23 @@ pub enum RootState {
 pub struct ContextUsage {
     pub used: u64,
     pub window: u64,
+    /// 八块上下文（T102）；旧服务/旧帧没有时 None，页面降级。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<ContextBlocksView>,
+}
+
+/// 八块上下文估算（token；只给页面显示，不进模型请求）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBlocksView {
+    pub basic: u64,
+    pub capability: u64,
+    pub role: u64,
+    pub memory: u64,
+    pub material: u64,
+    pub annotations: u64,
+    pub history: u64,
+    pub tool_results: u64,
 }
 
 /// 宿主机的位置（ready 帧的 host）：页面只用 home 把路径缩写成 ~/…。

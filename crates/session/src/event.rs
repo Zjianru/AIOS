@@ -267,6 +267,20 @@ pub struct JobToolCallData {
     pub root_call_id: String,
 }
 
+/// 一次请求的八块上下文估算（token；只给页面/监控展示，不进模型请求）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBlocks {
+    pub basic: u64,
+    pub capability: u64,
+    pub role: u64,
+    pub memory: u64,
+    pub material: u64,
+    pub annotations: u64,
+    pub history: u64,
+    pub tool_results: u64,
+}
+
 /// 一次请求的上下文估算（token；只给监控展示，不进模型请求）。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ContextParts {
@@ -280,6 +294,9 @@ pub struct ContextParts {
     pub model_replies: u64,
     #[serde(rename = "toolResults")]
     pub tool_results: u64,
+    /// 八块（T102）；旧日志没有时 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<ContextBlocks>,
 }
 
 /// 会话事件。类型集合照 spec「实现决定·会话日志」。

@@ -326,3 +326,16 @@ export function layoutGraph(graph: TaskGraph): GraphLayout {
 export const shapeOf = (graph: TaskGraph) => graph.id + '|' + graph.nodes.map((node) => node.task.id).join(',') + '|' + graph.edges.map((edge) => edge.id).join(',');
 
 
+
+/** 做到几成：最底层叶子子任务里 closed 的个数 / 全部叶子；没有子任务「没分步」。 */
+export function progressOf(graph: TaskGraph): string {
+  const parents = new Set(
+    graph.nodes
+      .map((node) => node.task.parent)
+      .filter((parent): parent is string => Boolean(parent)),
+  );
+  const leaves = graph.nodes.filter((node) => !parents.has(node.task.id));
+  if (leaves.length === graph.nodes.length || leaves.length === 0) return '没分步';
+  const closed = leaves.filter((node) => node.task.stage === 'closed').length;
+  return '做到 ' + String(closed) + '/' + String(leaves.length);
+}
