@@ -62,3 +62,25 @@ async fn notification_defaults_update_and_permission_are_read_only() {
     assert!(checked.system && checked.know);
     assert_eq!(read(&host).await, checked, "重读同一份设置");
 }
+
+#[tokio::test]
+async fn notification_permission_six_states_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let host = open(crate::common::options(&data)).await;
+    for permission in ["unasked", "asking", "granted", "denied", "unsupported"] {
+        let mut settings = service::settings::load(&data);
+        settings.notifications.system = true;
+        settings.notifications.permission = permission.to_owned();
+        service::settings::save(&data, &settings).unwrap();
+        assert_eq!(read(&host).await.permission, permission);
+    }
+    let mut settings = service::settings::load(&data);
+    settings.notifications.system = false;
+    settings.notifications.permission = "granted".to_owned();
+    service::settings::save(&data, &settings).unwrap();
+    let state = read(&host).await;
+    assert!(!state.system);
+    assert_eq!(state.permission, "granted");
+}

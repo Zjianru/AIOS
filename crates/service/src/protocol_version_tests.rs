@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn protocol_version_is_44() {
-    assert_eq!(PROTOCOL_VERSION, 44, "协议 38：搜索服务商协议面");
+    assert_eq!(PROTOCOL_VERSION, 44, "协议 44：搜索/规则/诊断/通知协议面");
 }
 
 #[test]

@@ -3,6 +3,18 @@ import type { NotificationSettingsResponse } from '@/data/generated/Notification
 import { notificationPermissionCheck, notificationSettingsRead, notificationSettingsUpdate } from '@/data/service';
 import { toast } from 'sonner';
 
+function permissionLabel(view: NotificationSettingsResponse | null): string {
+  if (!view) return '读取中';
+  if (!view.system) return '总开关关';
+  switch (view.permission) {
+    case 'granted': return '已授权';
+    case 'denied': return '已拒绝';
+    case 'asking': return '询问中';
+    case 'unsupported': return '等打包外壳';
+    default: return '未询问';
+  }
+}
+
 export function NotificationsSettings() {
   const [view, setView] = useState<NotificationSettingsResponse | null>(null);
   const [busy, setBusy] = useState(false);
@@ -34,7 +46,7 @@ export function NotificationsSettings() {
           </label>
         </div>
         <div className="mt-3 text-1 text-ink-3" data-notify-state>
-          权限：{view?.permission ?? 'unasked'}；{view?.platform ?? '等待打包外壳（Tauri）'}
+          权限：<span data-notify-permission>{permissionLabel(view)}</span>；{view?.platform ?? '等待打包外壳（Tauri）'}
         </div>
         <button type="button" data-notify-check disabled={busy} onClick={async () => { setBusy(true); try { setView(await notificationPermissionCheck()); } finally { setBusy(false); } }} className="mt-2 rounded-btn border border-line px-3 py-1.5 text-2 text-ink-2">再查权限</button>
       </div>

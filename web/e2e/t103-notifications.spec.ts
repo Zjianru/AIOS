@@ -13,11 +13,12 @@ test('T103.4 通知：总开关默认关，子开关默认值，权限不弹框'
     await expect(section.locator('[data-notify-system]')).not.toBeChecked();
     await expect(section.locator('[data-notify-decide]')).toBeChecked();
     await expect(section.locator('[data-notify-decide]')).toBeDisabled();
-    await expect(section.locator('[data-notify-state]')).toContainText('unasked');
+    await expect(section.locator('[data-notify-state]')).toContainText('总开关关');
     await section.locator('[data-notify-check]').click();
-    await expect(section.locator('[data-notify-state]')).toContainText('unasked');
+    await expect(section.locator('[data-notify-state]')).toContainText('总开关关');
     await section.locator('[data-notify-system]').click();
     await expect(section.locator('[data-notify-system]')).toBeChecked({ timeout: 20_000 });
+    await expect(section.locator('[data-notify-permission]')).toHaveText('未询问');
     await expect(section.locator('[data-notify-decide]')).toBeEnabled();
     await expect(section.locator('[data-notify-know]')).toBeEnabled();
     await section.locator('[data-notify-decide]').click();
