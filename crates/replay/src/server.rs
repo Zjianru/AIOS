@@ -196,16 +196,10 @@ async fn handle(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) -> std::io::R
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
     let body_text = String::from_utf8_lossy(&body);
-    let (hold_thin, thin_release) = {
-        let state = shared.lock().await;
-        (state.hold_thin, Arc::clone(&state.thin_release))
-    };
-    if hold_thin && body_text.contains("You are a ThinAgent") {
-        thin_release.notified().await;
-    }
-    let picked = {
+    // 先记账再等闸门：测试要能看到「ThinAgent 请求已到」，闸门再让它停飞。
+    {
         let mut state = shared.lock().await;
-        if let Some(model) = requested_model {
+        if let Some(model) = requested_model.clone() {
             state.last_model = Some(model);
         }
         if !body_value.is_null() {
@@ -215,6 +209,16 @@ async fn handle(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) -> std::io::R
                 state.requests.remove(0);
             }
         }
+    }
+    let (hold_thin, thin_release) = {
+        let state = shared.lock().await;
+        (state.hold_thin, Arc::clone(&state.thin_release))
+    };
+    if hold_thin && body_text.contains("You are a ThinAgent") {
+        thin_release.notified().await;
+    }
+    let picked = {
+        let mut state = shared.lock().await;
         if state.routes.is_empty() {
             let index = state.cursor;
             state.cursor += 1;

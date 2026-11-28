@@ -223,7 +223,9 @@ async function waitThinAgentRequest(replayUrl: string): Promise<void> {
   await waitFor('ThinAgent 请求已到回放', async () => {
     const response = await fetch(replayUrl + '/__replay/requests');
     const body = (await response.json()) as { requests?: unknown[] };
-    return (body.requests ?? []).some((item) => JSON.stringify(item).includes('ThinAgent'))
+    return (body.requests ?? []).some((item) =>
+      JSON.stringify(item).includes('You are a ThinAgent'),
+    )
       ? true
       : null;
   });
