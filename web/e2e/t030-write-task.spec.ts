@@ -182,6 +182,7 @@ test('写任务：点名直接派，卡「待你核」+清单只该文件；接�
 
     // ThinAgent 的工具表正好 11 件；文件真的改成按 url。
     const header = await taskHeader(request, fixture, taskId);
+    expect((header as { rulesVersion?: number }).rulesVersion).toBe(0);
     expect(header.tools).toHaveLength(31);
     expect(header.tools).toContain('write');
     expect(header.tools).toContain('edit');

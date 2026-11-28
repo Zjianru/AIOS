@@ -462,6 +462,14 @@ fn quote_source_text(source: &tasks::QuoteSource) -> String {
 }
 
 impl TaskRuntime {
+    /// 运行开始时把当时的规则版本/id 写进 Attempt.meta（旧行为 None）。
+    fn record_attempt_rules(&self, task_id: &tasks::TaskId, attempt_id: tasks::AttemptId) {
+        let meta = crate::rules::attempt_meta(&self.data_dir);
+        if let Err(error) = self.store.set_attempt_meta(task_id, attempt_id, Some(meta)) {
+            eprintln!("任务 {task_id} 的规则版本没写进 Attempt：{error}");
+        }
+    }
+
     /// 退出收尾：先挡新 Attempt，再停所有在跑/保留宿主的命令，关宿主，清表。
     pub(crate) async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
@@ -3018,6 +3026,7 @@ impl TaskRuntime {
                     return false;
                 }
             };
+            self.record_attempt_rules(&task.id, attempt_id);
             let root = self
                 .data_dir
                 .join("gate-checks")
@@ -3107,6 +3116,7 @@ impl TaskRuntime {
                     return false;
                 }
             };
+        self.record_attempt_rules(&task.id, attempt_id);
         let host = match self.open_thin(&task, attempt_id, prepared, None).await {
             Ok(host) => Arc::new(host),
             Err(error) => {
@@ -3236,6 +3246,7 @@ impl TaskRuntime {
                 return;
             }
         };
+        self.record_attempt_rules(&task.id, attempt);
         best_effort(
             "任务包缺项报告没写进去",
             self.store.record_report(
