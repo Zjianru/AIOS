@@ -38,7 +38,9 @@ test('换模型失败：不先改状态，给中文原因', async ({ page, reque
     // T012.9 的底栏标签是异步 hydration 的（模型名 + 思考档）：先等它出来（菜单项才有显示名）。
     const picker = page.locator('[data-kind="model-picker"]');
     await page.locator('[data-kind="model-picker"]').click();
-    await expect(picker).toContainText(/Flash/, { timeout: 30_000 });
+    await expect
+      .poll(async () => (await picker.textContent()) ?? '', { timeout: 30_000 })
+      .toContain('Flash');
     await page.route(/\/api(\?|$)/, async (route, request) => {
       if ((request.postData() ?? '').includes('session-model-select')) {
         await route.fulfill({ status: 500, contentType: 'application/json', body: '{}' });

@@ -229,6 +229,7 @@ async fn send(host: &RootHost, text: &str, serial: u32) {
             result_card: None,
             result_cards: Vec::new(),
             canvases: Vec::new(),
+            source: None,
         }))
         .await
         .expect("send");
@@ -2313,6 +2314,9 @@ fn settings_connections_keyring_actions_are_registered() {
     let registry = ActionRegistry::settings(data_dir.to_path_buf(), None);
     for (name, skill) in [
         ("settings_update", "aios-settings"),
+        ("web_search_update", "aios-settings"),
+        ("rule_update", "aios-settings"),
+        ("notification_update", "aios-settings"),
         ("connection_update", "aios-settings"),
         ("connection_delete", "aios-settings"),
         ("connection_revoke", "aios-settings"),
@@ -2333,12 +2337,115 @@ fn settings_connections_keyring_actions_are_registered() {
 }
 
 #[test]
+fn rule_update_records_the_proposal_as_its_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path();
+    let action = settings_action(data_dir, "rule_update");
+    let details = action
+        .details(&json!({
+            "id": "r1",
+            "scope": "global",
+            "category": "动作",
+            "strictness": "ask",
+            "text": "删除文件要问我"
+        }))
+        .expect("details");
+    let facts = action
+        .describe(
+            &details,
+            &action_env(data_dir, &data_dir.join("identity.txt")),
+        )
+        .expect("规则卡");
+    assert!(
+        facts
+            .iter()
+            .any(|fact| fact.name == "规则" && fact.value.contains("删除文件"))
+    );
+    assert!(
+        action
+            .details(&json!({"text": "x", "strictness": "sometimes"}))
+            .is_err()
+    );
+}
+
+#[test]
+fn web_search_update_offers_provider_and_schedule_facts() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path();
+    let action = settings_action(data_dir, "web_search_update");
+    let details = action
+        .details(&json!({
+            "enabled": ["exa", "duckduckgo"],
+            "priority": ["duckduckgo", "exa"],
+            "schedule": {"mode": "cheap", "perProvider": 3}
+        }))
+        .expect("details");
+    let facts = action
+        .describe(
+            &details,
+            &action_env(data_dir, &data_dir.join("identity.txt")),
+        )
+        .expect("搜索卡");
+    assert!(
+        facts.iter().any(|fact| fact.name == "开着的联网来源"),
+        "{facts:?}"
+    );
+    assert!(
+        facts.iter().any(|fact| fact.name == "优先顺序"),
+        "{facts:?}"
+    );
+    assert!(
+        facts
+            .iter()
+            .any(|fact| fact.name == "调度" && fact.value.contains("省钱")),
+        "{facts:?}"
+    );
+    assert!(action.details(&json!({"enabled": ["no-such"]})).is_err());
+    assert!(
+        action
+            .details(&json!({"schedule": {"mode": "fast"}}))
+            .is_err()
+    );
+    assert!(
+        action
+            .details(&json!({"enabled": ["exa"], "key": "x"}))
+            .is_err()
+    );
+}
+
+#[test]
 fn settings_update_lists_only_the_changed_fields() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path();
     let action = settings_action(data_dir, "settings_update");
+    let details = action.details(&json!({ "seats": 5 })).expect("details");
+    let facts = action
+        .describe(
+            &details,
+            &action_env(data_dir, &data_dir.join("identity.txt")),
+        )
+        .expect("设置卡");
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].name, "席位");
+    assert!(facts[0].value.ends_with("→ 5"), "{:?}", facts[0]);
+    assert!(action.details(&json!({})).is_err(), "空 details 要拒");
+    let error = action
+        .details(&json!({ "seats": 5, "currency": "usd" }))
+        .expect_err("旧 currency 字段要明确拒");
+    assert!(error.contains("币种已删除"), "{error}");
+}
+
+#[test]
+fn settings_update_accepts_vision_chain_and_screen_capture() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path();
+    seed_settings_connection(data_dir);
+    let action = settings_action(data_dir, "settings_update");
     let details = action
-        .details(&json!({ "currency": "cny", "seats": 5 }))
+        .details(&json!({
+            "visionModels": [{ "connection": "deepseek", "model": "deepseek-flash" }],
+            "screenCapture": true,
+        }))
         .expect("details");
     let facts = action
         .describe(
@@ -2347,11 +2454,14 @@ fn settings_update_lists_only_the_changed_fields() {
         )
         .expect("设置卡");
     assert_eq!(facts.len(), 2);
-    assert_eq!(facts[0].name, "币种");
-    assert!(facts[0].value.ends_with("→ cny"), "{:?}", facts[0]);
-    assert_eq!(facts[1].name, "席位");
-    assert!(facts[1].value.ends_with("→ 5"), "{:?}", facts[1]);
-    assert!(action.details(&json!({})).is_err(), "空 details 要拒");
+    assert_eq!(facts[0].name, "看图模型");
+    assert!(
+        facts[0].value.contains("→ deepseek/deepseek-flash"),
+        "{:?}",
+        facts[0]
+    );
+    assert_eq!(facts[1].name, "让 Kind 截桌面");
+    assert!(facts[1].value.ends_with("→ 开"), "{:?}", facts[1]);
 }
 
 #[test]
@@ -2499,7 +2609,7 @@ fn fake_key_never_becomes_a_save_action_or_details_field() {
             json!({ "id": "deepseek", "key": fake }),
         ),
         ("exa_key_delete", json!({ "key": fake })),
-        ("settings_update", json!({ "currency": "cny", "key": fake })),
+        ("settings_update", json!({ "seats": 5, "key": fake })),
         (
             "keyring_action",
             json!({ "action": "relocate", "path": "/tmp/x", "key": fake }),

@@ -609,8 +609,6 @@ pub(super) async fn open_host_with(
     };
     configure(&mut options);
     let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
-    // 测试不碰外网：打开后预置汇率缓存，Status 里的 fx 就不再拉 open.er-api.com。
-    crate::common::seed_fresh_fx_cache(data);
     host
 }
 
@@ -627,6 +625,7 @@ pub(super) fn send(_host: &RootHost, request_id: &str, text: &str) -> SendReques
         result_card: None,
         result_cards: Vec::new(),
         canvases: Vec::new(),
+        source: None,
     }
 }
 

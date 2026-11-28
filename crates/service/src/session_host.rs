@@ -100,6 +100,25 @@ impl ServiceHost {
     pub async fn dispatch(&self, call: Call) -> Result<Response, ServiceError> {
         match call {
             Call::Send(request) => self.send(request).await.map(Response::Send),
+            Call::AboutRead(_)
+            | Call::NotificationSettingsRead(_)
+            | Call::NotificationSettingsUpdate(_)
+            | Call::NotificationPermissionCheck(_)
+            | Call::DiagnosticsExport(_)
+            | Call::DiagnosticsOpen(_)
+            | Call::RulesRead(_)
+            | Call::RuleSave(_)
+            | Call::RuleDelete(_)
+            | Call::WebSearchRead(_)
+            | Call::WebSearchOpen(_)
+            | Call::WebSearchClose(_)
+            | Call::WebSearchPrioritySet(_)
+            | Call::WebSearchScheduleSet(_)
+            | Call::WebSearchKeySave(_)
+            | Call::WebSearchKeyDelete(_)
+            | Call::WebSearchHostSet(_)
+            | Call::WebSearchAuthSet(_)
+            | Call::WebSearchCheck(_) => Err(crate::error::ServiceError::SettingsOnBareHost),
             Call::Cancel(request) => self.cancel(request).await.map(Response::Cancel),
             Call::Answer(request) => self.answer(request).await.map(Response::Answer),
             Call::DismissQuestions(request) => self
@@ -349,8 +368,6 @@ impl ServiceHost {
             running: self.agent.is_running(),
             pending_questions: self.agent.pending_questions().len(),
             stats: None,
-            fx: None,
-            currency: None,
             cwd: Some(self.agent.cwd().to_string_lossy().into_owned()),
         })
     }

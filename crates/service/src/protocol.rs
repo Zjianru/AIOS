@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::{fx, quota, stats};
+use crate::{quota, stats};
 
 /// 服务对象：固定 Kind 根会话（16b 换成根会话实体）；第一版用会话 id 表达。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -98,7 +98,45 @@ pub enum Call {
     ExaKeyCheck(ExaKeyRequest),
     /// 删 Exa 的 key。
     ExaKeyDelete(ExaKeyRequest),
-    /// 写非密钥设置（currency；只写 settings.json）。
+    /// 读通知设置/权限。
+    NotificationSettingsRead(NotificationSettingsReadRequest),
+    /// 改通知开关。
+    NotificationSettingsUpdate(NotificationSettingsUpdateRequest),
+    /// 再查一次通知权限（不弹系统框）。
+    NotificationPermissionCheck(NotificationSettingsReadRequest),
+    /// 读关于页信息（版本/数据目录/日志目录/许可）。
+    AboutRead(AboutReadRequest),
+    /// 导出诊断包 ZIP 到 ~/Downloads。
+    DiagnosticsExport(DiagnosticsExportRequest),
+    /// 在 Finder 里打开诊断包位置。
+    DiagnosticsOpen(DiagnosticsOpenRequest),
+    /// 读规则（含版本与冲突）。
+    RulesRead(RulesReadRequest),
+    /// 新建/修改一条规则。
+    RuleSave(RuleSaveRequest),
+    /// 删除一条规则。
+    RuleDelete(RulesDeleteRequest),
+    /// 读联网搜索服务商状态（不返回 key 正文）。
+    WebSearchRead(WebSearchReadRequest),
+    /// 开一家服务商（保留 key/地址）。
+    WebSearchOpen(WebSearchOpenRequest),
+    /// 关一家服务商（保留 key/地址）。
+    WebSearchClose(WebSearchOpenRequest),
+    /// 改优先顺序。
+    WebSearchPrioritySet(WebSearchPrioritySetRequest),
+    /// 改调度（没点名用哪家、每家取几条）。
+    WebSearchScheduleSet(WebSearchScheduleSetRequest),
+    /// 存/换一家的 key。
+    WebSearchKeySave(WebSearchKeySaveRequest),
+    /// 删一家的 key。
+    WebSearchKeyDelete(WebSearchKeyRequest),
+    /// 改一家的地址。
+    WebSearchHostSet(WebSearchHostSetRequest),
+    /// 改 SearXNG 的 Basic 用户/密码。
+    WebSearchAuthSet(WebSearchAuthSetRequest),
+    /// 用优先顺序里第一家能开工的发一次最小搜索，结果写回检查状态。
+    WebSearchCheck(WebSearchReadRequest),
+    /// 写非密钥设置（只写 settings.json）。
     SettingsUpdate(SettingsUpdateRequest),
     /// 设置页「测试看图」：只测一个指定后端，不换备用。
     VisionTest(VisionTestRequest),
@@ -194,6 +232,25 @@ pub enum Response {
     ExaKeySave(ExaKeyResponse),
     ExaKeyCheck(ExaKeyResponse),
     ExaKeyDelete(ExaKeyResponse),
+    AboutRead(AboutReadResponse),
+    NotificationSettingsRead(NotificationSettingsResponse),
+    NotificationSettingsUpdate(NotificationSettingsResponse),
+    NotificationPermissionCheck(NotificationSettingsResponse),
+    DiagnosticsExport(DiagnosticsExportResponse),
+    DiagnosticsOpen(DiagnosticsExportResponse),
+    RulesRead(RulesReadResponse),
+    RuleSave(RulesReadResponse),
+    RuleDelete(RulesReadResponse),
+    WebSearchRead(WebSearchReadResponse),
+    WebSearchOpen(WebSearchReadResponse),
+    WebSearchClose(WebSearchReadResponse),
+    WebSearchPrioritySet(WebSearchReadResponse),
+    WebSearchScheduleSet(WebSearchReadResponse),
+    WebSearchKeySave(WebSearchReadResponse),
+    WebSearchKeyDelete(WebSearchReadResponse),
+    WebSearchHostSet(WebSearchReadResponse),
+    WebSearchAuthSet(WebSearchReadResponse),
+    WebSearchCheck(WebSearchReadResponse),
     /// 写非密钥设置。
     SettingsUpdate(SettingsUpdateResponse),
     VisionTest(VisionTestResponse),
@@ -289,6 +346,18 @@ pub struct SendRequest {
     /// （N2）：一次放回多个画布标记时按顺序排列（旧字段 canvas 保留兼容）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub canvases: Vec<SendCanvas>,
+    /// 页面 Kind 的程序来源标记（只记录路径/标题/组，不塞页面数据）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SendPageSource>,
+}
+
+/// 页面 Kind 随消息带的来源，模型看到一行 [page-context …]，页面不画成用户气泡。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SendPageSource {
+    pub path: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 /// T054.2：随消息带进 Kind 输入框的一张任务结果卡。
@@ -486,12 +555,6 @@ pub struct StatusResponse {
     /// 会话统计（轮/步/token/缓存/上下文/花费）；裸宿主为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<stats::SessionStats>,
-    /// USD→CNY 汇率与拉到时间；裸宿主为 None。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fx: Option<fx::FxInfo>,
-    /// 币种（settings.json：usd/cny）；裸宿主为 None。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub currency: Option<String>,
     /// 会话的工作目录（工具的路径相对它解析）；页面用它把工作过程里的路径显示成相对路径。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -769,6 +832,13 @@ pub struct TaskReadHeader {
     /// 创建任务时冻结的 bash 开关；旧任务行按 false 读。
     #[serde(default)]
     pub bash: bool,
+    /// 最近 Attempt 开跑时记下的 rules.version；旧任务/未记录为 None。
+    #[serde(
+        default,
+        rename = "rulesVersion",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rules_version: Option<u64>,
     /// 任务取消时间；None = 没取消。
     #[serde(
         default,
@@ -895,12 +965,6 @@ pub struct TaskReadResponse {
     /// T051：任务当前 Attempt 的会话统计（和 status 的 stats 同一形状、同一函数算；页面只显示）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<stats::SessionStats>,
-    /// USD→CNY 汇率与拉到时间（同 status；页面按服务端给的换算显示花费）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fx: Option<fx::FxInfo>,
-    /// 币种（settings.json：usd/cny）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub currency: Option<String>,
     /// T056.2：账本（约束、在用叙述条、历史）；旧任务为空数组，页面不显示。
     #[serde(default)]
     pub ledger: TaskReadLedger,
@@ -1472,14 +1536,205 @@ pub struct ExaKeySaveRequest {
 /// Exa 凭证的视图：存没存、保存时间、上次验证结果。没有 key 正文。
 pub type ExaKeyResponse = credentials::ToolKeyView;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AboutReadRequest {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AboutReadResponse {
+    pub version: String,
+    pub data_dir: String,
+    pub logs_dir: String,
+    pub license: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NotificationSettingsReadRequest {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NotificationSettingsUpdateRequest {
+    #[serde(default)]
+    pub system: Option<bool>,
+    #[serde(default)]
+    pub decide: Option<bool>,
+    #[serde(default)]
+    pub know: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NotificationSettingsResponse {
+    pub system: bool,
+    pub decide: bool,
+    pub know: bool,
+    pub permission: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsExportRequest {
+    pub range: String,
+    #[serde(default)]
+    pub include_logs: bool,
+    #[serde(default)]
+    pub include_records: bool,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DiagnosticsOpenRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsExportResponse {
+    pub path: String,
+    pub files: Vec<String>,
+    pub bytes: u64,
+}
+
+/// 规则只读请求。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RulesReadRequest {}
+
+/// 新建/修改一条规则；id 为空时客户端应自己给稳定 id。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RuleSaveRequest {
+    pub rule: crate::rules::Rule,
+}
+
+/// 删除一条规则。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RulesDeleteRequest {
+    pub id: String,
+}
+
+/// 规则读回：版本、全部规则、当前冲突。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RulesReadResponse {
+    pub version: u64,
+    pub rules: Vec<crate::rules::Rule>,
+    pub conflicts: Vec<crate::rules::RuleConflict>,
+}
+
+/// 联网搜索的只读请求（读状态/检测都只带空体）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebSearchReadRequest {}
+
+/// 开/关一家服务商（保留 key/地址）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebSearchOpenRequest {
+    pub id: String,
+}
+
+/// 优先顺序（只保留开着的 id；服务端补全没列的）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebSearchPrioritySetRequest {
+    pub ids: Vec<String>,
+}
+
+/// 没点名时的调度：mode=balanced|quality|cheap，perProvider=3|5|10。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchScheduleSetRequest {
+    pub mode: String,
+    pub per_provider: u8,
+}
+
+/// 引用一家服务商（删 key/查地址等）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebSearchKeyRequest {
+    pub id: String,
+}
+
+/// 存/换一家服务商的 key；只在请求体里，响应不回显。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebSearchKeySaveRequest {
+    pub id: String,
+    pub key: String,
+}
+
+/// 改一家的地址；空字符串 = 用内置默认。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebSearchHostSetRequest {
+    pub id: String,
+    pub host: String,
+}
+
+/// 改 SearXNG 的 Basic 认证；密码只进 Keyring，空 = 不改密码。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct WebSearchAuthSetRequest {
+    pub id: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+/// 设置页看到的每家服务商事实；没有 key 正文。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchProviderView {
+    pub id: String,
+    pub name: String,
+    pub key_need: String,
+    pub key_site: String,
+    pub site: String,
+    pub default_host: String,
+    pub host: String,
+    pub key_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_saved_at: Option<u64>,
+    #[serde(default)]
+    pub basic_supported: bool,
+    #[serde(default)]
+    pub basic_user: String,
+    #[serde(default)]
+    pub basic_saved: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub price_per_search: String,
+    #[serde(default)]
+    pub domain_filter: bool,
+    pub check: credentials::CheckState,
+}
+
+/// 联网搜索设置页的状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchReadResponse {
+    pub enabled: Vec<String>,
+    pub priority: Vec<String>,
+    pub schedule: WebSearchScheduleView,
+    pub providers: Vec<WebSearchProviderView>,
+}
+
+/// 没点名时的调度视图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WebSearchScheduleView {
+    pub mode: String,
+    pub per_provider: u8,
+}
+
+impl From<&crate::settings::WebSearchSchedule> for WebSearchScheduleView {
+    fn from(value: &crate::settings::WebSearchSchedule) -> Self {
+        Self {
+            mode: value.mode.clone(),
+            per_provider: value.per_provider,
+        }
+    }
+}
+
 /// 写非密钥设置（settings.json）；只碰非密钥设置，不碰 Keyring/连接。
 ///
 /// 全部字段为 None 时只读当前值（设置页打开时用），不写文件。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, TS)]
 pub struct SettingsUpdateRequest {
-    /// 币种（usd/cny）；None = 不改。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub currency: Option<String>,
     /// 全局暂停；None = 不改。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
@@ -1516,7 +1771,6 @@ pub struct ExecSettingsView {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct SettingsUpdateResponse {
-    pub currency: String,
     #[serde(rename = "exec")]
     pub exec: ExecSettingsView,
     #[serde(rename = "visionModels", default)]
@@ -2093,7 +2347,7 @@ pub struct ActionActResponse {
 /// 服务协议版本：只增不改的对外面每次扩展都记在这里，Web ready 帧里带上。
 ///
 /// - 4：第一版；
-/// - 5：settings-update（写非密钥设置 currency）。
+/// - 5：settings-update（写非密钥设置）。
 /// - 6：attachment-put / attachment-get / file-references-list 三个 op，
 ///   以及 send 的 pastes / attachments 两个字段（后两项随后实现，形状已定）。
 /// - 7：tool-call-delta + send.canvas（send.canvas 先加字段）。
@@ -2121,7 +2375,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 36;
+pub const PROTOCOL_VERSION: u64 = 45;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2640,12 +2894,10 @@ pub struct PluginView {
     pub data_dir: String,
 }
 
-/// 插件列表；内容包第一刀没有实现，空表由页面写空态。
+/// 插件列表。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PluginListResponse {
     pub plugins: Vec<PluginView>,
-    #[serde(default)]
-    pub content_packs: Vec<String>,
 }
 
 /// 读一个 Office 文件字节；路径与附件 id 二选一。

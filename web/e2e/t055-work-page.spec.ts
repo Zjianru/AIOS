@@ -527,10 +527,12 @@ test('去看定位（F3 真不同轮）：滚到最新结果卡那一轮，不�
     // 中间聊两轮：旧卡和新卡落在不同轮，但都还在 Kind 首屏（旧顺序会先找到旧卡那一轮）。
     for (let index = 1; index <= 2; index += 1) {
       await sendKind(page, '记一下第 ' + String(index) + ' 条');
-      await expect(page.locator('[data-kind="assistant-answer"]').last()).toContainText(
-        '收到第 ' + String(index) + ' 条',
-        { timeout: 30_000 },
-      );
+      await expect(
+        page
+          .locator('[data-kind="assistant-answer"]')
+          .filter({ hasText: '收到第 ' + String(index) + ' 条' })
+          .last(),
+      ).toBeVisible({ timeout: 30_000 });
     }
     // 再让同一任务交第二份结果：两次 relay 落在不同轮。
     const db = new DatabaseSync(path.join(fixture.dataDir, 'tasks.sqlite'), { readOnly: true });

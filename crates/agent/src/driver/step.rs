@@ -212,6 +212,7 @@ pub(super) async fn prepare_step(
             history,
         )
     };
+    let messages = prune_stale_rule_instructions(messages);
     if inner.tool_session.absolute_paths_only()
         && let Some(history) = tool_history.as_mut()
     {
@@ -987,4 +988,29 @@ mod context_parts_tests {
         };
         assert_close(&estimate_context_parts(&messages, &request), usage);
     }
+}
+
+/// 规则注入只保留最后一条：旧规则文本不能继续留在请求历史里。
+/// 只处理变更路径都在 rules/AGENTS.md 的消息；项目指令/混合基线不动。
+fn prune_stale_rule_instructions(messages: Vec<Message>) -> Vec<Message> {
+    let is_rules = |message: &Message| -> bool {
+        let model::MessageSource::AgentInstructions { changes, .. } = &message.source else {
+            return false;
+        };
+        !changes.is_empty()
+            && changes.iter().all(|change| {
+                let path = std::path::Path::new(&change.path);
+                path.file_name().is_some_and(|name| name == "AGENTS.md")
+                    && change.path.contains("/rules/")
+            })
+    };
+    let Some(last) = messages.iter().rposition(is_rules) else {
+        return messages;
+    };
+    messages
+        .into_iter()
+        .enumerate()
+        .filter(|(index, message)| *index == last || !is_rules(message))
+        .map(|(_, message)| message)
+        .collect()
 }

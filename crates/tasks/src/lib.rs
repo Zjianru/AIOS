@@ -35,7 +35,7 @@ pub use stage::Stage;
 pub use store::{BootScan, GateJudgeOutcome, SCHEMA_VERSION, StopAttempt, Store};
 pub use task::{
     AcceptBatch, AcceptOutcome, Acceptance, AppointmentOrigin, AppointmentRole, Arrangement,
-    Attempt, AttemptEnd, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE, Cancellation,
+    Attempt, AttemptEnd, AttemptMeta, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE, Cancellation,
     CancellationReason, CancellationSource, Confirmation, ContinueCause, GateCandidate, GateCheck,
     GateCheckOutcome, GateCommand, GateConclusion, GateVerdict, Handoff, Input, InputAttachment,
     InputObjectRef, InputQuote, InputSource, MilestoneGate, MissingItem, ModelChoice, Need,

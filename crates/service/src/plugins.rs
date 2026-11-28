@@ -25,7 +25,6 @@ impl RootHost {
         let settings = settings::load(&self.options.data_dir);
         Ok(PluginListResponse {
             plugins: vec![self.office_plugin_view(settings.plugins.office)],
-            content_packs: Vec::new(),
         })
     }
 

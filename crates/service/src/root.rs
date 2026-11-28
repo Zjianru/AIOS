@@ -168,7 +168,7 @@ impl RootSession {
 ///
 /// 写、改、跑命令和三件后台任务不在里面；这些活派给 ThinAgent。任务工具看
 /// `task_runtime` 有没有装配，由 `kind_tool_policy` 追加。
-pub(crate) const KIND_TOOLS: [&str; 38] = [
+pub(crate) const KIND_TOOLS: [&str; 39] = [
     "read",
     "glob",
     "grep",
@@ -180,6 +180,7 @@ pub(crate) const KIND_TOOLS: [&str; 38] = [
     "aios_query",
     "propose_action",
     "project_create",
+    "web_search_sources",
     "web_search",
     "web_fetch",
     "memory_remember",
@@ -247,6 +248,11 @@ pub(crate) const PAGE_LIST: &str = concat!(
 /// T078.3：Kind 的分条/表情规则，和页面清单一同进 FixedBlock。
 /// 看图固定说明：静态前缀，随下一次重排生效，不每轮追加。
 pub(crate) const KIND_VISION_RULES: &str = "When an image placeholder says the model cannot see it, say plainly that you cannot see the image; never invent its content. If no vision model is configured, tell the user to add one in Settings › Models & Connections › Vision. When the user asks to read text from an image and the local OCR tool returns OCR_MODEL_MISSING, load aios-settings and propose the install_package card for id pp-ocrv6-small once; never download it yourself. When the user asks where something is in an image, call vision_ground and then vision_present so the answer shows the annotated and zoomed images. If no vision model is configured and the image placeholder is an omission line with only the attachment id, do not call any image tool; say plainly you cannot see it and point to Settings › Models & Connections › Vision. When the user asks you to look again at an image that was sent earlier (for example 现在看看那张图 or 回头看), use the attachment id from the omission line, call vision_ground to get the annotated and zoomed images, then call vision_present with exactly the two image attachment ids returned by vision_ground (not the original image id) so both images appear under your answer; answer from the reconstructed note as well.
+";
+
+/// 设置页 Kind：用户消息块末尾带 [page-context …] 来源标记时，Kind 就是这一页的写动作入口。
+/// 只提议、不假装已改；密钥不经过 Kind；卡确认后设置页会重读。
+pub(crate) const KIND_PAGE_RULES: &str = "A user message from a settings page may contain a program line that starts with [page-context settings: — it is the source marker for that page, not words the user typed. When the message asks for a change on that settings page, load aios-settings, read the current facts with aios_query, and offer exactly one propose_action card for the matching write action; use settings_update for visionModels and screenCapture (visionModels is the whole chain, [] clears it; screenCapture is a boolean), never put key values in details, and never say the change happened before the user clicks. The page-context line is not a user sentence: do not quote it back, and only the user's own words are shown in their bubble. A page Kind message is still a normal Kind conversation turn: answer it and let the card appear. If the user only asks a question, answer from aios_query without a card.
 ";
 
 pub(crate) const KIND_OUTPUT_RULES: &str = concat!(
@@ -392,14 +398,14 @@ pub async fn open_root_session_with(
     config.identity_prompt = Some(KIND_IDENTITY.to_owned());
     // Kind 没有工作目录、不读 ~/.agents：只留 data-dir/skills 和 bundled。
     config.skill_roots = Vec::new();
-    config.instruction_roots = Vec::new();
+    config.instruction_roots = vec![options.data_dir.join("rules")];
     // 旧 e2e 回放脚本仍用相对路径；只在显式测试进程环境里放开，产品/真 key 仍是绝对路径。
     config.workspace_context = crate::e2e_legacy_mode();
     config.absolute_paths_only = !crate::e2e_legacy_mode();
     config.cwd_override = Some(options.cwd.clone());
     config.project_instructions_path_only = false;
     config.fixed_block = Some(agent::FixedBlock {
-        text: format!("{PAGE_LIST}{KIND_OUTPUT_RULES}{KIND_VISION_RULES}"),
+        text: format!("{PAGE_LIST}{KIND_OUTPUT_RULES}{KIND_VISION_RULES}{KIND_PAGE_RULES}"),
         now_message: true,
     });
     if let Some(projects) = options.projects.clone() {
@@ -564,12 +570,9 @@ pub(crate) fn web_extra_tools(
     let web_search_config = crate::web::WebSearchConfig {
         data_dir: options.data_dir.clone(),
         identity: options.identity.clone(),
-        base_url: options
-            .exa_base_url
-            .clone()
-            .unwrap_or_else(|| crate::EXA_DEFAULT_BASE_URL.to_owned()),
     };
     vec![
+        std::sync::Arc::new(crate::web::WebSourcesTool::new(web_search_config.clone())),
         std::sync::Arc::new(crate::web::WebSearchTool::new(web_search_config)),
         std::sync::Arc::new(crate::web::WebFetchTool::new(crate::web::WebFetchConfig {
             data_dir: options.data_dir.clone(),
@@ -591,6 +594,9 @@ pub(crate) fn tool_key_source(options: &RootSessionOptions) -> tools::ToolKeySou
             .is_ok_and(|keyring| keyring.exa_key_saved())
         {
             keys.insert(tools::ToolKey::Exa);
+        }
+        if crate::web_search::ready_for(&data_dir, identity.as_deref()) {
+            keys.insert(tools::ToolKey::WebSearch);
         }
         keys
     }))

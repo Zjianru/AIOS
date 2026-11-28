@@ -37,6 +37,11 @@ import type { ProjectUpdateResponse } from './generated/ProjectUpdateResponse';
 import type { TaskSetProjectResponse } from './generated/TaskSetProjectResponse';
 import type { Response } from './generated/Response';
 import type { RewindResponse } from './generated/RewindResponse';
+import type { DiagnosticsExportResponse } from './generated/DiagnosticsExportResponse';
+import type { NotificationSettingsResponse } from './generated/NotificationSettingsResponse';
+import type { AboutReadResponse } from './generated/AboutReadResponse';
+import type { Rule } from './generated/Rule';
+import type { RulesReadResponse } from './generated/RulesReadResponse';
 import type { RootState } from './generated/RootState';
 import type { ServiceAnswer } from './generated/ServiceAnswer';
 import type { SessionModelSelectRequest } from './generated/SessionModelSelectRequest';
@@ -57,6 +62,7 @@ import type { TaskSayResponse } from './generated/TaskSayResponse';
 import type { TaskStopResponse } from './generated/TaskStopResponse';
 import type { ToolKeyView } from './generated/ToolKeyView';
 import type { WorkResponse } from './generated/WorkResponse';
+import type { WebSearchReadResponse } from './generated/WebSearchReadResponse';
 
 // 页面从这里按名字取线上类型；类型本体只有 Rust 一份。
 export type { AvailableModelRow } from './generated/AvailableModelRow';
@@ -222,6 +228,8 @@ export interface SendOptions {
   /** （N2）：一次放回多条结果卡/画布标记，按顺序发送。 */
   resultCards?: SendResultCardRef[];
   canvases?: { id: string; title: string }[];
+  /** D118：页面 Kind 的程序来源标记（只带路径/标题/组，不塞页面数据）。 */
+  source?: { path: string; title: string; group: string };
 }
 
 /** @ 选中的一个 AIOS 对象（任务/报告/项目）；消息里画成引用片。 */
@@ -276,6 +284,7 @@ export async function sendMessage(
     // （N2）：多条放回按顺序走列表；单条旧字段不再重复发（服务端两套都收）。
     resultCards: options.resultCards ?? [],
     canvases: options.canvases ?? [],
+    ...(options.source ? { source: options.source } : {}),
   });
 }
 
@@ -482,6 +491,117 @@ export async function checkExaKey(): Promise<ToolKeyView> {
   return post({ method: 'exa-key-check' });
 }
 
+/** 读关于页信息（版本/数据目录/日志目录/许可）。 */
+export async function aboutRead(): Promise<AboutReadResponse> {
+  return post({ method: 'about-read' });
+}
+
+/** 读通知设置/权限。 */
+export async function notificationSettingsRead(): Promise<NotificationSettingsResponse> {
+  return post({ method: 'notification-settings-read' });
+}
+
+/** 改通知开关。 */
+export async function notificationSettingsUpdate(input: {
+  system?: boolean;
+  decide?: boolean;
+  know?: boolean;
+}): Promise<NotificationSettingsResponse> {
+  return post({ method: 'notification-settings-update', ...input });
+}
+
+/** 再查一次权限（不弹系统框）。 */
+export async function notificationPermissionCheck(): Promise<NotificationSettingsResponse> {
+  return post({ method: 'notification-permission-check' });
+}
+
+/** 导出诊断包到 ~/Downloads；confirmed 未勾不导出。 */
+export async function diagnosticsExport(
+  range: string,
+  includeLogs: boolean,
+  includeRecords: boolean,
+  confirmed: boolean,
+): Promise<DiagnosticsExportResponse> {
+  return post({ method: 'diagnostics-export', range, includeLogs, includeRecords, confirmed });
+}
+
+/** 在 Finder 里打开诊断包位置。 */
+export async function diagnosticsOpen(path: string): Promise<DiagnosticsExportResponse> {
+  return post({ method: 'diagnostics-open', path });
+}
+
+/** 读规则（含版本与冲突）。 */
+export async function rulesRead(): Promise<RulesReadResponse> {
+  return post({ method: 'rules-read' });
+}
+
+/** 新建/修改一条规则。 */
+export async function ruleSave(rule: Rule): Promise<RulesReadResponse> {
+  return post({ method: 'rule-save', rule });
+}
+
+/** 删除一条规则。 */
+export async function ruleDelete(id: string): Promise<RulesReadResponse> {
+  return post({ method: 'rule-delete', id });
+}
+
+/** 读联网搜索设置（每家的 key 存没存/地址/认证/检查状态；没有 key 正文）。 */
+export async function webSearchRead(): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-read' });
+}
+
+/** 开一家搜索服务商（保留 key/地址）。 */
+export async function webSearchOpen(id: string): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-open', id });
+}
+
+/** 关一家搜索服务商（保留 key/地址）。 */
+export async function webSearchClose(id: string): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-close', id });
+}
+
+/** 改优先顺序。 */
+export async function webSearchPrioritySet(ids: string[]): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-priority-set', ids });
+}
+
+/** 改调度（没点名用哪家、每家取几条）。 */
+export async function webSearchScheduleSet(
+  mode: string,
+  perProvider: number,
+): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-schedule-set', mode, perProvider });
+}
+
+/** 存/换一家的 key；响应不回显。 */
+export async function webSearchKeySave(id: string, key: string): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-key-save', id, key });
+}
+
+/** 删一家的 key。 */
+export async function webSearchKeyDelete(id: string): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-key-delete', id });
+}
+
+/** 改一家的地址；空 = 回内置默认。 */
+export async function webSearchHostSet(id: string, host: string): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-host-set', id, host });
+}
+
+/** 改 SearXNG 的 Basic 用户/密码（密码只进 Keyring）。 */
+export async function webSearchAuthSet(
+  id: string,
+  user: string,
+  password?: string,
+): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-auth-set', id, user, ...(password ? { password } : {}) });
+}
+
+/** 用选中那家发一次最小搜索，结果写回检查状态。 */
+export async function webSearchCheck(): Promise<WebSearchReadResponse> {
+  return post({ method: 'web-search-check' });
+}
+
 export async function deleteExaKey(): Promise<ToolKeyView> {
   return post({ method: 'exa-key-delete' });
 }
@@ -645,7 +765,7 @@ export async function saveExecSettings(patch: {
   return (await post({ method: 'settings-update', ...patch })).exec;
 }
 
-/**  设置 › 插件：列表（官方 Office 卡 + 内容包空态）。 */
+/** 设置 › 插件：官方插件列表。 */
 export async function pluginList(): Promise<PluginListResponse> {
   return post({ method: 'plugin_list' });
 }

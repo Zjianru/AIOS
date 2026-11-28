@@ -94,6 +94,8 @@ export interface FixtureOptions {
   t014Query?: boolean;
  /// ：两轮各出一张确认卡（三个选项一张、一个选项一张），回放只给模型流。
   t014Confirm?: boolean;
+  /// 单轮回放 propose_action rule_update，验证 Kind 规则确认卡。
+  t103RuleCard?: boolean;
  /// ：一张只有一个选项的屏蔽卡，回放只给模型流。
   t014Mask?: boolean;
  /// ：先加载 skill web，再收尾一句回答（联网搜索的目录/工具表用）。
@@ -108,8 +110,6 @@ export interface FixtureOptions {
   envExaKey?: string;
  /// ：起服务前先放一条旧格式（v16）的根会话日志，用来验旧日志照读。
   legacySession?: boolean;
- /// ：把服务的汇率请求指到本地代理，测试可以等 status 进了 fx 的 await 再动作。
-  slowFx?: boolean;
  /// ：起服务前先写好根会话日志（翻页夹具）。cc-pages：同一条抄送的
  /// agent/inbox/spliced 落在上一页末尾、领取后的 user/message 落在下一页开头。
   kindHistory?: 'cc-pages';

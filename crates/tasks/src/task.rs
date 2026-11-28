@@ -652,6 +652,17 @@ pub struct Attempt {
     /// 用量等待中的停止标记：只追加，不改 end/时间/会话。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stops: Vec<AttemptStop>,
+    /// 开跑时记下的规则版本与规则 id@rev；旧行 None（未记录）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<AttemptMeta>,
+}
+
+/// 一次运行开始时的规则事实：只记版本和 id@rev，不复制全文。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptMeta {
+    pub rules_version: u64,
+    #[serde(default)]
+    pub rules: Vec<String>,
 }
 
 /// 一次 Attempt 是怎么开始的。

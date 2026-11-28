@@ -97,18 +97,22 @@ mod status;
 mod vision_runtime;
 mod vision_tools;
 mod web;
+mod web_search;
 pub mod work;
 mod worktree;
 mod write_scope;
 
 pub mod commands;
-pub mod fx;
+mod diagnostics;
 pub mod memory;
 pub mod models;
 pub(crate) mod monitor_facts;
+mod notifications;
 pub(crate) mod program_messages;
 pub mod quota;
 mod root;
+#[allow(dead_code)]
+mod rules;
 pub mod settings;
 pub mod stats;
 

@@ -51,10 +51,22 @@ test('设置页每个模型有「输入」列：跟目录/文字/文字+图片',
   }
 });
 
-test('输入框拖入图片：出图片卡（缩略图/名字/大小）', async ({ page }) => {
+test('输入框拖入图片：出图片卡（缩略图/名字/大小）', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture();
   try {
+    // 目录里 deepseek-flash 现在声明了 image；这一条要验「看不了图」的卡，显式把连接
+    // 的输入覆盖成只有文字，别让目录升级把用例意图改掉。
+    await apiPost(request, fixture, {
+      method: 'connection-save',
+      id: 'deepseek',
+      name: 'DeepSeek',
+      model: 'deepseek-flash',
+      endpoint: fixture.fakeEndpoint,
+      apiKey: 'test-key',
+      preset: 'deepseek',
+      models: [{ id: 'deepseek-flash', input: ['text'] }],
+    });
     await page.goto(urlOf(fixture, '#kind'));
     const composer = page.locator('[data-kind="composer"]');
     await expect(composer).toBeVisible({ timeout: 30_000 });
@@ -318,12 +330,14 @@ test('阅读页引用（Kind 侧）：pending quote → 引用卡 → 发送成�
   test.setTimeout(180_000);
   const fixture = await startKernelFixture();
   try {
-    await page.goto(urlOf(fixture, '#kind'));
-    await expect(page.locator('[data-kind="composer-input"]')).toBeVisible({ timeout: 30_000 });
+    // 真实跨页路径：先在另一个页面写入 pending quote，再导航到 Kind；
+    // 不在 Kind 页设置后 reload，避免 Composer 已挂载时消费时序不确定。
+    await page.goto(urlOf(fixture, '#now'));
     await page.evaluate((quote) => {
       localStorage.setItem('aios.kind.pending-quote', JSON.stringify(quote));
     }, readPendingQuote());
-    await page.reload();
+    await page.goto(urlOf(fixture, '#kind'));
+    await expect(page.locator('[data-kind="composer-input"]')).toBeVisible({ timeout: 30_000 });
     const quoteCard = page.locator('[data-kind="composer-cards"] [data-kind="quote-card"]').last();
     await expect(quoteCard).toBeVisible({ timeout: 20_000 });
     await expect(quoteCard.locator('[data-kind="quote-source"]')).toContainText('阅读页 · 评测记录.md · 版本 1');

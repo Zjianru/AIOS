@@ -56,6 +56,11 @@ mod ledger;
 mod report;
 use gating::*;
 use report::*;
+/// 用户原话明确提到项目名或项目 id 才算项目归属；唯一项目不算。
+fn project_explicit_in(text: &str, id: &str, name: &str) -> bool {
+    text.contains(id) || (!name.trim().is_empty() && text.contains(name))
+}
+
 #[cfg(test)]
 mod ledger_tests;
 #[cfg(test)]
@@ -106,13 +111,16 @@ fn expected_tool_lists(
 }
 
 /// ThinAgent 的只读工具名单（构造期 only 过滤；顺序就是名单顺序）。
-pub const THIN_TOOLS: [&str; 26] = [
+/// 核心 10 件 = read/glob/grep/skill/todo_write/web_search_sources/web_search/
+/// web_fetch/task_report/task_handback；office/账本/看图按插件、账本、D134 另加，不计在 10 里。
+pub const THIN_TOOLS: [&str; 27] = [
     "read",
     "glob",
     "grep",
     "office_read",
     "skill",
     "todo_write",
+    "web_search_sources",
     "web_search",
     "web_fetch",
     "task_report",
@@ -135,8 +143,9 @@ pub const THIN_TOOLS: [&str; 26] = [
     "vision_present",
 ];
 
-/// 写任务的 ThinAgent 工具名单：只读 9 件加 write、edit（D85）。
-pub const THIN_WRITE_TOOLS: [&str; 30] = [
+/// 写任务的 ThinAgent 工具名单：核心 12 件 = 只读 10 件加 write、edit（D85）；
+/// office_create、vision_materialize 等按插件/看图另加，不计在 12 里。
+pub const THIN_WRITE_TOOLS: [&str; 31] = [
     "read",
     "glob",
     "grep",
@@ -146,6 +155,7 @@ pub const THIN_WRITE_TOOLS: [&str; 30] = [
     "edit",
     "skill",
     "todo_write",
+    "web_search_sources",
     "web_search",
     "web_fetch",
     "task_report",
@@ -169,8 +179,9 @@ pub const THIN_WRITE_TOOLS: [&str; 30] = [
     "vision_materialize",
 ];
 
-/// 开了 bash 的写任务：写任务 11 件再加 bash 和后台任务三件（D85）。
-pub const THIN_WRITE_BASH_TOOLS: [&str; 34] = [
+/// 开了 bash 的写任务：核心 16 件 = 写任务 12 件加 bash 和后台任务三件（D85）；
+/// office/账本/看图仍按各自规则另加，不计在 16 里。
+pub const THIN_WRITE_BASH_TOOLS: [&str; 35] = [
     "read",
     "glob",
     "grep",
@@ -184,6 +195,7 @@ pub const THIN_WRITE_BASH_TOOLS: [&str; 34] = [
     "job_kill",
     "skill",
     "todo_write",
+    "web_search_sources",
     "web_search",
     "web_fetch",
     "task_report",
@@ -455,6 +467,14 @@ fn quote_source_text(source: &tasks::QuoteSource) -> String {
 }
 
 impl TaskRuntime {
+    /// 运行开始时把当时的规则版本/id 写进 Attempt.meta（旧行为 None）。
+    fn record_attempt_rules(&self, task_id: &tasks::TaskId, attempt_id: tasks::AttemptId) {
+        let meta = crate::rules::attempt_meta(&self.data_dir);
+        if let Err(error) = self.store.set_attempt_meta(task_id, attempt_id, Some(meta)) {
+            eprintln!("任务 {task_id} 的规则版本没写进 Attempt：{error}");
+        }
+    }
+
     /// 退出收尾：先挡新 Attempt，再停所有在跑/保留宿主的命令，关宿主，清表。
     pub(crate) async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
@@ -945,7 +965,6 @@ impl TaskRuntime {
             model: task.model.model.clone(),
             effort_wanted: task.model.effort_wanted.clone(),
         };
-        let settings = crate::settings::load(&self.data_dir);
         let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
         let context_window = crate::session_select::model_context_window(
             &self.data_dir,
@@ -987,8 +1006,6 @@ impl TaskRuntime {
                 ..crate::stats::SessionStats::default()
             },
         };
-        // 页面热路径：只读汇率缓存，不发起网络请求（status 那边负责刷新缓存）。
-        let fx = crate::fx::cached_or_fallback(&self.data_dir);
         let attempt_id = attempt.as_ref().map(|attempt| attempt.id);
         let latest_report = attempt_id.and_then(|attempt_id| {
             task.reports
@@ -1205,6 +1222,10 @@ impl TaskRuntime {
                 cwd: task.cwd.to_string_lossy().into_owned(),
                 write_scope: crate::result_cards::write_scope_display(&task),
                 bash: task.bash,
+                rules_version: task
+                    .latest_attempt()
+                    .and_then(|attempt| attempt.meta.as_ref())
+                    .map(|meta| meta.rules_version),
                 cancelled_at: task.cancelled.as_ref().map(|cancelled| cancelled.at),
                 project_id: task.project_id.clone(),
                 cwd_source: task.cwd_source.clone(),
@@ -1262,8 +1283,6 @@ impl TaskRuntime {
             events: selected,
             last_seq,
             stats: Some(stats),
-            fx: Some(fx),
-            currency: Some(settings.currency),
             ledger,
         })
     }
@@ -3012,6 +3031,7 @@ impl TaskRuntime {
                     return false;
                 }
             };
+            self.record_attempt_rules(&task.id, attempt_id);
             let root = self
                 .data_dir
                 .join("gate-checks")
@@ -3101,6 +3121,7 @@ impl TaskRuntime {
                     return false;
                 }
             };
+        self.record_attempt_rules(&task.id, attempt_id);
         let host = match self.open_thin(&task, attempt_id, prepared, None).await {
             Ok(host) => Arc::new(host),
             Err(error) => {
@@ -3230,6 +3251,7 @@ impl TaskRuntime {
                 return;
             }
         };
+        self.record_attempt_rules(&task.id, attempt);
         best_effort(
             "任务包缺项报告没写进去",
             self.store.record_report(
@@ -3799,6 +3821,27 @@ impl TaskRuntime {
         }
     }
 
+    /// 用户原话里没明确提到项目名/id 时，不把模型给的 project 带进任务。
+    fn explicit_project(
+        &self,
+        text: &str,
+        project: Option<String>,
+    ) -> Result<Option<String>, ToolFailure> {
+        let Some(id) = project else {
+            return Ok(None);
+        };
+        let Some(store) = self.projects.as_ref() else {
+            return Ok(Some(id));
+        };
+        let Some(project) = store
+            .get(&id)
+            .map_err(|error| ToolFailure::plain(format!("项目读不出来：{error}")))?
+        else {
+            return Ok(Some(id));
+        };
+        Ok(project_explicit_in(text, &id, &project.name).then_some(id))
+    }
+
     /// Kind 的 task_accept：冻结模型选择与执行策略、落任务和 launch、回任务 id。
     ///
     /// 写入范围为空 = 只读调查（9 件工具）；有范围 = 写任务（加 write、edit）。
@@ -3847,6 +3890,8 @@ impl TaskRuntime {
             .zip(write_path.as_deref())
             .map(|(raw, path)| crate::write_scope::start_dir(raw, path));
         let write_scope = write_path.map(|path| path.to_string_lossy().into_owned());
+        // D113/D117：项目归属只认用户话里明确提到的项目；只有一个项目也不自动归。
+        let project = self.explicit_project(&quote, project)?;
         let (cwd, project, cwd_source) =
             self.resolve_placement(context, cwd, project, !writing, write_start)?;
         let selection = self
@@ -5081,5 +5126,56 @@ mod tool_list_tolerance_tests {
         assert!(!legacy.contains(&missing), "缺工具要拒绝：{missing:?}");
         missing.insert("read");
         assert!(legacy.contains(&missing), "完整旧名单要接受");
+    }
+}
+
+#[cfg(test)]
+mod tool_surface_core_tests {
+    use super::{THIN_TOOLS, THIN_WRITE_BASH_TOOLS, THIN_WRITE_TOOLS, project_explicit_in};
+
+    fn core<'a>(names: &'a [&'a str]) -> Vec<&'a str> {
+        names
+            .iter()
+            .copied()
+            .filter(|name| {
+                !name.starts_with("office_")
+                    && !name.starts_with("task_ledger_")
+                    && !name.starts_with("vision_")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn d152_core_tool_surface_is_ten_twelve_sixteen() {
+        assert_eq!(core(&THIN_TOOLS).len(), 10);
+        assert_eq!(core(&THIN_WRITE_TOOLS).len(), 12);
+        assert_eq!(core(&THIN_WRITE_BASH_TOOLS).len(), 16);
+        for name in [
+            "web_search_sources",
+            "web_search",
+            "web_fetch",
+            "task_report",
+            "task_handback",
+        ] {
+            assert!(THIN_TOOLS.contains(&name), "{name}");
+        }
+        assert!(THIN_WRITE_TOOLS.contains(&"write"));
+        assert!(THIN_WRITE_TOOLS.contains(&"edit"));
+        assert!(!THIN_TOOLS.contains(&"write"));
+        assert!(!THIN_WRITE_TOOLS.contains(&"bash"));
+        assert!(THIN_WRITE_BASH_TOOLS.contains(&"bash"));
+    }
+    #[test]
+    fn project_must_be_explicitly_named_in_user_words() {
+        assert!(
+            !project_explicit_in("把这个任务做了", "p-1", "唯一项目"),
+            "唯一项目不能自动归"
+        );
+        assert!(project_explicit_in(
+            "改到项目「唯一项目」",
+            "p-1",
+            "唯一项目"
+        ));
+        assert!(project_explicit_in("就挂 p-1", "p-1", "唯一项目"));
     }
 }

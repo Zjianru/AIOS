@@ -1,7 +1,7 @@
 //! 不是密钥的设置（`<数据目录>/settings.json`）。Keyring 只放连接和 key。
 //!
 //! 现有：上一次的模型选择（新会话默认用；story 2「新会话默认用我上一次选的」）。
-//! 起同一个文件还放币种（只增字段）。
+//! 起同一个文件还放模型/执行/插件/看图设置。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,6 @@ pub struct Settings {
         rename = "lastSelection"
     )]
     pub last_selection: Option<session::ModelSelection>,
-    /// 币种：`usd` 或 `cny`；默认 usd。
-    #[serde(default = "default_currency")]
-    pub currency: String,
     /// 屏蔽的模型规则（通配；空表 = 都不屏蔽）。改了立即生效。
     #[serde(default, rename = "disabledModels")]
     pub disabled_models: Vec<String>,
@@ -37,6 +34,160 @@ pub struct Settings {
     /// 看图设置；文件里缺这一节按空链/关读。
     #[serde(default)]
     pub vision: vision::VisionSettings,
+    /// 联网搜索服务商；缺节按「没选、没有地址/认证」读。
+    #[serde(default)]
+    pub web_search: WebSearchSettings,
+    /// 系统通知开关（本轮只做设置/协议，不真发）。
+    #[serde(default)]
+    pub notifications: NotificationSettings,
+}
+
+/// 联网搜索的设置：可开多家、优先顺序、调度；地址/Basic 用户名可覆盖；密码只进 Keyring。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WebSearchSettings {
+    /// 开着的服务商 id（顺序不表示优先，优先看 priority）。
+    #[serde(default)]
+    pub enabled: Vec<String>,
+    /// 优先顺序；不在 enabled 里的忽略。
+    #[serde(default)]
+    pub priority: Vec<String>,
+    /// 没点名时怎么挑、每家取几条。
+    #[serde(default)]
+    pub schedule: WebSearchSchedule,
+    /// 每家自己的根地址（用户可改；空 = 用内置默认）。
+    #[serde(default)]
+    pub hosts: std::collections::BTreeMap<String, String>,
+    /// SearXNG Basic 认证的用户名（密码只存 Keyring）。
+    #[serde(default)]
+    pub auth: std::collections::BTreeMap<String, WebSearchAuth>,
+    /// 每家的最近失败/冷却（跨设置页/进程保留）。
+    #[serde(default)]
+    pub health: std::collections::BTreeMap<String, WebSearchHealth>,
+    /// 旧版单选字段：只用于迁移，写回时不再出现。
+    #[serde(default, rename = "selected", skip_serializing)]
+    pub legacy_selected: Option<String>,
+}
+
+impl Default for WebSearchSettings {
+    fn default() -> Self {
+        Self {
+            enabled: Vec::new(),
+            priority: Vec::new(),
+            schedule: WebSearchSchedule::default(),
+            hosts: std::collections::BTreeMap::new(),
+            auth: std::collections::BTreeMap::new(),
+            health: std::collections::BTreeMap::new(),
+            legacy_selected: None,
+        }
+    }
+}
+
+impl WebSearchSettings {
+    /// 旧数据（selected 一家）迁到 enabled/priority；清掉未知/重复 id，补齐优先顺序。
+    pub(crate) fn normalize(&mut self) {
+        if self.enabled.is_empty()
+            && let Some(selected) = self.legacy_selected.take()
+        {
+            self.enabled.push(selected);
+        }
+        self.legacy_selected = None;
+        self.enabled.retain(|id| !id.trim().is_empty());
+        self.enabled.sort();
+        self.enabled.dedup();
+        self.priority.retain(|id| self.enabled.contains(id));
+        let mut seen = std::collections::BTreeSet::new();
+        self.priority.retain(|id| seen.insert(id.clone()));
+        for id in &self.enabled {
+            if !seen.contains(id) {
+                self.priority.push(id.clone());
+                seen.insert(id.clone());
+            }
+        }
+        match self.schedule.mode.as_str() {
+            "balanced" | "quality" | "cheap" => {}
+            _ => self.schedule.mode = "balanced".to_owned(),
+        }
+        if !matches!(self.schedule.per_provider, 3 | 5 | 10) {
+            self.schedule.per_provider = 5;
+        }
+    }
+}
+
+/// 一家搜索服务商的健康状态（持久化在设置里，页面不显示正文）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WebSearchHealth {
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default)]
+    pub cooldown_until: u64,
+    #[serde(default)]
+    pub last_failure: Option<String>,
+}
+
+/// 没点名时的调度：平衡/质量/省钱，每家取几条。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchSchedule {
+    #[serde(default = "default_schedule_mode")]
+    pub mode: String,
+    #[serde(default = "default_per_provider")]
+    pub per_provider: u8,
+}
+
+impl Default for WebSearchSchedule {
+    fn default() -> Self {
+        Self {
+            mode: default_schedule_mode(),
+            per_provider: default_per_provider(),
+        }
+    }
+}
+
+fn default_schedule_mode() -> String {
+    "balanced".to_owned()
+}
+
+fn default_per_provider() -> u8 {
+    5
+}
+
+/// 一家搜索服务商的非密钥认证信息。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WebSearchAuth {
+    #[serde(default)]
+    pub user: String,
+}
+
+/// 通知设置：总开关默认关；要你决定默认 true；只要知道默认 false。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationSettings {
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default = "default_true")]
+    pub decide: bool,
+    #[serde(default)]
+    pub know: bool,
+    /// unasked|asking|granted|denied|unsupported；默认 unasked。旧文件按 unasked。
+    #[serde(default = "default_permission")]
+    pub permission: String,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            system: false,
+            decide: true,
+            know: false,
+            permission: default_permission(),
+        }
+    }
+}
+
+fn default_permission() -> String {
+    "unasked".to_owned()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 插件开关：官方插件默认全关。
@@ -92,19 +243,16 @@ fn default_seats() -> u8 {
     DEFAULT_SEATS
 }
 
-fn default_currency() -> String {
-    "usd".to_owned()
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
             last_selection: None,
-            currency: default_currency(),
             disabled_models: Vec::new(),
             exec: ExecSettings::default(),
             plugins: PluginsSettings::default(),
             vision: vision::VisionSettings::default(),
+            web_search: WebSearchSettings::default(),
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -138,7 +286,7 @@ pub(crate) enum Read {
 /// 宽松读设置：文件不存在/读不出/坏 JSON 都按默认值（设置丢了不阻塞启动；与根会话状态
 /// 文件的严格报错不同——这里不是恢复链的硬事实）。
 ///
-/// 只给「上次选择/币种」这类不守门的字段用；屏蔽表和写入口用 read。
+/// 只给「上次选择」这类不守门的字段用；屏蔽表和写入口用 read。
 pub fn load(data_dir: &Path) -> Settings {
     read_file(data_dir).unwrap_or_default()
 }
@@ -199,7 +347,10 @@ fn read_file(data_dir: &Path) -> Result<Settings, String> {
             if bytes.iter().all(u8::is_ascii_whitespace) {
                 return Ok(Settings::default());
             }
-            serde_json::from_slice(&bytes).map_err(|error| format!("{}：{error}", target.display()))
+            let mut settings: Settings = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("{}：{error}", target.display()))?;
+            settings.web_search.normalize();
+            Ok(settings)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(error) => Err(format!("{}：{error}", target.display())),
@@ -208,7 +359,9 @@ fn read_file(data_dir: &Path) -> Result<Settings, String> {
 
 /// 原子写设置：临时文件 + fsync + rename + 目录 fsync，失败向上返回（credentials::atomic）。
 pub fn save(data_dir: &Path, settings: &Settings) -> Result<(), String> {
-    let mut json = serde_json::to_vec(settings).map_err(|error| error.to_string())?;
+    let mut settings = settings.clone();
+    settings.web_search.normalize();
+    let mut json = serde_json::to_vec(&settings).map_err(|error| error.to_string())?;
     json.push(b'\n');
     credentials::atomic::write(
         &path(data_dir),
@@ -243,15 +396,10 @@ mod tests {
     fn missing_exec_settings_read_as_not_paused() {
         let dir = tempfile::tempdir().expect("dir");
         // 旧设置文件没有 exec 这一节：按默认值读（不暂停）。
-        std::fs::write(
-            path(dir.path()),
-            br#"{"currency":"cny","disabledModels":[]}"#,
-        )
-        .expect("write");
+        std::fs::write(path(dir.path()), br#"{"disabledModels":[]}"#).expect("write");
         let settings = load(dir.path());
         assert!(!settings.exec.paused);
         assert_eq!(settings.exec.seats, 3, "缺 exec 节按默认 3 个席位");
-        assert_eq!(settings.currency, "cny");
     }
 
     #[test]

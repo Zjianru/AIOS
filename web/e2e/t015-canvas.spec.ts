@@ -154,7 +154,7 @@ test('画布跟着 AIOS 的深浅色：主题变量换一套', async ({ page }) 
     );
     const dark = await canvasVariable(page, '--color-background-primary');
 
-    await page.getByRole('button', { name: '外观', exact: true }).click();
+    await page.locator('[data-theme-toggle]').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     await expect.poll(() => canvasVariable(page, '--color-background-primary')).not.toBe(dark);
     expect(await canvasVariable(page, '--color-background-primary')).toBe(await raisedOf());
@@ -715,12 +715,12 @@ async function readReady(page: Page): Promise<Record<string, unknown>> {
 }
 
 /** 验收：ready 帧协议版本 34（输入多模态/附件只增字段），旧的 root/context 字段照旧。 */
-test('ready 帧：协议版本 36，旧的 root/context 字段不变', async ({ page }) => {
+test('ready 帧：协议版本 45，旧的 root/context 字段不变', async ({ page }) => {
   const fixture = await startKernelFixture({ canvas: 'interactive' });
   try {
     await page.goto(urlOf(fixture));
     const ready = await readReady(page);
-    expect(ready.protocolVersion).toBe(36);
+    expect(ready.protocolVersion).toBe(45);
     expect(ready.root).toEqual({ state: 'ok' });
     expect(ready.context).toEqual(expect.objectContaining({ window: expect.any(Number) }));
   } finally {

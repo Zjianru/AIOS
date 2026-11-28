@@ -135,7 +135,7 @@ impl RootHost {
                     "任务库没开，接着做不了".to_owned(),
                 )),
             },
-            // 根宿主自己填统计/汇率/币种（需要 data_dir + Keyring）。
+            // 根宿主自己填统计（需要 data_dir + Keyring）。
             Call::Status(request) => self.host_status(request).await.map(Response::Status),
             // 余额/余量需要 Keyring 签发 key。
             Call::ConnectionQuota(request) => self
@@ -147,6 +147,62 @@ impl RootHost {
             Call::ExaKeySave(request) => self.exa_key_save(request).await.map(Response::ExaKeySave),
             Call::ExaKeyCheck(_) => self.exa_key_check().await.map(Response::ExaKeyCheck),
             Call::ExaKeyDelete(_) => self.exa_key_delete().await.map(Response::ExaKeyDelete),
+            Call::AboutRead(_) => Ok(Response::AboutRead(self.about_read())),
+            Call::NotificationSettingsRead(_) => {
+                Ok(Response::NotificationSettingsRead(self.notification_read()))
+            }
+            Call::NotificationSettingsUpdate(request) => self
+                .notification_update(request)
+                .await
+                .map(Response::NotificationSettingsUpdate),
+            Call::NotificationPermissionCheck(_) => Ok(Response::NotificationPermissionCheck(
+                self.notification_permission_check(),
+            )),
+            Call::DiagnosticsExport(request) => self
+                .diagnostics_export(request)
+                .await
+                .map(Response::DiagnosticsExport),
+            Call::DiagnosticsOpen(request) => self
+                .diagnostics_open(request)
+                .await
+                .map(Response::DiagnosticsOpen),
+            Call::RulesRead(_) => self.rules_read().await.map(Response::RulesRead),
+            Call::RuleSave(request) => self.rule_save(request).await.map(Response::RuleSave),
+            Call::RuleDelete(request) => self.rule_delete(request).await.map(Response::RuleDelete),
+            Call::WebSearchRead(_) => self.web_search_read().await.map(Response::WebSearchRead),
+            Call::WebSearchOpen(request) => self
+                .web_search_open(request)
+                .await
+                .map(Response::WebSearchOpen),
+            Call::WebSearchClose(request) => self
+                .web_search_close(request)
+                .await
+                .map(Response::WebSearchClose),
+            Call::WebSearchPrioritySet(request) => self
+                .web_search_priority_set(request)
+                .await
+                .map(Response::WebSearchPrioritySet),
+            Call::WebSearchScheduleSet(request) => self
+                .web_search_schedule_set(request)
+                .await
+                .map(Response::WebSearchScheduleSet),
+            Call::WebSearchKeySave(request) => self
+                .web_search_key_save(request)
+                .await
+                .map(Response::WebSearchKeySave),
+            Call::WebSearchKeyDelete(request) => self
+                .web_search_key_delete(request)
+                .await
+                .map(Response::WebSearchKeyDelete),
+            Call::WebSearchHostSet(request) => self
+                .web_search_host_set(request)
+                .await
+                .map(Response::WebSearchHostSet),
+            Call::WebSearchAuthSet(request) => self
+                .web_search_auth_set(request)
+                .await
+                .map(Response::WebSearchAuthSet),
+            Call::WebSearchCheck(_) => self.web_search_check().await.map(Response::WebSearchCheck),
             // 写非密钥设置。
             Call::SettingsUpdate(request) => self
                 .settings_update(request)

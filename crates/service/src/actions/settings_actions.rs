@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{ActionEnv, ActionFuture, ActionKind, ActionOutcome, CardFact};
 use crate::protocol::{
     ConnectionDeleteRequest, ConnectionRevokeRequest, ConnectionUpdateRequest,
-    KeyringRelocateRequest, KeyringReopenRequest, SettingsUpdateRequest,
+    KeyringRelocateRequest, KeyringReopenRequest, SettingsUpdateRequest, VisionModelRefView,
 };
 use crate::root_lifecycle::RootHost;
 
@@ -47,16 +47,24 @@ impl SettingsUpdateAction {
         Ok(crate::settings::load(&self.data_dir))
     }
 
-    fn fields(raw: &Value) -> Result<(Option<String>, Option<u8>, Option<bool>), String> {
+    fn fields(
+        raw: &Value,
+    ) -> Result<
+        (
+            Option<u8>,
+            Option<bool>,
+            Option<Vec<VisionModelRefView>>,
+            Option<bool>,
+        ),
+        String,
+    > {
         reject_key_fields(raw)?;
         let object = raw
             .as_object()
             .ok_or_else(|| "details 必须是 JSON 对象".to_owned())?;
-        let currency = match object.get("currency") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(value)) if value == "usd" || value == "cny" => Some(value.clone()),
-            Some(_) => return Err("details.currency 只能是 usd 或 cny".to_owned()),
-        };
+        if object.contains_key("currency") {
+            return Err("币种已删除；设置只认 seats、bash、visionModels、screenCapture".to_owned());
+        }
         let seats = match object.get("seats") {
             None | Some(Value::Null) => None,
             Some(Value::Number(value)) => Some(
@@ -75,10 +83,26 @@ impl SettingsUpdateAction {
             Some(Value::Bool(value)) => Some(*value),
             Some(_) => return Err("details.bash 必须是布尔值".to_owned()),
         };
-        if currency.is_none() && seats.is_none() && bash.is_none() {
-            return Err("details 至少要带 currency、seats 或 bash 一项".to_owned());
+        let vision_models = match object.get("visionModels") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                serde_json::from_value::<Vec<VisionModelRefView>>(value.clone()).map_err(|_| {
+                    "details.visionModels 必须是 {connection, model} 数组".to_owned()
+                })?,
+            ),
+        };
+        let screen_capture = match object.get("screenCapture") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(value)) => Some(*value),
+            Some(_) => return Err("details.screenCapture 必须是布尔值".to_owned()),
+        };
+        if seats.is_none() && bash.is_none() && vision_models.is_none() && screen_capture.is_none()
+        {
+            return Err(
+                "details 至少要带 seats、bash、visionModels 或 screenCapture 一项".to_owned(),
+            );
         }
-        Ok((currency, seats, bash))
+        Ok((seats, bash, vision_models, screen_capture))
     }
 }
 
@@ -92,20 +116,19 @@ impl ActionKind for SettingsUpdateAction {
     }
 
     fn details(&self, raw: &Value) -> Result<Value, String> {
-        let (currency, seats, bash) = Self::fields(raw)?;
-        Ok(json!({ "currency": currency, "seats": seats, "bash": bash }))
+        let (seats, bash, vision_models, screen_capture) = Self::fields(raw)?;
+        Ok(json!({
+            "seats": seats,
+            "bash": bash,
+            "visionModels": vision_models,
+            "screenCapture": screen_capture,
+        }))
     }
 
     fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
-        let (currency, seats, bash) = Self::fields(details)?;
+        let (seats, bash, vision_models, screen_capture) = Self::fields(details)?;
         let current = self.current()?;
         let mut facts = Vec::new();
-        if let Some(currency) = currency {
-            facts.push(CardFact {
-                name: "币种".to_owned(),
-                value: format!("{} → {currency}", current.currency),
-            });
-        }
         if let Some(seats) = seats {
             facts.push(CardFact {
                 name: "席位".to_owned(),
@@ -122,6 +145,42 @@ impl ActionKind for SettingsUpdateAction {
                 ),
             });
         }
+        if let Some(models) = vision_models {
+            let before = current
+                .vision
+                .models
+                .iter()
+                .map(|row| format!("{}/{}", row.connection, row.model))
+                .collect::<Vec<_>>()
+                .join("、");
+            let after = models
+                .iter()
+                .map(|row| format!("{}/{}", row.connection, row.model))
+                .collect::<Vec<_>>()
+                .join("、");
+            facts.push(CardFact {
+                name: "看图模型".to_owned(),
+                value: format!(
+                    "{} → {}",
+                    if before.is_empty() { "没有" } else { &before },
+                    if after.is_empty() { "清空" } else { &after }
+                ),
+            });
+        }
+        if let Some(screen_capture) = screen_capture {
+            facts.push(CardFact {
+                name: "让 Kind 截桌面".to_owned(),
+                value: format!(
+                    "{} → {}",
+                    if current.vision.screen_capture {
+                        "开"
+                    } else {
+                        "关"
+                    },
+                    if screen_capture { "开" } else { "关" }
+                ),
+            });
+        }
         Ok(facts)
     }
 
@@ -131,14 +190,13 @@ impl ActionKind for SettingsUpdateAction {
         host: &'a RootHost,
     ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
         Box::pin(async move {
-            let (currency, seats, bash) = Self::fields(details)?;
+            let (seats, bash, vision_models, screen_capture) = Self::fields(details)?;
             host.settings_update(SettingsUpdateRequest {
-                currency,
                 paused: None,
                 seats,
                 bash,
-                vision_models: None,
-                screen_capture: None,
+                vision_models,
+                screen_capture,
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -590,6 +648,474 @@ impl ActionKind for ExaKeyDeleteAction {
             Ok(ActionOutcome {
                 summary: "Exa 的 key 删了；要用时去设置页重填".to_owned(),
                 data: json!({ "saved": view.key.saved }),
+            })
+        })
+    }
+}
+pub(crate) struct WebSearchUpdateAction {
+    data_dir: PathBuf,
+}
+
+impl WebSearchUpdateAction {
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
+    fn details_object(raw: &Value) -> Result<&serde_json::Map<String, Value>, String> {
+        reject_key_fields(raw)?;
+        raw.as_object()
+            .ok_or_else(|| "details 必须是 JSON 对象".to_owned())
+    }
+
+    fn ids(object: &serde_json::Map<String, Value>, name: &str) -> Result<Vec<String>, String> {
+        let Some(value) = object.get(name) else {
+            return Ok(Vec::new());
+        };
+        let rows = value
+            .as_array()
+            .ok_or_else(|| format!("details.{name} 必须是数组"))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let id = row
+                .as_str()
+                .ok_or_else(|| format!("details.{name} 里的 id 必须是字符串"))?;
+            if crate::web::providers::provider(id).is_none() {
+                return Err(format!("没有这个搜索服务商：{id}"));
+            }
+            ids.push(id.to_owned());
+        }
+        Ok(ids)
+    }
+}
+
+impl ActionKind for WebSearchUpdateAction {
+    fn name(&self) -> &str {
+        "web_search_update"
+    }
+
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let object = Self::details_object(raw)?;
+        let mut out = serde_json::Map::new();
+        if object.contains_key("enabled") {
+            out.insert(
+                "enabled".to_owned(),
+                Value::Array(
+                    Self::ids(object, "enabled")?
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if object.contains_key("priority") {
+            out.insert(
+                "priority".to_owned(),
+                Value::Array(
+                    Self::ids(object, "priority")?
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(schedule) = object.get("schedule") {
+            let schedule = schedule
+                .as_object()
+                .ok_or_else(|| "details.schedule 必须是对象".to_owned())?;
+            let mode = schedule
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("balanced");
+            if !matches!(mode, "balanced" | "quality" | "cheap") {
+                return Err("调度只能是 balanced、quality 或 cheap".to_owned());
+            }
+            let per_provider = schedule
+                .get("perProvider")
+                .and_then(Value::as_u64)
+                .unwrap_or(5);
+            if !matches!(per_provider, 3 | 5 | 10) {
+                return Err("每家取几条只能是 3、5 或 10".to_owned());
+            }
+            out.insert(
+                "schedule".to_owned(),
+                json!({"mode": mode, "perProvider": per_provider}),
+            );
+        }
+        if out.is_empty() {
+            return Err("details 至少要带 enabled、priority 或 schedule".to_owned());
+        }
+        Ok(Value::Object(out))
+    }
+
+    fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let mut facts = Vec::new();
+        if let Some(enabled) = details.get("enabled") {
+            let current = crate::settings::load(&self.data_dir).web_search.enabled;
+            let names = |ids: &[String]| {
+                ids.iter()
+                    .map(|id| {
+                        crate::web::providers::provider(id)
+                            .map(|spec| spec.name)
+                            .unwrap_or(id.as_str())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、")
+            };
+            if current
+                != enabled
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            {
+                facts.push(CardFact {
+                    name: "开着的联网来源".to_owned(),
+                    value: format!(
+                        "{} → {}",
+                        if current.is_empty() {
+                            "没有".to_owned()
+                        } else {
+                            names(&current)
+                        },
+                        {
+                            let next: Vec<String> = enabled
+                                .as_array()
+                                .map(|rows| {
+                                    rows.iter()
+                                        .filter_map(Value::as_str)
+                                        .map(str::to_owned)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if next.is_empty() {
+                                "没有".to_owned()
+                            } else {
+                                names(&next)
+                            }
+                        }
+                    ),
+                });
+            }
+        }
+        if let Some(priority) = details.get("priority") {
+            let names = priority
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" > ")
+                })
+                .unwrap_or_default();
+            facts.push(CardFact {
+                name: "优先顺序".to_owned(),
+                value: names,
+            });
+        }
+        if let Some(schedule) = details.get("schedule") {
+            let mode = schedule
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("balanced");
+            let per = schedule
+                .get("perProvider")
+                .and_then(Value::as_u64)
+                .unwrap_or(5);
+            facts.push(CardFact {
+                name: "调度".to_owned(),
+                value: format!(
+                    "{}，每家取 {per} 条",
+                    match mode {
+                        "quality" => "质量",
+                        "cheap" => "省钱",
+                        _ => "平衡",
+                    }
+                ),
+            });
+        }
+        Ok(facts)
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let object = details.as_object().ok_or("details 必须是对象")?;
+            if let Some(enabled) = object.get("enabled") {
+                let next: Vec<String> = enabled
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let current = crate::settings::load(&self.data_dir).web_search.enabled;
+                for id in current.iter().filter(|id| !next.contains(id)) {
+                    host.web_search_close(crate::protocol::WebSearchOpenRequest { id: id.clone() })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                for id in next.iter().filter(|id| !current.contains(id)) {
+                    host.web_search_open(crate::protocol::WebSearchOpenRequest { id: id.clone() })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            if let Some(priority) = object.get("priority") {
+                let ids = priority
+                    .as_array()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                host.web_search_priority_set(crate::protocol::WebSearchPrioritySetRequest { ids })
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            if let Some(schedule) = object.get("schedule") {
+                let mode = schedule
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("balanced")
+                    .to_owned();
+                let per_provider = schedule
+                    .get("perProvider")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5) as u8;
+                host.web_search_schedule_set(crate::protocol::WebSearchScheduleSetRequest {
+                    mode,
+                    per_provider,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            Ok(ActionOutcome {
+                summary: "联网搜索设置改好了".to_owned(),
+                data: json!({}),
+            })
+        })
+    }
+}
+pub(crate) struct RuleUpdateAction {
+    data_dir: PathBuf,
+}
+
+impl RuleUpdateAction {
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
+    fn rule(raw: &Value) -> Result<crate::rules::Rule, String> {
+        reject_key_fields(raw)?;
+        let object = raw
+            .as_object()
+            .ok_or_else(|| "details 必须是 JSON 对象".to_owned())?;
+        let text = object
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "details.text 不能为空".to_owned())?;
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("rule-{}", crate::settings_surface::now_seconds()));
+        let scope = object
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("global")
+            .to_owned();
+        if scope != "global" && !scope.starts_with("project:") {
+            return Err("scope 只能是 global 或 project:<id>".to_owned());
+        }
+        let strictness = object
+            .get("strictness")
+            .and_then(Value::as_str)
+            .unwrap_or("ask")
+            .to_owned();
+        if !matches!(strictness.as_str(), "deny" | "ask" | "allow") {
+            return Err("strictness 只能是 deny/ask/allow".to_owned());
+        }
+        Ok(crate::rules::Rule {
+            id,
+            rev: 0,
+            scope,
+            category: object
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("动作")
+                .to_owned(),
+            target: object
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            strictness,
+            text: text.to_owned(),
+            source: "采用的提议".to_owned(),
+        })
+    }
+}
+
+impl ActionKind for RuleUpdateAction {
+    fn name(&self) -> &str {
+        "rule_update"
+    }
+
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let rule = Self::rule(raw)?;
+        Ok(json!({
+            "id": rule.id,
+            "scope": rule.scope,
+            "category": rule.category,
+            "target": rule.target,
+            "strictness": rule.strictness,
+            "text": rule.text,
+        }))
+    }
+
+    fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let rule = Self::rule(details)?;
+        Ok(vec![CardFact {
+            name: "规则".to_owned(),
+            value: format!(
+                "{}（{}，{}）：{}",
+                rule.scope, rule.category, rule.strictness, rule.text
+            ),
+        }])
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let rule = Self::rule(details)?;
+            host.rule_save(crate::protocol::RuleSaveRequest { rule })
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(ActionOutcome {
+                summary: "规则保存了，下一轮生效".to_owned(),
+                data: json!({}),
+            })
+        })
+    }
+}
+pub(crate) struct NotificationUpdateAction {
+    data_dir: PathBuf,
+}
+
+impl NotificationUpdateAction {
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
+    fn patch(raw: &Value) -> Result<(Option<bool>, Option<bool>, Option<bool>), String> {
+        reject_key_fields(raw)?;
+        let object = raw
+            .as_object()
+            .ok_or_else(|| "details 必须是 JSON 对象".to_owned())?;
+        let get = |name: &str| -> Result<Option<bool>, String> {
+            match object.get(name) {
+                None => Ok(None),
+                Some(value) => value
+                    .as_bool()
+                    .map(Some)
+                    .ok_or_else(|| format!("details.{name} 必须是布尔")),
+            }
+        };
+        let patch = (get("system")?, get("decide")?, get("know")?);
+        if patch.0.is_none() && patch.1.is_none() && patch.2.is_none() {
+            return Err("details 至少要带 system/decide/know 一项".to_owned());
+        }
+        Ok(patch)
+    }
+}
+
+impl ActionKind for NotificationUpdateAction {
+    fn name(&self) -> &str {
+        "notification_update"
+    }
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let (system, decide, know) = Self::patch(raw)?;
+        let mut out = serde_json::Map::new();
+        if let Some(value) = system {
+            out.insert("system".to_owned(), Value::Bool(value));
+        }
+        if let Some(value) = decide {
+            out.insert("decide".to_owned(), Value::Bool(value));
+        }
+        if let Some(value) = know {
+            out.insert("know".to_owned(), Value::Bool(value));
+        }
+        Ok(Value::Object(out))
+    }
+
+    fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let settings = crate::settings::load(&self.data_dir).notifications;
+        let value = |patch: Option<&Value>, current: bool| match patch.and_then(Value::as_bool) {
+            Some(next) => format!(
+                "{} → {}",
+                if current { "开" } else { "关" },
+                if next { "开" } else { "关" }
+            ),
+            None => if current { "开" } else { "关" }.to_owned(),
+        };
+        Ok(vec![CardFact {
+            name: "系统通知".to_owned(),
+            value: format!(
+                "总开关 {}；要你决定 {}；只要知道 {}",
+                value(details.get("system"), settings.system),
+                value(details.get("decide"), settings.decide),
+                value(details.get("know"), settings.know),
+            ),
+        }])
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let (system, decide, know) = Self::patch(details)?;
+            host.notification_update(crate::protocol::NotificationSettingsUpdateRequest {
+                system,
+                decide,
+                know,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(ActionOutcome {
+                summary: "通知设置改好了；真发送等打包外壳".to_owned(),
+                data: json!({}),
             })
         })
     }

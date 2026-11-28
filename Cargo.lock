@@ -3933,6 +3933,7 @@ dependencies = [
  "ts-rs",
  "vision",
  "wiremock",
+ "zip 9.8.2",
 ]
 
 [[package]]

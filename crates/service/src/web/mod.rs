@@ -8,14 +8,18 @@
 //! 按职责分：`search`（模型面与结果排版）、`exa`（Exa 请求与响应）、`fetch`（读网页）、
 //! `url_policy`（URL/地址/重定向规则）。
 
-mod exa;
 mod fetch;
+pub(crate) mod providers;
 mod resolver;
 mod search;
+mod sources;
 mod url_policy;
 
 pub(crate) use fetch::{WEB_FETCH_TIMEOUT, WebFetchConfig, WebFetchTool};
+#[cfg(test)]
+pub(crate) use search::reset_health;
 pub(crate) use search::{WebSearchConfig, WebSearchTool};
+pub(crate) use sources::WebSourcesTool;
 
 /// 一次网页工具调用的时间上限（和 Exa 请求、读网页共用 30 秒）。
 const WEB_TOOL_TIMEOUT_MS: u64 = 30_000;

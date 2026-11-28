@@ -1,8 +1,11 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_36() {
-    assert_eq!(PROTOCOL_VERSION, 36, "只增看图设置/协议 36 接口面，升到 36");
+fn protocol_version_is_45() {
+    assert_eq!(
+        PROTOCOL_VERSION, 45,
+        "协议 45：搜索/规则/诊断/通知/运行规则版本"
+    );
 }
 
 #[test]

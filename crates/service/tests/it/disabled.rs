@@ -203,6 +203,7 @@ async fn send(host: &RootHost, request_id: &str, text: &str) {
         result_card: None,
         result_cards: Vec::new(),
         canvases: Vec::new(),
+        source: None,
     }))
     .await
     .expect("受理发送");
@@ -1261,7 +1262,6 @@ async fn 坏设置文件时三个写设置入口都拒绝且不写() {
 
     let update = host
         .dispatch(Call::SettingsUpdate(SettingsUpdateRequest {
-            currency: Some("cny".to_owned()),
             ..SettingsUpdateRequest::default()
         }))
         .await;
