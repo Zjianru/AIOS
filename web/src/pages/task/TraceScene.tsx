@@ -142,7 +142,7 @@ export function TraceScene() {
       <header className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-4 text-3">
         <button
           type="button"
-          onClick={() => go('task:' + taskId)}
+          onClick={() => go('taskchat:' + taskId)}
           className="flex items-center gap-1 rounded-btn px-1.5 py-1 text-2 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
         >
           <ArrowLeft className="size-3.5" />

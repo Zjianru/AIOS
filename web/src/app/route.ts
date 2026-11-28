@@ -39,7 +39,7 @@ const SCENE_OF: Record<string, string> = {
   kind: 'kind',
   work: 'work',
   project: 'project',
-  task: 'task',
+  task: 'taskchat',
   taskchat: 'taskchat',
   trace: 'trace',
   team: 'team',

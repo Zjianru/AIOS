@@ -24,7 +24,6 @@ import { EmptyNow } from '@/pages/now/EmptyNow';
 import { WorkScene } from '@/pages/work/WorkScene';
 import { ProjectScene } from '@/pages/project/ProjectScene';
 import { ReadScene } from '@/pages/read/ReadScene';
-import { TaskScene } from '@/pages/task/TaskScene';
 import { TraceScene } from '@/pages/task/TraceScene';
 import { TaskChatScene } from '@/pages/taskchat/TaskChatScene';
 import { SettingsScene } from '@/pages/settings/SettingsScene';
@@ -107,7 +106,6 @@ export function AppShell() {
       if (scene === 'work') return <WorkScene pane={paneId} />;
       if (scene === 'project' && route.kind === 'project') return <ProjectScene pane={paneId} />;
       if (scene === 'read') return <ReadScene pane={paneId} />;
-      if (scene === 'task') return <TaskScene />;
       if (scene === 'taskchat') return <TaskChatScene />;
       if (scene === 'trace') return <TraceScene />;
       if (scene === 'empty' && route.id === 'now') return <EmptyNow />;
