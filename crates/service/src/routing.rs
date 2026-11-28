@@ -147,6 +147,16 @@ impl RootHost {
             Call::ExaKeySave(request) => self.exa_key_save(request).await.map(Response::ExaKeySave),
             Call::ExaKeyCheck(_) => self.exa_key_check().await.map(Response::ExaKeyCheck),
             Call::ExaKeyDelete(_) => self.exa_key_delete().await.map(Response::ExaKeyDelete),
+            Call::NotificationSettingsRead(_) => {
+                Ok(Response::NotificationSettingsRead(self.notification_read()))
+            }
+            Call::NotificationSettingsUpdate(request) => self
+                .notification_update(request)
+                .await
+                .map(Response::NotificationSettingsUpdate),
+            Call::NotificationPermissionCheck(_) => Ok(Response::NotificationPermissionCheck(
+                self.notification_permission_check(),
+            )),
             Call::DiagnosticsExport(request) => self
                 .diagnostics_export(request)
                 .await

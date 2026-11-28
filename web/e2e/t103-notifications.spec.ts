@@ -1,0 +1,22 @@
+import { expect, test } from '@playwright/test';
+import { startKernelFixture } from './service-fixture';
+
+const urlOf = (fixture: { baseUrl: string; token: string }) =>
+  fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#settings:notify';
+
+test('T103.4 通知：总开关默认关，子开关默认值，权限不弹框', async ({ page }) => {
+  const fixture = await startKernelFixture();
+  try {
+    await page.goto(urlOf(fixture));
+    const section = page.locator('[data-settings="notifications"]');
+    await expect(section).toBeVisible({ timeout: 30_000 });
+    await expect(section.locator('[data-notify-system]')).not.toBeChecked();
+    await expect(section.locator('[data-notify-decide]')).toBeChecked();
+    await expect(section.locator('[data-notify-decide]')).toBeDisabled();
+    await expect(section.locator('[data-notify-state]')).toContainText('unasked');
+    await section.locator('[data-notify-check]').click();
+    await expect(section.locator('[data-notify-state]')).toContainText('unasked');
+  } finally {
+    await fixture.close();
+  }
+});

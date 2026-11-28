@@ -98,6 +98,12 @@ pub enum Call {
     ExaKeyCheck(ExaKeyRequest),
     /// 删 Exa 的 key。
     ExaKeyDelete(ExaKeyRequest),
+    /// 读通知设置/权限。
+    NotificationSettingsRead(NotificationSettingsReadRequest),
+    /// 改通知开关。
+    NotificationSettingsUpdate(NotificationSettingsUpdateRequest),
+    /// 再查一次通知权限（不弹系统框）。
+    NotificationPermissionCheck(NotificationSettingsReadRequest),
     /// 导出诊断包 ZIP 到 ~/Downloads。
     DiagnosticsExport(DiagnosticsExportRequest),
     /// 在 Finder 里打开诊断包位置。
@@ -224,6 +230,9 @@ pub enum Response {
     ExaKeySave(ExaKeyResponse),
     ExaKeyCheck(ExaKeyResponse),
     ExaKeyDelete(ExaKeyResponse),
+    NotificationSettingsRead(NotificationSettingsResponse),
+    NotificationSettingsUpdate(NotificationSettingsResponse),
+    NotificationPermissionCheck(NotificationSettingsResponse),
     DiagnosticsExport(DiagnosticsExportResponse),
     DiagnosticsOpen(DiagnosticsExportResponse),
     RulesRead(RulesReadResponse),
@@ -1517,6 +1526,28 @@ pub struct ExaKeySaveRequest {
 /// Exa 凭证的视图：存没存、保存时间、上次验证结果。没有 key 正文。
 pub type ExaKeyResponse = credentials::ToolKeyView;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NotificationSettingsReadRequest {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NotificationSettingsUpdateRequest {
+    #[serde(default)]
+    pub system: Option<bool>,
+    #[serde(default)]
+    pub decide: Option<bool>,
+    #[serde(default)]
+    pub know: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NotificationSettingsResponse {
+    pub system: bool,
+    pub decide: bool,
+    pub know: bool,
+    pub permission: String,
+    pub platform: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsExportRequest {
@@ -2322,7 +2353,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 41;
+pub const PROTOCOL_VERSION: u64 = 42;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

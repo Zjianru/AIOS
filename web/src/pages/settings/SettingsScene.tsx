@@ -16,10 +16,11 @@ import { PluginsPane } from './PluginsPane';
 import { AppearanceSettings } from './AppearanceSettings';
 import { RulesSettings } from './RulesSettings';
 import { AboutSettings } from './AboutSettings';
+import { NotificationsSettings } from './NotificationsSettings';
 import { PageKind } from '@/components/kind/PageKind';
 
 /** 已经做出来的分组；其余仍是第 3 期。 */
-const BUILT = new Set(['look', 'model', 'exec', 'plugins', 'rules', 'about']);
+const BUILT = new Set(['look', 'model', 'exec', 'plugins', 'rules', 'notify', 'about']);
 const GROUPS = SETTINGS_GROUPS.map((group) => ({ ...group, built: BUILT.has(group.id) }));
 
 export function SettingsScene() {
@@ -60,6 +61,8 @@ export function SettingsScene() {
             <AppearanceSettings />
           ) : current.id === 'rules' ? (
             <RulesSettings />
+          ) : current.id === 'notify' ? (
+            <NotificationsSettings />
           ) : current.id === 'about' ? (
             <AboutSettings />
           ) : current.id === 'plugins' ? (

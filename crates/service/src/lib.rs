@@ -107,6 +107,7 @@ mod diagnostics;
 pub mod memory;
 pub mod models;
 pub(crate) mod monitor_facts;
+mod notifications;
 pub(crate) mod program_messages;
 pub mod quota;
 mod root;

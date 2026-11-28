@@ -38,6 +38,7 @@ import type { TaskSetProjectResponse } from './generated/TaskSetProjectResponse'
 import type { Response } from './generated/Response';
 import type { RewindResponse } from './generated/RewindResponse';
 import type { DiagnosticsExportResponse } from './generated/DiagnosticsExportResponse';
+import type { NotificationSettingsResponse } from './generated/NotificationSettingsResponse';
 import type { Rule } from './generated/Rule';
 import type { RulesReadResponse } from './generated/RulesReadResponse';
 import type { RootState } from './generated/RootState';
@@ -487,6 +488,25 @@ export async function saveExaKey(key: string): Promise<ToolKeyView> {
 /** 用已存的 key 向 Exa 发一次最小搜索，结果写回 Keyring。 */
 export async function checkExaKey(): Promise<ToolKeyView> {
   return post({ method: 'exa-key-check' });
+}
+
+/** 读通知设置/权限。 */
+export async function notificationSettingsRead(): Promise<NotificationSettingsResponse> {
+  return post({ method: 'notification-settings-read' });
+}
+
+/** 改通知开关。 */
+export async function notificationSettingsUpdate(input: {
+  system?: boolean;
+  decide?: boolean;
+  know?: boolean;
+}): Promise<NotificationSettingsResponse> {
+  return post({ method: 'notification-settings-update', ...input });
+}
+
+/** 再查一次权限（不弹系统框）。 */
+export async function notificationPermissionCheck(): Promise<NotificationSettingsResponse> {
+  return post({ method: 'notification-permission-check' });
 }
 
 /** 导出诊断包到 ~/Downloads；confirmed 未勾不导出。 */

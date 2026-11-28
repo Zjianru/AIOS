@@ -37,6 +37,9 @@ pub struct Settings {
     /// 联网搜索服务商；缺节按「没选、没有地址/认证」读。
     #[serde(default)]
     pub web_search: WebSearchSettings,
+    /// 系统通知开关（本轮只做设置/协议，不真发）。
+    #[serde(default)]
+    pub notifications: NotificationSettings,
 }
 
 /// 联网搜索的设置：可开多家、优先顺序、调度；地址/Basic 用户名可覆盖；密码只进 Keyring。
@@ -154,6 +157,31 @@ pub struct WebSearchAuth {
     pub user: String,
 }
 
+/// 通知设置：总开关默认关；要你决定默认 true；只要知道默认 false。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationSettings {
+    #[serde(default)]
+    pub system: bool,
+    #[serde(default = "default_true")]
+    pub decide: bool,
+    #[serde(default)]
+    pub know: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            system: false,
+            decide: true,
+            know: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// 插件开关：官方插件默认全关。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PluginsSettings {
@@ -216,6 +244,7 @@ impl Default for Settings {
             plugins: PluginsSettings::default(),
             vision: vision::VisionSettings::default(),
             web_search: WebSearchSettings::default(),
+            notifications: NotificationSettings::default(),
         }
     }
 }
