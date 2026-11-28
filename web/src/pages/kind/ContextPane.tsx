@@ -2,7 +2,7 @@
  * Kind 右栏「Kind 现在带着」。
  *
  * 色条总长用现有 ContextUsage（used/window 真值）；块名照原型列。
- * 八块是内核按真实请求估算的 token（T102），页面只显示。
+ * 八块是内核按真实请求估算的 token，页面只显示。
  */
 
 import { useState } from 'react';

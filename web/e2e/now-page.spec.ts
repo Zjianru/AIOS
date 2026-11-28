@@ -4,7 +4,7 @@ import { apiPost, startKernelFixture } from './service-fixture';
 /**
  * T098.3：现在页照原型（D124 / reply s 第 2 节）。
  * 顶部通知说明、三组空状态、页尾两句；有任务时按总任务一张卡（站点链/卡在哪句/模型·已用·还需·token·花费，
- * 做到 N/M、不写「还需」）；等你决定摘要不露 Markdown；监控没有事实时不编 0。
+ * 做到 N/M、不写工时推测）；等你决定摘要不露 Markdown；监控没有事实时不编 0。
  */
 
 const urlOf = (fixture: { baseUrl: string; token: string }, hash: string) =>
@@ -215,7 +215,7 @@ test('现在页：花费固定按美元显示，不再有币种设置', async ({
   }
 });
 
-test('现在页：做到 N/M 按最底层子任务，分母随图；不写还需', async ({ page }) => {
+test('现在页：做到 N/M 按最底层子任务，分母随图；不写工时推测', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({});
   try {

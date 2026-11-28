@@ -294,7 +294,7 @@ pub struct ContextParts {
     pub model_replies: u64,
     #[serde(rename = "toolResults")]
     pub tool_results: u64,
-    /// 八块（T102）；旧日志没有时 None。
+    /// 八块；旧日志没有时 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<ContextBlocks>,
 }

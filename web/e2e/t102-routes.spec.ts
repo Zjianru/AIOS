@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
 
-test('T102 未知路由回现在：settings 死组与删掉的路由', async ({ page }) => {
+test('未知路由回现在：settings 死组与删掉的路由', async ({ page }) => {
   test.setTimeout(60_000);
   const fixture = await startKernelFixture();
   try {

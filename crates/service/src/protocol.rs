@@ -2585,7 +2585,7 @@ pub enum RootState {
 pub struct ContextUsage {
     pub used: u64,
     pub window: u64,
-    /// 八块上下文（T102）；旧服务/旧帧没有时 None，页面降级。
+    /// 八块上下文；旧服务/旧帧没有时 None，页面降级。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<ContextBlocksView>,
 }
