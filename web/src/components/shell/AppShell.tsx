@@ -20,7 +20,6 @@ import { markRoutePainted, markRouteStart } from '@/lib/perf';
 import { KindScene } from '@/pages/kind/KindScene';
 import { AbilityScene } from '@/pages/ability/AbilityScene';
 import { NowScene } from '@/pages/now/NowScene';
-import { EmptyNow } from '@/pages/now/EmptyNow';
 import { WorkScene } from '@/pages/work/WorkScene';
 import { ProjectScene } from '@/pages/project/ProjectScene';
 import { ReadScene } from '@/pages/read/ReadScene';
@@ -30,7 +29,6 @@ import { TaskChatScene } from '@/pages/taskchat/TaskChatScene';
 import { SettingsScene } from '@/pages/settings/SettingsScene';
 import { MemoryScene } from '@/pages/memory/MemoryScene';
 import { MonitorScene } from '@/pages/monitor/MonitorScene';
-import { PeriodPage } from '@/pages/placeholder/PeriodPage';
 
 export function AppShell() {
   const location = useLocation();
@@ -82,7 +80,7 @@ export function AppShell() {
       scene !== 'monitor' &&
       scene !== 'project'
     ) {
-      go('kind');
+      go('now');
     }
   }, [scene]);
 
@@ -110,11 +108,9 @@ export function AppShell() {
       if (scene === 'task') return <TaskScene />;
       if (scene === 'taskchat') return <TaskChatScene />;
       if (scene === 'trace') return <TraceScene />;
-      if (scene === 'empty' && route.id === 'now') return <EmptyNow />;
       if (scene === 'settings' && route.kind === 'settings') return <SettingsScene />;
       if (scene === 'memory') return <MemoryScene />;
       if (scene === 'monitor') return <MonitorScene />;
-      return <PeriodPage />;
     },
     [scene, route.id],
   );

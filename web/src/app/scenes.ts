@@ -51,14 +51,9 @@ export const SCENES: Record<string, SceneDef> = {
     ],
   },
   memory: { key: 'memory', panes: [{ id: 'main', title: '记忆', minWidth: 520 }] },
-  health: { key: 'health', panes: [{ id: 'main', title: 'AIOS 健康状况', minWidth: 520 }] },
-  notify: { key: 'notify', panes: [{ id: 'main', title: '通知', minWidth: 520 }] },
   usage: { key: 'usage', panes: [{ id: 'main', title: '用量与费用', minWidth: 520 }] },
   settings: { key: 'settings', panes: [{ id: 'main', title: '设置', minWidth: 520 }] },
   monitor: { key: 'monitor', panes: [{ id: 'main', title: '监控', minWidth: 520 }] },
-  newproj: { key: 'newproj', panes: [{ id: 'main', title: '新建项目', minWidth: 520 }] },
-  welcome: { key: 'welcome', panes: [{ id: 'main', title: '欢迎引导', minWidth: 520 }] },
-  empty: { key: 'empty', panes: [{ id: 'main', title: '空状态预览', minWidth: 520 }] },
 };
 
 export const DEFAULT_SCENE = SCENES.now;
@@ -79,17 +74,12 @@ export const PERIOD_OF: Record<string, 1 | 2 | 3> = {
   taskchat: 2,
   trace: 2,
   read: 2,
-  empty: 2,
   team: 3,
   role: 3,
   lib: 3,
   memory: 3,
-  health: 3,
-  notify: 3,
   usage: 3,
   settings: 3,
   monitor: 3,
   projset: 3,
-  newproj: 3,
-  welcome: 3,
 };
