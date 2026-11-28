@@ -158,7 +158,7 @@ pub struct WebSearchAuth {
 }
 
 /// 通知设置：总开关默认关；要你决定默认 true；只要知道默认 false。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationSettings {
     #[serde(default)]
     pub system: bool,
@@ -166,6 +166,9 @@ pub struct NotificationSettings {
     pub decide: bool,
     #[serde(default)]
     pub know: bool,
+    /// unasked|asking|granted|denied|unsupported；默认 unasked。旧文件按 unasked。
+    #[serde(default = "default_permission")]
+    pub permission: String,
 }
 
 impl Default for NotificationSettings {
@@ -174,8 +177,13 @@ impl Default for NotificationSettings {
             system: false,
             decide: true,
             know: false,
+            permission: default_permission(),
         }
     }
+}
+
+fn default_permission() -> String {
+    "unasked".to_owned()
 }
 
 fn default_true() -> bool {
