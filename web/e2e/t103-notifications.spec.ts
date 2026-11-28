@@ -6,7 +6,7 @@ import { startKernelFixture } from './service-fixture';
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#settings:notify';
 
-test('T103.4 通知：总开关默认关，子开关默认值，权限不弹框', async ({ page }) => {
+test('通知：总开关默认关，子开关默认值，权限不弹框', async ({ page }) => {
   const fixture = await startKernelFixture();
   try {
     await page.goto(urlOf(fixture));

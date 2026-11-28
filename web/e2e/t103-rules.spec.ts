@@ -4,7 +4,7 @@ import { apiPost, startKernelFixture } from './service-fixture';
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#settings:rules';
 
-test('T103.3 规则：新建/编辑/真冲突/删除持久化', async ({ page, request }) => {
+test('规则：新建/编辑/真冲突/删除持久化', async ({ page, request }) => {
   const fixture = await startKernelFixture();
   try {
     const created = await apiPost(request, fixture, { method: 'project_create', name: '项目一', goal: '测试' });

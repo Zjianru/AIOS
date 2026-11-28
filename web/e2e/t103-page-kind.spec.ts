@@ -1,4 +1,4 @@
-//! T103.1 设置页真 Kind：建议句发进同一 Kind 对话；settings_update 卡确认后设置变化。
+//! 设置页真 Kind：建议句发进同一 Kind 对话；settings_update 卡确认后设置变化。
 import { expect, test } from '@playwright/test';
 import { apiPost, startD78KernelFixture } from './service-fixture';
 
@@ -25,7 +25,7 @@ async function configureModels(request: any, fixture: any) {
   await apiPost(request, fixture, { method: 'recheck' });
 }
 
-test('T103.1 设置页 Kind 加看图模型：卡确认后设置变、Kind 对话有这一轮', async ({ page, request }) => {
+test('设置页 Kind 加看图模型：卡确认后设置变、Kind 对话有这一轮', async ({ page, request }) => {
   const fixture = await startD78KernelFixture();
   try {
     await configureModels(request, fixture);

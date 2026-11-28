@@ -765,7 +765,7 @@ export async function saveExecSettings(patch: {
   return (await post({ method: 'settings-update', ...patch })).exec;
 }
 
-/**  设置 › 插件：列表（官方 Office 卡 + 内容包空态）。 */
+/** 设置 › 插件：官方插件列表。 */
 export async function pluginList(): Promise<PluginListResponse> {
   return post({ method: 'plugin_list' });
 }

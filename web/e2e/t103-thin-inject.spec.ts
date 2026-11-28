@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
 
-test('T103.3 规则注入 ThinAgent 请求体', async ({ page, request }) => {
+test('规则注入 ThinAgent 请求体', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ t030: 'write' });
   try {

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
 
-test('T103.3 规则注入 Kind 上下文', async ({ page, request }) => {
+test('规则注入 Kind 上下文', async ({ page, request }) => {
   test.setTimeout(90_000);
   const fixture = await startKernelFixture();
   try {

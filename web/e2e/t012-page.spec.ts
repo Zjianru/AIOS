@@ -116,7 +116,7 @@ test('换模型后档位跟着变', async ({ page, request }) => {
   }
 });
 
-/// T103.1：花费只按美元显示，设置页不再有币种切换。
+/// 花费只按美元显示，设置页不再有币种切换。
 test('花费固定按美元显示，不再有显示币种设置', async ({ page, request }) => {
   const fixture = await startKernelFixture({ usageReadOnly: true });
   try {

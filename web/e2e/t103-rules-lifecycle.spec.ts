@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
 
-test('T103.3 规则生命周期：第二回合 Updated 追加、删除后移除', async ({ page, request }) => {
+test('规则生命周期：第二回合 Updated 追加、删除后移除', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture();
   try {

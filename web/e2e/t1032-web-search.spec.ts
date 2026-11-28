@@ -1,11 +1,11 @@
-//! T103.2：联网搜索服务商页（20 家、选一家、key 只写不读、地址/检测）。
+//! 联网搜索服务商页（20 家、选一家、key 只写不读、地址/检测）。
 import { expect, test } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
 
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#settings:model';
 
-test('T103.2 联网搜索：20 家目录、选 Exa、填 key、改地址、检测', async ({ page }) => {
+test('联网搜索：20 家目录、选 Exa、填 key、改地址、检测', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ fakeExa: true });
   try {

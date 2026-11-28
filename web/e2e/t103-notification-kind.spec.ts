@@ -4,7 +4,7 @@ import { startD78KernelFixture } from './service-fixture';
 test.skip(!process.env.MINIMAX_API_KEY, '需要 MINIMAX_API_KEY（D78）');
 test.setTimeout(120_000);
 
-test('T103.4 通知 PageKind 卡：确认后开关进设置', async ({ page }) => {
+test('通知 PageKind 卡：确认后开关进设置', async ({ page }) => {
   const fixture = await startD78KernelFixture();
   try {
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#settings:model');

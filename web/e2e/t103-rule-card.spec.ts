@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
 
-test('T103.3 规则卡 replay：Kind 提议→确认→source=采用的提议', async ({ page }) => {
+test('规则卡 replay：Kind 提议→确认→source=采用的提议', async ({ page }) => {
   test.setTimeout(90_000);
   const fixture = await startKernelFixture({ t103RuleCard: true });
   try {

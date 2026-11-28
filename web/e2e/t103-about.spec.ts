@@ -4,7 +4,7 @@ import { startKernelFixture } from './service-fixture';
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#settings:about';
 
-test('T103.3 关于：确认前不能导出；导出到 ~/Downloads 并给打开位置', async ({ page }) => {
+test('关于：确认前不能导出；导出到 ~/Downloads 并给打开位置', async ({ page }) => {
   const fixture = await startKernelFixture();
   try {
     await page.goto(urlOf(fixture));

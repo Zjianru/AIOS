@@ -1,9 +1,8 @@
 /**
- * 设置 › 插件（）：官方 Office 卡 + 内容包空态。
+ * 设置 › 插件：官方插件列表。
  *
  * 卡上写插件名、说明、开关、Skill 摘要、数据目录与「打开/关掉影响」；
  * 开关走 plugin_set，和插件页开关同一条路径（settings.plugins + 共享 PluginSwitches）。
- * 内容包导入第一刀没有实现，只留位置并明说还没有导入的包。
  */
 
 import { useEffect, useState } from 'react';

@@ -4,7 +4,7 @@ import { startKernelFixture } from './service-fixture';
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#settings:look';
 
-test('T103.3 外观：主题三选一/跟随系统/减少动效持久化', async ({ page }) => {
+test('外观：主题三选一/跟随系统/减少动效持久化', async ({ page }) => {
   const fixture = await startKernelFixture();
   try {
     await page.goto(urlOf(fixture));
