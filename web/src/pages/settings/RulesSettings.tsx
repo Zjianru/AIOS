@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Rule } from '@/data/generated/Rule';
 import type { RulesReadResponse } from '@/data/generated/RulesReadResponse';
-import { ruleDelete, ruleSave, rulesRead } from '@/data/service';
+import { projectList, ruleDelete, ruleSave, rulesRead } from '@/data/service';
+import type { ProjectView } from '@/data/generated/ProjectView';
 import { toast } from 'sonner';
 
 const EMPTY: Rule = {
@@ -19,10 +20,14 @@ export function RulesSettings() {
   const [view, setView] = useState<RulesReadResponse | null>(null);
   const [draft, setDraft] = useState<Rule>(EMPTY);
   const [busy, setBusy] = useState(false);
+  const [projects, setProjects] = useState<ProjectView[]>([]);
+  const [activeScope, setActiveScope] = useState('global');
 
   const load = useCallback(async () => {
     try {
       setView(await rulesRead());
+      const list = await projectList();
+      setProjects(list.projects);
     } catch (error) {
       toast.error((error as Error).message);
     }
@@ -78,8 +83,26 @@ export function RulesSettings() {
         </div>
       ) : null}
 
+      <div className="mt-3 flex flex-wrap gap-2" data-rules-scope-tabs>
+        {['global', ...projects.map((project) => 'project:' + project.id)].map((scope) => (
+          <button
+            key={scope}
+            type="button"
+            data-rules-scope-tab={scope}
+            aria-pressed={activeScope === scope}
+            onClick={() => setActiveScope(scope)}
+            className={
+              'rounded-btn border px-2 py-1 text-2 ' +
+              (activeScope === scope ? 'border-ink/30 bg-active text-ink' : 'border-line text-ink-2 hover:bg-hover')
+            }
+          >
+            {scope === 'global' ? '全局' : projects.find((project) => 'project:' + project.id === scope)?.name ?? scope}
+          </button>
+        ))}
+      </div>
+
       <div className="mt-3 space-y-2" data-rules-list>
-        {(view?.rules ?? []).map((rule) => (
+        {(view?.rules ?? []).filter((rule) => rule.scope === activeScope).map((rule) => (
           <div key={rule.id} data-rule-id={rule.id} className="rounded-card border border-line p-3">
             <div className="flex flex-wrap items-center gap-2 text-2">
               <span className="font-medium text-ink">{rule.id}</span>
@@ -101,7 +124,9 @@ export function RulesSettings() {
           <input data-rule-id-input value={draft.id} onChange={(event) => setDraft({ ...draft, id: event.target.value })} placeholder="规则 id" className="w-40 rounded-btn border border-line bg-pane px-2 py-1 text-2 text-ink outline-none" />
           <select data-rule-scope value={draft.scope} onChange={(event) => setDraft({ ...draft, scope: event.target.value })} className="rounded-btn border border-line bg-pane px-2 py-1 text-2 text-ink">
             <option value="global">全局</option>
-            <option value="project:p1">项目 p1</option>
+            {projects.map((project) => (
+              <option key={project.id} value={"project:" + project.id}>{project.name}</option>
+            ))}
           </select>
           <select data-rule-strictness value={draft.strictness} onChange={(event) => setDraft({ ...draft, strictness: event.target.value })} className="rounded-btn border border-line bg-pane px-2 py-1 text-2 text-ink">
             <option value="deny">禁用</option>

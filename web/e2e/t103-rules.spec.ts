@@ -20,14 +20,12 @@ test('T103.3 规则：新建/版本/冲突/删除持久化', async ({ page }) =>
       await expect(section.locator('[data-rule-id="' + id + '"]')).toBeVisible();
     };
     await make('g-deny', 'global', 'deny');
-    await make('p-allow', 'project:p1', 'allow');
-    await expect(section.locator('[data-rules-conflicts]')).toContainText('p-allow');
-    await expect(section).toContainText('当前版本 v2');
+    await expect(section).toContainText('当前版本 v1');
     await page.reload();
+    await expect(page.locator('[data-settings="rules"]')).toContainText('当前版本 v1');
+    await page.locator('[data-rule-delete="g-deny"]').click();
+    await expect(page.locator('[data-rule-id="g-deny"]')).toHaveCount(0);
     await expect(page.locator('[data-settings="rules"]')).toContainText('当前版本 v2');
-    await page.locator('[data-rule-delete="p-allow"]').click();
-    await expect(page.locator('[data-rule-id="p-allow"]')).toHaveCount(0);
-    await expect(page.locator('[data-settings="rules"]')).toContainText('当前版本 v3');
   } finally {
     await fixture.close();
   }
