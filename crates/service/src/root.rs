@@ -398,7 +398,7 @@ pub async fn open_root_session_with(
     config.identity_prompt = Some(KIND_IDENTITY.to_owned());
     // Kind 没有工作目录、不读 ~/.agents：只留 data-dir/skills 和 bundled。
     config.skill_roots = Vec::new();
-    config.instruction_roots = Vec::new();
+    config.instruction_roots = vec![options.data_dir.join("rules")];
     // 旧 e2e 回放脚本仍用相对路径；只在显式测试进程环境里放开，产品/真 key 仍是绝对路径。
     config.workspace_context = crate::e2e_legacy_mode();
     config.absolute_paths_only = !crate::e2e_legacy_mode();

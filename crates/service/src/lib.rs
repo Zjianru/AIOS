@@ -103,6 +103,7 @@ mod worktree;
 mod write_scope;
 
 pub mod commands;
+mod diagnostics;
 pub mod memory;
 pub mod models;
 pub(crate) mod monitor_facts;

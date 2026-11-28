@@ -98,6 +98,10 @@ pub enum Call {
     ExaKeyCheck(ExaKeyRequest),
     /// 删 Exa 的 key。
     ExaKeyDelete(ExaKeyRequest),
+    /// 导出诊断包 ZIP 到 ~/Downloads。
+    DiagnosticsExport(DiagnosticsExportRequest),
+    /// 在 Finder 里打开诊断包位置。
+    DiagnosticsOpen(DiagnosticsOpenRequest),
     /// 读规则（含版本与冲突）。
     RulesRead(RulesReadRequest),
     /// 新建/修改一条规则。
@@ -220,6 +224,8 @@ pub enum Response {
     ExaKeySave(ExaKeyResponse),
     ExaKeyCheck(ExaKeyResponse),
     ExaKeyDelete(ExaKeyResponse),
+    DiagnosticsExport(DiagnosticsExportResponse),
+    DiagnosticsOpen(DiagnosticsExportResponse),
     RulesRead(RulesReadResponse),
     RuleSave(RulesReadResponse),
     RuleDelete(RulesReadResponse),
@@ -1511,6 +1517,31 @@ pub struct ExaKeySaveRequest {
 /// Exa 凭证的视图：存没存、保存时间、上次验证结果。没有 key 正文。
 pub type ExaKeyResponse = credentials::ToolKeyView;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsExportRequest {
+    pub range: String,
+    #[serde(default)]
+    pub include_logs: bool,
+    #[serde(default)]
+    pub include_records: bool,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DiagnosticsOpenRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsExportResponse {
+    pub path: String,
+    pub files: Vec<String>,
+    pub bytes: u64,
+}
+
 /// 规则只读请求。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RulesReadRequest {}
@@ -2291,7 +2322,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 40;
+pub const PROTOCOL_VERSION: u64 = 41;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

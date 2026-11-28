@@ -911,3 +911,116 @@ impl ActionKind for WebSearchUpdateAction {
         })
     }
 }
+pub(crate) struct RuleUpdateAction {
+    data_dir: PathBuf,
+}
+
+impl RuleUpdateAction {
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
+    fn rule(raw: &Value) -> Result<crate::rules::Rule, String> {
+        reject_key_fields(raw)?;
+        let object = raw
+            .as_object()
+            .ok_or_else(|| "details 必须是 JSON 对象".to_owned())?;
+        let text = object
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| "details.text 不能为空".to_owned())?;
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("rule-{}", crate::settings_surface::now_seconds()));
+        let scope = object
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("global")
+            .to_owned();
+        if scope != "global" && !scope.starts_with("project:") {
+            return Err("scope 只能是 global 或 project:<id>".to_owned());
+        }
+        let strictness = object
+            .get("strictness")
+            .and_then(Value::as_str)
+            .unwrap_or("ask")
+            .to_owned();
+        if !matches!(strictness.as_str(), "deny" | "ask" | "allow") {
+            return Err("strictness 只能是 deny/ask/allow".to_owned());
+        }
+        Ok(crate::rules::Rule {
+            id,
+            rev: 0,
+            scope,
+            category: object
+                .get("category")
+                .and_then(Value::as_str)
+                .unwrap_or("动作")
+                .to_owned(),
+            target: object
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            strictness,
+            text: text.to_owned(),
+            source: "采用的提议".to_owned(),
+        })
+    }
+}
+
+impl ActionKind for RuleUpdateAction {
+    fn name(&self) -> &str {
+        "rule_update"
+    }
+
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let rule = Self::rule(raw)?;
+        Ok(json!({
+            "id": rule.id,
+            "scope": rule.scope,
+            "category": rule.category,
+            "target": rule.target,
+            "strictness": rule.strictness,
+            "text": rule.text,
+        }))
+    }
+
+    fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let rule = Self::rule(details)?;
+        Ok(vec![CardFact {
+            name: "规则".to_owned(),
+            value: format!(
+                "{}（{}，{}）：{}",
+                rule.scope, rule.category, rule.strictness, rule.text
+            ),
+        }])
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let rule = Self::rule(details)?;
+            host.rule_save(crate::protocol::RuleSaveRequest { rule })
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(ActionOutcome {
+                summary: "规则保存了，下一轮生效".to_owned(),
+                data: json!({}),
+            })
+        })
+    }
+}

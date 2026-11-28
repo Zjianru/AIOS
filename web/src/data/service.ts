@@ -37,6 +37,7 @@ import type { ProjectUpdateResponse } from './generated/ProjectUpdateResponse';
 import type { TaskSetProjectResponse } from './generated/TaskSetProjectResponse';
 import type { Response } from './generated/Response';
 import type { RewindResponse } from './generated/RewindResponse';
+import type { DiagnosticsExportResponse } from './generated/DiagnosticsExportResponse';
 import type { Rule } from './generated/Rule';
 import type { RulesReadResponse } from './generated/RulesReadResponse';
 import type { RootState } from './generated/RootState';
@@ -486,6 +487,21 @@ export async function saveExaKey(key: string): Promise<ToolKeyView> {
 /** 用已存的 key 向 Exa 发一次最小搜索，结果写回 Keyring。 */
 export async function checkExaKey(): Promise<ToolKeyView> {
   return post({ method: 'exa-key-check' });
+}
+
+/** 导出诊断包到 ~/Downloads；confirmed 未勾不导出。 */
+export async function diagnosticsExport(
+  range: string,
+  includeLogs: boolean,
+  includeRecords: boolean,
+  confirmed: boolean,
+): Promise<DiagnosticsExportResponse> {
+  return post({ method: 'diagnostics-export', range, includeLogs, includeRecords, confirmed });
+}
+
+/** 在 Finder 里打开诊断包位置。 */
+export async function diagnosticsOpen(path: string): Promise<DiagnosticsExportResponse> {
+  return post({ method: 'diagnostics-open', path });
 }
 
 /** 读规则（含版本与冲突）。 */

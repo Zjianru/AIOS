@@ -2315,6 +2315,7 @@ fn settings_connections_keyring_actions_are_registered() {
     for (name, skill) in [
         ("settings_update", "aios-settings"),
         ("web_search_update", "aios-settings"),
+        ("rule_update", "aios-settings"),
         ("connection_update", "aios-settings"),
         ("connection_delete", "aios-settings"),
         ("connection_revoke", "aios-settings"),
@@ -2332,6 +2333,38 @@ fn settings_connections_keyring_actions_are_registered() {
             "key 保存不能是 action：{forbidden}"
         );
     }
+}
+
+#[test]
+fn rule_update_records_the_proposal_as_its_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path();
+    let action = settings_action(data_dir, "rule_update");
+    let details = action
+        .details(&json!({
+            "id": "r1",
+            "scope": "global",
+            "category": "动作",
+            "strictness": "ask",
+            "text": "删除文件要问我"
+        }))
+        .expect("details");
+    let facts = action
+        .describe(
+            &details,
+            &action_env(data_dir, &data_dir.join("identity.txt")),
+        )
+        .expect("规则卡");
+    assert!(
+        facts
+            .iter()
+            .any(|fact| fact.name == "规则" && fact.value.contains("删除文件"))
+    );
+    assert!(
+        action
+            .details(&json!({"text": "x", "strictness": "sometimes"}))
+            .is_err()
+    );
 }
 
 #[test]

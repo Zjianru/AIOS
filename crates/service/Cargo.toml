@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zip.workspace = true
 vision = { path = "../vision" }
 ocr = { path = "../ocr" }
 similar.workspace = true

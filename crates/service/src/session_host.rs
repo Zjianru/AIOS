@@ -100,7 +100,9 @@ impl ServiceHost {
     pub async fn dispatch(&self, call: Call) -> Result<Response, ServiceError> {
         match call {
             Call::Send(request) => self.send(request).await.map(Response::Send),
-            Call::RulesRead(_)
+            Call::DiagnosticsExport(_)
+            | Call::DiagnosticsOpen(_)
+            | Call::RulesRead(_)
             | Call::RuleSave(_)
             | Call::RuleDelete(_)
             | Call::WebSearchRead(_)

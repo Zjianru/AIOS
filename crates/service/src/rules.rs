@@ -93,6 +93,25 @@ pub fn load(data_dir: &Path) -> RulesFile {
         .unwrap_or_default()
 }
 
+/// 把当前规则写成 instructions_capability 能发现的 user-global AGENTS.md。
+pub fn sync_instructions(data_dir: &Path) -> Result<(), String> {
+    let file = load(data_dir);
+    let dir = data_dir.join("rules");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let mut text = String::from(
+        "# AIOS rules\n\nThese are the user's rules. More specific scopes may only be stricter.\n\n",
+    );
+    for rule in &file.rules {
+        text.push_str(&format!(
+            "- [{}] {} ({}, {}): {} (source: {})\n",
+            rule.strictness, rule.text, rule.scope, rule.category, rule.target, rule.source
+        ));
+    }
+    let path = dir.join("AGENTS.md");
+    std::fs::write(&path, text).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 pub fn save(data_dir: &Path, file: &RulesFile) -> Result<(), String> {
     let mut json = serde_json::to_vec(file).map_err(|error| error.to_string())?;
     json.push(b'\n');
@@ -146,6 +165,20 @@ mod tests {
     }
 
     #[test]
+    fn sync_writes_agents_md_for_instruction_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = RulesFile {
+            version: 1,
+            rules: vec![rule("g", "global", "ask")],
+        };
+        save(dir.path(), &file).unwrap();
+        sync_instructions(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("rules/AGENTS.md")).unwrap();
+        assert!(text.contains("删除文件"), "{text}");
+        assert!(text.contains("[ask]"), "{text}");
+    }
+
+    #[test]
     fn version_and_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let file = RulesFile {
@@ -178,6 +211,7 @@ impl RootHost {
         file.version = file.version.saturating_add(1);
         validate(&file.rules)?;
         save(&self.options.data_dir, &file).map_err(ServiceError::SettingsInvalid)?;
+        sync_instructions(&self.options.data_dir).map_err(ServiceError::SettingsInvalid)?;
         Ok(crate::protocol::RulesReadResponse {
             version: file.version,
             conflicts: conflicts(&file.rules),
