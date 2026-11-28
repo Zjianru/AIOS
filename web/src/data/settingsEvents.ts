@@ -6,6 +6,17 @@ import { useEffect } from 'react';
 
 import { subscribeRootFrames } from '@/data/liveRoot';
 
+/** 设置页共用桥：收到 settings/changed 后广播给已经监听 aios:settings-changed 的页面。 */
+export function useSettingsEvents(): void {
+  useEffect(() => {
+    return subscribeRootFrames((frame) => {
+      if (frame.type !== 'event' || frame.event.type !== 'settings/changed') return;
+      const keys = (frame.event.data as { keys?: string[] } | undefined)?.keys ?? [];
+      window.dispatchEvent(new CustomEvent('aios:settings-changed', { detail: { keys } }));
+    });
+  }, []);
+}
+
 export function useSettingsChanged(keys: string[], reload: () => void): void {
   useEffect(() => {
     return subscribeRootFrames((frame) => {
