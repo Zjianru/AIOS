@@ -5,11 +5,12 @@
  * 开关走 plugin_set，和插件页开关同一条路径（settings.plugins + 共享 PluginSwitches）。
  */
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
 import { pluginList, pluginSet, ServiceHttpError, type PluginView } from '@/data/service';
 import { refreshOfficePlugin } from '@/office/plugin';
+import { useSettingsChanged } from '@/data/settingsEvents';
 
 function reasonOf(error: unknown): string {
   if (error instanceof ServiceHttpError && error.detail) return error.detail;
@@ -22,23 +23,18 @@ export function PluginsPane() {
   const [loaded, setLoaded] = useState(false);
   const [savingId, setSavingId] = useState<string | null>(null);
 
-  useEffect(() => {
-    let live = true;
-    void pluginList()
-      .then((response) => {
-        if (!live) return;
-        setPlugins(response.plugins);
-        setLoaded(true);
-      })
-      .catch((error: unknown) => {
-        if (!live) return;
-        setLoaded(true);
-        toast('插件列表没读出来', { description: reasonOf(error) });
-      });
-    return () => {
-      live = false;
-    };
+  const load = useCallback(async () => {
+    try {
+      const response = await pluginList();
+      setPlugins(response.plugins);
+      setLoaded(true);
+    } catch (error) {
+      setLoaded(true);
+      toast('插件列表没读出来', { description: reasonOf(error) });
+    }
   }, []);
+  useEffect(() => { void load(); }, [load]);
+  useSettingsChanged(['plugins'], load);
 
   async function toggle(plugin: PluginView, next: boolean) {
     setSavingId(plugin.id);

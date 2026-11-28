@@ -1,7 +1,7 @@
 /**
  * Office 插件状态（）：页面只读开关，打开/关掉都走设置›插件同一条协议。
  *
- * 插件关时不注册预览；开关经 keyring/changed 或页面重新进入后刷新。
+ * 插件关时不注册预览；开关经 settings/changed 或页面重新进入后刷新。
  */
 
 import { create } from 'zustand';

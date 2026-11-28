@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { Rule } from '@/data/generated/Rule';
 import type { RulesReadResponse } from '@/data/generated/RulesReadResponse';
 import { projectList, ruleDelete, ruleSave, rulesRead } from '@/data/service';
+import { useSettingsChanged } from '@/data/settingsEvents';
 import type { ProjectView } from '@/data/generated/ProjectView';
 import { toast } from 'sonner';
 
@@ -36,6 +37,7 @@ export function RulesSettings() {
   useEffect(() => {
     void load();
   }, [load]);
+  useSettingsChanged(['rules'], load);
 
   const save = async () => {
     if (!draft.id.trim() || !draft.text.trim()) {

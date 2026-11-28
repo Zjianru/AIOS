@@ -203,7 +203,15 @@ async fn 设置变化会发事件且事件无正文() {
         .await
         .expect("应收到设置变化事件")
         .expect("事件通道不应关闭");
-    assert_eq!(event.event_type, "keyring/changed", "event={event:?}");
+    assert_eq!(event.event_type, "settings/changed", "event={event:?}");
+    let keys = event
+        .data
+        .get("keys")
+        .and_then(serde_json::Value::as_array)
+        .expect("settings/changed 要带 keys");
+    let keys: Vec<&str> = keys.iter().filter_map(serde_json::Value::as_str).collect();
+    assert!(keys.contains(&"model.connections"), "{keys:?}");
+    assert!(keys.contains(&"model.catalog"), "{keys:?}");
     no_key(&serde_json::to_string(&event).unwrap());
 }
 
