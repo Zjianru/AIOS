@@ -211,6 +211,37 @@ impl InstructionState {
                 }
             }
         }
+        if files.is_empty() {
+            let removed: Vec<InstructionChange> = self
+                .scopes
+                .iter()
+                .map(|(scope, state)| InstructionChange {
+                    action: InstructionChangeAction::Remove,
+                    scope: scope.clone(),
+                    path: state.path.clone(),
+                    digest: None,
+                })
+                .collect();
+            let had_baseline = self.visible_identity.is_some();
+            self.visible_identity = None;
+            self.scopes.clear();
+            self.current_full
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if had_baseline && !removed.is_empty() {
+                let mut text = String::from("<system-reminder>\n");
+                for change in &removed {
+                    text.push_str(&format!(
+                        "Instructions removed: {}\n\nThe previously loaded instructions from this file no longer apply.\n",
+                        change.path
+                    ));
+                }
+                text.push_str("</system-reminder>");
+                return Some(Message::agent_instructions(text, false, None, removed));
+            }
+            return None;
+        }
         *self
             .current_full
             .write()
@@ -1354,5 +1385,45 @@ mod instruction_material_tests {
             warning.contains("project root marker"),
             "warning 文案：{warning}"
         );
+    }
+    #[tokio::test]
+    async fn rules_fixed_block_current_full_carries_version_id_and_removal_clears_old_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let rules = data.join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        let file = rules.join("AGENTS.md");
+        std::fs::write(
+            &file,
+            "# AIOS rules\n\nRules version: 3\n\n- [ask] 删除文件先问主管 (r1@2; global, 动作): 删除文件\n",
+        )
+        .unwrap();
+        let mut state = InstructionState::default();
+        state.set_workspace_context(true);
+        let first = state
+            .prepare(data, data, &[rules.clone()], Vec::new())
+            .await;
+        assert!(first.is_some(), "首次要有基线");
+        let full = state.current_full().unwrap();
+        assert!(full.contains("Rules version: 3"), "{full}");
+        assert!(full.contains("r1@2"), "{full}");
+        assert!(full.contains("删除文件先问主管"), "{full}");
+
+        std::fs::remove_file(&file).unwrap();
+        let removed = state
+            .prepare(data, data, &[rules], Vec::new())
+            .await
+            .expect("删文件要发移除消息");
+        let text = removed
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                model::ContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(text.contains("Instructions removed"), "{text}");
+        assert!(!text.contains("删除文件先问主管"), "{text}");
+        assert!(state.current_full().is_none(), "删掉后固定块不再带旧规则");
     }
 }

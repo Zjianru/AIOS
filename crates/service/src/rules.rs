@@ -111,16 +111,31 @@ pub fn sync_instructions(data_dir: &Path) -> Result<(), String> {
     let file = load(data_dir);
     let dir = data_dir.join("rules");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let mut text = String::from(
-        "# AIOS rules\n\nThese are the user's rules. More specific scopes may only be stricter.\n\n",
+    let path = dir.join("AGENTS.md");
+    if file.rules.is_empty() {
+        // 没有规则时删掉文件：指令能力靠文件消失发 Instructions removed，而不是留空文件。
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+        }
+        return Ok(());
+    }
+    let mut text = format!(
+        "# AIOS rules\n\nThese are the user's rules. More specific scopes may only be stricter.\n\nRules version: {}\n\n",
+        file.version
     );
     for rule in &file.rules {
         text.push_str(&format!(
-            "- [{}] {} ({}, {}): {} (source: {})\n",
-            rule.strictness, rule.text, rule.scope, rule.category, rule.target, rule.source
+            "- [{}] {} ({}@{}; {}, {}): {} (source: {})\n",
+            rule.strictness,
+            rule.text,
+            rule.id,
+            rule.rev,
+            rule.scope,
+            rule.category,
+            rule.target,
+            rule.source
         ));
     }
-    let path = dir.join("AGENTS.md");
     std::fs::write(&path, text).map_err(|error| error.to_string())?;
     Ok(())
 }
