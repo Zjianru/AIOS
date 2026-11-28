@@ -31,7 +31,7 @@ test('T098.2 Kind 右栏：聚焦三组 + Kind 现在带着 + 页面标签「现
     await expect(blocks).toHaveCount(8);
     await expect(rail.getByText('还没有分块估算')).toHaveCount(8);
     await blocks.first().click();
-    await expect(rail.getByText('内核还没有给出这一块的大小和条目', { exact: false })).toBeVisible();
+    await expect(rail.getByText('本轮按实际请求估算', { exact: false })).toBeVisible();
 
     // 输入框里的「现在」位置标签（可去掉）
     const tag = page.locator('[data-kind="composer-page-tag"]');

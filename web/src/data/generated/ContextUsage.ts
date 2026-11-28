@@ -3,4 +3,6 @@
 /**
  * 上下文占用：服务从日志里的 usage + 模型配置的窗口算，页面不推算。
  */
-export type ContextUsage = { used: number, window: number, };
+import type { ContextBlocksView } from "./ContextBlocksView";
+
+export type ContextUsage = { used: number, window: number, blocks?: ContextBlocksView | null, };

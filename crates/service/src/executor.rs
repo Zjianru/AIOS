@@ -56,10 +56,6 @@ mod ledger;
 mod report;
 use gating::*;
 use report::*;
-/// 用户原话明确提到项目名或项目 id 才算项目归属；唯一项目不算。
-fn project_explicit_in(text: &str, id: &str, name: &str) -> bool {
-    text.contains(id) || (!name.trim().is_empty() && text.contains(name))
-}
 
 #[cfg(test)]
 mod ledger_tests;
@@ -3821,27 +3817,6 @@ impl TaskRuntime {
         }
     }
 
-    /// 用户原话里没明确提到项目名/id 时，不把模型给的 project 带进任务。
-    fn explicit_project(
-        &self,
-        text: &str,
-        project: Option<String>,
-    ) -> Result<Option<String>, ToolFailure> {
-        let Some(id) = project else {
-            return Ok(None);
-        };
-        let Some(store) = self.projects.as_ref() else {
-            return Ok(Some(id));
-        };
-        let Some(project) = store
-            .get(&id)
-            .map_err(|error| ToolFailure::plain(format!("项目读不出来：{error}")))?
-        else {
-            return Ok(Some(id));
-        };
-        Ok(project_explicit_in(text, &id, &project.name).then_some(id))
-    }
-
     /// Kind 的 task_accept：冻结模型选择与执行策略、落任务和 launch、回任务 id。
     ///
     /// 写入范围为空 = 只读调查（9 件工具）；有范围 = 写任务（加 write、edit）。
@@ -3890,8 +3865,6 @@ impl TaskRuntime {
             .zip(write_path.as_deref())
             .map(|(raw, path)| crate::write_scope::start_dir(raw, path));
         let write_scope = write_path.map(|path| path.to_string_lossy().into_owned());
-        // D113/D117：项目归属只认用户话里明确提到的项目；只有一个项目也不自动归。
-        let project = self.explicit_project(&quote, project)?;
         let (cwd, project, cwd_source) =
             self.resolve_placement(context, cwd, project, !writing, write_start)?;
         let selection = self
@@ -5131,7 +5104,7 @@ mod tool_list_tolerance_tests {
 
 #[cfg(test)]
 mod tool_surface_core_tests {
-    use super::{THIN_TOOLS, THIN_WRITE_BASH_TOOLS, THIN_WRITE_TOOLS, project_explicit_in};
+    use super::{THIN_TOOLS, THIN_WRITE_BASH_TOOLS, THIN_WRITE_TOOLS};
 
     fn core<'a>(names: &'a [&'a str]) -> Vec<&'a str> {
         names
@@ -5164,18 +5137,5 @@ mod tool_surface_core_tests {
         assert!(!THIN_TOOLS.contains(&"write"));
         assert!(!THIN_WRITE_TOOLS.contains(&"bash"));
         assert!(THIN_WRITE_BASH_TOOLS.contains(&"bash"));
-    }
-    #[test]
-    fn project_must_be_explicitly_named_in_user_words() {
-        assert!(
-            !project_explicit_in("把这个任务做了", "p-1", "唯一项目"),
-            "唯一项目不能自动归"
-        );
-        assert!(project_explicit_in(
-            "改到项目「唯一项目」",
-            "p-1",
-            "唯一项目"
-        ));
-        assert!(project_explicit_in("就挂 p-1", "p-1", "唯一项目"));
     }
 }

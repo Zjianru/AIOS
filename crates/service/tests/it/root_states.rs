@@ -40,7 +40,8 @@ async fn missing_root_log_reports_lost_with_path_and_rejects_methods() {
         info.context,
         ContextUsage {
             used: 0,
-            window: 1_000
+            window: 1_000,
+            blocks: None
         }
     );
     let RootState::Unavailable { kind, path, .. } = &info.root else {

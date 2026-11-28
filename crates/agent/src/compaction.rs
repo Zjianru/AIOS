@@ -109,51 +109,54 @@ impl Budget {
     }
 }
 
-/// 估算一条消息的 token（照 DSH token-meter 的 chars/4+4 近似）。
-pub(crate) fn estimate_message(message: &Message) -> u64 {
-    let mut total = 4_u64;
-    for block in &message.content {
-        match block {
-            ContentBlock::Text { text, .. } | ContentBlock::Reasoning { text, .. } => {
-                total += tools::estimate_text_tokens(text) as u64;
-            }
-            ContentBlock::ToolCall {
-                name, arguments, ..
-            } => {
-                total += tools::estimate_text_tokens(name) as u64;
-                total += tools::estimate_text_tokens(arguments) as u64;
-            }
-            ContentBlock::ResultCard {
-                task_id,
-                title,
-                version,
-            } => {
-                total += tools::estimate_text_tokens(&ContentBlock::result_card_text(
-                    task_id, title, *version,
-                )) as u64;
-            }
-            ContentBlock::File { name, path, .. } => {
-                total += tools::estimate_text_tokens(name) as u64;
-                total += path
-                    .as_deref()
-                    .map_or(0, |path| tools::estimate_text_tokens(path) as u64);
-            }
-            ContentBlock::ObjectRef { kind, title, .. } => {
-                total += tools::estimate_text_tokens(kind) as u64;
-                total += tools::estimate_text_tokens(title) as u64;
-            }
-            ContentBlock::Quote { text, .. } => {
-                total += tools::estimate_text_tokens(text) as u64;
-            }
-            ContentBlock::Image { name, path, .. } => {
-                total += tools::estimate_text_tokens(name) as u64;
-                total += path
-                    .as_deref()
-                    .map_or(0, |path| tools::estimate_text_tokens(path) as u64);
-            }
+/// 估算单个内容块的 token（照 DSH token-meter 的 chars/4+4 近似）。
+pub(crate) fn estimate_block(block: &ContentBlock) -> u64 {
+    let mut total = 0_u64;
+    match block {
+        ContentBlock::Text { text, .. } | ContentBlock::Reasoning { text, .. } => {
+            total += tools::estimate_text_tokens(text) as u64;
+        }
+        ContentBlock::ToolCall {
+            name, arguments, ..
+        } => {
+            total += tools::estimate_text_tokens(name) as u64;
+            total += tools::estimate_text_tokens(arguments) as u64;
+        }
+        ContentBlock::ResultCard {
+            task_id,
+            title,
+            version,
+        } => {
+            total += tools::estimate_text_tokens(&ContentBlock::result_card_text(
+                task_id, title, *version,
+            )) as u64;
+        }
+        ContentBlock::File { name, path, .. } => {
+            total += tools::estimate_text_tokens(name) as u64;
+            total += path
+                .as_deref()
+                .map_or(0, |path| tools::estimate_text_tokens(path) as u64);
+        }
+        ContentBlock::ObjectRef { kind, title, .. } => {
+            total += tools::estimate_text_tokens(kind) as u64;
+            total += tools::estimate_text_tokens(title) as u64;
+        }
+        ContentBlock::Quote { text, .. } => {
+            total += tools::estimate_text_tokens(text) as u64;
+        }
+        ContentBlock::Image { name, path, .. } => {
+            total += tools::estimate_text_tokens(name) as u64;
+            total += path
+                .as_deref()
+                .map_or(0, |path| tools::estimate_text_tokens(path) as u64);
         }
     }
     total
+}
+
+/// 估算一条消息的 token（照 DSH token-meter 的 chars/4+4 近似）。
+pub(crate) fn estimate_message(message: &Message) -> u64 {
+    4 + message.content.iter().map(estimate_block).sum::<u64>()
 }
 
 /// 估算派生消息的 token 总数（压缩阈值用）。

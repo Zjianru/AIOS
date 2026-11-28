@@ -4,7 +4,7 @@ import { apiPost, startKernelFixture } from './service-fixture';
 /**
  * T098.3：现在页照原型（D124 / reply s 第 2 节）。
  * 顶部通知说明、三组空状态、页尾两句；有任务时按总任务一张卡（站点链/卡在哪句/模型·已用·还需·token·花费，
- * 「做到几成」「还需」空着）；等你决定摘要不露 Markdown；监控没有事实时不编 0。
+ * 做到 N/M、不写工时推测）；等你决定摘要不露 Markdown；监控没有事实时不编 0。
  */
 
 const urlOf = (fixture: { baseUrl: string; token: string }, hash: string) =>
@@ -26,7 +26,7 @@ test('现在页：顶部通知说明、空状态、页尾两句', async ({ page 
     await expect(page.locator('[data-kind="now-empty"]')).toContainText('都在正常推进');
     await expect(page.locator('[data-kind="now-week-done"]')).toBeVisible();
     await expect(page.getByText('AIOS 概念 · 现在', { exact: false })).toBeVisible();
-    await expect(page.getByText('「还需」带 ≈ 的是估算', { exact: false })).toBeVisible();
+    await expect(page.getByText('还需', { exact: false })).toHaveCount(0);
   } finally {
     await fixture.close();
   }
@@ -98,14 +98,15 @@ test('现在页：在推进卡/问题卡字段、摘要纯文字、监控没事�
     await page.goto(urlOf(fixture, '#now'));
     await expect(page.locator('[data-scene-page="now"]')).toBeVisible({ timeout: 30_000 });
 
-    // 在推进：站点链、卡在哪句、模型/已用/还需—/token/花费、展开·去看；监控无事实写「没采到」。
+    // 在推进：站点链、卡在哪句、没分步/模型/已用/token/花费、展开·去看；监控无事实写「没采到」。
     const advancing = page.locator('[data-kind="now-advancing-card"]');
     await expect(advancing).toHaveCount(1);
     await expect(advancing.locator('[data-kind="now-station"]')).toHaveCount(1);
     await expect(advancing.locator('[data-kind="now-stuck"]')).toContainText('卡在：');
     const meta = advancing.locator('[data-kind="now-advancing-meta"]');
     await expect(meta).toContainText('已用 没采到');
-    await expect(meta).toContainText('还需 —');
+    await expect(meta).toContainText('没分步');
+    await expect(meta).not.toContainText('还需');
     await expect(meta).toContainText('token 没采到');
     await expect(meta).toContainText('花费没采到');
     await expect(advancing.locator('[data-kind="now-advancing-open"]')).toContainText('展开 · 去看');
@@ -209,6 +210,46 @@ test('现在页：花费固定按美元显示，不再有币种设置', async ({
     const meta = page.locator('[data-kind="now-advancing-meta"]');
     await expect(meta).toContainText('$', { timeout: 30_000 });
     await expect(meta).not.toContainText('¥');
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('现在页：做到 N/M 按最底层子任务，分母随图；不写工时推测', async ({ page }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({});
+  try {
+    const now = Date.now();
+    const base = {
+      version: 1, attempts: 1, createdAt: now - 60_000, running: false,
+      gate: false, program: false, programCommands: 0, after: [] as string[], afterWaiting: false,
+    };
+    const root = { ...base, id: 'root', title: '发布检查', stage: 'running', running: true, runningSince: now - 30_000 };
+    const leaf = (index: number, stage: string) => ({
+      ...base, id: 'leaf-' + String(index), parent: 'root',
+      title: '步骤 ' + String(index), stage,
+      latest: { reportId: 'r-' + String(index), state: stage === 'closed' ? 'done' : 'ready',
+        at: now - 30_000, summary: '完成', question: null },
+    });
+    const tasks = [root, leaf(1, 'closed'), leaf(2, 'closed'), leaf(3, 'ready_for_review'), leaf(4, 'pending'), leaf(5, 'running')];
+    const edges = [1, 2, 3, 4, 5].map((index) => ({
+      id: 'e' + String(index), from: 'root', to: 'leaf-' + String(index),
+      kind: 'needs', state: 'handed', program: false,
+    }));
+    const work = { method: 'work', generatedAt: now, tasks, wait: [], graphs: [{ id: 'root', title: '发布检查', edges }] };
+    await page.route('**/api', async (route) => {
+      const data = route.request().postDataJSON() as { method?: string } | null;
+      if (data?.method === 'work') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(work) });
+        return;
+      }
+      await route.continue();
+    });
+    await page.goto(urlOf(fixture, '#now'));
+    const card = page.locator('[data-kind="now-advancing-card"]').first();
+    await expect(card).toBeVisible({ timeout: 30_000 });
+    await expect(card.locator('[data-kind="now-progress"]')).toHaveText('做到 2/5');
+    await expect(card).not.toContainText('还需');
   } finally {
     await fixture.close();
   }

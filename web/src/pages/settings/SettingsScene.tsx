@@ -1,5 +1,6 @@
 /** 设置场景（#settings、#settings:<分组>）：七组，顺序模型→执行→插件→规则→通知→外观→关于。 */
 
+import { useEffect } from 'react';
 import { go } from '@/app/navigate';
 import { SETTINGS_GROUPS } from '@/app/route';
 import { useSettingsEvents } from '@/data/settingsEvents';
@@ -20,7 +21,13 @@ export function SettingsScene() {
   useSettingsEvents();
   const route = useRouteStore((state) => state.route);
   const groups = GROUPS;
-  const current = groups.find((group) => group.id === route.id) ?? groups[0];
+  const current = groups.find((group) => group.id === route.id);
+
+  useEffect(() => {
+    if (!current) go('now');
+  }, [current]);
+
+  if (!current) return null;
 
   return (
     <div className="flex h-full min-h-0" data-scene-page="settings">

@@ -208,7 +208,11 @@ impl RootHost {
             inner,
             state: Mutex::new(RootState::Ok),
             session_id: Mutex::new(None),
-            context: Arc::new(Mutex::new(ContextUsage { used: 0, window })),
+            context: Arc::new(Mutex::new(ContextUsage {
+                used: 0,
+                window,
+                blocks: None,
+            })),
             options,
             events,
             agent_events,
@@ -471,6 +475,9 @@ impl RootHost {
                         if let Some(used) = context_used(&event) {
                             // 只更新占用；窗口是换模型时更新的另一个事实，旧事件不能盖回去。
                             context.lock().expect("context 锁被毒化").used = used;
+                        }
+                        if let Some(blocks) = crate::events::context_blocks(&event) {
+                            context.lock().expect("context 锁被毒化").blocks = Some(blocks);
                         }
                         // 做梦的两个时机：Kind 回合结束、任务报回中继。检查函数自己判条件。
                         if let Some(dream) = &dream {
@@ -853,7 +860,11 @@ impl RootHost {
         };
         if matches!(mode, ReopenMode::Restore) {
             self.notify_keyring_changed();
-            *self.context.lock().expect("context 锁被毒化") = ContextUsage { used: 0, window };
+            *self.context.lock().expect("context 锁被毒化") = ContextUsage {
+                used: 0,
+                window,
+                blocks: None,
+            };
         }
         // 先放掉旧 Agent（释放会话写锁）再重开同一会话；交换期间一直拿着根会话槽：
         // 别的调用（尤其 status）等装完再读，不会撞见 take 与 install 之间的 inner=None。
