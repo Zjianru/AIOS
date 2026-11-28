@@ -43,6 +43,28 @@ impl RootHost {
     }
 }
 
+/// 假插件缝：本轮不真发，单测记录 send 调用与拦截。
+pub(crate) trait NotificationPlugin {
+    fn send(&mut self, text: &str);
+}
+
+pub(crate) fn deliver(
+    settings: &crate::settings::NotificationSettings,
+    permission: &str,
+    decide: bool,
+    plugin: &mut dyn NotificationPlugin,
+) -> bool {
+    if !should_send(settings, permission, decide) {
+        return false;
+    }
+    plugin.send(if decide {
+        "要你决定"
+    } else {
+        "只要知道"
+    });
+    true
+}
+
 /// 真发送前的纯条件：总开关、对应类别、权限 granted 三者都满足才发。
 pub(crate) fn should_send(
     settings: &crate::settings::NotificationSettings,
@@ -65,6 +87,45 @@ mod tests {
 
     fn settings() -> crate::settings::NotificationSettings {
         crate::settings::NotificationSettings::default()
+    }
+
+    struct FakePlugin {
+        sent: Vec<String>,
+    }
+
+    impl NotificationPlugin for FakePlugin {
+        fn send(&mut self, text: &str) {
+            self.sent.push(text.to_owned());
+        }
+    }
+
+    #[test]
+    fn fake_plugin_records_only_allowed_sends() {
+        let mut value = settings();
+        let mut plugin = FakePlugin { sent: vec![] };
+        assert!(
+            !deliver(&value, "granted", true, &mut plugin),
+            "总开关关不送"
+        );
+        value.system = true;
+        value.decide = true;
+        assert!(
+            !deliver(&value, "denied", true, &mut plugin),
+            "权限拒绝不送"
+        );
+        assert!(deliver(&value, "granted", true, &mut plugin));
+        assert_eq!(plugin.sent, vec!["要你决定".to_owned()]);
+        value.know = false;
+        assert!(
+            !deliver(&value, "granted", false, &mut plugin),
+            "只要知道默认关"
+        );
+        value.know = true;
+        assert!(deliver(&value, "granted", false, &mut plugin));
+        assert_eq!(
+            plugin.sent,
+            vec!["要你决定".to_owned(), "只要知道".to_owned()]
+        );
     }
 
     #[test]
