@@ -393,7 +393,7 @@ function ReadMainPane() {
             {doc.fromTask ? (
               <button
                 type="button"
-                onClick={() => go('task:' + (doc.fromTask ?? ''))}
+                onClick={() => go('taskchat:' + (doc.fromTask ?? ''))}
                 className="ml-auto text-ink-3 underline decoration-dotted transition-colors hover:text-ink-2"
               >
                 来自「{doc.fromTask}」›

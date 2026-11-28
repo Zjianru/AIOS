@@ -1,5 +1,5 @@
 /**
- * 路由解析。v13 用 hash 路由，名字照旧（#now、#kind、#task:B2、#settings:model）。
+ * 路由解析。v13 用 hash 路由，名字照旧（#now、#kind、#taskchat:B2、#settings:model）。
  * react-router 只负责 hash ↔ location；具体解析在这里——冒号在 path-to-regexp 里有含义，不能直接当路径用。
  */
 
@@ -39,7 +39,7 @@ const SCENE_OF: Record<string, string> = {
   kind: 'kind',
   work: 'work',
   project: 'project',
-  task: 'task',
+  task: 'taskchat',
   taskchat: 'taskchat',
   trace: 'trace',
   team: 'team',
