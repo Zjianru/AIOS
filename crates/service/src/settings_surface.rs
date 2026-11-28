@@ -263,7 +263,7 @@ impl RootHost {
         };
         // 连接本身已经进 Keyring：即使上次选择没写成，也要刷新页面和监控脱敏列表
         // （key 已经换了）；错误放在最后原样报给调用方。
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["model.connections", "model.catalog"]);
         self.notify_keyring_changed();
         selected?;
         Ok(ConnectionSaveResponse { connection })
@@ -278,7 +278,7 @@ impl RootHost {
         self.remove_live(&request.id)?;
         let deleted = self.keyring()?.delete_connection(&request.id)?;
         if deleted {
-            self.emit_settings_changed();
+            self.emit_settings_changed(&["model.connections", "model.catalog"]);
             self.notify_keyring_changed();
         }
         Ok(ConnectionDeleteResponse { deleted })
@@ -311,7 +311,7 @@ impl RootHost {
         if let Some(before) = before {
             self.forget_stale_live(&before, &connection)?;
         }
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["model.connections", "model.catalog"]);
         self.notify_keyring_changed();
         Ok(ConnectionUpdateResponse { connection })
     }
@@ -322,7 +322,7 @@ impl RootHost {
         request: ConnectionRevokeRequest,
     ) -> Result<ConnectionRevokeResponse, ServiceError> {
         let connection = self.keyring()?.revoke_key(&request.id)?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["model.connections"]);
         self.notify_keyring_changed();
         Ok(ConnectionRevokeResponse { connection })
     }
@@ -464,7 +464,7 @@ impl RootHost {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let path = expand_user_path(&request.to, home.as_deref())?;
         self.keyring()?.relocate_identity(&path)?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["model.connections"]);
         self.notify_keyring_changed();
         Ok(KeyringRelocateResponse {})
     }
@@ -476,7 +476,7 @@ impl RootHost {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let path = expand_user_path(&request.at, home.as_deref())?;
         self.keyring()?.repoint_identity(&path)?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["model.connections"]);
         self.notify_keyring_changed();
         Ok(KeyringReopenResponse {})
     }
@@ -484,7 +484,7 @@ impl RootHost {
     pub async fn keyring_restart(&self) -> Result<KeyringRestartResponse, ServiceError> {
         let keyring = self.keyring()?;
         keyring.restart()?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["model.connections"]);
         self.notify_keyring_changed();
         Ok(KeyringRestartResponse {
             settings: keyring.view(),
@@ -519,7 +519,7 @@ impl RootHost {
         if let Some(runtime) = self.task_runtime() {
             runtime.set_exec_paused(paused);
         }
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["exec"]);
         Ok(())
     }
 
@@ -542,7 +542,7 @@ impl RootHost {
         if let Some(runtime) = self.task_runtime() {
             runtime.set_exec_seats(seats);
         }
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["exec"]);
         Ok(())
     }
 
@@ -558,7 +558,7 @@ impl RootHost {
         if let Some(runtime) = self.task_runtime() {
             runtime.set_exec_bash(bash);
         }
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["exec"]);
         Ok(())
     }
 
@@ -669,6 +669,9 @@ impl RootHost {
         } else {
             current
         };
+        if request.vision_models.is_some() || request.screen_capture.is_some() {
+            self.emit_settings_changed(&["vision"]);
+        }
         Ok(SettingsUpdateResponse {
             exec: ExecSettingsView {
                 paused: settings.exec.paused,
@@ -721,12 +724,12 @@ impl RootHost {
     }
 
     /// 设置变化通知（seq=0 的合成事件；页面收到后重新拉设置）。
-    pub(crate) fn emit_settings_changed(&self) {
+    pub(crate) fn emit_settings_changed(&self, keys: &[&str]) {
         let event = ServiceEvent {
             seq: 0,
             time: 0,
-            event_type: "keyring/changed".to_owned(),
-            data: serde_json::json!({}),
+            event_type: "settings/changed".to_owned(),
+            data: serde_json::json!({ "keys": keys }),
             cause: None,
         };
         // 没有订阅端是正常情况（服务刚起/页面没开）；不把广播失败当错误。

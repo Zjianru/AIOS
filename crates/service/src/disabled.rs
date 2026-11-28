@@ -194,7 +194,7 @@ impl RootHost {
         settings.disabled_models = models.clone();
         settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
         // 立即生效：页面不用刷新；订阅端收到后重拉设置/屏蔽表。
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["model.disabled"]);
         // 存好之后，正在跑的那一轮如果命中了刚存的表，就用钩子取消它（队列保留）。
         self.interrupt_if_disabled(&models).await;
         Ok(DisabledModelsSetResponse { models })

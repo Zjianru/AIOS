@@ -159,7 +159,7 @@ impl RootHost {
     }
 
     async fn after_web_change(&self) -> Result<(), ServiceError> {
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["web_search"]);
         self.notify_keyring_changed();
         Ok(())
     }

@@ -60,7 +60,7 @@ impl RootHost {
                     .map_err(|error| ServiceError::SettingsInvalid(error.to_string()))?;
             }
         }
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["plugins"]);
         self.plugin_list().await
     }
 

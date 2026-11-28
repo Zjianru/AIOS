@@ -263,7 +263,7 @@ impl RootHost {
                 file.rules.push(rule);
             }
         })?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["rules"]);
         Ok(response)
     }
 
@@ -272,7 +272,7 @@ impl RootHost {
         request: crate::protocol::RulesDeleteRequest,
     ) -> Result<crate::protocol::RulesReadResponse, ServiceError> {
         let response = self.rules_write(|file| file.rules.retain(|rule| rule.id != request.id))?;
-        self.emit_settings_changed();
+        self.emit_settings_changed(&["rules"]);
         Ok(response)
     }
 }

@@ -339,7 +339,7 @@ async fn connection_save_reports_when_selection_cannot_be_saved() {
         .await;
     // 连接本身已进 Keyring：设置变化事件照发（页面刷新、监控脱敏列表都要知道 key 换了）。
     let event = events.try_recv().expect("连接已保存，要有设置变化事件");
-    assert_eq!(event.event_type, "keyring/changed");
+    assert_eq!(event.event_type, "settings/changed");
     let Err(error) = result else {
         panic!("写上次选择失败不能报成功");
     };
