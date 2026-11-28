@@ -138,6 +138,8 @@ pub enum Call {
     WebSearchCheck(WebSearchReadRequest),
     /// 写非密钥设置（只写 settings.json）。
     SettingsUpdate(SettingsUpdateRequest),
+    /// T105：设置›执行的新任务默认红线阈值/开关。
+    ExecLinesUpdate(ExecLinesUpdateRequest),
     /// 设置页「测试看图」：只测一个指定后端，不换备用。
     VisionTest(VisionTestRequest),
     /// 读/再查一次屏幕录制权限（不弹框）。
@@ -253,6 +255,8 @@ pub enum Response {
     WebSearchCheck(WebSearchReadResponse),
     /// 写非密钥设置。
     SettingsUpdate(SettingsUpdateResponse),
+    /// T105：执行默认红线值。
+    ExecLinesUpdate(ExecSettingsView),
     VisionTest(VisionTestResponse),
     ScreenPermission(ScreenPermissionResponse),
     PackageStatus(PackageStatusResponse),
@@ -1767,6 +1771,12 @@ pub struct ExecSettingsView {
     pub seats: u8,
     /// 默认角色的 bash 开关（D85）；默认关。
     pub bash: bool,
+    #[serde(rename = "yellowPct")]
+    pub yellow_pct: u8,
+    #[serde(rename = "redPct")]
+    pub red_pct: u8,
+    pub color: bool,
+    pub notify: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -2375,7 +2385,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 46;
+pub const PROTOCOL_VERSION: u64 = 47;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2945,4 +2955,18 @@ pub struct FileReadBytesResponse {
     /// docx/pptx 读到的文字（不含版式）；xlsx 或读不出来时 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// T105：设置›执行的新任务默认红线阈值/开关；None = 不改。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecLinesUpdateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yellow_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub red_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<bool>,
 }

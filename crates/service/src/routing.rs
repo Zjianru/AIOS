@@ -204,6 +204,10 @@ impl RootHost {
                 .map(Response::WebSearchAuthSet),
             Call::WebSearchCheck(_) => self.web_search_check().await.map(Response::WebSearchCheck),
             // 写非密钥设置。
+            Call::ExecLinesUpdate(request) => self
+                .exec_lines_update(request)
+                .await
+                .map(Response::ExecLinesUpdate),
             Call::SettingsUpdate(request) => self
                 .settings_update(request)
                 .await

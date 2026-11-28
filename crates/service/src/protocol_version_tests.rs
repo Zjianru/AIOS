@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_46() {
+fn protocol_version_is_47() {
     assert_eq!(
-        PROTOCOL_VERSION, 46,
-        "协议 46：搜索/规则/诊断/通知/运行规则版本"
+        PROTOCOL_VERSION, 47,
+        "协议 47：搜索/规则/诊断/通知/运行规则版本"
     );
 }
 

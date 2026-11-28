@@ -47,6 +47,7 @@ import type { ServiceAnswer } from './generated/ServiceAnswer';
 import type { SessionModelSelectRequest } from './generated/SessionModelSelectRequest';
 import type { SessionModelSelectResponse } from './generated/SessionModelSelectResponse';
 import type { ExecSettingsView } from './generated/ExecSettingsView';
+import type { ExecLinesUpdateRequest } from './generated/ExecLinesUpdateRequest';
 import type { SettingsUpdateRequest } from './generated/SettingsUpdateRequest';
 import type { SettingsUpdateResponse } from './generated/SettingsUpdateResponse';
 import type { PluginListResponse } from './generated/PluginListResponse';
@@ -494,6 +495,11 @@ export async function checkExaKey(): Promise<ToolKeyView> {
 /** 读关于页信息（版本/数据目录/日志目录/许可）。 */
 export async function aboutRead(): Promise<AboutReadResponse> {
   return post({ method: 'about-read' });
+}
+
+/** T105：改设置›执行的新任务默认红线阈值/开关。 */
+export async function execLinesUpdate(input: ExecLinesUpdateRequest): Promise<ExecSettingsView> {
+  return post({ method: 'exec-lines-update', ...input });
 }
 
 /** 读通知设置/权限。 */

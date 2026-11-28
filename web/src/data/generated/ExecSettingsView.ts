@@ -7,4 +7,4 @@ export type ExecSettingsView = { paused: boolean, seats: number,
 /**
  * 默认角色的 bash 开关（D85）；默认关。
  */
-bash: boolean, };
+bash: boolean, yellowPct: number, redPct: number, color: boolean, notify: boolean, };
