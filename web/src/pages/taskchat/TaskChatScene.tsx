@@ -61,6 +61,20 @@ export function TaskChatScene() {
   // T051：统计由服务端 task-read 给（和 Kind status 同一个 session_stats），页面只显示。
   const [attemptStats, setAttemptStats] = useState<SessionStats | null>(null);
   const [progress, setProgress] = useState('没分步');
+  useEffect(() => {
+    let live = true;
+    void getWork().then((work) => {
+      if (!live) return;
+      const graph = deriveGraphs(work).graphs.find((item) =>
+        item.nodes.some((node) => node.task.id === taskId),
+      );
+      setProgress(graph ? progressOf(graph) : '没分步');
+    });
+    return () => {
+      live = false;
+    };
+  }, [taskId]);
+
   const [winding, setWinding] = useState(false);
   const [events, setEvents] = useState<ServiceEvent[]>([]);
   const [error, setError] = useState('');
@@ -666,20 +680,6 @@ export function TaskChatScene() {
       </div>
     );
   }
-
-  useEffect(() => {
-    let live = true;
-    void getWork().then((work) => {
-      if (!live) return;
-      const graph = deriveGraphs(work).graphs.find((item) =>
-        item.nodes.some((node) => node.task.id === taskId),
-      );
-      setProgress(graph ? progressOf(graph) : '没分步');
-    });
-    return () => {
-      live = false;
-    };
-  }, [taskId]);
 
   const program = task.gate && task.gate.commands.length > 0 ? task.gate : null;
   return (
