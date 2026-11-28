@@ -57,7 +57,7 @@ function Row({ row }: { row: FocusRow }) {
       type="button"
       data-focus-item={row.tone}
       onClick={() => {
-        if (row.taskId) go('task:' + row.taskId);
+        if (row.taskId) go('taskchat:' + row.taskId);
       }}
       className="w-full border-b border-line/50 px-4 py-2 text-left last:border-0 hover:bg-hover"
     >
