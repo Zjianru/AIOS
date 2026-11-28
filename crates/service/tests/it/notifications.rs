@@ -1,4 +1,4 @@
-//! T103.4 通知设置：默认值、持久化、权限只读（不弹系统框）。
+//! 通知设置：默认值、持久化、权限只读（不弹系统框）。
 
 use service::{Call, NotificationSettingsReadRequest, NotificationSettingsUpdateRequest, Response};
 

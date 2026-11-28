@@ -1,4 +1,4 @@
-//! T103.4 系统通知：本轮只设置/协议/权限读，不真发；真发送等 Tauri 外壳。
+//! 系统通知：本轮只设置/协议/权限读，不真发；真发送等 Tauri 外壳。
 
 use crate::ServiceError;
 use crate::root_lifecycle::RootHost;

@@ -1,4 +1,4 @@
-//! T103.3 诊断包：ZIP 只写本机 ~/Downloads，永不带 Keyring key；日志/记录默认不带。
+//! 诊断包：ZIP 只写本机 ~/Downloads，永不带 Keyring key；日志/记录默认不带。
 
 use crate::ServiceError;
 use crate::root_lifecycle::RootHost;

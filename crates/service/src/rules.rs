@@ -1,4 +1,4 @@
-//! 规则数据与严格度冲突（T103.3 起步：数据/版本/纯函数；注入与页面待接）。
+//! 规则数据与严格度冲突（数据/版本/纯函数；注入与页面待接）。
 
 use crate::ServiceError;
 use crate::root_lifecycle::RootHost;
