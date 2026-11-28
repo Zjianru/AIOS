@@ -2316,6 +2316,7 @@ fn settings_connections_keyring_actions_are_registered() {
         ("settings_update", "aios-settings"),
         ("web_search_update", "aios-settings"),
         ("rule_update", "aios-settings"),
+        ("notification_update", "aios-settings"),
         ("connection_update", "aios-settings"),
         ("connection_delete", "aios-settings"),
         ("connection_revoke", "aios-settings"),

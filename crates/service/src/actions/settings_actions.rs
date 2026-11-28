@@ -1024,3 +1024,89 @@ impl ActionKind for RuleUpdateAction {
         })
     }
 }
+pub(crate) struct NotificationUpdateAction {
+    data_dir: PathBuf,
+}
+
+impl NotificationUpdateAction {
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
+    fn patch(raw: &Value) -> Result<(Option<bool>, Option<bool>, Option<bool>), String> {
+        reject_key_fields(raw)?;
+        let object = raw
+            .as_object()
+            .ok_or_else(|| "details 必须是 JSON 对象".to_owned())?;
+        let get = |name: &str| -> Result<Option<bool>, String> {
+            match object.get(name) {
+                None => Ok(None),
+                Some(value) => value
+                    .as_bool()
+                    .map(Some)
+                    .ok_or_else(|| format!("details.{name} 必须是布尔")),
+            }
+        };
+        let patch = (get("system")?, get("decide")?, get("know")?);
+        if patch.0.is_none() && patch.1.is_none() && patch.2.is_none() {
+            return Err("details 至少要带 system/decide/know 一项".to_owned());
+        }
+        Ok(patch)
+    }
+}
+
+impl ActionKind for NotificationUpdateAction {
+    fn name(&self) -> &str {
+        "notification_update"
+    }
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let (system, decide, know) = Self::patch(raw)?;
+        Ok(json!({"system": system, "decide": decide, "know": know}))
+    }
+
+    fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let settings = crate::settings::load(&self.data_dir).notifications;
+        let value = |patch: Option<&Value>, current: bool| match patch.and_then(Value::as_bool) {
+            Some(next) => format!(
+                "{} → {}",
+                if current { "开" } else { "关" },
+                if next { "开" } else { "关" }
+            ),
+            None => if current { "开" } else { "关" }.to_owned(),
+        };
+        Ok(vec![CardFact {
+            name: "系统通知".to_owned(),
+            value: format!(
+                "总开关 {}；要你决定 {}；只要知道 {}",
+                value(details.get("system"), settings.system),
+                value(details.get("decide"), settings.decide),
+                value(details.get("know"), settings.know),
+            ),
+        }])
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let (system, decide, know) = Self::patch(details)?;
+            host.notification_update(crate::protocol::NotificationSettingsUpdateRequest {
+                system,
+                decide,
+                know,
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(ActionOutcome {
+                summary: "通知设置改好了；真发送等打包外壳".to_owned(),
+                data: json!({}),
+            })
+        })
+    }
+}
