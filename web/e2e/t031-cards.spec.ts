@@ -84,9 +84,16 @@ test('一轮两张结果卡：按到达顺序、气泡在前、刷新同序', as
     // 卡在用户气泡后面（同一轮里气泡照旧、卡跟在后面）。
     const bubble = page.locator('[data-kind="user-bubble"]').filter({ hasText: SENT }).first();
     await expect(bubble).toBeVisible();
-    const bubbleBox = await bubble.boundingBox();
-    const cardBox = await cards.nth(0).boundingBox();
-    expect(bubbleBox && cardBox && bubbleBox.y < cardBox.y, '气泡在卡片上面').toBe(true);
+    await expect
+      .poll(
+        async () => {
+          const bubbleBox = await bubble.boundingBox();
+          const cardBox = await cards.nth(0).boundingBox();
+          return Boolean(bubbleBox && cardBox && bubbleBox.y < cardBox.y);
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(true);
 
     // 刷新：还是两张，顺序不变。
     await page.reload();
