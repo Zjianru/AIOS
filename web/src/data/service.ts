@@ -39,6 +39,7 @@ import type { Response } from './generated/Response';
 import type { RewindResponse } from './generated/RewindResponse';
 import type { DiagnosticsExportResponse } from './generated/DiagnosticsExportResponse';
 import type { NotificationSettingsResponse } from './generated/NotificationSettingsResponse';
+import type { AboutReadResponse } from './generated/AboutReadResponse';
 import type { Rule } from './generated/Rule';
 import type { RulesReadResponse } from './generated/RulesReadResponse';
 import type { RootState } from './generated/RootState';
@@ -488,6 +489,11 @@ export async function saveExaKey(key: string): Promise<ToolKeyView> {
 /** 用已存的 key 向 Exa 发一次最小搜索，结果写回 Keyring。 */
 export async function checkExaKey(): Promise<ToolKeyView> {
   return post({ method: 'exa-key-check' });
+}
+
+/** 读关于页信息（版本/数据目录/日志目录/许可）。 */
+export async function aboutRead(): Promise<AboutReadResponse> {
+  return post({ method: 'about-read' });
 }
 
 /** 读通知设置/权限。 */

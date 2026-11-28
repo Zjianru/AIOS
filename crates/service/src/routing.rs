@@ -147,6 +147,7 @@ impl RootHost {
             Call::ExaKeySave(request) => self.exa_key_save(request).await.map(Response::ExaKeySave),
             Call::ExaKeyCheck(_) => self.exa_key_check().await.map(Response::ExaKeyCheck),
             Call::ExaKeyDelete(_) => self.exa_key_delete().await.map(Response::ExaKeyDelete),
+            Call::AboutRead(_) => Ok(Response::AboutRead(self.about_read())),
             Call::NotificationSettingsRead(_) => {
                 Ok(Response::NotificationSettingsRead(self.notification_read()))
             }

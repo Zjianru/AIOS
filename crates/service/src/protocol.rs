@@ -104,6 +104,8 @@ pub enum Call {
     NotificationSettingsUpdate(NotificationSettingsUpdateRequest),
     /// 再查一次通知权限（不弹系统框）。
     NotificationPermissionCheck(NotificationSettingsReadRequest),
+    /// 读关于页信息（版本/数据目录/日志目录/许可）。
+    AboutRead(AboutReadRequest),
     /// 导出诊断包 ZIP 到 ~/Downloads。
     DiagnosticsExport(DiagnosticsExportRequest),
     /// 在 Finder 里打开诊断包位置。
@@ -230,6 +232,7 @@ pub enum Response {
     ExaKeySave(ExaKeyResponse),
     ExaKeyCheck(ExaKeyResponse),
     ExaKeyDelete(ExaKeyResponse),
+    AboutRead(AboutReadResponse),
     NotificationSettingsRead(NotificationSettingsResponse),
     NotificationSettingsUpdate(NotificationSettingsResponse),
     NotificationPermissionCheck(NotificationSettingsResponse),
@@ -1527,6 +1530,18 @@ pub struct ExaKeySaveRequest {
 pub type ExaKeyResponse = credentials::ToolKeyView;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AboutReadRequest {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AboutReadResponse {
+    pub version: String,
+    pub data_dir: String,
+    pub logs_dir: String,
+    pub license: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct NotificationSettingsReadRequest {}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2353,7 +2368,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 42;
+pub const PROTOCOL_VERSION: u64 = 43;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

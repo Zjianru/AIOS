@@ -100,7 +100,8 @@ impl ServiceHost {
     pub async fn dispatch(&self, call: Call) -> Result<Response, ServiceError> {
         match call {
             Call::Send(request) => self.send(request).await.map(Response::Send),
-            Call::NotificationSettingsRead(_)
+            Call::AboutRead(_)
+            | Call::NotificationSettingsRead(_)
             | Call::NotificationSettingsUpdate(_)
             | Call::NotificationPermissionCheck(_)
             | Call::DiagnosticsExport(_)

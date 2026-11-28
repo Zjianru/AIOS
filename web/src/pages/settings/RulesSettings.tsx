@@ -110,6 +110,7 @@ export function RulesSettings() {
               <span className="text-ink-3">{rule.category}</span>
               <span className="text-ink-3">{rule.strictness}</span>
               <span className="ml-auto text-1 text-ink-3">v{rule.rev} · {rule.source}</span>
+              <button type="button" data-rule-edit={rule.id} disabled={busy} onClick={() => setDraft({ ...rule })} className="text-1 text-ink-3 hover:underline">编辑</button>
               <button type="button" data-rule-delete={rule.id} disabled={busy} onClick={() => void remove(rule.id)} className="text-1 text-fail hover:underline">删除</button>
             </div>
             <p className="mt-1 text-2 leading-5 text-ink-2">{rule.text}</p>

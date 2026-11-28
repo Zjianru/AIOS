@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { DiagnosticsExportResponse } from '@/data/generated/DiagnosticsExportResponse';
-import { diagnosticsExport, diagnosticsOpen } from '@/data/service';
+import type { AboutReadResponse } from '@/data/generated/AboutReadResponse';
+import { aboutRead, diagnosticsExport, diagnosticsOpen } from '@/data/service';
 import { toast } from 'sonner';
 
 export function AboutSettings() {
@@ -10,6 +11,11 @@ export function AboutSettings() {
   const [confirmed, setConfirmed] = useState(false);
   const [result, setResult] = useState<DiagnosticsExportResponse | null>(null);
   const [busy, setBusy] = useState(false);
+  const [about, setAbout] = useState<AboutReadResponse | null>(null);
+
+  useEffect(() => {
+    void aboutRead().then(setAbout).catch(() => {});
+  }, []);
 
   const exportZip = async () => {
     setBusy(true);
@@ -36,8 +42,14 @@ export function AboutSettings() {
     <section className="mt-6" data-settings="about">
       <h2 className="text-3 font-medium text-ink">关于</h2>
       <p className="mt-1 text-2 leading-5 text-ink-2">
-        AIOS 本机应用。诊断包只写本机 ~/Downloads，不上传；Keyring 密钥永远不带。版本、数据目录和开源许可见应用信息。
+        AIOS 本机应用。诊断包只写本机 ~/Downloads，不上传；Keyring 密钥永远不带。
       </p>
+      <div className="mt-4 rounded-card border border-line p-3 text-2 leading-5 text-ink-2" data-about-info>
+        <div>版本：<span data-about-version>{about?.version ?? '读取中'}</span></div>
+        <div>数据目录：<span data-about-data-dir>{about?.dataDir ?? '读取中'}</span></div>
+        <div>运行日志：<span data-about-logs>{about?.logsDir ?? '读取中'}</span></div>
+        <div>开源许可：<span data-about-license-text>{about?.license ?? '读取中'}</span></div>
+      </div>
 
       <div className="mt-4 rounded-card border border-line p-3" data-diagnostics>
         <div className="text-2 text-ink">诊断包</div>

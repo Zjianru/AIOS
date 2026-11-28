@@ -10,6 +10,10 @@ test('T103.3 关于：确认前不能导出；导出到 ~/Downloads 并给打开
     await page.goto(urlOf(fixture));
     const section = page.locator('[data-settings="about"]');
     await expect(section).toBeVisible({ timeout: 30_000 });
+    await expect(section.locator('[data-about-version]')).not.toHaveText('读取中');
+    await expect(section.locator('[data-about-data-dir]')).not.toHaveText('读取中');
+    await expect(section.locator('[data-about-logs]')).toContainText('monitor');
+    await expect(section.locator('[data-about-license-text]')).not.toHaveText('读取中');
     await expect(section.locator('[data-diagnostics-export]')).toBeDisabled();
     await section.locator('[data-diagnostics-logs]').check();
     await section.locator('[data-diagnostics-confirm]').check();

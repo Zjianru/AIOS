@@ -160,3 +160,14 @@ impl RootHost {
         })
     }
 }
+
+impl RootHost {
+    pub(crate) fn about_read(&self) -> crate::protocol::AboutReadResponse {
+        crate::protocol::AboutReadResponse {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            data_dir: self.options.data_dir.display().to_string(),
+            logs_dir: self.options.data_dir.join("monitor").display().to_string(),
+            license: "AIOS 及其开源组件许可原文随应用提供".to_owned(),
+        }
+    }
+}
