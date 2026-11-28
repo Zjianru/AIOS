@@ -21,8 +21,9 @@ use crate::task::{
     AttemptTrigger, Cancellation, CancellationReason, CancellationSource, Confirmation,
     FrozenPolicy, GateCandidate, GateConclusion, GateVerdict, Handoff, Input, InputAttachment,
     InputSource, MilestoneGate, MissingItem, Need, NewGraph, NewInput, NewReport, NewSubtask,
-    NewTask, Report, ReportOrigin, ReportState, RequirementVersion, Run, SayOutcome, Task,
-    TaskCancellation, TaskPolicy, VerdictSource, VersionSource, Worktree, resolve_write_scope,
+    NewTask, RedLineSettings, Report, ReportOrigin, ReportState, RequirementVersion, Run,
+    SayOutcome, Task, TaskCancellation, TaskPolicy, VerdictSource, VersionSource, Worktree,
+    resolve_write_scope,
 };
 
 /// 任务库 schema 版本；比这新的库拒绝打开。
@@ -2889,6 +2890,7 @@ fn task_row(
         created_at: now,
         origin: None,
         round_end: None,
+        red_line: RedLineSettings::default(),
     })
 }
 
