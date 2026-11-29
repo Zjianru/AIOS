@@ -4579,7 +4579,9 @@ impl TaskRuntime {
             && let Some(project_id) = task.project_id.as_deref()
             && let Some(projects) = &self.projects
         {
-            let _ = projects.touch(project_id, Self::now());
+            if let Err(error) = projects.touch(project_id, Self::now()) {
+                eprintln!("项目 {project_id} 的最近动过没记进库：{error}");
+            }
             self.notify_projects_changed();
         }
         self.mark_dispatched(&conversation, &task);
@@ -4806,7 +4808,9 @@ impl TaskRuntime {
             && let Some(project_id) = root.project_id.as_deref()
             && let Some(projects) = &self.projects
         {
-            let _ = projects.touch(project_id, Self::now());
+            if let Err(error) = projects.touch(project_id, Self::now()) {
+                eprintln!("项目 {project_id} 的最近动过没记进库：{error}");
+            }
             self.notify_projects_changed();
         }
         self.mark_dispatched(&conversation, &root);

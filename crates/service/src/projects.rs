@@ -8,6 +8,13 @@ use crate::protocol::{
     ProjectUpdateResponse, ProjectView, TaskSetProjectRequest, TaskSetProjectResponse,
 };
 
+/// 页面来源 path=project:<id> → 项目 id；普通 Kind 轮或别的页面返回 None。
+pub(crate) fn project_id_from_page_path(path: &str) -> Option<&str> {
+    path.strip_prefix("project:")
+        .map(str::trim)
+        .filter(|project_id| !project_id.is_empty())
+}
+
 pub(crate) fn list(store: &tasks::ProjectStore) -> Result<ProjectListResponse, ServiceError> {
     let projects = store
         .list()
@@ -106,13 +113,16 @@ pub(crate) fn set_task_project(
     if !changed.is_empty() {
         // 挂/换项目都算「碰过」：新项目与旧项目各记一次（D168）。
         let now = now_ms();
-        if let Some(project_id) = request.project_id.as_deref() {
-            let _ = store.touch(project_id, now);
+        if let Some(project_id) = request.project_id.as_deref()
+            && let Err(error) = store.touch(project_id, now)
+        {
+            eprintln!("项目 {project_id} 的最近动过没记进库：{error}");
         }
         if let Some(previous) = previous.as_deref()
             && Some(previous) != request.project_id.as_deref()
+            && let Err(error) = store.touch(previous, now)
         {
-            let _ = store.touch(previous, now);
+            eprintln!("项目 {previous} 的最近动过没记进库：{error}");
         }
         runtime.notify_projects_changed();
     }
@@ -209,7 +219,7 @@ fn project_error(error: tasks::ProjectError) -> ServiceError {
     ServiceError::TaskUnavailable(error.to_string())
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))

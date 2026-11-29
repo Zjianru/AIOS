@@ -98,29 +98,11 @@ impl ProjectStore {
             );",
         )?;
         // 旧库补列：touched_at 回填成 created_at，颜色按创建顺序给默认色，说明为空。
-        let _ = conn.execute(
-            "ALTER TABLE project ADD COLUMN touched_at INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project ADD COLUMN color TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project ADD COLUMN note_text TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE project ADD COLUMN note_written_at INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS project_note_write (
-                request_id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                at INTEGER NOT NULL
-            );",
-        )?;
+        // 列是否已在由 PRAGMA 判断，不靠吞掉「duplicate column」错误；其它迁移错误照常上抛。
+        ensure_column(&conn, "touched_at", "touched_at INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "color", "color TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "note_text", "note_text TEXT NOT NULL DEFAULT ''")?;
+        ensure_column(&conn, "note_written_at", "note_written_at INTEGER NOT NULL DEFAULT 0")?;
         conn.execute(
             "UPDATE project SET touched_at = created_at WHERE touched_at = 0",
             [],
@@ -375,6 +357,18 @@ impl ProjectStore {
     }
 }
 
+/// 旧库补一列：只有 PRAGMA 里确实没有才 ALTER，别的迁移错误照常返回。
+fn ensure_column(conn: &Connection, name: &str, definition: &str) -> Result<(), ProjectError> {
+    let mut statement = conn.prepare("PRAGMA table_info(project)")?;
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get(1))?
+        .collect::<Result<_, _>>()?;
+    if !columns.iter().any(|column| column == name) {
+        conn.execute(&format!("ALTER TABLE project ADD COLUMN {definition}"), [])?;
+    }
+    Ok(())
+}
+
 fn row_to_project(row: &rusqlite::Row<'_>) -> Result<Project, rusqlite::Error> {
     let dir: Option<String> = row.get(3)?;
     let note_text: String = row.get(7)?;
@@ -545,6 +539,38 @@ mod tests {
             store.write_note("不存在的项目", "说明", "req-note-3", 200),
             Err(ProjectError::ProjectNotFound(_))
         ));
+    }
+
+    #[test]
+    fn opens_an_old_database_and_adds_the_project_fact_columns() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(PROJECTS_DB_FILE);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE project (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    goal TEXT NOT NULL,
+                    dir TEXT,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO project (id, name, goal, dir, created_at)
+                VALUES ('old-project', '旧项目', '旧目标', NULL, 50);",
+            )
+            .unwrap();
+        }
+
+        let store = ProjectStore::open(path.clone()).unwrap();
+        let project = store.get("old-project").unwrap().expect("旧行还在");
+        assert_eq!(project.touched_at, 50, "补列后 touched_at 回填 created_at");
+        assert!(project.color.starts_with('#'), "补列后按顺序给默认色");
+        assert_eq!(project.note, None, "旧行没有说明");
+
+        drop(store);
+        // 第二次打开不再补列：不靠吞 duplicate column 错误，重复打开要照常成功。
+        let reopened = ProjectStore::open(path).unwrap();
+        assert_eq!(reopened.get("old-project").unwrap(), Some(project));
     }
 }
 

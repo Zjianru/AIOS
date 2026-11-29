@@ -47,16 +47,33 @@ impl RootHost {
                 }
                 // 生成本会话图片的冻结旁注；Agent 投影只读这份旁注。
                 self.prepare_vision_notes(&message).await;
-                let guard = self.inner.lock().await;
-                match guard.as_ref() {
-                    Some(host) => host
-                        .send_message(&request.request_id, message, request.delivery)
-                        .await
-                        .map(Response::Send),
-                    None => Err(ServiceError::RootUnavailable(
-                        self.state.lock().expect("root state 锁被毒化").clone(),
-                    )),
+                let sent = {
+                    let guard = self.inner.lock().await;
+                    match guard.as_ref() {
+                        Some(host) => {
+                            host.send_message(&request.request_id, message, request.delivery)
+                                .await
+                        }
+                        None => Err(ServiceError::RootUnavailable(
+                            self.state.lock().expect("root state 锁被毒化").clone(),
+                        )),
+                    }
+                }?;
+                // 在项目页上跟 Kind 说话算「动过」：新消息被受理后推进 touched_at（D168、09 篇第 9 节）。
+                if !sent.duplicate
+                    && let Some(project_id) = request
+                        .source
+                        .as_ref()
+                        .and_then(|source| crate::projects::project_id_from_page_path(&source.path))
+                    && let Some(projects) = self.projects()
+                {
+                    match projects.touch(project_id, crate::projects::now_ms()) {
+                        Ok(true) => self.notify_projects_changed(),
+                        Ok(false) => eprintln!("项目 {project_id} 不存在，最近动过没记进库"),
+                        Err(error) => eprintln!("项目 {project_id} 的最近动过没记进库：{error}"),
+                    }
                 }
+                Ok(Response::Send(sent))
             }
             Call::VisionTest(request) => self.vision_test(request).await.map(Response::VisionTest),
             Call::ScreenPermission(request) => self
