@@ -68,6 +68,8 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
     let constraints = parse_constraints(args)?;
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
+    // 两条红线都必填：只给一条也拒（D155；T123 实现决定）。
+    super::require_red_line_estimates(estimate_cost_usd, estimate_minutes)?;
     Ok(TaskAcceptArgs {
         title,
         quote,
@@ -116,7 +118,7 @@ impl TaskAcceptTool {
 
                     "constraints": {"type": "array", "items": {"type": "string"}, "description": "The user's hard requirements (must/never rules), each copied verbatim from a user message. Omit when the user stated none. Every string is checked against the originating conversation and the whole call is rejected if one is not verbatim user text."}
                 },
-                "required": ["title", "quote", "requirement", "dod"]
+                "required": ["title", "quote", "requirement", "dod", "estimate_cost_usd", "estimate_minutes"]
         });
         super::graph::red_line_params(&mut parameters["properties"]);
         Self {
@@ -180,5 +182,58 @@ impl Tool for TaskAcceptTool {
                 Err(failure) => ToolResult::error(call.id, failure),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod red_line_required_tests {
+    use super::*;
+
+    fn accept_args(extra: Value) -> Value {
+        let mut args = json!({
+            "title": "任务",
+            "quote": "原话",
+            "requirement": "要求",
+            "dod": "做好",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args
+    }
+
+    #[test]
+    fn both_red_line_estimates_are_required() {
+        let Err(missing) = parse_accept_args(&accept_args(json!({}))) else {
+            panic!("两条都没给要拒");
+        };
+        assert!(
+            missing.message.contains("两条红线都要有"),
+            "{}",
+            missing.message
+        );
+        let Err(only_cost) = parse_accept_args(&accept_args(json!({"estimate_cost_usd": 1.0})))
+        else {
+            panic!("只给花费要拒");
+        };
+        assert!(
+            only_cost.message.contains("estimate_minutes"),
+            "{}",
+            only_cost.message
+        );
+        let Err(only_time) = parse_accept_args(&accept_args(json!({"estimate_minutes": 5.0})))
+        else {
+            panic!("只给时长要拒");
+        };
+        assert!(
+            only_time.message.contains("estimate_cost_usd"),
+            "{}",
+            only_time.message
+        );
+        let both = parse_accept_args(&accept_args(
+            json!({"estimate_cost_usd": 1.0, "estimate_minutes": 5.0}),
+        ))
+        .expect("两条都给要过");
+        assert_eq!(both.estimate_minutes, Some(5.0));
     }
 }

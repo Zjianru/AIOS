@@ -46,7 +46,7 @@ impl TaskGraphProposeTool {
                         }
                     }
                 },
-                "required": ["title", "quote", "requirement", "dod", "subtasks"]
+                "required": ["title", "quote", "requirement", "dod", "subtasks", "estimate_cost_usd", "estimate_minutes"]
         });
         red_line_params(&mut parameters["properties"]);
         Self {
@@ -274,6 +274,10 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
             program_gate,
         });
     }
+    let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
+    let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
+    // 两条红线都必填：只给一条也拒（D155；T123 实现决定）。
+    require_red_line_estimates(estimate_cost_usd, estimate_minutes)?;
     Ok(TaskGraphArgs {
         title,
         quote,
@@ -284,7 +288,82 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
         project,
         subtasks,
         constraints: parse_constraints(args)?,
-        estimate_cost_usd: estimate_arg(args, "estimate_cost_usd")?,
-        estimate_minutes: estimate_arg(args, "estimate_minutes")?,
+        estimate_cost_usd,
+        estimate_minutes,
     })
+}
+
+/// 两条红线都必填：只给一条也拒（D155；T123 实现决定）。
+pub(crate) fn require_red_line_estimates(
+    estimate_cost_usd: Option<f64>,
+    estimate_minutes: Option<f64>,
+) -> Result<(), ToolFailure> {
+    match (estimate_cost_usd.is_some(), estimate_minutes.is_some()) {
+        (true, true) => Ok(()),
+        (false, false) => Err(ToolFailure::plain(
+            "两条红线都要有：estimate_cost_usd 和 estimate_minutes 都没给。先估正常情况的花费和时长，再派任务。".to_owned(),
+        )),
+        (true, false) => Err(ToolFailure::plain(
+            "两条红线都要有：还缺 estimate_minutes（正常情况的时长，分钟）。两条都填再派任务。".to_owned(),
+        )),
+        (false, true) => Err(ToolFailure::plain(
+            "两条红线都要有：还缺 estimate_cost_usd（正常情况的花费，美元）。两条都填再派任务。".to_owned(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod red_line_required_tests {
+    use super::*;
+
+    fn graph_args(extra: Value) -> serde_json::Map<String, Value> {
+        let mut args = json!({
+            "title": "图",
+            "quote": "原话",
+            "requirement": "要求",
+            "dod": "做好",
+            "subtasks": [
+                {"title": "一", "requirement": "a", "dod": "b"},
+                {"title": "二", "requirement": "c", "dod": "d"}
+            ],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn both_red_line_estimates_are_required() {
+        let Err(missing) = parse_graph_args(&graph_args(json!({}))) else {
+            panic!("两条都没给要拒");
+        };
+        assert!(
+            missing.message.contains("两条红线都要有"),
+            "{}",
+            missing.message
+        );
+        let Err(only_cost) = parse_graph_args(&graph_args(json!({"estimate_cost_usd": 1.0})))
+        else {
+            panic!("只给花费要拒");
+        };
+        assert!(
+            only_cost.message.contains("estimate_minutes"),
+            "{}",
+            only_cost.message
+        );
+        let Err(only_time) = parse_graph_args(&graph_args(json!({"estimate_minutes": 5.0}))) else {
+            panic!("只给时长要拒");
+        };
+        assert!(
+            only_time.message.contains("estimate_cost_usd"),
+            "{}",
+            only_time.message
+        );
+        let both = parse_graph_args(&graph_args(
+            json!({"estimate_cost_usd": 1.0, "estimate_minutes": 5.0}),
+        ))
+        .expect("两条都给要过");
+        assert_eq!(both.estimate_cost_usd, Some(1.0));
+    }
 }
