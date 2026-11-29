@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { subscribeRootFrames } from '@/data/liveRoot';
 
 /**
- * T123.5：内核越过红线阈值时发的「只要知道」提醒（D156、11 篇 4.1）。
+ * 内核越过红线阈值时发的「只要知道」提醒（D156、11 篇 4.1）。
  * 内核每次越过只发一次；页面只负责显示，不发通知、不去抖、不自己判阈值。
  * 页面用 task/red-line-notice 合成事件（seq=0，不在日志里），不新开读接口。
  */

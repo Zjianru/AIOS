@@ -381,7 +381,7 @@ fn write_wait_order_fixture() {
     println!("wrote wait-order-red-line.sqlite");
 }
 
-/// T123.4 等你排序夹具：两个已交结果等你接受的任务（都没线；用例里用 task_red_lines
+/// 等你排序夹具：两个已交结果等你接受的任务（都没线；用例里用 task_red_lines
 /// 直接给值改线），用来验「改执行默认阈值 → 工作页右栏等你排序按新线当场变」。
 #[test]
 #[ignore = "写 web/e2e/fixtures/wait-order-line-push.sqlite；重生成等你排序夹具时手动跑"]

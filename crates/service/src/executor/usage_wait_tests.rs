@@ -342,7 +342,7 @@ fn waiting_child(runtime: &Arc<TaskRuntime>, child: &tasks::Task) -> tasks::Atte
     attempt
 }
 
-/// T084 意图差 2：子任务真在等用量时，总任务的线照常暂停；等着的那个不被误停、效果留着。
+/// 子任务真在等用量时，总任务的线照常暂停；等着的那个不被误停、效果留着。
 #[tokio::test]
 async fn red_line_pauses_while_a_member_truly_waits_for_usage() {
     let (directory, runtime) = runtime();

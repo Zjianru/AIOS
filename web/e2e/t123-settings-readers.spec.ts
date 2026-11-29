@@ -4,7 +4,7 @@ import path from 'node:path';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
- * T123.1：三个设置读者改听内核推送（settings/changed）。
+ * 三个设置读者改听内核推送（settings/changed）。
  * ① 输入框看图链：Kind 卡改看图模型 → 开着的输入框当场换链。
  * ② Office 插件开关：Kind 卡开插件 → 开着的输入框文件卡当场变（共享开关不靠调用方手刷）。
  * ③ 任务对话暂停横幅：设置改全局暂停 → 开着的任务对话当场换横幅。

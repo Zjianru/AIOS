@@ -4,7 +4,7 @@ import path from 'node:path';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
- * T123.4：改执行默认（阈值/变色/提醒）后，五个显示面都当场按新默认变。
+ * 改执行默认（阈值/变色/提醒）后，五个显示面都当场按新默认变。
  * 现在页、图页头部两条线、任务对话头部、Kind 对话任务卡、工作页右栏等你排序；
  * 内核 exec-lines-update 发 settings/changed + 受影响总任务的 task-changed（D175）。
  */

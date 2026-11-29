@@ -96,9 +96,9 @@ export interface FixtureOptions {
   t014Confirm?: boolean;
   /// 单轮回放 propose_action rule_update，验证 Kind 规则确认卡。
   t103RuleCard?: boolean;
-  /// T123：单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
+  /// 单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
   t123SettingsCard?: boolean;
-  /// T123：单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。
+  /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。
   t123PluginCard?: boolean;
  /// ：一张只有一个选项的屏蔽卡，回放只给模型流。
   t014Mask?: boolean;

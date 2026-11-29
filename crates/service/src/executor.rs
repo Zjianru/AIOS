@@ -1433,7 +1433,7 @@ impl TaskRuntime {
         })
     }
 
-    /// 「真在等用量」的唯一判断（T084 意图差 2）：任务侧 Deferred 且没被 stops 停掉，
+    /// 「真在等用量」的唯一判断（审查意图差 2）：任务侧 Deferred 且没被 stops 停掉，
     /// 任务库里到点续跑的 UsageResume 效果还在。红线、usageWait、提前继续都只认它。
     fn truly_waiting_usage(&self, task: &Task) -> bool {
         if !task.is_usage_waiting() {

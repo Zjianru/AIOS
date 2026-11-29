@@ -4,7 +4,7 @@ import path from 'node:path';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
- * T123.5：越过红线阈值按 D156 发「只要知道」提醒——只有开了提醒的总任务发；
+ * 越过红线阈值按 D156 发「只要知道」提醒——只有开了提醒的总任务发；
  * 进通知（页面显示）并记进根会话；内核每次越过只发一次，页面只负责显示。
  */
 

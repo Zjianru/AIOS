@@ -68,7 +68,7 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
     let constraints = parse_constraints(args)?;
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
-    // 两条红线都必填：只给一条也拒（D155；T123 实现决定）。
+    // 两条红线都必填：只给一条也拒（D155）。
     super::require_red_line_estimates(estimate_cost_usd, estimate_minutes)?;
     Ok(TaskAcceptArgs {
         title,
