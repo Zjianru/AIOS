@@ -168,7 +168,7 @@ pub fn validate_gate_check_items(items: &[GateCheckItem]) -> Result<(), TaskErro
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateCheck {
     pub index: usize,
-    /// 程序门命令原文；T120 判据项为空（看 text）。
+    /// 程序门命令原文；判据项为空（看 text）。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
     /// 检查项种类；程序门结果没有。
