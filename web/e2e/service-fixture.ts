@@ -88,11 +88,11 @@ export async function startKernelFixture(
   }
   if (options.t118TaskNote) {
     // 对象说明夹具：任务库里两个任务，一个有 Kind 写的说明、一个没有。
-    await copyFile(path.join(FIXTURE_DIR, 't118-task-note.sqlite'), path.join(dataDir, 'tasks.sqlite'));
+    await copyFile(path.join(FIXTURE_DIR, 'object-note-task.sqlite'), path.join(dataDir, 'tasks.sqlite'));
   }
   if (options.t118WaitOrder) {
     // 等你顺序夹具：红线已过的接受项 + 没线的接受项。
-    await copyFile(path.join(FIXTURE_DIR, 't118-wait-order.sqlite'), path.join(dataDir, 'tasks.sqlite'));
+    await copyFile(path.join(FIXTURE_DIR, 'wait-order-red-line.sqlite'), path.join(dataDir, 'tasks.sqlite'));
   }
   // 路径夹具里的绝对路径要在起回放之前换成真实目录：工作目录内的那一份用规范化路径，
   // 和会话 header 的 cwd（serve 会 canonicalize）一致；之外的一份单独建一个临时目录。

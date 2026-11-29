@@ -106,3 +106,54 @@ test('任务图页头部：总任务两条线与「做到 N/M」和任务对话�
     await fixture.close();
   }
 });
+
+
+test('长说明：看板卡里折起，点展开不跳转、刷新后可再点开；任务对话头部同句', async ({ page }) => {
+  test.setTimeout(180_000);
+  const fixture = await startKernelFixture({ t118TaskNote: true });
+  try {
+    const longId = taskIdOf(fixture.dataDir, '长说明的任务');
+    await page.goto(urlOf(fixture, '#work'));
+    const card = page.locator('[data-kind="work-card"]').filter({ hasText: '长说明的任务' }).first();
+    await expect(card).toBeVisible({ timeout: 30_000 });
+    const note = card.locator('[data-kind="work-card-note"]');
+    const expand = card.locator('[data-action="body-expand"]');
+    // 超过 600 字先折起：有展开入口，结尾标记还看不到。
+    await expect(expand).toHaveText('展开全文', { timeout: 30_000 });
+    await expect(note).not.toContainText('结尾标记');
+
+    // 点展开是正文自己的操作：不冒泡成卡片跳转，展开后能看到全文。
+    await expand.click();
+    expect(page.url()).toContain('#work');
+    expect(page.url()).not.toContain('#taskchat');
+    await expect(note).toContainText('结尾标记');
+    await expect(card.locator('[data-action="body-expand"]')).toHaveCount(0);
+
+    // 刷新又折起，还能再点开。
+    await page.reload();
+    const cardAfterReload = page
+      .locator('[data-kind="work-card"]')
+      .filter({ hasText: '长说明的任务' })
+      .first();
+    await expect(cardAfterReload.locator('[data-action="body-expand"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    await cardAfterReload.locator('[data-action="body-expand"]').click();
+    expect(page.url()).toContain('#work');
+    await expect(cardAfterReload.locator('[data-kind="work-card-note"]')).toContainText('结尾标记');
+    const cardText = await cardAfterReload.locator('[data-kind="work-card-note"]').textContent();
+
+    // 任务对话头部同一句；展开不跳转，全文一致。
+    await page.goto(urlOf(fixture, '#taskchat:' + longId));
+    const headerNote = page.locator('[data-kind="task-note"]');
+    await expect(headerNote.locator('[data-action="body-expand"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    await headerNote.locator('[data-action="body-expand"]').click();
+    await expect(headerNote).toContainText('结尾标记');
+    const headerText = await headerNote.textContent();
+    expect(headerText).toBe(cardText);
+  } finally {
+    await fixture.close();
+  }
+});

@@ -35,7 +35,14 @@ export function RichBody({
         <button
           type="button"
           data-action="body-expand"
-          onClick={() => setOpen(true)}
+          onClick={(event) => {
+            // 卡片/条目本身可点（整块进任务页）：展开是正文自己的操作，不能冒泡成跳转。
+            event.stopPropagation();
+            setOpen(true);
+          }}
+          onKeyDown={(event) => {
+            event.stopPropagation();
+          }}
           className="mt-1 text-1 text-ink-3 transition-colors hover:text-ink"
         >
           {expandLabel}

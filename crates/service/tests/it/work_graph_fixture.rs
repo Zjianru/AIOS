@@ -314,7 +314,7 @@ fn write_two_layer_fixture() {
 
 /// 对象说明的页面夹具：两个任务，一个有 Kind 写的说明、一个没有（正文槽用例）。
 #[test]
-#[ignore = "写 web/e2e/fixtures/t118-task-note.sqlite；重生成说明夹具时手动跑"]
+#[ignore = "写 web/e2e/fixtures/object-note-task.sqlite；重生成说明夹具时手动跑"]
 fn write_note_fixture() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = Path::new("/tmp");
@@ -332,21 +332,34 @@ fn write_note_fixture() {
         .unwrap();
     drain_launches(&store, T0 + 11);
     store.begin_attempt(&without_note.id, T0 + 12).unwrap();
+    // 超过 600 字的说明：页面要折起，展开是正文自己的操作（不能带着卡片跳走）。
+    let long_note = store
+        .create_task(draft(cwd, "长说明的任务"), T0 + 20)
+        .unwrap();
+    drain_launches(&store, T0 + 21);
+    store.begin_attempt(&long_note.id, T0 + 22).unwrap();
+    let long_text = format!(
+        "{}结尾标记：颜色已经确认。",
+        "这是一条很长的说明，".repeat(60)
+    );
+    store
+        .write_note(&long_note.id, &long_text, "fixture-note-long", T0 + 25)
+        .unwrap();
     drop(store);
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
     std::fs::copy(
         directory.path().join("tasks.sqlite"),
-        fixtures.join("t118-task-note.sqlite"),
+        fixtures.join("object-note-task.sqlite"),
     )
     .unwrap();
-    println!("wrote t118-task-note.sqlite");
+    println!("wrote object-note-task.sqlite");
 }
 
 
 /// 等你顺序的页面夹具：一个红线已过的任务和一个没线的任务，都交了结果等你接受。
 /// 内核把红线那件排最前；工作页右栏照内核顺序平铺，不按原因分组。
 #[test]
-#[ignore = "写 web/e2e/fixtures/t118-wait-order.sqlite；重生成等你顺序夹具时手动跑"]
+#[ignore = "写 web/e2e/fixtures/wait-order-red-line.sqlite；重生成等你顺序夹具时手动跑"]
 fn write_wait_order_fixture() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = Path::new("/tmp");
@@ -369,8 +382,8 @@ fn write_wait_order_fixture() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
     std::fs::copy(
         directory.path().join("tasks.sqlite"),
-        fixtures.join("t118-wait-order.sqlite"),
+        fixtures.join("wait-order-red-line.sqlite"),
     )
     .unwrap();
-    println!("wrote t118-wait-order.sqlite");
+    println!("wrote wait-order-red-line.sqlite");
 }
