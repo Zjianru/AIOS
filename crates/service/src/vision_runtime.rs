@@ -666,10 +666,15 @@ mod tests {
             .expect("omitted note");
         assert!(
             text.contains("附件 id")
-                && text.contains("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                && text.contains(
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ),
             "第三种要给附件标记：{text}"
         );
-        assert!(text.contains("vision_describe"), "第三种要提示调工具：{text}");
+        assert!(
+            text.contains("vision_describe"),
+            "第三种要提示调工具：{text}"
+        );
         assert!(!text.contains("由视觉模型读取"), "{text}");
         let stored = vision::SessionNotes::load(dir.path(), "session-1").unwrap();
         assert_eq!(
