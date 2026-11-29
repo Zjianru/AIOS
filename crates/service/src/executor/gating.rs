@@ -115,6 +115,182 @@ pub(crate) fn gate_spill(read: &JobRead) -> Option<String> {
     }
 }
 
+/// D98 的跑命令段：按顺序跑命令，逐条记退出码、耗时、输出尾部与完整输出文件；
+/// 中途被停/超时/起不来时，后面的命令记「没跑」并带回原因。
+///
+/// 程序门（`run_program_gate`）与里程碑可执行检查（`run_milestone_checks`）共用
+/// 这一处跑法，不另写一套（D186：复用 D98）。
+pub(crate) async fn run_gate_commands(
+    registry: &Arc<TaskRegistry>,
+    commands: &[GateCommand],
+    cwd: &std::path::Path,
+    running: &RunningGate,
+) -> (Vec<GateCheck>, Option<String>) {
+    let mut checks: Vec<GateCheck> = Vec::new();
+    let mut undetermined: Option<String> = None;
+    for (index, command) in commands.iter().enumerate() {
+        if running.cancelled.load(Ordering::SeqCst) {
+            let reason = stop_reason(running);
+            checks.push(GateCheck {
+                index,
+                kind: None,
+                text: None,
+                passed: None,
+                command: command.command.trim().to_owned(),
+                exit_code: None,
+                outcome: GateCheckOutcome::Stopped,
+                duration_ms: 0,
+                tail: reason.clone(),
+                spill: None,
+            });
+            for rest in commands.iter().skip(index + 1) {
+                checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
+            }
+            undetermined = Some(reason);
+            break;
+        }
+        let spec = JobSpec {
+            command: command.command.trim().to_owned(),
+            cwd: cwd.to_path_buf(),
+            env: tools::command_env(),
+            label: command
+                .command
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned(),
+            tool_call: None,
+            turn: 0,
+        };
+        let job_id = match registry.start(spec, true) {
+            Ok(id) => id,
+            Err(error) => {
+                checks.push(GateCheck {
+                    index,
+                    kind: None,
+                    text: None,
+                    passed: None,
+                    command: command.command.trim().to_owned(),
+                    exit_code: None,
+                    outcome: GateCheckOutcome::SpawnFailed,
+                    duration_ms: 0,
+                    tail: error.message,
+                    spill: None,
+                });
+                for rest in commands.iter().skip(index + 1) {
+                    checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
+                }
+                undetermined = Some(format!("起不来：{}", command.command.trim()));
+                break;
+            }
+        };
+        *running.job_id.lock().expect("程序门 job 锁被毒化") = Some(job_id.clone());
+        *running
+            .current_index
+            .lock()
+            .expect("程序门当前命令锁被毒化") = Some(index);
+        let waited = registry
+            .wait_async(&job_id, Duration::from_millis(command.timeout_ms()))
+            .await;
+        let (read, outcome) = match waited {
+            Ok(read) if read.view.status.is_terminal() => {
+                let outcome = if running.cancelled.load(Ordering::SeqCst) {
+                    GateCheckOutcome::Stopped
+                } else {
+                    GateCheckOutcome::Ran
+                };
+                (read, outcome)
+            }
+            Ok(read) => {
+                if let Err(error) = registry.request_kill(
+                    &job_id,
+                    Some(format!(
+                        "程序门命令超时（{} 秒）",
+                        command.timeout_ms() / 1000
+                    )),
+                    false,
+                ) {
+                    eprintln!("程序门超时结束命令失败：{}", error.message);
+                }
+                let read = registry
+                    .await_termination(&job_id, tools::KILL_GRACE)
+                    .await
+                    .unwrap_or(read);
+                let outcome = if running.cancelled.load(Ordering::SeqCst) {
+                    GateCheckOutcome::Stopped
+                } else {
+                    GateCheckOutcome::TimedOut
+                };
+                (read, outcome)
+            }
+            Err(error) => {
+                let read = JobRead {
+                    view: tools::JobView {
+                        id: job_id.clone(),
+                        kind: "bash",
+                        label: String::new(),
+                        status: tools::JobStatus::Failed,
+                        exit_code: None,
+                        signal: None,
+                        started_at: 0,
+                        finished_at: Some(0),
+                        detail: Some(error.message.clone()),
+                    },
+                    stdout: String::new(),
+                    stderr: error.message,
+                    stdout_dropped: false,
+                    stderr_dropped: false,
+                    stdout_path: PathBuf::new(),
+                    stderr_path: PathBuf::new(),
+                    stdout_spill: None,
+                    stderr_spill: None,
+                };
+                (read, GateCheckOutcome::SpawnFailed)
+            }
+        };
+        let duration_ms = read
+            .view
+            .finished_at
+            .unwrap_or(read.view.started_at)
+            .saturating_sub(read.view.started_at);
+        checks.push(GateCheck {
+            index,
+            kind: None,
+            text: None,
+            passed: None,
+            command: command.command.trim().to_owned(),
+            exit_code: read.view.exit_code,
+            outcome,
+            duration_ms,
+            tail: gate_tail(&read),
+            spill: gate_spill(&read),
+        });
+        *running.job_id.lock().expect("程序门 job 锁被毒化") = None;
+        *running
+            .current_index
+            .lock()
+            .expect("程序门当前命令锁被毒化") = None;
+        if outcome != GateCheckOutcome::Ran {
+            for rest in commands.iter().skip(index + 1) {
+                checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
+            }
+            undetermined = Some(match outcome {
+                GateCheckOutcome::TimedOut => format!(
+                    "超时：{}（{} 秒）",
+                    command.command.trim(),
+                    command.timeout_ms() / 1000
+                ),
+                GateCheckOutcome::Stopped => stop_reason(running),
+                GateCheckOutcome::SpawnFailed => "起不来".to_owned(),
+                _ => "没跑完".to_owned(),
+            });
+            break;
+        }
+    }
+    (checks, undetermined)
+}
+
 impl TaskRuntime {
     /// T120：里程碑第一次开跑——单独开写检查 Attempt（候选不载入，D183）。
     pub(crate) async fn start_write_check(
@@ -504,168 +680,8 @@ impl TaskRuntime {
         };
         let commands = task.gate_commands().to_vec();
         let cwd = task.effective_cwd().to_path_buf();
-        let mut checks: Vec<GateCheck> = Vec::new();
-        let mut undetermined: Option<String> = None;
-        for (index, command) in commands.iter().enumerate() {
-            if running.cancelled.load(Ordering::SeqCst) {
-                let reason = stop_reason(&running);
-                checks.push(GateCheck {
-                    index,
-                    kind: None,
-                    text: None,
-                    passed: None,
-                    command: command.command.trim().to_owned(),
-                    exit_code: None,
-                    outcome: GateCheckOutcome::Stopped,
-                    duration_ms: 0,
-                    tail: reason.clone(),
-                    spill: None,
-                });
-                for rest in commands.iter().skip(index + 1) {
-                    checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
-                }
-                undetermined = Some(reason);
-                break;
-            }
-            let spec = JobSpec {
-                command: command.command.trim().to_owned(),
-                cwd: cwd.clone(),
-                env: tools::command_env(),
-                label: command
-                    .command
-                    .trim()
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_owned(),
-                tool_call: None,
-                turn: 0,
-            };
-            let job_id = match registry.start(spec, true) {
-                Ok(id) => id,
-                Err(error) => {
-                    checks.push(GateCheck {
-                        index,
-                        kind: None,
-                        text: None,
-                        passed: None,
-                        command: command.command.trim().to_owned(),
-                        exit_code: None,
-                        outcome: GateCheckOutcome::SpawnFailed,
-                        duration_ms: 0,
-                        tail: error.message,
-                        spill: None,
-                    });
-                    for rest in commands.iter().skip(index + 1) {
-                        checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
-                    }
-                    undetermined = Some(format!("起不来：{}", command.command.trim()));
-                    break;
-                }
-            };
-            *running.job_id.lock().expect("程序门 job 锁被毒化") = Some(job_id.clone());
-            *running
-                .current_index
-                .lock()
-                .expect("程序门当前命令锁被毒化") = Some(index);
-            let waited = registry
-                .wait_async(&job_id, Duration::from_millis(command.timeout_ms()))
-                .await;
-            let (read, outcome) = match waited {
-                Ok(read) if read.view.status.is_terminal() => {
-                    let outcome = if running.cancelled.load(Ordering::SeqCst) {
-                        GateCheckOutcome::Stopped
-                    } else {
-                        GateCheckOutcome::Ran
-                    };
-                    (read, outcome)
-                }
-                Ok(read) => {
-                    if let Err(error) = registry.request_kill(
-                        &job_id,
-                        Some(format!(
-                            "程序门命令超时（{} 秒）",
-                            command.timeout_ms() / 1000
-                        )),
-                        false,
-                    ) {
-                        eprintln!("程序门超时结束命令失败：{}", error.message);
-                    }
-                    let read = registry
-                        .await_termination(&job_id, tools::KILL_GRACE)
-                        .await
-                        .unwrap_or(read);
-                    let outcome = if running.cancelled.load(Ordering::SeqCst) {
-                        GateCheckOutcome::Stopped
-                    } else {
-                        GateCheckOutcome::TimedOut
-                    };
-                    (read, outcome)
-                }
-                Err(error) => {
-                    let read = JobRead {
-                        view: tools::JobView {
-                            id: job_id.clone(),
-                            kind: "bash",
-                            label: String::new(),
-                            status: tools::JobStatus::Failed,
-                            exit_code: None,
-                            signal: None,
-                            started_at: 0,
-                            finished_at: Some(0),
-                            detail: Some(error.message.clone()),
-                        },
-                        stdout: String::new(),
-                        stderr: error.message,
-                        stdout_dropped: false,
-                        stderr_dropped: false,
-                        stdout_path: PathBuf::new(),
-                        stderr_path: PathBuf::new(),
-                        stdout_spill: None,
-                        stderr_spill: None,
-                    };
-                    (read, GateCheckOutcome::SpawnFailed)
-                }
-            };
-            let duration_ms = read
-                .view
-                .finished_at
-                .unwrap_or(read.view.started_at)
-                .saturating_sub(read.view.started_at);
-            checks.push(GateCheck {
-                index,
-                kind: None,
-                text: None,
-                passed: None,
-                command: command.command.trim().to_owned(),
-                exit_code: read.view.exit_code,
-                outcome,
-                duration_ms,
-                tail: gate_tail(&read),
-                spill: gate_spill(&read),
-            });
-            *running.job_id.lock().expect("程序门 job 锁被毒化") = None;
-            *running
-                .current_index
-                .lock()
-                .expect("程序门当前命令锁被毒化") = None;
-            if outcome != GateCheckOutcome::Ran {
-                for rest in commands.iter().skip(index + 1) {
-                    checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
-                }
-                undetermined = Some(match outcome {
-                    GateCheckOutcome::TimedOut => format!(
-                        "超时：{}（{} 秒）",
-                        command.command.trim(),
-                        command.timeout_ms() / 1000
-                    ),
-                    GateCheckOutcome::Stopped => stop_reason(&running),
-                    GateCheckOutcome::SpawnFailed => "起不来".to_owned(),
-                    _ => "没跑完".to_owned(),
-                });
-                break;
-            }
-        }
+        // 跑命令这一段与里程碑可执行检查共用 run_gate_commands（D186：复用 D98 跑法，不另写）。
+        let (checks, undetermined) = run_gate_commands(&registry, &commands, &cwd, &running).await;
         cleanup(&self);
         let conclusion = if undetermined.is_some() {
             GateConclusion::Undetermined
