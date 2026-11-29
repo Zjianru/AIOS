@@ -598,20 +598,28 @@ impl RootHost {
         }
         let canonical_text = canonical.to_string_lossy();
         for event in self.root_session_events().await {
-            match &event.kind {
+            // 只认用户手打和 Kind 回答的文字块：程序注入的消息（任务报回/日历唤醒）和
+            // 工具结果（glob 一串路径、网页正文）都不算（T082/T078，读来源字段）。
+            let message = match &event.kind {
                 session::EventKind::UserMessage { message, .. }
-                | session::EventKind::AssistantMessage { message, .. } => {
-                    // 只认用户打字和 Kind 回答文字；工具结果（glob 一串路径、网页正文）不算。
-                    for block in &message.content {
-                        let Some(text) = model::ContentBlock::as_text(block) else {
-                            continue;
-                        };
-                        if mentions(text, requested) || mentions(text, &canonical_text) {
-                            return true;
-                        }
-                    }
+                    if agent::is_typed_user_message(message) =>
+                {
+                    message
                 }
-                _ => {}
+                session::EventKind::AssistantMessage { message, .. }
+                    if agent::is_kind_message(message) =>
+                {
+                    message
+                }
+                _ => continue,
+            };
+            for block in &message.content {
+                let Some(text) = model::ContentBlock::as_text(block) else {
+                    continue;
+                };
+                if mentions(text, requested) || mentions(text, &canonical_text) {
+                    return true;
+                }
             }
         }
         false
@@ -626,14 +634,22 @@ impl RootHost {
     ) -> Result<(), String> {
         let guard = self.inner.lock().await;
         let host = guard.as_ref().ok_or_else(|| "根会话没开".to_owned())?;
-        host.send_message(
-            rpc_id,
-            model::UserMessage::text(text).as_program("follow-up"),
-            crate::protocol::DeliveryMode::FollowUp,
-        )
-        .await
-        .map(|_| ())
-        .map_err(|error| format!("追加程序消息失败：{error}"))
+        let before = host.agent().last_seq();
+        host.agent()
+            .append_event(session::EventKind::UserMessage {
+                turn: 1,
+                step: 0,
+                message: model::UserMessage::text_with_request_id(text, rpc_id)
+                    .as_program("follow-up")
+                    .into_message(),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        let after = host.agent().last_seq();
+        if after <= before {
+            return Err(format!("追加程序消息没有落日志：{before} -> {after}"));
+        }
+        Ok(())
     }
 
     /// 测试钩子：往根会话追加一条用户打字的消息（日历条件校验等用例用）。
