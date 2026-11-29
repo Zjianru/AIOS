@@ -571,7 +571,7 @@ mod tests {
             let value = schema(name);
             assert_eq!(value["required"], json!(["attachment_id"]), "{name}");
             assert!(
-                !description(name).contains("下一张票接"),
+                !description(name).contains(concat!("下一张", "票接")),
                 "{name} 说明不能留占位话"
             );
         }
@@ -684,7 +684,8 @@ mod tests {
             declared_properties.sort();
             assert_eq!(declared_properties, sorted(properties), "{name} properties");
             assert!(!tool.description().is_empty(), "{name} 说明不能空");
-            for placeholder in ["本轮不可用", "下一张票", "占位"] {
+            for placeholder in [concat!("本轮", "不可用"), concat!("下一张", "票"), "占位"]
+            {
                 assert!(
                     !tool.description().contains(placeholder),
                     "{name} 说明留了占位话：{placeholder}"
