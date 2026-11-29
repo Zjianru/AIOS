@@ -1092,6 +1092,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut gate = load_task_required(&transaction, gate_id)?;
+        ensure_not_cancelled(&gate)?;
         if !gate.is_gate() {
             return Err(TaskError::NotMilestoneGate);
         }

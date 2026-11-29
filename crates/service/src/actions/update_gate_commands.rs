@@ -140,6 +140,9 @@ impl ActionKind for UpdateGateCommandsAction {
 
     fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
         let gate = self.task(&self.gate_task_id(details)?)?;
+        if let Some(reason) = gate.cancelled_message() {
+            return Err(reason.to_owned());
+        }
         if !gate.is_program_gate() {
             return Err("这不是程序门；用户判的里程碑门没有命令可改".to_owned());
         }
@@ -157,6 +160,9 @@ impl ActionKind for UpdateGateCommandsAction {
         _env: &ActionEnv<'_>,
     ) -> Result<(), String> {
         let gate = self.task(&self.gate_task_id(details)?)?;
+        if let Some(reason) = gate.cancelled_message() {
+            return Err(reason.to_owned());
+        }
         if !gate.is_program_gate() {
             return Err("这个门已经不是程序门了".to_owned());
         }
@@ -179,6 +185,9 @@ impl ActionKind for UpdateGateCommandsAction {
                 .task_runtime()
                 .ok_or_else(|| "任务执行者没起来，改不了程序门命令".to_owned())?;
             let before = self.task(&gate_id)?;
+            if let Some(reason) = before.cancelled_message() {
+                return Err(reason.to_owned());
+            }
             if !before.is_program_gate() {
                 return Err("这不是程序门；用户判的里程碑门没有命令可改".to_owned());
             }
