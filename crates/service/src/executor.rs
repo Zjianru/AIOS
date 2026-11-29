@@ -781,13 +781,9 @@ impl TaskRuntime {
         let Some(attempt) = task.latest_attempt().cloned() else {
             return Err("这个任务还没开跑，不能接着做".to_owned());
         };
+        // 真在等用量时，效果留到会话/席位确认打开之后再删：打不开就原样等着。
+        let waiting_usage = self.truly_waiting_usage(&task).then_some(attempt.id);
         // T053：按上游当前可放行报告交接（需重评时拿到的是新结果）。
-        if task.is_stopped() || self.truly_waiting_usage(&task) {
-            best_effort(
-                "提前继续时删用量效果",
-                self.store.clear_usage_wait(&task.id),
-            );
-        }
         let handoffs = self
             .store
             .current_handoffs(&task)
@@ -810,6 +806,12 @@ impl TaskRuntime {
             }
             Err(ResumeBlock::NoSession(reason)) => return Err(reason),
         };
+        if let Some(attempt_id) = waiting_usage {
+            best_effort(
+                "提前继续后删用量效果",
+                self.store.clear_usage_wait_for(&task.id, attempt_id),
+            );
+        }
         let request_id = format!("continue:{}:{}", task.id, opened.attempt_id);
         let sent = opened
             .host
@@ -2849,12 +2851,8 @@ impl TaskRuntime {
             self.finish_or_fail(claim, Ok(()));
             return None;
         }
-        if task.is_stopped() || self.truly_waiting_usage(task) {
-            best_effort(
-                "任务对话提前继续时删用量效果",
-                self.store.clear_usage_wait(&task.id),
-            );
-        }
+        // 和 Kind 的提前继续同一顺序：先开会话/占席位，成功后再按旧 Attempt 删效果。
+        let waiting_usage = self.truly_waiting_usage(task).then_some(attempt.id);
         let (trigger, slot) = match mode {
             ResumeMode::Say => (AttemptTrigger::UserMessage, SlotKind::Person),
             ResumeMode::Interrupted => (AttemptTrigger::Resume, SlotKind::Wake),
@@ -2863,7 +2861,15 @@ impl TaskRuntime {
             .open_resume(task, attempt, trigger, slot, Vec::new())
             .await
         {
-            Ok(opened) => Some(opened),
+            Ok(opened) => {
+                if let Some(attempt_id) = waiting_usage {
+                    best_effort(
+                        "任务对话提前继续后删用量效果",
+                        self.store.clear_usage_wait_for(&task.id, attempt_id),
+                    );
+                }
+                Some(opened)
+            }
             Err(ResumeBlock::Later | ResumeBlock::AlreadyStarted) => {
                 self.later(claim);
                 None

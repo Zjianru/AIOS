@@ -1859,7 +1859,7 @@ mod project_note_tool_tests {
             view.notes[0].project_id.as_deref(),
             Some(project.id.as_str())
         );
-        assert_eq!(view.notes[0].scope, memory::types::Scope::Project);
+        assert_eq!(view.notes[0].scope, memory::types::Scope::Personal);
 
         let missing = note
             .execute(

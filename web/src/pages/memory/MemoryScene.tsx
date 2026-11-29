@@ -441,7 +441,8 @@ export function MemoryScene() {
         items: (projects ?? []).map((project) => ({
           key: 'project:' + project.id,
           label: project.name,
-          count: countOf((entry) => entry.scope === 'project' && entry.projectId === project.id),
+          // 打了项目标签的个人笔记也算这个项目的（D189），不是只有 project 范围。
+          count: countOf((entry) => entry.projectId === project.id),
         })),
       },
       {
@@ -457,7 +458,7 @@ export function MemoryScene() {
       ? entry.scope === 'personal'
       : scopeKey === 'role'
         ? entry.scope === 'role'
-        : entry.scope === 'project' && entry.projectId === scopeKey.slice('project:'.length);
+        : entry.projectId === scopeKey.slice('project:'.length);
   const scoped = allEntries.filter(inScope);
   const mine = scoped.filter((entry) => entry.binding === 'binding');
   const kinds = scoped.filter((entry) => entry.binding !== 'binding');

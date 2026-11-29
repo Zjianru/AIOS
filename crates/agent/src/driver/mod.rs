@@ -980,6 +980,8 @@ impl Inner {
         match &state.phase {
             Phase::Idle => {
                 let turn = state.last_turn;
+                // 和 running 同一步冻结本轮模型（见 restart_kick 的同款顺序）。
+                self.model.begin_turn();
                 state.phase = Phase::Running {
                     abort: Arc::new(AtomicBool::new(false)),
                     cause: Arc::new(Mutex::new(None)),

@@ -490,3 +490,72 @@ async fn red_line_notice_fires_once_only_when_notify_is_on() {
     runtime.check_red_lines_for_test(T0 + 6_000).await;
     assert!(events.try_recv().is_err(), "同一次越过只发一条，不重复");
 }
+
+/// 提前接着做打不开（这里用没有席位）时，用量等待必须原样留着；不能先删效果再报接不上。
+#[tokio::test]
+async fn early_continue_that_cannot_open_keeps_the_usage_wait() {
+    let (directory, runtime) = runtime();
+    let task = runtime
+        .store
+        .create_task(draft(directory.path().to_path_buf()), T0)
+        .unwrap();
+    let launch = runtime
+        .store
+        .claim_effect(EffectKind::Launch, T0)
+        .unwrap()
+        .unwrap();
+    runtime.store.complete_effect(&launch).unwrap();
+    let conversation = session::SessionId::generate();
+    let attempt = runtime
+        .store
+        .begin_attempt_with(&task.id, T0 + 1, AttemptTrigger::Launch, Vec::new())
+        .unwrap();
+    runtime
+        .store
+        .attach_session(
+            &task.id,
+            attempt,
+            ConversationId::new(conversation.as_str()),
+        )
+        .unwrap();
+    runtime
+        .store
+        .begin_usage_wait(&task.id, attempt, T0 + 40_000, "deepseek", T0 + 2)
+        .unwrap();
+    runtime.set_exec_seats(0);
+    // 占掉 person 多出来的那 1 个席，提前接着做就落到 Later（不走到开会话）。
+    runtime
+        .slots
+        .lock()
+        .expect("席位表锁被毒化")
+        .reserve("other", SlotKind::Person, &[], 0)
+        .expect("占掉额外席");
+
+    let error = runtime
+        .continue_task(
+            TaskContinueRequest {
+                task_id: task.id.as_str().to_owned(),
+                note: None,
+            },
+            false,
+        )
+        .await
+        .expect_err("席位满时接不上");
+    assert!(error.contains("没有空位"), "{error}");
+
+    let stored = runtime.store.task(&task.id).unwrap().unwrap();
+    assert!(stored.is_usage_waiting(), "等待事实还在");
+    assert!(
+        runtime.task_usage_wait(&stored).is_some(),
+        "卡上那行等待不能消失"
+    );
+    let key = format!("usage-resume:{}:{}", task.id, attempt.0);
+    assert!(
+        runtime
+            .store
+            .pending_effect(EffectKind::UsageResume, &key)
+            .unwrap()
+            .is_some(),
+        "UsageResume 效果留着，腾出席位还能到点续跑"
+    );
+}

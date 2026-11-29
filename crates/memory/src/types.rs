@@ -103,6 +103,20 @@ pub struct MemoryItem {
     pub possibly_stale: bool,
 }
 
+impl MemoryItem {
+    /// 读时的有效范围：Kind 的笔记永远属于个人，project_id 只是关联标签。
+    ///
+    /// 旧行（这条规则之前）把笔记存成 project 范围；读时统一按「个人 + 项目标签」
+    /// 解释，不迁移、不改写用户数据。所有读口都从这里取，别处不再各判一次。
+    pub fn effective_scope(&self) -> Scope {
+        if self.layer == Layer::Note && self.scope == Scope::Project {
+            Scope::Personal
+        } else {
+            self.scope
+        }
+    }
+}
+
 /// 一条只追加的修订。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionItem {

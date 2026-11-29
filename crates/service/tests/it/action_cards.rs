@@ -1533,6 +1533,19 @@ fn update_gate_commands_card_shows_before_after_and_version() {
         )
         .expect_err("普通任务不是程序门");
     assert!(error.contains("不是程序门"), "{error}");
+
+    // 已取消的门：describe 和 reconcile 都回取消那句，不再出改命令的卡。
+    store
+        .cancel(&gate.id, tasks::CancellationSource::User, None, T0 + 10)
+        .unwrap();
+    let error = action
+        .describe(&details, &action_env(data_dir, &identity))
+        .expect_err("已取消的门不能再改命令");
+    assert_eq!(error, tasks::CANCELLED_MESSAGE);
+    let error = action
+        .reconcile(&details, &facts, &action_env(data_dir, &identity))
+        .expect_err("已取消的门核对也拒");
+    assert_eq!(error, tasks::CANCELLED_MESSAGE);
 }
 
 /// 五个任务动作都登记在 aios-tasks 名下。
