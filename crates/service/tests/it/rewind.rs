@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use service::{
-    Call, EventsRequest, Response, RewindAction, RewindApplied, RewindRequest, RewindResponse,
-    SendRequest,
+    AttachmentPutRequest, Call, EventsRequest, Response, RewindAction, RewindApplied,
+    RewindRequest, RewindResponse, SendAttachment, SendRequest,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -626,5 +626,57 @@ async fn compact_then_restore_recomputes_derived_page_and_todos() {
     assert!(
         texts.iter().any(|text| text.contains("压缩总结")),
         "压缩 checkpoint 还在派生里：{texts:?}",
+    );
+}
+
+#[tokio::test]
+async fn list_keeps_attachment_only_messages_and_skips_empty_first_lines() {
+    let server = MockServer::start().await;
+    mount_sequence(&server, vec![text_sse("回答一"), text_sse("回答二")]).await;
+    let (host, data) = open_with(&server).await;
+
+    let put = host
+        .dispatch(Call::AttachmentPut(AttachmentPutRequest {
+            name: "pic.png".to_owned(),
+            data: "aGVsbG8=".to_owned(),
+        }))
+        .await
+        .expect("上传附件");
+    let attachment = serde_json::to_value(&put).unwrap();
+    let attachment_id = attachment["id"].as_str().expect("附件 id").to_owned();
+    let mut image_only = request("req-image", "");
+    image_only.attachments = vec![SendAttachment {
+        id: attachment_id,
+        name: "pic.png".to_owned(),
+        bytes: 5,
+        mime: Some("image/png".to_owned()),
+        sent_as: None,
+    }];
+    host.dispatch(Call::Send(image_only))
+        .await
+        .expect("只带附件也能发");
+    wait_turns(&host, data.path(), 1).await;
+
+    host.dispatch(Call::Send(request("req-blank", "
+
+第二行有字")))
+        .await
+        .expect("首行空也能发");
+    wait_turns(&host, data.path(), 2).await;
+    wait_idle(&host).await;
+
+    let listed = rewind(&host, RewindAction::List, None).await.expect("list");
+    assert_eq!(
+        listed
+            .messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["", "第二行有字"],
+        "只带附件的消息按 seq 进菜单；首行空时取第一行非空文字"
+    );
+    assert!(
+        listed.messages[0].seq > 0,
+        "附件消息也有可回退的 seq"
     );
 }
