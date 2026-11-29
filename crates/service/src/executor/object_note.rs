@@ -58,7 +58,7 @@ impl Tool for ObjectNoteTool {
     }
 
     fn description(&self) -> &str {
-        "Write (or clear) the one-line note (description) that the user sees under an AIOS object. Use it when you know something about a task or a project that the user should see at a glance — why it stopped, who is using it, what happened, why a file cannot be opened — and no stable status word already says it. One short factual sentence in the user's language; no template phrasing, no labels, no restating the status word. Pass an empty text to clear the old note when the situation changed (for example the password arrived and it opens now). Today task:<task id> and project:<project id> are supported (other kinds are rejected). Writing a note is your own action: no confirmation card, no new fact, no external effect. Repeat calls with the same tool call id are applied once."
+        "Write (or clear) the one-line note (description) that the user sees under an AIOS object. Use it when you know something about a task or a project that the user should see at a glance — why it stopped, who is using it, what happened, why a file cannot be opened — and no stable status word already says it. One short factual sentence in the user's language; no template phrasing, no labels, no restating the status word. Pass an empty text to clear the old note when the situation changed (for example the password arrived and it opens now). Today task:<task id> and project:<project id> are supported (other kinds are rejected). Writing a note is your own action: no confirmation card, no new fact, no external effect. Do not send the same note twice. A note on a project shows on its project page. Repeat calls with the same tool call id are applied once."
     }
 
     fn parameters(&self) -> &Value {
@@ -101,7 +101,7 @@ impl Tool for ObjectNoteTool {
                 ) {
                     Ok((Some(note), true)) => ToolResult::success(
                         call.id,
-                        format!("已记下任务 {} 的说明（用户任务页可见）：{}", id, note.text),
+                        format!("已记下任务 {} 的说明：{}", id, note.text),
                     ),
                     Ok((None, true)) => {
                         ToolResult::success(call.id, format!("已清掉任务 {} 的说明", id))
