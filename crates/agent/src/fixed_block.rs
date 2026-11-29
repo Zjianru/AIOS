@@ -53,11 +53,19 @@ fn now_millis() -> i64 {
     chrono::Local::now().timestamp_millis()
 }
 
-fn real_user_rpc(rpc_id: Option<&str>) -> bool {
-    match rpc_id {
-        None => true,
-        Some(id) => !id.contains(':'),
-    }
+/// 这条 user 消息算不算「真实用户话」：读消息来源字段（程序注入的固定块/现在不算），
+/// 旧日志在 helper 里回退；同时认出本能力自己补的「现在」那一行（按自己的 rpcId 前缀）。
+fn classify_user_message(message: &model::Message) -> (bool, bool) {
+    let dated = matches!(
+        &message.source,
+        MessageSource::User {
+            rpc_id: Some(rpc_id)
+        } if rpc_id.starts_with(NOW_PREFIX)
+    );
+    (
+        dated,
+        crate::program_messages::is_typed_user_message(message),
+    )
 }
 
 pub(crate) struct FixedBlockState {
@@ -119,17 +127,9 @@ impl FixedBlockCapability {
             if *event_turn != turn {
                 continue;
             }
-            let MessageSource::User { rpc_id } = &message.source else {
-                continue;
-            };
-            if rpc_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with(NOW_PREFIX))
-            {
-                dated = true;
-            } else if real_user_rpc(rpc_id.as_deref()) {
-                real_user = true;
-            }
+            let (dated_here, real_here) = classify_user_message(message);
+            dated |= dated_here;
+            real_user |= real_here;
         }
         (real_user, dated)
     }
@@ -224,5 +224,48 @@ impl FixedBlockCapability {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self.state.identity.clone());
         Ok(HookOutcome::Continue)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::classify_user_message;
+    use model::MessageOrigin;
+
+    fn user(text: &str) -> model::Message {
+        model::Message::user_text_with_request_id(text, "b3a7c5e1-0f6a-4a7b-9c2d-8e4f1a6b0c3d")
+            .with_origin(MessageOrigin::User)
+    }
+
+    fn program(text: &str, rpc: &str) -> model::Message {
+        model::Message::user_text_with_request_id(text, rpc)
+            .with_origin(MessageOrigin::program("direct"))
+    }
+
+    #[test]
+    fn fixed_block_counts_only_typed_user_messages_as_real_users() {
+        assert!(
+            classify_user_message(&user("看下这个")).1,
+            "用户话算真实用户"
+        );
+        assert!(
+            !classify_user_message(&program("任务报回", "task-report:t:r")).1,
+            "程序注入的消息不算用户话"
+        );
+        assert!(
+            !classify_user_message(&program("固定块", "fixed-block:abc")).1,
+            "固定块自己不算用户话"
+        );
+        let now = program("现在：12:00", "date-now:1:2");
+        assert!(!classify_user_message(&now).1, "现在那行不算用户话");
+        assert!(
+            classify_user_message(&now).0,
+            "现在那行按自己的 rpc 前缀认出来"
+        );
+        // 旧日志回退：UUID 形状算用户话。
+        let old_user = model::Message::user_text_with_request_id(
+            "旧话",
+            "b3a7c5e1-0f6a-4a7b-9c2d-8e4f1a6b0c3d",
+        );
+        assert!(classify_user_message(&old_user).1);
     }
 }

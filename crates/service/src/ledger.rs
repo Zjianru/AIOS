@@ -225,7 +225,8 @@ pub(crate) fn report_state_word(state: ReportState) -> &'static str {
 
 /// 在发起会话里找用户原话，返回包含它的最近一条用户消息（原文 + seq）。
 ///
-/// 只认 is_typed_by_user；约束（D91）和任务 quote 共用这一处口径，不另写 normalize。
+/// 只认 agent::is_typed_user_message（读消息来源字段；旧日志在 helper 里回退）；
+/// 约束（D91）和任务 quote 共用这一处口径，不另写 normalize。
 pub(crate) fn find_user_words(
     data_dir: &Path,
     conversation: &str,
@@ -244,7 +245,7 @@ pub(crate) fn find_user_words(
         let EventKind::UserMessage { message, .. } = &event.kind else {
             continue;
         };
-        if !is_typed_by_user(&message.source) {
+        if !agent::is_typed_user_message(message) {
             continue;
         }
         let text: String = message
@@ -300,16 +301,6 @@ pub(crate) fn verify_task_quote(
     })
 }
 
-/// T057 补审：只认「用户真的在输入框打的字」——User 且 rpc_id 是输入框 UUID（不含冒号）。
-/// None 和所有程序注入前缀都不算，避免拿 relay/说明正文去核约束原话。
-fn is_typed_by_user(source: &model::MessageSource) -> bool {
-    matches!(
-        source,
-        model::MessageSource::User {
-            rpc_id: Some(rpc_id)
-        } if !rpc_id.contains(':')
-    )
-}
 #[cfg(test)]
 mod ledger_tests {
     use std::path::PathBuf;
@@ -530,6 +521,33 @@ mod ledger_tests {
                 .into_message(),
             }])
             .unwrap();
+        // 冲突用例：旧信号与来源字段冲突时按来源字段判。
+        session
+            .append(&[
+                session::EventKind::UserMessage {
+                    turn: 3,
+                    step: 0,
+                    // rpcId 长得像程序消息，但来源=用户 → 算用户话。
+                    message: model::UserMessage::text_with_request_id(
+                        "冲突算用户话",
+                        "task-report:t:r",
+                    )
+                    .with_origin(model::MessageOrigin::User)
+                    .into_message(),
+                },
+                session::EventKind::UserMessage {
+                    turn: 4,
+                    step: 0,
+                    // rpcId 是 UUID 形状，但来源=程序 → 不算用户话。
+                    message: model::UserMessage::text_with_request_id(
+                        "程序说冲突不算",
+                        "b3a7c5e1-0f6a-4a7b-9c2d-8e4f1a6b0c3d",
+                    )
+                    .with_origin(model::MessageOrigin::program("steer"))
+                    .into_message(),
+                },
+            ])
+            .unwrap();
         drop(session);
 
         verify_user_words(directory.path(), &conversation, &["别加新依赖".to_owned()])
@@ -546,21 +564,49 @@ mod ledger_tests {
         )
         .unwrap_err();
         assert!(error.contains("不在用户的消息里"));
+        // 冲突：来源字段说了算，不按 rpcId 形状翻案。
+        verify_user_words(
+            directory.path(),
+            &conversation,
+            &["冲突算用户话".to_owned()],
+        )
+        .expect("来源=用户就算用户话（哪怕 rpcId 带冒号）");
+        let error = verify_user_words(
+            directory.path(),
+            &conversation,
+            &["程序说冲突不算".to_owned()],
+        )
+        .unwrap_err();
+        assert!(error.contains("不在用户的消息里"), "{error}");
     }
 
     #[test]
-    fn whitelist_only_accepts_uuid_user_rpc_ids() {
-        use super::is_typed_by_user;
-        let user = |rpc_id: Option<&str>| model::MessageSource::User {
-            rpc_id: rpc_id.map(str::to_owned),
+    fn only_messages_the_user_typed_count_as_user_words() {
+        // 来源字段说了算：程序注入标 program；用户话标 user（rpcId 形状只是旧日志回退）。
+        let message = |origin, rpc_id: Option<&str>| {
+            model::Message::user_text_with_request_id("一句话", rpc_id.unwrap_or_default())
+                .with_origin(origin)
         };
-        assert!(is_typed_by_user(&user(Some(
-            "b3a7c5e1-0f6a-4a7b-9c2d-8e4f1a6b0c3d"
+        let uuid = "b3a7c5e1-0f6a-4a7b-9c2d-8e4f1a6b0c3d";
+        assert!(agent::is_typed_user_message(&message(
+            model::MessageOrigin::User,
+            Some(uuid)
+        )));
+        assert!(!agent::is_typed_user_message(&message(
+            model::MessageOrigin::program("steer"),
+            Some("task-report:task-1:report-1")
+        )));
+        // 旧日志回退：UUID 形状算用户话，前缀表命中算程序；没有 rpcId 不算。
+        let legacy = |rpc_id: Option<&str>| {
+            model::Message::user_text_with_request_id("一句话", rpc_id.unwrap_or_default())
+                .with_origin(model::MessageOrigin::Unknown)
+        };
+        assert!(agent::is_typed_user_message(&legacy(Some(uuid))));
+        assert!(!agent::is_typed_user_message(&legacy(Some(
+            "upstream-changed:task-1"
         ))));
-        assert!(!is_typed_by_user(&user(Some("upstream-changed:task-1"))));
-        assert!(!is_typed_by_user(&user(Some(
-            "task-report:task-1:report-1"
-        ))));
-        assert!(!is_typed_by_user(&user(None)));
+        assert!(!agent::is_typed_user_message(&model::Message::user_text(
+            "没 rpc"
+        )));
     }
 }

@@ -583,7 +583,13 @@ impl Inner {
         message: UserMessage,
         delivery: Delivery,
     ) -> Result<(), AgentError> {
-        self.send_message(message.into_message(), delivery).await
+        // Agent::send 是「用户发一句」的入口（CLI 等）：没标来源的按用户话记。
+        // 程序注入走 send_with_request_id，调用方给 origin=program。
+        let mut message = message.into_message();
+        if message.origin.is_unknown() {
+            message.origin = model::MessageOrigin::User;
+        }
+        self.send_message(message, delivery).await
     }
 
     /// 带 requestId 的发送；durable rpcId 幂等（inbox 或日志里已有同 id 就不再进）。
