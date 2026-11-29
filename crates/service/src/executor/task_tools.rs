@@ -1,6 +1,7 @@
 //! executor 的任务工具：Kind 与 ThinAgent 两侧共 12 个工具的声明与执行。
 
 pub(crate) mod accept;
+mod checks;
 mod continue_tool;
 mod delivery;
 mod gate_again;
@@ -15,6 +16,7 @@ mod stop;
 mod update;
 
 pub(crate) use accept::*;
+pub(crate) use checks::*;
 pub(crate) use continue_tool::*;
 pub(crate) use delivery::*;
 pub(crate) use gate_again::*;

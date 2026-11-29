@@ -2341,6 +2341,7 @@ async fn task_continue_on_blocked_gate_reruns_with_after_report_cause() {
         ),
     );
     router.push_thin_for(guarded.id.as_str(), crate::common::text_sse("好"));
+    push_gate_checks_write(&router, gate.id.as_str());
     router.push_thin_for(
         gate.id.as_str(),
         crate::common::tool_use_sse(

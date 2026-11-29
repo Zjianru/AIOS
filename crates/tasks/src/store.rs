@@ -1152,15 +1152,21 @@ impl Store {
         if gate.is_program_gate() {
             return Err(TaskError::ProgramGateHasNoChecks);
         }
-        // 核验 Attempt 带候选（handoff）后检查就冻住了；写检查 Attempt 开着时也不许再写。
-        if let Some(latest) = gate.latest_attempt()
-            && (latest.ended_at.is_none()
-                || latest
+        // 只有开着的写检查 Attempt 能写；核验 Attempt（带候选 handoff）开始后、或写检查
+        // Attempt 已经结束，检查就冻住了。
+        if let Some(latest) = gate.latest_attempt() {
+            let write_check_open = latest.trigger == AttemptTrigger::GateCheckWrite
+                && latest.ended_at.is_none();
+            if !write_check_open {
+                if latest
                     .handoffs
                     .first()
-                    .is_some_and(|handoff| !handoff.report_id.as_str().is_empty()))
-        {
-            return Err(TaskError::GateChecksInVerification);
+                    .is_some_and(|handoff| !handoff.report_id.as_str().is_empty())
+                {
+                    return Err(TaskError::GateChecksInVerification);
+                }
+                return Err(TaskError::GateChecksFrozen);
+            }
         }
         let need = gate
             .needs

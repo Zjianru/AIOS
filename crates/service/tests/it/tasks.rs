@@ -36,6 +36,7 @@ use store_helpers::*;
 mod accept_tests;
 mod background_turn_tests;
 mod cancel_entry_tests;
+mod checks_tests;
 mod dialog_tests;
 mod misc_tests;
 mod pause_tests;
@@ -593,6 +594,20 @@ fn gate_children(store: &Store, root: &Task) -> (Task, Task, Task) {
     (guarded, gate, downstream)
 }
 
+/// T120：门的第一次开跑是写检查 Attempt；先让它写一版检查再核候选。
+fn push_gate_checks_write(router: &Router, gate_id: &str) {
+    router.push_thin_for(
+        gate_id,
+        crate::common::tool_use_sse(
+            2,
+            "call-gate-checks",
+            "gate_checks_write",
+            r#"{"items":[{"kind":"criteria","text":"候选覆盖要求里的每一句"},{"kind":"criteria","text":"DoD 每条都有证据"}]}"#,
+        ),
+    );
+    router.push_thin_for(gate_id, crate::common::text_sse("好"));
+}
+
 /// 建好门图、确认、B 报回、门报回，返回手头的事实；调用方再判或改动。
 async fn reach_gate_ready(
     host: &RootHost,
@@ -624,6 +639,7 @@ async fn reach_gate_ready(
         ),
     );
     router.push_thin_for(guarded.id.as_str(), crate::common::text_sse("好"));
+    push_gate_checks_write(router, gate.id.as_str());
     router.push_thin_for(
         gate.id.as_str(),
         crate::common::tool_use_sse(

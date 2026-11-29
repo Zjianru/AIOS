@@ -116,6 +116,221 @@ pub(crate) fn gate_spill(read: &JobRead) -> Option<String> {
 }
 
 impl TaskRuntime {
+    /// T120：里程碑第一次开跑——单独开写检查 Attempt（候选不载入，D183）。
+    pub(crate) async fn start_write_check(
+        self: &Arc<Self>,
+        claim: &EffectClaim,
+        gate: &Task,
+    ) -> bool {
+        let Some(need) = gate.needs.first() else {
+            self.finish_or_fail(claim, Ok(()));
+            return false;
+        };
+        let guarded = match self.store.task(&need.from) {
+            Ok(Some(task)) => task,
+            Ok(None) => {
+                self.finish_or_fail(claim, Ok(()));
+                return false;
+            }
+            Err(error) => {
+                self.finish_or_fail(claim, Err(error.to_string()));
+                return false;
+            }
+        };
+        // 任务包只认要求与 DoD；cwd 用新的空目录，候选工作区不在这次 Attempt 里。
+        let prepared = match self.prepare(gate) {
+            Ok(prepared) => prepared,
+            Err(missing) => {
+                self.record_missing(gate, missing);
+                self.finish_or_fail(claim, Ok(()));
+                return false;
+            }
+        };
+        let scratch = self
+            .data_dir
+            .join("gate-check-writes")
+            .join(format!("{}-{}", gate.id, Self::now()));
+        if let Err(error) = std::fs::create_dir_all(&scratch) {
+            self.finish_or_fail(claim, Err(format!("建写检查工作目录失败：{error}")));
+            return false;
+        }
+        let attempt_id = match self.store.begin_attempt_with(
+            &gate.id,
+            Self::now(),
+            AttemptTrigger::GateCheckWrite,
+            Vec::new(),
+        ) {
+            Ok(attempt_id) => attempt_id,
+            Err(error) => {
+                self.finish_or_fail(claim, Err(error.to_string()));
+                return false;
+            }
+        };
+        let host = match self
+            .open_check_writer(gate, attempt_id, prepared, &scratch)
+            .await
+        {
+            Ok(host) => Arc::new(host),
+            Err(error) => {
+                best_effort(
+                    "写检查会话没开成的失败报告没写进去",
+                    self.store.record_report(
+                        &gate.id,
+                        attempt_id,
+                        NewReport {
+                            state: ReportState::Failed,
+                            origin: ReportOrigin::Executor,
+                            summary: format!("写检查会话没开成：{error}"),
+                            question: None,
+                        },
+                        Self::now(),
+                    ),
+                );
+                best_effort(
+                    "没开成的写检查 Attempt 没收尾",
+                    self.store
+                        .end_attempt(&gate.id, attempt_id, Self::now(), AttemptEnd::NotOpened),
+                );
+                self.finish_or_fail(claim, Ok(()));
+                return false;
+            }
+        };
+        let conversation = host.agent().id().clone();
+        if let Err(error) =
+            self.store
+                .attach_session(&gate.id, attempt_id, ConversationId::new(conversation.as_str()))
+        {
+            host.shutdown().await;
+            self.finish_or_fail(claim, Err(error.to_string()));
+            return false;
+        }
+        let events = host.agent().subscribe();
+        self.running.lock().expect("thinagent 表锁被毒化").insert(
+            conversation.as_str().to_owned(),
+            RunningThin {
+                host: Arc::clone(&host),
+                task_id: gate.id.clone(),
+                attempt_id,
+                retained: false,
+            },
+        );
+        self.monitor(gate.id.clone(), attempt_id, conversation.clone(), events);
+        self.notify_changed(&gate.id);
+        let assignment = self.check_writer_assignment_text(gate, &guarded);
+        let sent = host
+            .send_message(
+                &format!("assignment:{}", gate.id),
+                UserMessage::text(assignment),
+                DeliveryMode::FollowUp,
+            )
+            .await;
+        if let Err(error) = sent {
+            host.shutdown().await;
+            best_effort(
+                "写检查 assignment 没送进去的失败报告没写进去",
+                self.store.record_report(
+                    &gate.id,
+                    attempt_id,
+                    NewReport {
+                        state: ReportState::Failed,
+                        origin: ReportOrigin::Executor,
+                        summary: format!("写检查任务书没送进去：{error}"),
+                        question: None,
+                    },
+                    Self::now(),
+                ),
+            );
+            best_effort(
+                "没送进任务书的写检查 Attempt 没收尾",
+                self.store
+                    .end_attempt(&gate.id, attempt_id, Self::now(), AttemptEnd::NotOpened),
+            );
+            self.finish_or_fail(claim, Ok(()));
+            return false;
+        }
+        self.finish_or_fail(claim, Ok(()));
+        false
+    }
+
+    /// T120：写检查 Attempt 的任务书：只放被把关任务的要求、DoD 与要求版本（不放候选）。
+    pub(crate) fn check_writer_assignment_text(&self, gate: &Task, guarded: &Task) -> String {
+        let value = serde_json::json!({
+            "task_id": gate.id.as_str(),
+            "title": gate.title,
+            "guarded_task_id": guarded.id.as_str(),
+            "guarded_title": guarded.title,
+            "requirement_version": guarded.requirement_version(),
+            "requirement": guarded.requirement,
+            "dod": guarded.dod,
+            "instruction": CHECK_WRITER_INSTRUCTION,
+        });
+        value.to_string()
+    }
+
+    /// T120：gate_checks_write 的写入：核对是写检查 Attempt，写并冻住检查，结束 Attempt 再排核验。
+    pub(crate) fn write_checks_from_tool(
+        &self,
+        task_id: &TaskId,
+        attempt_id: AttemptId,
+        items: Vec<tasks::GateCheckItem>,
+    ) -> Result<(String, u32), ToolFailure> {
+        let task = self
+            .store
+            .task(task_id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?
+            .ok_or_else(|| ToolFailure::plain("任务不存在"))?;
+        let latest = task
+            .latest_attempt()
+            .ok_or_else(|| ToolFailure::plain("没有在跑的 Attempt"))?;
+        if latest.id != attempt_id
+            || latest.ended_at.is_some()
+            || latest.trigger != AttemptTrigger::GateCheckWrite
+        {
+            return Err(ToolFailure::plain(
+                "只有开着的写检查 Attempt 能写检查",
+            ));
+        }
+        let guarded = task
+            .needs
+            .first()
+            .and_then(|need| self.store.task(&need.from).ok().flatten())
+            .ok_or_else(|| ToolFailure::plain("没有找到被把关任务"))?;
+        let version = guarded.requirement_version();
+        let written = self
+            .store
+            .write_gate_checks(task_id, version, items, "", Self::now())
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let checks = written
+            .gate_checks()
+            .ok_or_else(|| ToolFailure::plain("检查没写进去"))?;
+        let check_version = checks.version;
+        let total = checks.current().items.len();
+        let executable = checks
+            .current()
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, tasks::GateCheckKind::Executable))
+            .count();
+        self.store
+            .end_attempt(task_id, attempt_id, Self::now(), AttemptEnd::Reported)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        self.store
+            .enqueue_effect(
+                EffectPayload::Launch {
+                    task_id: task_id.clone(),
+                },
+                Self::now(),
+            )
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        Ok((
+            format!(
+                "已写好并冻住检查第 {check_version} 版（要求第 {version} 版）：共 {total} 条，可执行 {executable} 条、判据 {} 条。",
+                total - executable
+            ),
+            check_version,
+        ))
+    }
+
     /// ：这个任务是不是里程碑门（结果卡判定前先认）。
     pub(crate) fn task_is_gate(&self, id: &TaskId) -> Result<bool, String> {
         self.store

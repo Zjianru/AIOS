@@ -776,8 +776,11 @@ async fn gate_judge_rejects_stale_report_and_candidate_changed() {
             .is_some_and(|task| {
                 task.runs
                     .iter()
-                    .map(|run| run.attempts.len())
-                    .sum::<usize>()
+                    .flat_map(|run| run.attempts.iter())
+                    .filter(|attempt| {
+                        matches!(attempt.trigger, tasks::AttemptTrigger::GateRecheck { .. })
+                    })
+                    .count()
                     == 2
                     && task
                         .latest_report()

@@ -241,6 +241,23 @@ Do not report progress, and do not claim work you did not do."
     )
 }
 
+/// T120：写检查 Attempt 的工具名单（只读 + 写检查；没有 bash/write/web，读不到候选路径）。
+const CHECK_WRITER_TOOLS: [&str; 7] = [
+    "read",
+    "glob",
+    "grep",
+    "skill",
+    "todo_write",
+    "task_report",
+    "gate_checks_write",
+];
+
+/// T120：写检查 Attempt 的固定说明（D183：候选与候选产物不载入）。
+const CHECK_WRITER_POLICY: &str = "You are AIOS's check-writer for one milestone gate. The guarded task's requirement and DoD are the whole scope; write the checks that will judge future candidates against them. The candidate and everything it produced are NOT loaded in this attempt and you must not look for them or reconstruct them. For each check: if a command can test it, make it executable and give the command the program will run; otherwise write a criteria text a separate read-only reviewer will check. Copy the checks from the requirement and DoD exactly: do not weaken them, do not add requirements the user did not ask for, and do not infer hidden tests. Call gate_checks_write exactly once with the full list. After it succeeds, stop immediately: do not call other tools, do not report, do not continue working.";
+
+/// T120：写检查 Attempt 任务书里的那句要求（只放要求和 DoD，不放候选）。
+const CHECK_WRITER_INSTRUCTION: &str = "Write the milestone checks from the guarded task's requirement and DoD below, then call gate_checks_write once. The candidate and its output are not loaded here.";
+
 /// 向 ThinAgent 要状态时的输入（照 DSH STATUS_REQUEST）。
 const STATUS_REQUEST: &str = "Report the current task status with task_report. This is a status-only request: do not resume implementation or perform external actions.";
 
@@ -3299,8 +3316,13 @@ impl TaskRuntime {
             return false;
         }
         // T053：门任务的准入——候选必须已经交接；同一候选不重复核；门还在跑就推迟。
+        // T120：里程碑第一次开跑先写检查（D183）：这次 Attempt 不载入候选，也不需要 handoff。
         let mut gate_candidate = None;
+        let mut write_checks = false;
         if task.is_gate() {
+            if !task.is_program_gate() && !task.has_gate_checks() {
+                write_checks = true;
+            } else {
             let Some(need) = task.needs.first() else {
                 self.finish_or_fail(&claim, Ok(()));
                 return false;
@@ -3338,6 +3360,11 @@ impl TaskRuntime {
                 report_id: handoff.report_id.clone(),
                 requirement_version: handoff.requirement_version,
             });
+            }
+        }
+        // T120：第一次开跑先单独开写检查 Attempt；候选与候选产物不载入。
+        if write_checks {
+            return self.start_write_check(&claim, &task).await;
         }
         // 崩溃留下的、没有会话 id 的 Attempt 先收尾，再开新的。
         if let Err(error) = self.store.close_unopened_attempts(&task.id, Self::now()) {
@@ -3879,6 +3906,56 @@ impl TaskRuntime {
                 no_wait: true,
             },
             policy_prompt: Some(policy),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+        Ok(ServiceHost::new(agent))
+    }
+
+    /// T120：开写检查 Attempt 的会话：空目录、只读工具 + gate_checks_write、固定说明。
+    async fn open_check_writer(
+        self: &Arc<Self>,
+        gate: &Task,
+        attempt_id: AttemptId,
+        prepared: (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
+        scratch: &std::path::Path,
+    ) -> Result<ServiceHost, String> {
+        let mut extra_tools: Vec<Arc<dyn Tool>> = Vec::new();
+        extra_tools.push(Arc::new(GateChecksWriteTool::new(
+            Arc::clone(self),
+            gate.id.clone(),
+            attempt_id,
+        )));
+        extra_tools.push(Arc::new(TaskReportTool::new(
+            Arc::clone(self),
+            gate.id.clone(),
+            attempt_id,
+        )));
+        let (model_config, credentials) = prepared;
+        let mut agent_config = self.options.config.clone();
+        agent_config.extra_write_scope = None;
+        agent_config.write_scope = None;
+        agent_config.tool_keys = crate::root::tool_key_source(&self.options);
+        agent_config.identity_prompt = Some(
+            "You are AIOS's check-writer: you write the frozen checks a milestone gate uses to judge candidates."
+                .to_owned(),
+        );
+        agent_config.project_instructions_path_only = false;
+        let tools_list: Vec<String> = CHECK_WRITER_TOOLS.iter().map(|name| (*name).to_owned()).collect();
+        let agent = agent::Agent::open(AgentOpenOptions {
+            data_dir: self.data_dir.clone(),
+            cwd: scratch.to_path_buf(),
+            resume: None,
+            model: model_config,
+            config: agent_config,
+            credentials: Some(credentials),
+            append_hook_factory: self.options.append_hook_factory.clone(),
+            extra_tools,
+            tool_policy: ToolPolicy {
+                only: Some(tools_list),
+                no_wait: true,
+            },
+            policy_prompt: Some(CHECK_WRITER_POLICY.to_owned()),
         })
         .await
         .map_err(|error| error.to_string())?;
