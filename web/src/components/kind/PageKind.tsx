@@ -17,10 +17,12 @@ import { useKindStore } from '@/pages/kind/kindStore';
 import { TurnRow } from '@/pages/kind/TurnRow';
 
 export interface PageKindPage {
-  /** 路由目标，例如 settings:model。 */
+  /** 路由目标，例如 settings:model、project:<项目 id>。 */
   path: string;
   /** 头部「在看：…」。 */
   where: string;
+  /** 常说的句子用哪一组；不填就取 path 冒号后那一段（如 settings:rules → rules）。 */
+  group?: string;
 }
 
 const SUGGESTIONS: Record<string, string[]> = {
@@ -31,10 +33,31 @@ const SUGGESTIONS: Record<string, string[]> = {
   notify: ['打开系统通知', '关掉系统通知', '再查一次通知权限'],
   look: ['把主题改成跟随系统', '打开减少动效', '关掉减少动效'],
   about: ['导出诊断包', '数据目录在哪？'],
+  project: ['这个项目现在怎么样？', '这个项目的规则是什么？', '把这件事派到这个项目', '给这个项目写一条说明'],
 };
 
-export function PageKind({ page }: { page: PageKindPage }) {
-  const [open, setOpen] = useState(false);
+/**
+ * page：在看哪一页（path 进这条用户消息的 source，后端据此决定要不要注入项目规则）。
+ * open/onOpenChange：外部按钮控开合时传；不传就用自己的浮动按钮。
+ * trigger：是否画右下角的「页 Kind」浮动按钮（外部已有入口时可关掉）。
+ */
+export function PageKind({
+  page,
+  open: controlledOpen,
+  onOpenChange,
+  trigger = true,
+}: {
+  page: PageKindPage;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  trigger?: boolean;
+}) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = (next: boolean) => {
+    onOpenChange?.(next);
+    if (controlledOpen === undefined) setUncontrolledOpen(next);
+  };
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const bootstrap = useKindStore((state) => state.bootstrap);
@@ -42,7 +65,7 @@ export function PageKind({ page }: { page: PageKindPage }) {
   const views = useKindStore((state) => state.views);
   const gate = useKindStore((state) => state.gate);
   const confirmedRef = useRef('');
-  const group = page.path.includes(':') ? page.path.split(':')[1] : 'model';
+  const group = page.group ?? (page.path.includes(':') ? page.path.split(':')[1] : 'model');
 
   useEffect(() => {
     if (open) void bootstrap();
@@ -83,16 +106,18 @@ export function PageKind({ page }: { page: PageKindPage }) {
 
   return (
     <>
-      <button
-        type="button"
-        data-kind="page-kind-open"
-        onClick={() => setOpen(true)}
-        className="fixed bottom-5 right-5 z-30 inline-flex items-center gap-1.5 rounded-btn border border-line bg-raised px-2.5 py-1.5 text-2 text-ink-2 shadow-[var(--shadow-pop)] transition-colors hover:bg-hover hover:text-ink"
-        title="让 Kind 替你做这一页上的事：它出卡，你点了才改"
-      >
-        <Sparkles className="size-3.5" />
-        页 Kind
-      </button>
+      {trigger ? (
+        <button
+          type="button"
+          data-kind="page-kind-open"
+          onClick={() => setOpen(true)}
+          className="fixed bottom-5 right-5 z-30 inline-flex items-center gap-1.5 rounded-btn border border-line bg-raised px-2.5 py-1.5 text-2 text-ink-2 shadow-[var(--shadow-pop)] transition-colors hover:bg-hover hover:text-ink"
+          title="让 Kind 替你做这一页上的事：它出卡，你点了才改"
+        >
+          <Sparkles className="size-3.5" />
+          页 Kind
+        </button>
+      ) : null}
       {open ? (
         <aside
           data-kind="page-kind"

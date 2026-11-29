@@ -4,14 +4,17 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Bookmark, ChevronRight, FolderOpen, Pencil, Sparkles } from 'lucide-react';
+import { ChevronRight, FolderOpen, Pencil, Sparkles } from 'lucide-react';
 import { useRouteStore } from '@/app/routeStore';
 import { go } from '@/app/navigate';
 import type { TaskFact } from '@/data/generated/TaskFact';
-import { displayPath, memoryRead, ServiceHttpError } from '@/data/service';
+import { displayPath, ServiceHttpError } from '@/data/service';
+import { RichBody } from '@/components/RichBody';
 import { useWorkPolling, useWorkStore } from '@/pages/work/workStore';
 import { STAGE_LABEL, columnOf, filterWorkForProject, nextOf } from '@/pages/work/workModel';
 import { useProjectStore, projectCode, projectColor } from './projectStore';
+import { ProjectCarries } from './ProjectCarries';
+import { PageKind } from '@/components/kind/PageKind';
 
 const GROUP_ORDER = ['wait', 'doing', 'queue', 'done'] as const;
 type Group = (typeof GROUP_ORDER)[number];
@@ -161,29 +164,11 @@ function ProjectPage() {
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
-  const [memoryCount, setMemoryCount] = useState<{ mine: number; kinds: number } | null>(null);
+  const [kindOpen, setKindOpen] = useState(false);
 
   useEffect(() => {
     if (projects === null) void refreshProjects();
   }, [projects, refreshProjects]);
-
-  useEffect(() => {
-    let alive = true;
-    setMemoryCount(null);
-    void memoryRead({ scope: 'project:' + projectId })
-      .then((memory) => {
-        if (!alive) return;
-        const mine = memory.aboutYou.length + memory.entries.filter((item) => item.binding === 'binding').length;
-        const kinds = memory.entries.filter((item) => item.binding !== 'binding').length + memory.notes.length;
-        setMemoryCount({ mine, kinds });
-      })
-      .catch(() => {
-        if (alive) setMemoryCount(null);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [projectId]);
 
   const projectIndex = projects?.findIndex((project) => project.id === projectId) ?? -1;
   const project = projectIndex >= 0 ? projects?.[projectIndex] : null;
@@ -257,11 +242,13 @@ function ProjectPage() {
 
   return (
     <div className="h-full overflow-y-auto" data-page="project" data-project-id={project.id}>
-      <div className="mx-auto w-full max-w-[860px] px-6 py-5">
+      <div className="mx-auto w-full max-w-[1080px] px-6 py-5">
         <div className="flex items-center gap-2">
           <span
+            data-kind="project-color"
+            data-color={project.color}
             className="grid size-[18px] shrink-0 place-items-center rounded-badge text-[10px] font-semibold text-white"
-            style={{ backgroundColor: projectColor(projectIndex) }}
+            style={{ backgroundColor: project.color || projectColor(projectIndex) }}
           >
             {projectCode(project.name)}
           </span>
@@ -283,9 +270,9 @@ function ProjectPage() {
           <button
             type="button"
             data-kind="project-kind-say"
-            onClick={() => go('kind')}
+            onClick={() => setKindOpen(true)}
             className="flex h-7 shrink-0 items-center gap-1 rounded-btn bg-ink px-2.5 text-2 text-content transition-opacity hover:opacity-90"
-            title="项目的事在 Kind 里说；Kind 派任务时归到这个项目"
+            title="项目的事在 Kind 里说；这一轮 Kind 会看到这个项目的规则，派任务时归到这个项目"
           >
             <Sparkles className="size-3.5" />
             跟 Kind 说
@@ -331,6 +318,15 @@ function ProjectPage() {
               派任务时预填成任务的目录。不占这个文件夹，也不限定任务能写哪里。
             </span>
           </dd>
+          <dt className="text-1 text-ink-3">最近动过</dt>
+          <dd className="text-1 text-ink-3" data-kind="project-touched-at">
+            {new Date(project.touchedAt).toLocaleString('zh-CN', {
+              month: 'numeric',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
+          </dd>
           <dt className="text-1 text-ink-3">建于</dt>
           <dd className="text-1 text-ink-3" data-kind="project-created-at">
             {created.getMonth() + 1} 月 {created.getDate()} 日
@@ -342,86 +338,69 @@ function ProjectPage() {
           </p>
         ) : null}
 
-        <div className="mt-3 flex flex-wrap items-center gap-1" data-kind="project-links">
-          <button
-            type="button"
-            data-kind="project-memory-link"
-            onClick={() => go('memory?scope=project:' + encodeURIComponent(project.id))}
-            className="flex items-center gap-1.5 rounded-btn px-1 py-0.5 text-1 text-ink-3 transition-colors hover:bg-hover hover:text-ink-2"
-          >
-            <Bookmark className="size-3" />
-            <span>
-              {memoryCount != null
-                ? '项目记忆 · 你定的 ' + String(memoryCount.mine) + ' 条 · Kind 记的 ' + String(memoryCount.kinds) + ' 条'
-                : '项目记忆 · 还没有'}
-            </span>
-            {memoryCount != null ? (
-              <span
-                data-kind="project-memory-count"
-                className="hidden"
-                data-project-memory-mine={memoryCount.mine}
-                data-project-memory-kinds={memoryCount.kinds}
-              />
-            ) : null}
-            <ChevronRight className="size-3" />
-          </button>
-          <button
-            type="button"
-            data-kind="project-monitor-link"
-            onClick={() => go('monitor?p=' + encodeURIComponent(project.id))}
-            className="flex items-center gap-1.5 rounded-btn px-1 py-0.5 text-1 text-ink-3 transition-colors hover:bg-hover hover:text-ink-2"
-          >
-            <Activity className="size-3" />
-            监控 · 这个项目的花费和在跑的
-            <ChevronRight className="size-3" />
-          </button>
-        </div>
+        {project.note ? (
+          <RichBody
+            text={project.note.text}
+            foldAt={600}
+            dataKind="project-note"
+            className="mt-3 break-words text-2 leading-5 text-ink-2"
+          />
+        ) : null}
 
-        <div className="mt-6">
-          <div className="flex items-baseline gap-2">
-            <h2 className="text-3 font-medium text-ink">任务</h2>
-            <button
-              type="button"
-              data-kind="project-work-link"
-              onClick={() => go('work?p=' + encodeURIComponent(project.id))}
-              className="ml-auto text-1 text-ink-3 transition-colors hover:text-ink-2"
-            >
-              在工作页看这个项目
-            </button>
-          </div>
-          <div className="mt-2 space-y-5">
-          {work === null ? (
-            <p className="text-2 text-ink-3">{workError ?? '正在取任务…'}</p>
-          ) : allTasks === 0 ? (
-            <div data-kind="project-empty" className="rounded-card border border-dashed border-line-2 px-4 py-8 text-center">
-              <p className="text-2 text-ink-2">这个项目还没有任务。</p>
-              <p className="mt-1 text-1 text-ink-3">交给 Kind 一件事，它会按你的判断归到这个项目。</p>
+        <div className="mt-6 grid gap-8 lg:grid-cols-[minmax(0,1fr)_280px]">
+          <section>
+            <div className="flex items-baseline gap-2">
+              <h2 className="text-3 font-medium text-ink">任务</h2>
+              <button
+                type="button"
+                data-kind="project-work-link"
+                onClick={() => go('work?p=' + encodeURIComponent(project.id))}
+                className="ml-auto text-1 text-ink-3 transition-colors hover:text-ink-2"
+              >
+                在工作页看这个项目
+              </button>
             </div>
-          ) : (
-            <>
-              {GROUP_ORDER.map((group) => (
-                <TaskGroup
-                  key={group}
-                  group={group}
-                  tasks={group === 'done' ? doneVisible : groups[group]}
-                  waitTaskIds={waitTaskIds}
-                />
-              ))}
-              {doneAll > doneVisible.length ? (
-                <button
-                  type="button"
-                  data-kind="project-done-more"
-                  onClick={() => go('work?p=' + encodeURIComponent(project.id))}
-                  className="text-1 text-ink-3 hover:text-ink-2"
-                >
-                  更早的完成还有 {doneAll - doneVisible.length} 件 · 去工作页看全部
-                </button>
-              ) : null}
-            </>
-          )}
-          </div>
+            <div className="mt-2 space-y-5">
+              {work === null ? (
+                <p className="text-2 text-ink-3">{workError ?? '正在取任务…'}</p>
+              ) : allTasks === 0 ? (
+                <div data-kind="project-empty" className="rounded-card border border-dashed border-line-2 px-4 py-8 text-center">
+                  <p className="text-2 text-ink-2">这个项目还没有任务。</p>
+                  <p className="mt-1 text-1 text-ink-3">交给 Kind 一件事，它会按你的判断归到这个项目。</p>
+                </div>
+              ) : (
+                <>
+                  {GROUP_ORDER.map((group) => (
+                    <TaskGroup
+                      key={group}
+                      group={group}
+                      tasks={group === 'done' ? doneVisible : groups[group]}
+                      waitTaskIds={waitTaskIds}
+                    />
+                  ))}
+                  {doneAll > doneVisible.length ? (
+                    <button
+                      type="button"
+                      data-kind="project-done-more"
+                      onClick={() => go('work?p=' + encodeURIComponent(project.id))}
+                      className="text-1 text-ink-3 hover:text-ink-2"
+                    >
+                      更早的完成还有 {doneAll - doneVisible.length} 件 · 去工作页看全部
+                    </button>
+                  ) : null}
+                </>
+              )}
+            </div>
+          </section>
+          <ProjectCarries project={project} />
         </div>
       </div>
+      <PageKind
+        page={{ path: 'project:' + project.id, where: '项目 · ' + project.name, group: 'project' }}
+        open={kindOpen}
+        onOpenChange={setKindOpen}
+        trigger={false}
+      />
     </div>
   );
 }

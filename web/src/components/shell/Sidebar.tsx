@@ -149,7 +149,7 @@ function SidebarInner({ route }: { route: ParsedRoute }) {
                   >
                     <span
                       className="grid size-4 shrink-0 place-items-center rounded-[4px] text-[9px] font-semibold text-white"
-                      style={{ backgroundColor: projectColor(index) }}
+                      style={{ backgroundColor: project.color || projectColor(index) }}
                     >
                       {projectCode(project.name)}
                     </span>

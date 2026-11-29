@@ -149,7 +149,12 @@ impl ActionKind for CreateAppointmentAction {
                 .task_runtime()
                 .ok_or_else(|| "任务库没开，建不了约定".to_owned())?;
             let source_turn = host.current_root_turn().await;
-            let appointment = runtime.calendar_create(details, source_turn)?;
+            // 原话：发起会话里包含 condition 的那条用户消息全文；找不到就留空（不编）。
+            let raw_text = details
+                .get("condition")
+                .and_then(Value::as_str)
+                .and_then(|condition| host.user_words_containing(condition));
+            let appointment = runtime.calendar_create(details, source_turn, raw_text)?;
             Ok(ActionOutcome {
                 summary: format!("建好约定「{}」", appointment.title),
                 data: json!({ "appointmentId": appointment.id }),

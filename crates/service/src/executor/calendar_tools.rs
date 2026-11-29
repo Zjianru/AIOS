@@ -9,11 +9,12 @@ impl TaskRuntime {
         &self,
         details: &Value,
         source_turn: Option<u64>,
+        raw_text: Option<String>,
     ) -> Result<calendar::Appointment, String> {
         let draft = crate::appointments::new_appointment(details)?;
         let store = self.calendar()?;
         let appointment = store
-            .create_appointment(draft)
+            .create_appointment_with_raw(draft, raw_text)
             .map_err(|error| error.to_string())?;
         if let Some(turn) = source_turn {
             store

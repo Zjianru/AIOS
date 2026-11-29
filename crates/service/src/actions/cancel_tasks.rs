@@ -122,17 +122,18 @@ impl ActionKind for CancelTasksAction {
                 .skip(1)
                 .map(|task| task.title.as_str())
                 .collect();
+            // 阶段与下游分成两行：确认框要单独列下游，Kind 卡上也更好读。
             facts.push(CardFact {
                 name: task.title.clone(),
-                value: format!(
-                    "阶段：{}；连带下游：{}",
-                    stage_zh(stage),
-                    if cascaded.is_empty() {
-                        "无".to_owned()
-                    } else {
-                        cascaded.join("、")
-                    }
-                ),
+                value: format!("阶段：{}", stage_zh(stage)),
+            });
+            facts.push(CardFact {
+                name: "连带下游".to_owned(),
+                value: if cascaded.is_empty() {
+                    "无".to_owned()
+                } else {
+                    cascaded.join("、")
+                },
             });
         }
         Ok(facts)
@@ -273,9 +274,11 @@ mod tests {
         let facts = action
             .describe(&json!({"task_ids": [task.id.as_str()]}), &env)
             .unwrap();
-        assert_eq!(facts.len(), 1);
+        assert_eq!(facts.len(), 2);
         assert!(facts[0].name.contains("要取消的任务"));
-        assert!(facts[0].value.contains("连带下游"));
+        assert!(facts[0].value.contains("阶段"));
+        assert_eq!(facts[1].name, "连带下游");
+        assert!(facts[1].value.contains("无") || !facts[1].value.is_empty());
 
         // 混合 active + 已关闭 + 已取消：不整张卡报错，逐项标出原因。
         let done = store.create_task(draft(), 1_700_000_001_000).unwrap();
@@ -309,9 +312,10 @@ mod tests {
                 &env,
             )
             .unwrap();
-        assert_eq!(mixed.len(), 3);
-        assert!(mixed[1].value.contains("已关闭"));
-        assert!(mixed[2].value.contains("已取消"));
+        assert!(mixed.iter().any(|fact| fact.name.contains("要取消的任务")));
+        assert!(mixed.iter().any(|fact| fact.name == "连带下游"));
+        assert!(mixed.iter().any(|fact| fact.value.contains("已关闭")));
+        assert!(mixed.iter().any(|fact| fact.value.contains("已取消")));
     }
 
     #[test]

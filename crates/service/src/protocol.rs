@@ -1076,6 +1076,13 @@ pub struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
     pub created_at: i64,
+    /// 最近碰过的时间（D168）；页面按它排序、显示最近动过。
+    pub touched_at: i64,
+    /// 项目色 hex（存在项目事实里，刷新不变）。
+    pub color: String,
+    /// 项目说明（D182）：Kind 写的一句人话，页面在项目项下面用正文槽显示；旧行没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<ObjectNoteView>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2442,9 +2449,11 @@ pub struct ActionActResponse {
 ///   memory-action（更正/删/恢复/彻底删/定下来/撤销做梦/开关/间隔/许可/马上整理）；
 ///   推送 memory/changed { version }（seq=0 的合成事件，页面收到重读）。只增，旧页忽略。
 ///
+/// - 52：项目视图带 note {text, writtenAt}（D182 项目说明；只增字段，旧页忽略）。
+///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 49;
+pub const PROTOCOL_VERSION: u64 = 52;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2532,6 +2541,9 @@ pub struct CalendarAppointmentView {
     pub id: String,
     pub title: String,
     pub condition: String,
+    /// 用户原话（创建时用户消息全文）；旧记录没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_text: Option<String>,
     pub rule: String,
     /// 服务翻好的中文触发事实（一次/每天/工作日/…；认不出时是规则原文）。
     pub trigger: String,

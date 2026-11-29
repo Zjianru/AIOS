@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_49() {
+fn protocol_version_is_52() {
     assert_eq!(
-        PROTOCOL_VERSION, 49,
-        "协议 49：对象说明（task-read 头部 note 视图）"
+        PROTOCOL_VERSION, 52,
+        "协议 52：项目视图带 note（D182 项目说明）；51 带 touched_at 与持久颜色"
     );
 }
 

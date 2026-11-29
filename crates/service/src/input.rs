@@ -204,12 +204,22 @@ impl RootHost {
         }
         // 页面 Kind 的程序来源行排在用户消息块末尾；模型看到 [page-context …]，
         // 页面按块上的 pageContext 跳过，用户气泡只留自己打的字。
+        // 从项目页来的那一轮再带这个项目的规则（只这一轮；普通 Kind 轮/别的页面没有）。
         if let Some(source) = &request.source {
+            let rules = source
+                .path
+                .strip_prefix("project:")
+                .map(str::trim)
+                .filter(|project_id| !project_id.is_empty())
+                .and_then(|project_id| {
+                    crate::rules::project_rules_block(&self.options.data_dir, project_id)
+                });
             blocks.push(model::ContentBlock::page_context(
                 model::PageContextSource {
                     path: source.path.clone(),
                     title: source.title.clone(),
                     group: source.group.clone(),
+                    rules,
                 },
             ));
         }

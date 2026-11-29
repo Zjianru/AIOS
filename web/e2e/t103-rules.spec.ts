@@ -36,6 +36,11 @@ test('规则：新建/编辑/真冲突/删除持久化', async ({ page, request 
     await expect(rules).toContainText('当前版本 v3');
     await page.reload();
     await expect(page.locator('[data-settings="rules"]')).toContainText('当前版本 v3');
+    // 刷新后仍在项目范围（URL 带 ?s=）；切回全局才看得到全局规则。
+    await page.locator('[data-rules-scope-tab="global"]').click();
+    await expect(
+      page.locator('[data-rules-scope-tab="global"]'),
+    ).toHaveAttribute('aria-pressed', 'true');
     await page.locator('[data-rule-delete="g-deny"]').click();
     await expect(page.locator('[data-rule-id="g-deny"]')).toHaveCount(0);
     await expect(page.locator('[data-settings="rules"]')).toContainText('当前版本 v4');

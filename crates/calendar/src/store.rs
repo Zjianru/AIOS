@@ -14,7 +14,7 @@ use crate::types::{
 };
 
 /// 日历库 schema 版本；加字段/表时升。
-pub const SCHEMA_VERSION: u64 = 5;
+pub const SCHEMA_VERSION: u64 = 6;
 const SCHEMA_KEY: &str = "schema_version";
 
 const CREATE_TABLES: &str = "
@@ -37,6 +37,7 @@ const CREATE_TABLES: &str = "
         next_trigger_at INTEGER,
         source_turn INTEGER,
         duration_minutes INTEGER,
+        raw_text TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     );
@@ -168,6 +169,15 @@ impl CalendarStore {
             if !has_task_id {
                 conn.execute("ALTER TABLE run ADD COLUMN task_id TEXT", [])?;
             }
+            // v6：appointment 加用户原话（raw_text）；旧行留 NULL。
+            let has_raw_text = conn
+                .prepare("PRAGMA table_info(appointment)")?
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|name| name == "raw_text");
+            if !has_raw_text {
+                conn.execute("ALTER TABLE appointment ADD COLUMN raw_text TEXT", [])?;
+            }
             conn.execute(
                 "UPDATE kv SET value = ?1 WHERE key = ?2",
                 params![SCHEMA_VERSION.to_string(), SCHEMA_KEY],
@@ -180,6 +190,15 @@ impl CalendarStore {
     }
 
     pub fn create_appointment(&self, draft: NewAppointment) -> Result<Appointment, CalendarError> {
+        self.create_appointment_with_raw(draft, None)
+    }
+
+    /// 建约定并记下用户原话（创建时那条用户消息全文；页面显示原话靠它）。
+    pub fn create_appointment_with_raw(
+        &self,
+        draft: NewAppointment,
+        raw_text: Option<String>,
+    ) -> Result<Appointment, CalendarError> {
         draft.schedule.validate()?;
         let now = (self.clock)();
         let next_trigger_at = draft.schedule.next_after(now)?;
@@ -194,8 +213,9 @@ impl CalendarStore {
             "INSERT INTO appointment (
                 id, status, version, title, condition, rule, timezone, start_at,
                 binding_kind, binding_ref, watch_kind, watch_target, cycle_task_id,
-                cycle_max_rounds, next_trigger_at, source_turn, duration_minutes, created_at, updated_at
-            ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16, ?16)",
+                cycle_max_rounds, next_trigger_at, source_turn, duration_minutes,
+                raw_text, created_at, updated_at
+            ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?17)",
             params![
                 id,
                 AppointmentStatus::Active.as_str(),
@@ -212,6 +232,7 @@ impl CalendarStore {
                 cycle_max(&draft.cycle),
                 next_trigger_at,
                 draft.duration_minutes,
+                raw_text,
                 now,
             ],
         )?;
@@ -223,6 +244,7 @@ impl CalendarStore {
             version: 1,
             title: draft.title,
             condition: draft.condition,
+            raw_text: raw_text.clone(),
             schedule: draft.schedule,
             binding: draft.binding,
             watch: draft.watch,
@@ -878,7 +900,7 @@ fn load_appointment(connection: &Connection, id: &str) -> Result<Appointment, Ca
             "SELECT id, status, version, title, condition, rule, timezone, start_at,
                     binding_kind, binding_ref, watch_kind, watch_target, cycle_task_id,
                     cycle_max_rounds, next_trigger_at, source_turn, duration_minutes,
-                    created_at, updated_at
+                    created_at, updated_at, raw_text
              FROM appointment WHERE id = ?1",
             params![id],
             |row| {
@@ -908,6 +930,7 @@ fn load_appointment(connection: &Connection, id: &str) -> Result<Appointment, Ca
                         .and_then(|minutes| u32::try_from(minutes).ok()),
                     created_at: row.get(17)?,
                     updated_at: row.get(18)?,
+                    raw_text: row.get(19)?,
                 })
             },
         )
@@ -1030,6 +1053,31 @@ mod tests {
             merged_count: 0,
             report_id: None,
         }
+    }
+
+    #[test]
+    fn create_with_raw_text_keeps_the_users_words_and_reads_back() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = store(&directory);
+        let raw = "明天早上九点提醒我带伞".to_owned();
+        let created = store
+            .create_appointment_with_raw(draft(), Some(raw.clone()))
+            .unwrap();
+        assert_eq!(created.raw_text.as_deref(), Some(raw.as_str()));
+        // 重开库还在；旧式 create 没有原话。
+        let reopened =
+            CalendarStore::open(directory.path().join("calendar.sqlite")).unwrap();
+        assert_eq!(
+            reopened
+                .appointment(&created.id)
+                .unwrap()
+                .unwrap()
+                .raw_text
+                .as_deref(),
+            Some(raw.as_str())
+        );
+        let plain = store.create_appointment(draft()).unwrap();
+        assert!(plain.raw_text.is_none());
     }
 
     #[test]

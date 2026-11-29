@@ -497,6 +497,29 @@ impl TaskRuntime {
         Ok((written.task.note.clone(), written.created))
     }
 
+    /// D182：Kind 给一个项目写说明（对象自己的 note 属性）；写完通知项目页重读。
+    /// 返回写后的说明、这次写没写（同 request id 重复发时 false）和项目名字。
+    pub(crate) fn record_project_note(
+        &self,
+        project_id: &str,
+        text: &str,
+        request_id: &str,
+    ) -> Result<(Option<tasks::ObjectNote>, bool, String), tools::ToolFailure> {
+        let store = self
+            .projects
+            .as_ref()
+            .ok_or_else(|| tools::ToolFailure::plain("项目库没打开"))?;
+        let written = store
+            .write_note(project_id, text, request_id, Self::now())
+            .map_err(|error| tools::ToolFailure::plain(error.to_string()))?;
+        self.notify_projects_changed();
+        Ok((
+            written.project.note.clone(),
+            written.created,
+            written.project.name,
+        ))
+    }
+
     /// 退出收尾：先挡新 Attempt，再停所有在跑/保留宿主的命令，关宿主，清表。
     pub(crate) async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
@@ -3786,6 +3809,14 @@ impl TaskRuntime {
                 .to_owned(),
         );
         agent_config.project_instructions_path_only = false;
+        // 任务挂在项目上：把该项目作用域的规则文件追加成这个 Attempt 的又一个
+        // instruction root。全局规则（data-dir/rules/AGENTS.md）在前、项目规则在后；
+        // 没挂项目的任务只读全局那份。
+        if let Some(project_id) = task.project_id.as_deref() {
+            agent_config
+                .instruction_roots
+                .push(crate::rules::project_rules_root(&self.data_dir, project_id));
+        }
         if let Ok(memory) = crate::memory::MemoryRuntime::open(&self.data_dir) {
             let memory = std::sync::Arc::new(memory);
             agent_config.memory_context = Some(memory.thin_provider(task.project_id.clone()));
@@ -4208,6 +4239,13 @@ impl TaskRuntime {
             .store
             .create_task_once_with_constraints(draft, policy, constraints, &key, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        if created
+            && let Some(project_id) = task.project_id.as_deref()
+            && let Some(projects) = &self.projects
+        {
+            let _ = projects.touch(project_id, Self::now());
+            self.notify_projects_changed();
+        }
         self.mark_dispatched(&conversation, &task);
         self.fill_red_line(&task, estimate_cost_usd, estimate_minutes);
         self.wake();
@@ -4424,10 +4462,17 @@ impl TaskRuntime {
             subtasks: frozen_subtasks,
         };
         // T053：同一个 call id 重试返回同一张图，不建第二张。
-        let (root, _created) = self
+        let (root, created) = self
             .store
             .create_graph_once_with_constraints(graph, constraints, call_id, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        if created
+            && let Some(project_id) = root.project_id.as_deref()
+            && let Some(projects) = &self.projects
+        {
+            let _ = projects.touch(project_id, Self::now());
+            self.notify_projects_changed();
+        }
         self.mark_dispatched(&conversation, &root);
         self.fill_red_line(&root, estimate_cost_usd, estimate_minutes);
         self.wake();

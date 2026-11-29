@@ -586,16 +586,17 @@ async fn discover(
         if !seen_paths.insert(absolute_path.clone()) {
             continue;
         }
-        // 照 DSH：data-dir（harness home 的 AIOS 对应）与配置根是两个 user-global scope，
-        // 同属一个候选组做去重；scope 分开才不会互相覆盖 digest。
-        let scope_dir = if index == 0 {
-            "user-global"
-        } else {
-            "agents-global"
+        // 照 DSH：data-dir（harness home 的 AIOS 对应）与各个配置根是分开的 user-global
+        // scope，同属一个候选组做去重；scope 分开才不会互相覆盖 digest。第 2 个以后的配置根
+        // （如按项目追加的规则文件）再按序号分开；否则两个文件抢同一个 scope，每步互相顶掉。
+        let scope_dir = match index {
+            0 => "user-global".to_owned(),
+            1 => "agents-global".to_owned(),
+            extra => format!("agents-global:{extra}"),
         };
         let display = format!("{display_root}/{USER_GLOBAL_FILE}");
         if let Some(file) =
-            read_candidate(&absolute_path, &display, scope_dir, Chain::UserGlobal).await
+            read_candidate(&absolute_path, &display, &scope_dir, Chain::UserGlobal).await
         {
             files.push(file);
         }

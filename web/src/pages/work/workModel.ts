@@ -22,9 +22,6 @@ export function stageLabel(stage: string): string {
   return STAGE_LABEL[stage] ?? stage;
 }
 
-export const WAIT_KIND_ORDER = ['resume', 'confirm', 'answer', 'judge', 'accept'] as const;
-export type WaitKind = (typeof WAIT_KIND_ORDER)[number];
-
 export const WAIT_LABEL: Record<string, string> = {
   resume: '接续',
   confirm: '要你确认',

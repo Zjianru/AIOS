@@ -147,6 +147,9 @@ pub struct Appointment {
     pub version: u32,
     pub title: String,
     pub condition: String,
+    /// 用户原话（创建时那条用户消息的全文）；旧库/迁移行为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_text: Option<String>,
     pub schedule: Schedule,
     pub binding: Binding,
     pub watch: Option<WatchSource>,

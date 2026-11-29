@@ -19,6 +19,9 @@ test('日历约定视图：分组、详情四按钮、暂停/恢复/取消二次
     const detail = page.locator('[data-kind="appt-detail"][data-appt="ap_morning"]');
     await expect(detail).toBeVisible();
     await expect(detail.locator('[data-kind="detail-words"]')).toContainText('每个工作日早上 9 点');
+    // 页面显示用户原话（不是解析后的字段）：原话行与标题都是创建时那条用户消息。
+    await expect(detail.locator('[data-kind="appt-raw-words"]')).toContainText('最后发我一份早报');
+    await expect(morning).toContainText('最后发我一份早报');
     // 运行点颜色/合并：sent/skipped/sent×2 都在约定视图。
     await expect(detail.locator('[data-kind="run-dot"]')).toHaveCount(3);
     await expect(detail.locator('[data-kind="run-dot"][data-result="skipped"]')).toHaveCount(1);

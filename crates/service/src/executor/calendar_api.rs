@@ -629,6 +629,7 @@ impl TaskRuntime {
             id: appointment.id.clone(),
             title: appointment.title.clone(),
             condition: appointment.condition.clone(),
+            raw_text: appointment.raw_text.clone(),
             rule: appointment.schedule.rule.clone(),
             trigger: crate::calendar_trigger::describe(
                 &appointment.schedule.rule,

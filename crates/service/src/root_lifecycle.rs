@@ -318,6 +318,19 @@ impl RootHost {
     }
 
     /// 当前 Kind 根会话的轮号（确认卡 act 记来源轮用）。
+    /// 发起会话里包含这段文字的最近一条用户消息全文（建约定原话用）。
+    pub(crate) fn user_words_containing(&self, wanted: &str) -> Option<String> {
+        let conversation = self
+            .session_id
+            .lock()
+            .ok()
+            .and_then(|session| session.clone())?;
+        crate::ledger::find_user_words(&self.options.data_dir, &conversation, wanted)
+            .ok()
+            .flatten()
+            .map(|(words, _turn)| words)
+    }
+
     pub(crate) async fn current_root_turn(&self) -> Option<u64> {
         let guard = self.inner.lock().await;
         let host = guard.as_ref()?;
@@ -1035,6 +1048,7 @@ impl RootHost {
             id: "builtin:dream".to_owned(),
             title: "做梦".to_owned(),
             condition: "整理记忆（内置）".to_owned(),
+            raw_text: None,
             rule: format!("FREQ=HOURLY;INTERVAL={interval_hours}"),
             trigger: crate::calendar_trigger::describe(
                 &format!("FREQ=HOURLY;INTERVAL={interval_hours}"),

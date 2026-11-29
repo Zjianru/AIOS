@@ -183,6 +183,8 @@ export interface FixtureOptions {
   t118TaskNote?: boolean;
   /// 等你顺序夹具：红线已过的接受项 + 没线的接受项（右栏平铺顺序用例）。
   t118WaitOrder?: boolean;
+  /// 项目页右栏夹具：两个项目（一个预置项目范围记忆、一个空），规则由用例现写。
+  t111Carries?: boolean;
   /// T064.6：预置 calendar.sqlite 与三条 appointment-wake 的根会话日志，驱动日历页/小条/等你。
   t064Calendar?: boolean;
  /// ：账本夹具。Kind 带约束派出调查任务；ThinAgent 记两条叙述（同 topic 换一条）、

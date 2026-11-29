@@ -283,6 +283,7 @@ impl QueryTool {
                 "name": project.name,
                 "goal": project.goal,
                 "defaultDir": default_dir,
+                "note": project.note,
             },
             "agentsMd": agents,
             "memory": memory,

@@ -32,6 +32,7 @@ import { mergeLiveEvent } from './taskLive';
 import { TaskStatsDock } from './TaskStatsDock';
 import { cn } from '@/lib/utils';
 
+import { CancelTaskDialog } from './CancelTaskDialog';
 import { BackToKind, TaskMenu } from './parts/menu';
 import { Brief } from './parts/brief';
 import { Said } from './parts/said';
@@ -63,6 +64,15 @@ export function TaskChatScene() {
   // T051：统计由服务端 task-read 给（和 Kind status 同一个 session_stats），页面只显示。
   const [attemptStats, setAttemptStats] = useState<SessionStats | null>(null);
   const [winding, setWinding] = useState(false);
+  /** 取消任务的产品确认框（照原型；下游由 cancel_tasks describe 的任务图事实给）。 */
+  const [cancelPrompt, setCancelPrompt] = useState<{
+    open: boolean;
+    title: string;
+    running: boolean;
+    downstream: string[];
+    reason: string | null;
+  }>({ open: false, title: '', running: false, downstream: [], reason: null });
+  const [cancelling, setCancelling] = useState(false);
   const [events, setEvents] = useState<ServiceEvent[]>([]);
   const [error, setError] = useState('');
   const [hasOlder, setHasOlder] = useState(false);
@@ -538,21 +548,45 @@ export function TaskChatScene() {
     }
   }
 
+  /** 打开产品确认框（D114/原型 CancelTaskDialog）：下游由服务端 describe 按任务图事实给。 */
   async function cancelTask() {
     try {
       const details = { task_ids: [taskId] };
       const described = (await actionDescribe('cancel_tasks', details)) as unknown as {
         facts: { name: string; value: string }[];
       };
-      const lines = described.facts.map((fact) => fact.name + '：' + fact.value).join('\n');
-      if (!window.confirm('要取消这些任务吗？\n\n' + lines)) return;
-      const outcome = (await actionAct('cancel_tasks', details)) as unknown as {
+      const downstreamFact = described.facts.find((fact) => fact.name === '连带下游');
+      const blocked = described.facts.find((fact) => /已取消|已关闭|找不到/.test(fact.value));
+      const title =
+        described.facts.find((fact) => fact.name !== '连带下游')?.name ?? task?.title ?? '这个任务';
+      setCancelPrompt({
+        open: true,
+        title,
+        running: Boolean(task?.running || task?.backgroundRunning),
+        downstream:
+          downstreamFact && downstreamFact.value !== '无'
+            ? downstreamFact.value.split('、').filter(Boolean)
+            : [],
+        reason: blocked ? blocked.value : null,
+      });
+    } catch (error) {
+      toast('没取消', { description: reasonOf(error) });
+    }
+  }
+
+  async function confirmCancel() {
+    if (cancelling) return;
+    setCancelling(true);
+    try {
+      const outcome = (await actionAct('cancel_tasks', { task_ids: [taskId] })) as unknown as {
         summary: string;
       };
       toast('取消完成', { description: outcome.summary });
       await refreshHeader();
     } catch (error) {
       toast('没取消', { description: reasonOf(error) });
+    } finally {
+      setCancelling(false);
     }
   }
 
@@ -711,6 +745,16 @@ export function TaskChatScene() {
               onStopNow={() => void stopNow()}
               onStopAfterReport={() => void stopAfterReport()}
               onCancel={() => void cancelTask()}
+            />
+            <CancelTaskDialog
+              open={cancelPrompt.open}
+              onOpenChange={(open) => setCancelPrompt((current) => ({ ...current, open }))}
+              title={cancelPrompt.title}
+              running={cancelPrompt.running}
+              downstream={cancelPrompt.downstream}
+              reason={cancelPrompt.reason}
+              busy={cancelling}
+              onConfirm={() => void confirmCancel()}
             />
           </div>
           {task.usageWait ? (

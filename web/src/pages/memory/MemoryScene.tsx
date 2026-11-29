@@ -324,6 +324,10 @@ export function MemoryScene() {
 
   const route = useRouteStore((state) => state.route);
   const scope = route.query.get('scope');
+  useEffect(() => {
+    // 路由里的 scope 变了（项目页跳入、手动改地址）就切到那个范围。
+    if (scope) setScopeKey(scope);
+  }, [scope]);
   useEffect(() => mountMemoryLive(), []);
   useEffect(() => {
     void load();
@@ -421,7 +425,11 @@ export function MemoryScene() {
   // 用 run 行的 outcome 判「正在整理」：服务端检查标志会有一瞬为真，别让按钮闪没。
   const dreaming = runs[0]?.outcome === 'running';
 
-  const [scopeKey, setScopeKey] = useState<string>('personal');
+  // 从项目页跳进来带 scope=project:<id>：进来就落在那个项目的范围里，不是默认「个人」。
+  const [scopeKey, setScopeKey] = useState<string>(() => {
+    const initial = useRouteStore.getState().route.query.get('scope');
+    return initial && initial !== '' ? initial : 'personal';
+  });
   const projects = useProjectStore((state) => state.projects);
   const allEntries = useMemo(() => [...(data?.entries ?? []), ...notes], [data?.entries, notes]);
   const scopes = useMemo(() => {
@@ -615,6 +623,20 @@ export function MemoryScene() {
                 ))}
               </nav>
               <div className="min-w-0 flex-1 space-y-3">
+                {scopeKey.startsWith('project:') ? (
+                  <p className="text-1 text-ink-3" data-kind="memory-scope-filter">
+                    只看项目：
+                    {projects?.find((project) => 'project:' + project.id === scopeKey)?.name ??
+                      scopeKey.slice('project:'.length)}
+                  </p>
+                ) : null}
+                {mine.length === 0 && kinds.length === 0 ? (
+                  <p className="rounded-info border border-dashed border-line-2 px-2.5 py-2 text-2 text-ink-3" data-kind="memory-empty-reason">
+                    {scopeKey.startsWith('project:')
+                      ? '这个项目还没有记忆。你对 Kind 说「记住……」并提到这个项目，就会有一条。'
+                      : '这个范围还没有记忆条目。'}
+                  </p>
+                ) : null}
                 <div data-kind="memory-group" data-group="binding" className="rounded-card border border-line p-2">
                   <p className="px-1 pb-1 text-1 text-ink-3">
                     你定的 <span className="brand-type">{mine.length}</span>
