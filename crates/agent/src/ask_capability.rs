@@ -37,8 +37,9 @@ struct LiveQuestion {
     questions: Vec<Question>,
     answers: BTreeMap<String, AnswerItem>,
     cancelled: BTreeSet<String>,
-    /// 用户不选选项、直接发送的原文（整批按 dismissed 收尾，工具结果带这句话）。
-    direct: Option<String>,
+    /// 用户不选选项、直接发送的那条消息（整批按 dismissed 收尾，工具结果带它的文字；
+    /// 原消息随事件记成 user/message，来源=用户，供原话核对）。
+    direct: Option<DirectReply>,
     /// 整批 settle（全部答完或撤销）时唤醒 hook；只发一次。
     deliver: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -84,8 +85,18 @@ struct SettledLive {
     answers: Vec<(String, AnswerItem)>,
     /// 被撤销的问题 id（按问题顺序）。
     cancelled: Vec<String>,
-    /// 直接发送的原文；Some 时工具结果写「用户没有选，直接说了：<原话>」。
-    direct: Option<String>,
+    /// 直接发送的那条消息；Some 时工具结果写「用户没有选，直接说了：<原话>」，
+    /// 原消息记成 user/message（来源=用户）。
+    direct: Option<DirectReply>,
+}
+
+/// 问题卡等待时用户不选选项、直接发送的那条消息。
+struct DirectReply {
+    /// 给工具结果看的文字（含附件/引用/对象引用的转述）。
+    text: String,
+    /// 原消息；记成 user/message 用（图片/引用/对象引用块随消息一起留）。
+    /// None = 旧入口（没有原消息），不记 user/message。
+    message: Option<model::Message>,
 }
 
 /// 恢复的问题整批答完：driver 写 question/answered 并投递迟到回答。
@@ -289,7 +300,7 @@ impl AskState {
 
     /// 用户不等选项、直接发送一句话回答整批。未答的问题记撤销（dismissed），
     /// 已答的保留；钩子把「用户没有选，直接说了：<原话>」作为工具结果，本轮继续。
-    fn reply_direct(&self, text: String) -> bool {
+    fn reply_direct(&self, text: String, message: Option<model::Message>) -> bool {
         let mut live = self.live.lock().expect("agent 问题锁被毒化");
         let Some(live) = live.as_mut() else {
             return false;
@@ -303,7 +314,7 @@ impl AskState {
         for question_id in open {
             live.cancelled.insert(question_id);
         }
-        live.direct = Some(text);
+        live.direct = Some(DirectReply { text, message });
         if let Some(deliver) = live.deliver.take() {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -653,8 +664,8 @@ impl Capability for AskCapability {
         self.state.pending_questions()
     }
 
-    fn reply_questions_with_text(&self, text: String) -> bool {
-        self.state.reply_direct(text)
+    fn reply_questions_with_message(&self, text: String, message: Option<model::Message>) -> bool {
+        self.state.reply_direct(text, message)
     }
 
     fn cancel_questions(&self) {
@@ -789,7 +800,19 @@ impl Capability for AskCapability {
                     return Ok(HookOutcome::AbortStep);
                 }
                 if let Some(direct) = &settled.direct {
-                    // 问题卡等回答时用户直接发送（文字/粘贴/附件）= 回答这张卡；
+                    // 问题卡等回答时用户直接发送（文字/粘贴/附件/引用）= 回答这张卡；
+                    // 先把原消息记成 user/message（来源=用户）：原话核对找得到这句，
+                    // 图片/引用/@对象块随消息一起留。
+                    if let Some(message) = direct.message.clone() {
+                        event
+                            .host()
+                            .append(&[EventKind::UserMessage {
+                                turn: settled.turn,
+                                step: settled.step,
+                                message,
+                            }])
+                            .await?;
+                    }
                     // 工具结果带回原文，Kind 在同一轮里接着做（不是 ASK_ABORTED 错误）。
                     // （N3）：直接回复的结构化标记放 meta，页面从它派生 replied，
                     // 不再靠匹配工具结果正文（文案怎么改回执都不丢）。
@@ -797,7 +820,7 @@ impl Capability for AskCapability {
                         index,
                         ToolResult::success_with_meta(
                             call.id.clone(),
-                            format!("用户没有选，直接说了：{direct}"),
+                            format!("用户没有选，直接说了：{}", direct.text),
                             serde_json::json!({ "ask_direct_reply": true }),
                         ),
                     ));

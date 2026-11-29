@@ -60,16 +60,16 @@ test('停止只清用户排队消息，程序消息留在队列并照旧送到�
         });
         return response.status;
       };
-      const program = await send({
-        method: 'send',
-        requestId: 'appointment-wake:e2e:queued',
-        content: '定时唤醒到了',
-        delivery: 'follow-up',
-        pastes: [],
-        attachments: [],
-        canvas: null,
-        resultCard: null,
+      // 真程序消息只能由内核内部发出：e2e 用 debug 专用钩子模拟（origin=program）。
+      const programResponse = await fetch('/__e2e/program-message', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          requestId: 'appointment-wake:e2e:queued',
+          text: '定时唤醒到了',
+        }),
       });
+      const program = programResponse.status;
       const user = await send({
         method: 'send',
         requestId: 'user-queue-1',
@@ -82,7 +82,7 @@ test('停止只清用户排队消息，程序消息留在队列并照旧送到�
       });
       return { program, user };
     });
-    expect(status.program).toBe(200);
+    expect(status.program).toBe(204);
     expect(status.user).toBe(200);
 
     await page.locator('[data-kind="stop"]').click();

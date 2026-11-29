@@ -91,6 +91,62 @@ async fn background_job_completion_notifies_next_request() {
     assert!(saw_job_completed, "缺 JobCompleted 事件");
 }
 
+/// D181：后台作业完成通知经 enqueue_context 注入，来源必须标 program；
+/// 页面不把它画成用户气泡，「用户原话」核对也不把它当用户说的话。
+#[tokio::test]
+async fn background_job_completion_notice_is_a_program_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(SequenceResponder::new(vec![
+            sse(tool_calls_with_inputs_sse(&[(
+                "call_0",
+                "bash",
+                json!({
+                    "description": "test command", "command": "while [ ! -f go ]; do :; done; printf 'done\n'",
+                    "run_in_background": true
+                }),
+            )])),
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(FINAL_TEXT_SSE.to_owned()),
+        ]))
+        .mount(&server)
+        .await;
+    let (agent, data_dir, cwd, session_id) = setup_agent(&server.uri(), ToolSet::builtin()).await;
+    agent
+        .send(UserMessage::text("后台跑一下"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    let mut settled_events = agent.subscribe_session_events();
+    fs::write(cwd.path().join("go"), "").unwrap();
+    wait_job_settled(&mut settled_events).await;
+    agent.idle().await;
+
+    let store = session::SessionStore::open_read_only(data_dir.path(), &session_id).unwrap();
+    let notice = store
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::UserMessage { message, .. } => {
+                let text = message
+                    .content
+                    .iter()
+                    .filter_map(model::ContentBlock::as_text)
+                    .collect::<String>();
+                text.contains("background job bash-")
+                    .then(|| message.clone())
+            }
+            _ => None,
+        })
+        .expect("作业完成通知要进会话日志");
+    assert_eq!(
+        notice.origin,
+        model::MessageOrigin::program("inject"),
+        "作业完成通知是程序注入，来源要标 program"
+    );
+}
+
 /// 一轮结束后 agent 空闲、后台命令还在跑：记着轮号，按停止能杀掉命令且不叫醒。
 #[tokio::test]
 async fn idle_agent_with_a_running_background_job_can_still_be_stopped() {

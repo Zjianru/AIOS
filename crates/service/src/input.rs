@@ -226,10 +226,10 @@ impl RootHost {
         if blocks.is_empty() {
             return Err(ServiceError::MessageEmpty);
         }
-        Ok(UserMessage::with_request_id(
-            blocks,
-            request.request_id.clone(),
-        ))
+        Ok(
+            UserMessage::with_request_id(blocks, request.request_id.clone())
+                .with_origin(model::MessageOrigin::User),
+        )
     }
 
     /// 候选整表预算 20：先文件后对象，文件占满就不再给对象。

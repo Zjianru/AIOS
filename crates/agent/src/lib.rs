@@ -40,7 +40,10 @@ pub use assembly::{AgentOpenOptions, ToolPolicy};
 pub use error::{AgentError, ManualCompactionErrorCode};
 pub use inbox::Delivery;
 pub use instructions::{MAX_CHAIN_BYTES, MAX_SOURCE_BYTES};
-pub use program_messages::{is_program_message, is_program_rpc, is_task_relay_rpc};
+pub use program_messages::{
+    is_kind_message, is_program_message, is_program_rpc, is_task_relay_rpc, is_typed_user_message,
+    resolved_origin,
+};
 pub use tool_gate::loaded_skills;
 pub use tool_policy::{DEFAULT_WAIT, NO_WAIT, STOP_AFTER_REPORT};
 pub use warn::{WarningHook, set_warning_hook};
@@ -825,7 +828,13 @@ impl Agent {
     /// 问题卡等回答时，用户直接发送（文字/粘贴/附件）当作回答整批；
     /// 未答问题记 dismissed，工具结果「用户没有选，直接说了：<原话>」，Kind 本轮继续。
     pub fn reply_questions_with_text(&self, text: String) -> bool {
-        self.inner.reply_questions_direct(text)
+        // 兼容旧入口：没有原消息，不记 user/message。
+        self.inner.reply_questions_direct(text, None)
+    }
+
+    /// 问题卡等待时用户直接发送的一条消息 = 回答整批；原消息记成 user/message（来源=用户）。
+    pub fn reply_questions_with_message(&self, text: String, message: model::Message) -> bool {
+        self.inner.reply_questions_direct(text, Some(message))
     }
 
     /// 当前待答问题（等待中 + 重启恢复）；界面服务 从这里接。

@@ -229,7 +229,7 @@ impl ServiceHost {
     /// 发消息：requestId 幂等（DSH prompt 的 requestId；判定在 Agent 的 durable rpcId 上：
     /// 同一 id 已进 inbox 或已落日志就不再插入，重启后仍然有效）。
     pub async fn send(&self, request: SendRequest) -> Result<SendResponse, ServiceError> {
-        let message = UserMessage::text(request.content);
+        let message = UserMessage::text(request.content).with_origin(model::MessageOrigin::User);
         self.send_message(&request.request_id, message, request.delivery)
             .await
     }
@@ -241,14 +241,24 @@ impl ServiceHost {
         message: UserMessage,
         delivery: DeliveryMode,
     ) -> Result<SendResponse, ServiceError> {
-        // 问题卡等回答时，任何一次会唤醒的发送都当回答这张卡：不进 inbox、
-        // 不产生 user/message，工具结果带回原文/粘贴原文/附件位置和大小，本轮继续。
+        // 问题卡等回答时，用户自己说的一句当回答这张卡：不排下一轮，工具结果带回原话
+        // （图片/引用/@对象也转述），原消息记成 user/message，本轮继续。
+        // 程序注入的 Steer（任务报回/唤醒等）不是回答：按原路投递。
         let wakes = !matches!(delivery, DeliveryMode::Inject);
         let delivery: agent::Delivery = delivery.into();
-        if wakes && self.agent.is_running() && !self.agent.pending_questions().is_empty() {
+        if wakes
+            && self.agent.is_running()
+            && !self.agent.pending_questions().is_empty()
+            && agent::is_typed_user_message(message.as_message())
+        {
             let _serialized = self.send_lock.lock().await;
             let text = question_reply_text(message.as_message());
-            if self.agent.reply_questions_with_text(text) {
+            // 记下来的原消息带上这次请求的 rpcId（幂等/追溯与正常发送一致）。
+            let mut direct = message.as_message().clone();
+            direct.source = model::MessageSource::User {
+                rpc_id: Some(request_id.to_owned()),
+            };
+            if !text.trim().is_empty() && self.agent.reply_questions_with_message(text, direct) {
                 return Ok(SendResponse {
                     request_id: request_id.to_owned(),
                     accepted: true,
@@ -422,7 +432,31 @@ fn question_reply_text(message: &Message) -> String {
     let mut parts = Vec::new();
     for block in &message.content {
         match block {
+            // 页面来源标记不是用户内容，跳过；粘贴/画布那一句都是用户的话，照原文带。
+            ContentBlock::Text {
+                page_context: Some(_),
+                ..
+            } => {}
             ContentBlock::Text { text, .. } => parts.push(text.clone()),
+            ContentBlock::Image {
+                attachment_id,
+                name,
+                bytes,
+                ..
+            } => parts.push(format!(
+                "图片：{name}（{bytes} 字节，附件 {attachment_id}）"
+            )),
+            ContentBlock::Quote { text, .. } => parts.push(format!("引用：{text}")),
+            ContentBlock::ObjectRef {
+                kind,
+                id,
+                title,
+                version,
+                ..
+            } => {
+                let version = version.map(|v| format!(" 第 {v} 版")).unwrap_or_default();
+                parts.push(format!("对象：{title}（{kind} {id}{version}）"));
+            }
             ContentBlock::File {
                 name, bytes, path, ..
             } => parts.push(format!(

@@ -42,7 +42,10 @@ export function useTaskChatSideData(options: {
 
   const views = useMemo(
     () =>
-      withReportedCompletion(deriveTurnViews(visibleTaskEvents(events), turnLabels()), task?.reportedAt),
+      withReportedCompletion(
+        deriveTurnViews(visibleTaskEvents(events), turnLabels(), { hideProgramMessages: false }),
+        task?.reportedAt,
+      ),
     [events, task],
   );
 

@@ -697,6 +697,7 @@ impl TaskRuntime {
     pub(crate) async fn continue_task(
         self: &Arc<Self>,
         request: TaskContinueRequest,
+        note_from_user: bool,
     ) -> Result<TaskContinueResponse, String> {
         let task_id = TaskId::from(request.task_id.as_str());
         let task = self
@@ -743,7 +744,8 @@ impl TaskRuntime {
         } else {
             self.continue_cause(&task)?
         };
-        let package = self.continue_package(&task, &cause, request.note.as_deref())?;
+        let package =
+            self.continue_package(&task, &cause, request.note.as_deref(), note_from_user)?;
         let Some(attempt) = task.latest_attempt().cloned() else {
             return Err("这个任务还没开跑，不能接着做".to_owned());
         };
@@ -785,7 +787,7 @@ impl TaskRuntime {
             .host
             .send_message(
                 &request_id,
-                UserMessage::text(package),
+                UserMessage::text(package).as_program("follow-up"),
                 DeliveryMode::FollowUp,
             )
             .await;
@@ -876,7 +878,14 @@ impl TaskRuntime {
         task: &Task,
         cause: &ContinueCause,
         note: Option<&str>,
+        note_from_user: bool,
     ) -> Result<String, String> {
+        // 页面「接着改」带来的 note 是用户原话；Kind 的 task_continue 工具带的是它自己的转述。
+        let note_label = if note_from_user {
+            "用户原话"
+        } else {
+            "Kind 的说明"
+        };
         let mut lines = self.version_quote_lines(task);
         let has_quotes = !lines.is_empty();
         if has_quotes {
@@ -895,7 +904,7 @@ impl TaskRuntime {
                     lines.push(format!("Kind 的补充（不算用户要求）：{note}"));
                 }
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("用户原话：{note}"));
+                    lines.push(format!("{note_label}：{note}"));
                 }
                 if let Some(gate) = self
                     .store
@@ -947,7 +956,7 @@ impl TaskRuntime {
                     lines.push(format!("Kind 的补充（不算用户要求）：{note}"));
                 }
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("用户原话：{note}"));
+                    lines.push(format!("{note_label}：{note}"));
                 }
                 if let Some(report) = task.latest_report() {
                     lines.push(format!("上一轮报告：{}", report.summary));
@@ -973,7 +982,7 @@ impl TaskRuntime {
                     .unwrap_or_else(|| ("unknown".to_owned(), String::new()));
                 lines.push("接着做：上一次没交出可用的结果。".to_owned());
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("用户原话：{note}"));
+                    lines.push(format!("{note_label}：{note}"));
                 }
                 lines.push(format!("上一次报告（{state}）：{summary}"));
                 match task.effective_write_scope() {
@@ -1304,8 +1313,7 @@ impl TaskRuntime {
         let line = (is_line_root && task.red_line.has_line()).then(|| {
             crate::red_line::line_fact(&task, &member_refs, &all, &settings, &usage_source, now)
         });
-        let usage_view =
-            crate::red_line::task_usage_view(&task, &member_refs, &all, &usage_source);
+        let usage_view = crate::red_line::task_usage_view(&task, &member_refs, &all, &usage_source);
         Ok(TaskReadResponse {
             task: TaskReadHeader {
                 progress,
@@ -1317,10 +1325,13 @@ impl TaskRuntime {
                     .and_then(|id| self.store.task(id).ok().flatten())
                     .map(|parent| parent.title),
                 usage: Some(usage_view),
-                note: task.note.as_ref().map(|note| crate::protocol::ObjectNoteView {
-                    text: note.text.clone(),
-                    written_at: note.written_at,
-                }),
+                note: task
+                    .note
+                    .as_ref()
+                    .map(|note| crate::protocol::ObjectNoteView {
+                        text: note.text.clone(),
+                        written_at: note.written_at,
+                    }),
                 id: task.id.as_str().to_owned(),
                 title: task.title.clone(),
                 requirement: task.requirement.clone(),
@@ -2000,17 +2011,11 @@ impl TaskRuntime {
             }
             let members: Vec<&tasks::Task> = all
                 .iter()
-                .filter(|candidate| {
-                    crate::red_line::is_under(candidate, &all, root.id.as_str())
-                })
+                .filter(|candidate| crate::red_line::is_under(candidate, &all, root.id.as_str()))
                 .collect();
-            let order =
-                crate::red_line::launch_order(root, &members, &all, &settings, &usage, now);
+            let order = crate::red_line::launch_order(root, &members, &all, &settings, &usage, now);
             let order = (order.0, order.1, order.2, order.3, claim.key.clone());
-            if best
-                .as_ref()
-                .is_none_or(|(current, _)| order > *current)
-            {
+            if best.as_ref().is_none_or(|(current, _)| order > *current) {
                 best = Some((order, claim));
             }
         }
@@ -2053,9 +2058,7 @@ impl TaskRuntime {
             }
             let members: Vec<&tasks::Task> = all
                 .iter()
-                .filter(|candidate| {
-                    crate::red_line::is_under(candidate, &all, root.id.as_str())
-                })
+                .filter(|candidate| crate::red_line::is_under(candidate, &all, root.id.as_str()))
                 .collect();
             let line = crate::red_line::effective_line(root, &settings);
             let progress = crate::red_line::graph_progress(&all, root.id.as_str());
@@ -2126,7 +2129,11 @@ impl TaskRuntime {
         let Some(sender) = self.calendar_events.as_ref() else {
             return;
         };
-        let which = if name == "time" { "时间线" } else { "花费" };
+        let which = if name == "time" {
+            "时间线"
+        } else {
+            "花费"
+        };
         let word = if threshold == "red" { "红" } else { "黄" };
         let event = ServiceEvent {
             seq: 0,
@@ -2565,7 +2572,7 @@ impl TaskRuntime {
             .host
             .send_message(
                 &request_id,
-                UserMessage::text(USAGE_RESUME_NOTE),
+                UserMessage::text(USAGE_RESUME_NOTE).as_program("steer"),
                 DeliveryMode::Steer,
             )
             .await;
@@ -2624,7 +2631,7 @@ impl TaskRuntime {
         let sent = host
             .send_message(
                 &format!("restart:{boot_id}"),
-                UserMessage::text(body.to_string()),
+                UserMessage::text(body.to_string()).as_program("steer"),
                 DeliveryMode::Steer,
             )
             .await;
@@ -2728,7 +2735,7 @@ impl TaskRuntime {
                 mime: None,
             });
         }
-        Ok(UserMessage::new(blocks))
+        Ok(UserMessage::new(blocks).with_origin(model::MessageOrigin::User))
     }
 
     /// 停/结束之后有人说话：按 mode 占席位，在原会话里接着开一次 Attempt，把输入送进去。
@@ -2845,7 +2852,7 @@ impl TaskRuntime {
             .host
             .send_message(
                 &request_id,
-                UserMessage::text(self.resume_note(&task)),
+                UserMessage::text(self.resume_note(&task)).as_program("steer"),
                 DeliveryMode::Steer,
             )
             .await;
@@ -3166,7 +3173,7 @@ impl TaskRuntime {
         let sent = host
             .send_message(
                 &request_id,
-                UserMessage::text(body.to_string()),
+                UserMessage::text(body.to_string()).as_program("inject"),
                 DeliveryMode::Inject,
             )
             .await;
@@ -3509,7 +3516,7 @@ impl TaskRuntime {
         let sent = host
             .send_message(
                 &format!("assignment:{}", task.id),
-                UserMessage::text(assignment),
+                UserMessage::text(assignment).as_program("follow-up"),
                 DeliveryMode::FollowUp,
             )
             .await;
@@ -3636,7 +3643,7 @@ impl TaskRuntime {
         }
         host.send_message(
             &format!("upstream:{}:{}", task.id, attempt_id.0),
-            UserMessage::text(lines.join("\n")),
+            UserMessage::text(lines.join("\n")).as_program("steer"),
             DeliveryMode::Steer,
         )
         .await
@@ -4619,7 +4626,11 @@ impl TaskRuntime {
         let request_id = format!("task-update:{id}:{}", opened.attempt_id);
         let sent = opened
             .host
-            .send_message(&request_id, UserMessage::text(note), DeliveryMode::Steer)
+            .send_message(
+                &request_id,
+                UserMessage::text(note).as_program("steer"),
+                DeliveryMode::Steer,
+            )
             .await;
         if let Err(error) = sent {
             // 说明没送出去：别留一个没人做的空 Attempt。
@@ -4740,7 +4751,11 @@ Kind 的补充（不算用户要求）：{note_text}"
         let request_id = format!("task-requirement:{id}:{}", opened.attempt_id);
         if let Err(error) = opened
             .host
-            .send_message(&request_id, UserMessage::text(note), DeliveryMode::Steer)
+            .send_message(
+                &request_id,
+                UserMessage::text(note).as_program("steer"),
+                DeliveryMode::Steer,
+            )
             .await
         {
             opened.host.shutdown().await;
@@ -4847,7 +4862,7 @@ Kind 的补充（不算用户要求）：{note_text}"
                     .host
                     .send_message(
                         &request_id,
-                        UserMessage::text(STATUS_REQUEST),
+                        UserMessage::text(STATUS_REQUEST).as_program("steer"),
                         DeliveryMode::Steer,
                     )
                     .await
@@ -5062,7 +5077,7 @@ Kind 的补充（不算用户要求）：{note_text}"
                 .host
                 .send_message(
                     &request_id,
-                    UserMessage::text(AFTER_REPORT_STOP),
+                    UserMessage::text(AFTER_REPORT_STOP).as_program("inject"),
                     DeliveryMode::Inject,
                 )
                 .await

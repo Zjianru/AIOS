@@ -306,6 +306,44 @@ fn skill_invocation_source_serializes_dsh_shape() {
 }
 
 #[test]
+fn message_origin_is_additive_and_old_logs_read_unknown() {
+    use crate::{Message, MessageOrigin};
+
+    // 新消息：模型产出=kind、程序注入=program（带投递方式）；序列化在。
+    let assistant = Message::assistant(vec![], "deepseek", "deepseek-flash");
+    assert_eq!(assistant.origin, MessageOrigin::Kind);
+    let json = serde_json::to_value(&assistant).unwrap();
+    assert_eq!(json["origin"], serde_json::json!({"kind": "kind"}));
+
+    let program = Message::user_text_with_request_id("任务报回", "task-report:t:r")
+        .with_origin(MessageOrigin::program("steer"));
+    assert_eq!(program.origin.delivery(), Some("steer"));
+    let json = serde_json::to_value(&program).unwrap();
+    assert_eq!(
+        json["origin"],
+        serde_json::json!({"kind": "program", "delivery": "steer"})
+    );
+
+    // 旧日志：没有 origin 字段 → Unknown；Unknown 序列化不写出（只增字段，旧读法不受影响）。
+    let old_json = serde_json::json!({
+        "id": "00000000-0000-4000-8000-000000000123",
+        "role": "user",
+        "content": [{"type": "text", "text": "旧日志用户话"}],
+        "source": {"kind": "user", "rpcId": "b3a7c5e1-0f6a-4a7b-9c2d-8e4f1a6b0c3d"}
+    });
+    let old: Message = serde_json::from_value(old_json).unwrap();
+    assert_eq!(old.origin, MessageOrigin::Unknown);
+    assert!(serde_json::to_value(&old).unwrap().get("origin").is_none());
+
+    // 用户手打消息由写入方显式标 User（构造器不再自动推断 User source 的归属）。
+    assert_eq!(
+        Message::user_text("hi").origin,
+        MessageOrigin::Unknown,
+        "User source 本身不区分用户手打/程序注入，必须由写入方声明"
+    );
+}
+
+#[test]
 fn result_card_text_asks_for_quote_not_requirement() {
     let text = ContentBlock::result_card_text("task-1", "查一下", 3);
     assert!(text.contains("update_task_requirement"), "{text}");

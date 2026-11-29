@@ -97,7 +97,9 @@ impl Capability for ReminderCapability {
                 host.append(&[EventKind::UserMessage {
                     turn: *turn,
                     step: *step,
-                    message: Message::user_text(reminder),
+                    // 程序注入的重复提醒：来源=程序，不画用户气泡。
+                    message: Message::user_text(reminder)
+                        .with_origin(model::MessageOrigin::program("inject")),
                 }])
                 .await?;
             }

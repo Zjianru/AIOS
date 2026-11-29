@@ -22,12 +22,10 @@ pub struct MemoryRuntime {
     data_dir: std::path::PathBuf,
 }
 
-/// 这条 user 消息是不是用户自己发的（程序送来的不算）；索引和「记住」的闸共用同一张表。
+/// 这条 user 消息是不是用户自己打的（程序送来的不算）；索引和「记住」的闸共用
+/// 同一个读口（agent::is_typed_user_message 读消息来源字段，旧日志在 helper 里回退）。
 pub(crate) fn user_message_sent(message: &model::Message) -> bool {
-    if crate::program_messages::is_program_message(message) {
-        return false;
-    }
-    matches!(message.source, model::MessageSource::User { .. })
+    agent::is_typed_user_message(message)
 }
 
 fn project_name(data_dir: &std::path::Path, id: &str) -> Option<String> {
@@ -665,7 +663,8 @@ mod index_tests {
             .append(&[session::EventKind::UserMessage {
                 turn: 1,
                 step: 1,
-                message: model::Message::user_text("用户说了一句要紧的话"),
+                message: model::Message::user_text("用户说了一句要紧的话")
+                    .with_origin(model::MessageOrigin::User),
             }])
             .unwrap();
         store

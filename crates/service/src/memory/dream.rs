@@ -829,10 +829,6 @@ impl Tool for ConversationReadTool {
     }
 }
 
-fn is_program_prefix(rpc_id: &str) -> bool {
-    crate::program_messages::is_program_rpc(rpc_id)
-}
-
 /// 这次做梦的读窗口：上次成功时间和上次读到的 seq 之前的东西不读。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DreamWindow {
@@ -875,13 +871,8 @@ fn conversation_window_lines(
                 if text.trim().is_empty() {
                     continue;
                 }
-                let read = match &message.source {
-                    model::MessageSource::User { rpc_id } => {
-                        !rpc_id.as_deref().is_some_and(is_program_prefix)
-                    }
-                    _ => false,
-                };
-                if read {
+                // 只读用户自己打的字（来源字段；旧日志在 helper 里回退）。
+                if agent::is_typed_user_message(message) {
                     lines.push((event.seq, format!("[{}] 用户：{}", event.seq, text)));
                 }
             }

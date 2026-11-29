@@ -896,14 +896,12 @@ mod context_parts_tests {
     use serde_json::json;
 
     fn message(role: Role, source: MessageSource, text: &str) -> Message {
-        Message {
-            id: model::MessageId::generate(),
+        Message::with_source(
+            model::MessageId::generate(),
             role,
-            content: vec![ContentBlock::text(text)],
+            vec![ContentBlock::text(text)],
             source,
-            tool_call_id: None,
-            is_error: None,
-        }
+        )
     }
 
     /// 已知 usage：按请求里的文本/工具定义字符数独立折算（不是复用被测估算器）。
@@ -1085,10 +1083,10 @@ mod context_parts_tests {
             ),
             Message::tool_result("call-1", "工具结果", false),
         ];
-        messages.push(Message {
-            id: model::MessageId::generate(),
-            role: Role::User,
-            content: vec![
+        messages.push(Message::with_source(
+            model::MessageId::generate(),
+            Role::User,
+            vec![
                 ContentBlock::File {
                     name: "a.txt".to_owned(),
                     path: Some("/tmp/a.txt".to_owned()),
@@ -1101,10 +1099,8 @@ mod context_parts_tests {
                     source: None,
                 },
             ],
-            source: MessageSource::User { rpc_id: None },
-            tool_call_id: None,
-            is_error: None,
-        });
+            MessageSource::User { rpc_id: None },
+        ));
         let request = model::ToolRequest {
             tools: vec![tool("read", "Read a file", json!({"type": "object"}))],
             history: None,

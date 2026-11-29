@@ -442,6 +442,49 @@ impl ContentBlock {
     }
 }
 
+/// 一条消息的来源（D181 唯一事实）：用户自己打的 / Kind 模型产出 / 程序注入。
+///
+/// 旧会话日志没有这个字段，读出来是 `Unknown`；消费方只在 agent 的
+/// `program_messages` 一处做旧日志回退（rpcId 前缀/冒号），别处不再推断。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum MessageOrigin {
+    /// 旧日志没有来源字段（只读回退用；新消息不写这个值）。
+    #[default]
+    Unknown,
+    /// 用户自己打的字（含用户在页面上直接回答提问卡）。
+    User,
+    /// Kind/模型产出。
+    Kind,
+    /// 程序注入的消息；delivery 是投递方式（steer/follow-up/inject/direct）。
+    Program {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        delivery: String,
+    },
+}
+
+impl MessageOrigin {
+    /// 程序注入；delivery 是投递方式细节（steer/follow-up/inject/direct）。
+    pub fn program(delivery: impl Into<String>) -> Self {
+        Self::Program {
+            delivery: delivery.into(),
+        }
+    }
+
+    /// 旧日志/缺省读出来的未知来源。
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// 程序注入的投递方式（非程序或未知时 None）。
+    pub fn delivery(&self) -> Option<&str> {
+        match self {
+            Self::Program { delivery } if !delivery.is_empty() => Some(delivery),
+            _ => None,
+        }
+    }
+}
+
 /// 一条 provider 无关的消息（DSH MessageBase + 角色字段）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -451,6 +494,9 @@ pub struct Message {
     pub content: Vec<ContentBlock>,
     /// 生产者声明的来源。
     pub source: MessageSource,
+    /// 这条消息是谁产的（D181 唯一事实）；旧日志缺省为 Unknown。
+    #[serde(default, skip_serializing_if = "MessageOrigin::is_unknown")]
+    pub origin: MessageOrigin,
     /// 仅 tool 角色：这条结果回答的调用 id（DSH ToolResultMessage.toolCallId）。
     #[serde(
         rename = "toolCallId",
@@ -463,6 +509,19 @@ pub struct Message {
     pub is_error: Option<bool>,
 }
 
+/// 按 source 推断来源类别：模型产出=kind，工具结果=program；
+/// 用户消息**不在这里自动判**——用户手打和程序注入都是 User source，必须由写入方显式声明
+/// （session_host/input/task-say 标 User，service 程序注入标 program）。
+/// 其余（系统提示/压缩点/记忆与技能注入/恢复问答）沿用各自 source kind，
+/// 来源留 Unknown（消费方只在 program_messages 一处做旧日志回退，行为与旧日志一致）。
+fn origin_for_source(source: &MessageSource) -> MessageOrigin {
+    match source {
+        MessageSource::Model { .. } => MessageOrigin::Kind,
+        MessageSource::Tool { .. } => MessageOrigin::program("direct"),
+        _ => MessageOrigin::Unknown,
+    }
+}
+
 impl Message {
     /// 通用构造（新消息；id/source 由具体构造器给）。
     pub fn with_source(
@@ -471,14 +530,22 @@ impl Message {
         content: Vec<ContentBlock>,
         source: MessageSource,
     ) -> Self {
+        let origin = origin_for_source(&source);
         Self {
             id,
             role,
             content,
             source,
+            origin,
             tool_call_id: None,
             is_error: None,
         }
+    }
+
+    /// 覆盖来源类别（程序注入的用户消息、直接回答提问卡等用）。
+    pub fn with_origin(mut self, origin: MessageOrigin) -> Self {
+        self.origin = origin;
+        self
     }
 
     /// 通用构造（测试/派生用）：生成新 id，source 按角色推断；
@@ -683,6 +750,7 @@ impl Message {
             source: MessageSource::Tool {
                 call_id: tool_use_id.clone(),
             },
+            origin: MessageOrigin::program("direct"),
             tool_call_id: Some(tool_use_id),
             is_error: if is_error { Some(true) } else { None },
         }
@@ -718,6 +786,16 @@ impl UserMessage {
 
     pub fn as_message(&self) -> &Message {
         &self.0
+    }
+
+    /// 标成程序注入（投递方式细节写进来；服务端程序消息用）。
+    pub fn as_program(self, delivery: impl Into<String>) -> Self {
+        Self(self.0.with_origin(MessageOrigin::program(delivery)))
+    }
+
+    /// 覆盖来源类别（直接回答提问卡记为用户消息等）。
+    pub fn with_origin(self, origin: MessageOrigin) -> Self {
+        Self(self.0.with_origin(origin))
     }
 
     pub fn into_message(self) -> Message {

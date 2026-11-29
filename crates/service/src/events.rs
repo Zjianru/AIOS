@@ -62,12 +62,49 @@ pub(crate) fn service_event(event: &session::Event) -> ServiceEvent {
     if let Some(object) = data.as_object_mut() {
         object.remove("type");
     }
+    fill_legacy_origins(&event.kind, &mut data);
     ServiceEvent {
         seq: event.seq,
         time: event.time,
         event_type: event.kind.type_name().to_owned(),
         data,
         cause: failure_cause(&event.kind),
+    }
+}
+
+/// 旧日志的消息没有来源字段：在推送口用唯一 helper 回退后补上，
+/// 页面只读 origin（不再自己维护一份 rpcId 前缀表）。
+fn fill_legacy_origins(kind: &session::EventKind, data: &mut serde_json::Value) {
+    let messages: Vec<(&model::Message, &mut serde_json::Value)> = match kind {
+        session::EventKind::UserMessage { message, .. }
+        | session::EventKind::AssistantMessage { message, .. } => data
+            .get_mut("message")
+            .map(|value| vec![(message, value)])
+            .unwrap_or_default(),
+        session::EventKind::InboxSpliced { inserted, .. } => {
+            let Some(array) = data.get_mut("inserted").and_then(|value| value.as_array_mut())
+            else {
+                return;
+            };
+            inserted
+                .iter()
+                .zip(array.iter_mut())
+                .filter(|(_, value)| value.is_object())
+                .collect()
+        }
+        _ => return,
+    };
+    for (message, value) in messages {
+        if !message.origin.is_unknown() {
+            continue;
+        }
+        let resolved = agent::resolved_origin(message);
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "origin".to_owned(),
+                serde_json::to_value(resolved).unwrap_or(serde_json::Value::Null),
+            );
+        }
     }
 }
 
