@@ -1076,6 +1076,10 @@ pub struct ProjectView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
     pub created_at: i64,
+    /// 最近碰过的时间（D168）；页面按它排序、显示最近动过。
+    pub touched_at: i64,
+    /// 项目色 hex（存在项目事实里，刷新不变）。
+    pub color: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2444,7 +2448,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 50;
+pub const PROTOCOL_VERSION: u64 = 51;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

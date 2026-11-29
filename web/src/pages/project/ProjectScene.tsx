@@ -260,8 +260,10 @@ function ProjectPage() {
       <div className="mx-auto w-full max-w-[860px] px-6 py-5">
         <div className="flex items-center gap-2">
           <span
+            data-kind="project-color"
+            data-color={project.color}
             className="grid size-[18px] shrink-0 place-items-center rounded-badge text-[10px] font-semibold text-white"
-            style={{ backgroundColor: projectColor(projectIndex) }}
+            style={{ backgroundColor: project.color || projectColor(projectIndex) }}
           >
             {projectCode(project.name)}
           </span>
@@ -330,6 +332,15 @@ function ProjectPage() {
             <span className="mt-0.5 block text-1 text-ink-3" data-kind="project-dir-note">
               派任务时预填成任务的目录。不占这个文件夹，也不限定任务能写哪里。
             </span>
+          </dd>
+          <dt className="text-1 text-ink-3">最近动过</dt>
+          <dd className="text-1 text-ink-3" data-kind="project-touched-at">
+            {new Date(project.touchedAt).toLocaleString('zh-CN', {
+              month: 'numeric',
+              day: 'numeric',
+              hour: '2-digit',
+              minute: '2-digit',
+            })}
           </dd>
           <dt className="text-1 text-ink-3">建于</dt>
           <dd className="text-1 text-ink-3" data-kind="project-created-at">

@@ -4208,6 +4208,13 @@ impl TaskRuntime {
             .store
             .create_task_once_with_constraints(draft, policy, constraints, &key, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        if created
+            && let Some(project_id) = task.project_id.as_deref()
+            && let Some(projects) = &self.projects
+        {
+            let _ = projects.touch(project_id, Self::now());
+            self.notify_projects_changed();
+        }
         self.mark_dispatched(&conversation, &task);
         self.fill_red_line(&task, estimate_cost_usd, estimate_minutes);
         self.wake();
@@ -4424,10 +4431,17 @@ impl TaskRuntime {
             subtasks: frozen_subtasks,
         };
         // T053：同一个 call id 重试返回同一张图，不建第二张。
-        let (root, _created) = self
+        let (root, created) = self
             .store
             .create_graph_once_with_constraints(graph, constraints, call_id, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        if created
+            && let Some(project_id) = root.project_id.as_deref()
+            && let Some(projects) = &self.projects
+        {
+            let _ = projects.touch(project_id, Self::now());
+            self.notify_projects_changed();
+        }
         self.mark_dispatched(&conversation, &root);
         self.fill_red_line(&root, estimate_cost_usd, estimate_minutes);
         self.wake();

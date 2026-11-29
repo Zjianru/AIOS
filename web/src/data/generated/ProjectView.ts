@@ -3,4 +3,12 @@
 /**
  * 项目视图。code（首字）和颜色由页面按列表顺序算，不进协议/库。
  */
-export type ProjectView = { id: string, name: string, goal: string, dir?: string | null, createdAt: number, };
+export type ProjectView = { id: string, name: string, goal: string, dir?: string | null, createdAt: number,
+/**
+ * 最近碰过的时间（D168）；页面按它排序、显示最近动过。
+ */
+touchedAt: number,
+/**
+ * 项目色 hex（存在项目事实里，刷新不变）。
+ */
+color: string, };

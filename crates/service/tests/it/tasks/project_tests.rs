@@ -50,8 +50,11 @@ async fn project_protocol_create_update_list_and_task_assignment() {
         "~ 展开成绝对路径（不要求目录存在）"
     );
     let json = serde_json::to_value(&created).unwrap();
-    assert!(json["project"].get("code").is_none());
-    assert!(json["project"].get("color").is_none());
+    assert!(json["project"].get("code").is_none(), "首字由页面算");
+    // 颜色 hex 与 touched_at 是项目事实，走项目读接口（D168）。
+    let color = json["project"]["color"].as_str().expect("颜色 hex");
+    assert!(color.starts_with('#') && color.len() == 7, "{color}");
+    assert!(json["project"]["touchedAt"].as_i64().is_some());
 
     let listed = fixture
         .host
@@ -101,6 +104,11 @@ async fn project_protocol_create_update_list_and_task_assignment() {
     };
     assert_eq!(renamed.project.name, "清河农技站");
     assert_eq!(renamed.project.dir.as_deref(), Some("/tmp"));
+    assert_eq!(renamed.project.color, created.project.color, "改项目不改颜色");
+    assert!(
+        renamed.project.touched_at >= created.project.touched_at,
+        "改项目算碰过"
+    );
 
     let store = store_helpers::tasks_store(fixture.data());
     let task = store.create_task(draft("归项目"), 1).unwrap();
@@ -116,6 +124,19 @@ async fn project_protocol_create_update_list_and_task_assignment() {
         panic!("不是 task_set_project");
     };
     assert_eq!(assigned.changed, vec![task.id.as_str().to_owned()]);
+    // 把任务挂到项目也算「碰过」：项目读接口的 touchedAt 前进。
+    let after_assign = fixture
+        .host
+        .dispatch(Call::ProjectList(service::ProjectListRequest {}))
+        .await
+        .unwrap();
+    let Response::ProjectList(after_assign) = after_assign else {
+        panic!("不是 project_list");
+    };
+    assert!(
+        after_assign.projects[0].touched_at >= renamed.project.touched_at,
+        "任务挂到项目算碰过"
+    );
     assert_eq!(
         store.task(&task.id).unwrap().unwrap().project_id.as_deref(),
         Some(renamed.project.id.as_str())

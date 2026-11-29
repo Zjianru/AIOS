@@ -65,7 +65,7 @@ export const useProjectStore = create<ProjectState>()((set) => ({
     const response = await projectCreate(input);
     set((state) => ({
       projects: [...(state.projects ?? []), response.project].sort(
-        (left, right) => left.createdAt - right.createdAt,
+        (left, right) => right.touchedAt - left.touchedAt || right.createdAt - left.createdAt,
       ),
       error: null,
     }));
@@ -74,9 +74,9 @@ export const useProjectStore = create<ProjectState>()((set) => ({
   update: async (id, input) => {
     const response = await projectUpdate({ id, ...input });
     set((state) => ({
-      projects: (state.projects ?? []).map((project) =>
-        project.id === id ? response.project : project,
-      ),
+      projects: (state.projects ?? [])
+        .map((project) => (project.id === id ? response.project : project))
+        .sort((left, right) => right.touchedAt - left.touchedAt || right.createdAt - left.createdAt),
       error: null,
     }));
     return response.project;

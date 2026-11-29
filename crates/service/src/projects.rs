@@ -74,7 +74,9 @@ pub(crate) fn update(
         request.dir.as_deref(),
         Some(&request.id),
     )?;
-    let project = store.update(&request.id, draft).map_err(project_error)?;
+    let project = store
+        .update(&request.id, draft, now_ms())
+        .map_err(project_error)?;
     Ok(ProjectUpdateResponse {
         project: view(&project),
     })
@@ -92,9 +94,28 @@ pub(crate) fn set_task_project(
             "项目不存在：{project_id}"
         )));
     }
+    let previous = runtime
+        .store()
+        .task(&tasks::TaskId::from(request.task_id.as_str()))
+        .ok()
+        .flatten()
+        .and_then(|task| task.project_id);
     let changed = runtime
         .set_task_project(&request.task_id, request.project_id.as_deref())
         .map_err(|error| ServiceError::TaskUnavailable(error.to_string()))?;
+    if !changed.is_empty() {
+        // 挂/换项目都算「碰过」：新项目与旧项目各记一次（D168）。
+        let now = now_ms();
+        if let Some(project_id) = request.project_id.as_deref() {
+            let _ = store.touch(project_id, now);
+        }
+        if let Some(previous) = previous.as_deref()
+            && Some(previous) != request.project_id.as_deref()
+        {
+            let _ = store.touch(previous, now);
+        }
+        runtime.notify_projects_changed();
+    }
     Ok(TaskSetProjectResponse {
         task_id: request.task_id,
         project_id: request.project_id,
@@ -172,6 +193,8 @@ fn view(project: &tasks::Project) -> ProjectView {
             .as_ref()
             .map(|dir| dir.to_string_lossy().to_string()),
         created_at: project.created_at,
+        touched_at: project.touched_at,
+        color: project.color.clone(),
     }
 }
 
