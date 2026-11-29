@@ -625,6 +625,25 @@ impl RootHost {
         false
     }
 
+    /// 测试钩子：模拟服务内部发一条程序消息（origin=program，进 Kind 根会话投递队列）。
+    #[doc(hidden)]
+    pub async fn send_program_message_for_test(
+        &self,
+        request_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let guard = self.inner.lock().await;
+        let host = guard.as_ref().ok_or_else(|| "根会话没开".to_owned())?;
+        host.send_message(
+            request_id,
+            model::UserMessage::text(text).as_program("follow-up"),
+            crate::protocol::DeliveryMode::FollowUp,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("程序消息没送出去：{error}"))
+    }
+
     /// 测试钩子：往根会话追加一条程序消息（origin=program，事实与 service 程序注入同一份）。
     #[doc(hidden)]
     pub async fn append_program_message_for_test(

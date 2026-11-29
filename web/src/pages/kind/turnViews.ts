@@ -167,6 +167,8 @@ export function placeManualDividers(views: TurnViewData[]): TurnViewData[] {
 export function deriveTurnViews(
   events: ServiceEvent[],
   labels: TurnLabels = {},
+  /** 任务对话是执行过程记录，注入的说明照旧显示；Kind 主对话隐藏程序消息。 */
+  options: { hideProgramMessages?: boolean } = {},
 ): TurnViewData[] {
   interface Raw {
     turn: number;
@@ -597,7 +599,7 @@ export function deriveTurnViews(
         }
         // 固定块补发等程序消息：只进模型请求，不画成用户气泡（读来源字段）。
         // 坏 JSON 的 task-report 解析不出卡，退回原始文本气泡，不按程序消息吞掉（旧行为）。
-        if (isProgramMessage(data.message)) {
+        if (options.hideProgramMessages !== false && isProgramMessage(data.message)) {
           const rpcId = userRpcIdOf(data.message);
           const fallbackToBubble =
             rpcId?.startsWith('task-report:') || rpcId?.startsWith('appointment-wake:');
