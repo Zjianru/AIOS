@@ -97,13 +97,17 @@ async fn no_chain_omitted_line_carries_the_attachment_id_and_stays_frozen() {
     let first = wait_request(&server, 1).await;
     let first_text = first[0].to_string();
     assert!(
-        first_text.contains("attachments: ") && first_text.contains(&id),
-        "D120 行要带附件 id：{first_text}"
+        first_text.contains("附件 id") && first_text.contains(&id),
+        "第三种要带附件 id：{first_text}"
     );
     let first_omitted = omitted_text(&first[0]);
     assert!(
-        !first_omitted.contains("vision_describe"),
-        "没填链时 D120 行不要宣传工具：{first_omitted}"
+        first_omitted.contains("vision_describe"),
+        "第三种要提示调 vision_describe：{first_omitted}"
+    );
+    assert!(
+        !first_omitted.contains("由视觉模型读取"),
+        "没有描述时不能标视觉模型：{first_omitted}"
     );
     host.dispatch(Call::Send(request("vision-2", &id)))
         .await
@@ -159,7 +163,7 @@ fn omitted_text(body: &serde_json::Value) -> String {
         .flatten()
         .flat_map(|message| message["content"].as_array().into_iter().flatten())
         .filter_map(|block| block["text"].as_str())
-        .find(|text| text.contains("image omitted"))
+        .find(|text| text.contains("附件 id"))
         .unwrap_or_default()
         .to_owned()
 }
@@ -229,8 +233,12 @@ async fn configured_vision_chain_replaces_the_image_with_a_described_note() {
     let bodies = wait_request(&server, 2).await;
     let described = bodies[1].to_string();
     assert!(
-        described.contains("红色按钮在右上角") && described.contains("此前由视觉模型读取"),
-        "主请求应换成形态 2：{described}"
+        described.contains("红色按钮在右上角") && described.contains("由视觉模型读取"),
+        "主请求应换成本轮描述：{described}"
+    );
+    assert!(
+        !described.contains("此前由视觉模型读取"),
+        "本轮描述不写「此前」：{described}"
     );
     assert!(
         !described.contains("image omitted"),

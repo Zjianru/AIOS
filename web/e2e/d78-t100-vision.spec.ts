@@ -92,7 +92,8 @@ test('D78 转述：主模型看不了图，看图链 MiniMax-M3 自动描述后�
       noteFiles.map((name) => readFile(path.join(fixture.dataDir, 'sessions', name), 'utf8')),
     );
     const joined = notes.join('');
-    expect(joined).toContain('此前由视觉模型读取');
+    expect(joined).toContain('由视觉模型读取');
+    expect(joined).not.toContain('此前由视觉模型读取');
     expect(joined).not.toContain('没有给出描述');
     const answer = (
       await page.locator('[data-kind="assistant-answer"], [data-kind="answer"]').last().innerText()

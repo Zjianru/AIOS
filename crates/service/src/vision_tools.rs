@@ -1,5 +1,10 @@
 //! 看图工具：15 个工具默认注册，图片操作全在本机做。
 
+mod ground;
+mod local;
+mod ocr;
+mod screenshot;
+
 use std::sync::Arc;
 
 use crate::vision_runtime::DescribeImage;
@@ -288,7 +293,8 @@ impl VisionTools {
         let result = match name {
             "vision_bootstrap" => self.bootstrap(&call.id),
             "vision_describe" => self.describe(&call, &args).await,
-            "vision_ground" | "vision_detect" => self.ground(&call, &args).await,
+            "vision_ground" => self.ground(&call, &args).await,
+            "vision_detect" => self.detect(&call, &args).await,
             "vision_crop" => self.crop(&call, &args),
             "vision_pixel_diff" => self.pixel_diff(&call, &args),
             "vision_colors" => self.colors(&call, &args),
@@ -296,11 +302,10 @@ impl VisionTools {
             "vision_materialize" => self.materialize(&call, &args, &call.id, context),
             "vision_html_screenshot" => self.html_screenshot(&call, &args),
             "vision_screenshot" => self.desktop_screenshot(&call.id),
-            "vision_ocr" | "vision_long_screenshot_ocr" => self.local_ocr(&call, &args),
-            "vision_trace" | "vision_extract_foreground" => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                "这个本机图片操作还在下一张票里。",
-            )),
+            "vision_ocr" => self.local_ocr(&call, &args, false),
+            "vision_long_screenshot_ocr" => self.local_ocr(&call, &args, true),
+            "vision_trace" => self.trace(&call, &args),
+            "vision_extract_foreground" => self.extract_foreground(&call, &args),
             _ => Err(ToolFailure::plain("未知看图工具")),
         };
         match result {
@@ -309,48 +314,40 @@ impl VisionTools {
         }
     }
 
-    fn local_ocr(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
-        let id = Self::arg_string(args, "attachment_id")?;
-        let (bytes, stored) = self.read_image(&id)?;
-        let Some(dir) = crate::installer::installed_dir(&self.data_dir, "pp-ocrv6-small") else {
+    fn ensure_vision_chain(&self) -> Result<(), ToolFailure> {
+        if self.settings().models.is_empty() {
             return Err(ToolFailure::coded(
-                "OCR_MODEL_MISSING",
-                "本机 OCR 模型还没装。让 Kind 出安装卡（pp-ocrv6-small），点确认下载后再读。",
-            ));
-        };
-        let engine = ocr::load_from_package_dir(&dir)
-            .map_err(|error| ToolFailure::coded("OCR_MODEL_MISSING", error.to_string()))?;
-        let output = engine
-            .recognize_bytes(&bytes)
-            .map_err(|error| ToolFailure::coded("OCR_RUN_FAILED", error.to_string()))?;
-        if output.text.trim().is_empty() {
-            return Err(ToolFailure::coded(
-                "OCR_EMPTY",
-                "本机 OCR 没读到文字；可以交给看图模型再试。",
+                "VISION_CHAIN_NOT_CONFIGURED",
+                "没有填看图模型；先去设置 › 模型与连接 › 看图添加一个能看图的模型。",
             ));
         }
-        let lines: Vec<Value> = output
-            .lines
-            .iter()
-            .map(|line| {
-                json!({
-                    "text": line.text,
-                    "confidence": line.confidence,
-                    "bbox": line.bbox,
-                })
-            })
-            .collect();
-        Ok(ToolResult::success_with_meta(
-            &call.id,
-            output.text,
-            json!({
-                "attachmentId": id,
-                "attachmentName": stored.name,
-                "confidence": output.confidence,
-                "lines": lines,
-                "local": true,
-            }),
-        ))
+        Ok(())
+    }
+
+    fn describe_failure(failure: DescribeFailure) -> ToolFailure {
+        match failure {
+            DescribeFailure::RateLimited { retry_after_ms } => ToolFailure::coded(
+                "VISION_RATE_LIMITED",
+                format!(
+                    "看图后端限流，{} 秒后再试。",
+                    retry_after_ms.unwrap_or(60_000) / 1000
+                ),
+            ),
+            DescribeFailure::Auth => ToolFailure::coded(
+                "VISION_AUTH_FAILED",
+                "看图后端鉴权失败；去设置 › 模型与连接检查这个连接。",
+            ),
+            DescribeFailure::Timeout => {
+                ToolFailure::coded("VISION_TIMEOUT", "看图后端超时，没有返回描述。")
+            }
+            DescribeFailure::UnsupportedContent(_) => ToolFailure::coded(
+                "VISION_UNSUPPORTED_CONTENT",
+                "这个后端只认文字，不接受图片内容。",
+            ),
+            DescribeFailure::Other(message) => {
+                ToolFailure::coded("VISION_BACKEND_ERROR", format!("看图失败：{message}"))
+            }
+        }
     }
 
     fn bootstrap(&self, call_id: &str) -> Result<ToolResult, ToolFailure> {
@@ -377,6 +374,7 @@ impl VisionTools {
 
     async fn describe(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
         let id = Self::arg_string(args, "attachment_id")?;
+        self.ensure_vision_chain()?;
         let (bytes, stored) = self.read_image(&id)?;
         let image = DescribeImage {
             attachment_id: id.clone(),
@@ -386,366 +384,15 @@ impl VisionTools {
             bytes,
             prompt: None,
         };
-        match self.runtime.describe_now(&image).await {
-            Ok(text) => Ok(ToolResult::success_with_meta(
-                &call.id,
-                text,
-                json!({ "attachmentId": id, "imageAttachments": [id] }),
-            )),
-            Err(DescribeFailure::RateLimited { retry_after_ms }) => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                format!(
-                    "本轮看图不可用（限流，{} 秒后重试）。",
-                    retry_after_ms.unwrap_or(60_000) / 1000
-                ),
-            )),
-            Err(DescribeFailure::Auth) => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                "本轮看图不可用（后端鉴权失败）。",
-            )),
-            Err(DescribeFailure::Timeout) => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                "本轮看图不可用（后端超时）。",
-            )),
-            Err(DescribeFailure::UnsupportedContent(_)) => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                "这个看图后端只认文字，不接受图片内容。",
-            )),
-            Err(DescribeFailure::Other(message)) => {
-                Err(ToolFailure::plain(format!("本轮看图不可用：{message}")))
-            }
-        }
-    }
-
-    async fn ground(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
-        let id = Self::arg_string(args, "attachment_id")?;
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let (bytes, stored) = self.read_image(&id)?;
-        let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
-        let (width, height) = image.dimensions();
-        // 有看图链时让模型给归一化 bbox；没有链/回答不合格式才退回调用方给的框。
-        let mut bbox = Self::bbox_normalized(args)?;
-        if !self.settings().models.is_empty() {
-            let prompt = format!(
-                "在图片里找「{query}」的位置。只输出 JSON：键 bbox 的值是 [x,y,w,h]，坐标按图片宽高归一化到 0–1000；找不到就让 bbox 为 null。不要输出别的字。"
-            );
-            let ask = DescribeImage {
-                attachment_id: id.clone(),
-                name: stored.name.clone(),
-                mime: stored.mime.clone(),
-                path: Some(stored.path.to_string_lossy().into_owned()),
-                bytes: bytes.clone(),
-                prompt: Some(prompt),
-            };
-            if let Ok(text) = self.runtime.describe_now(&ask).await
-                && let Some(parsed) = parse_bbox(&text)
-            {
-                bbox = parsed;
-            }
-        }
-        let x = bbox[0] * i64::from(width) / 1000;
-        let y = bbox[1] * i64::from(height) / 1000;
-        let w = bbox[2] * i64::from(width) / 1000;
-        let h = bbox[3] * i64::from(height) / 1000;
-        let annotated = vision::ops::annotate(&image, x, y, w, h);
-        let crop = vision::ops::crop(&image, x, y, w, h);
-        let annotated_bytes = vision::ops::encode_png(&annotated).map_err(ToolFailure::plain)?;
-        let crop_bytes = vision::ops::encode_png(&crop).map_err(ToolFailure::plain)?;
-        let annotated = self.store_png("ground-annotated.png", &annotated_bytes)?;
-        let crop = self.store_png("ground-crop.png", &crop_bytes)?;
-        let meta = Self::image_meta(&[&annotated, &crop]);
-        let mut meta = meta;
-        meta["bbox"] = json!([x, y, w, h]);
-        if let Ok(mut last) = self.last_images.lock() {
-            *last = vec![annotated.id.clone(), crop.id.clone()];
-        }
-        let text = format!(
-            "找到「{query}」（附件 {}）：原图 bbox {},{},{},{}；标注图 id={}，放大图 id={}。调 vision_present 时把这两个 id 原样传入。",
-            stored.name, x, y, w, h, annotated.id, crop.id
-        );
-        Ok(ToolResult::success_with_meta(&call.id, text, meta))
-    }
-
-    fn crop(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
-        let id = Self::arg_string(args, "attachment_id")?;
-        let (bytes, _stored) = self.read_image(&id)?;
-        let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
-        let (width, height) = image.dimensions();
-        let bbox = Self::bbox_normalized(args)?;
-        let x = bbox[0] * i64::from(width) / 1000;
-        let y = bbox[1] * i64::from(height) / 1000;
-        let w = bbox[2] * i64::from(width) / 1000;
-        let h = bbox[3] * i64::from(height) / 1000;
-        let cropped = vision::ops::crop(&image, x, y, w, h);
-        let annotated = vision::ops::annotate(&image, x, y, w, h);
-        let out = self.store_png(
-            "crop.png",
-            &vision::ops::encode_png(&cropped).map_err(ToolFailure::plain)?,
-        )?;
-        let boxed = self.store_png(
-            "crop-annotated.png",
-            &vision::ops::encode_png(&annotated).map_err(ToolFailure::plain)?,
-        )?;
-        if let Ok(mut last) = self.last_images.lock() {
-            *last = vec![boxed.id.clone(), out.id.clone()];
-        }
+        let text = self
+            .runtime
+            .describe_now(&image)
+            .await
+            .map_err(Self::describe_failure)?;
         Ok(ToolResult::success_with_meta(
             &call.id,
-            format!("裁剪好了：{x},{y} 起 {w}×{h}；同时给框出位置的图和裁剪图。"),
-            Self::image_meta(&[&boxed, &out]),
-        ))
-    }
-
-    fn pixel_diff(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
-        let first = Self::arg_string(args, "first_attachment_id")?;
-        let second = Self::arg_string(args, "second_attachment_id")?;
-        let threshold = args.get("threshold").and_then(Value::as_u64).unwrap_or(16) as u8;
-        let (left_bytes, _) = self.read_image(&first)?;
-        let (right_bytes, _) = self.read_image(&second)?;
-        let left = vision::ops::decode(&left_bytes).map_err(ToolFailure::plain)?;
-        let right = vision::ops::decode(&right_bytes).map_err(ToolFailure::plain)?;
-        let (changed, ratio, width, height) = vision::ops::pixel_diff(&left, &right, threshold);
-        Ok(ToolResult::success(
-            &call.id,
-            format!(
-                "{changed} 个像素不同（{:.1}%）；重叠区 {width}×{height}。",
-                ratio * 100.0
-            ),
-        ))
-    }
-
-    fn colors(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
-        let id = Self::arg_string(args, "attachment_id")?;
-        let count = args.get("count").and_then(Value::as_u64).unwrap_or(5) as usize;
-        let (bytes, _) = self.read_image(&id)?;
-        let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
-        let colors = vision::ops::dominant_colors(&image, count);
-        let text = colors
-            .iter()
-            .map(|(hex, ratio)| format!("{hex} {:.1}%", ratio * 100.0))
-            .collect::<Vec<_>>()
-            .join("，");
-        Ok(ToolResult::success(
-            &call.id,
-            if text.is_empty() {
-                "没有取到颜色".to_owned()
-            } else {
-                text
-            },
-        ))
-    }
-
-    fn present(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
-        let ids: Vec<String> = args
-            .get("attachment_ids")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if ids.is_empty() {
-            return Err(ToolFailure::plain("至少要一张图"));
-        }
-        let mut entries = Vec::new();
-        for id in &ids {
-            if let Ok((_, stored)) = self.read_image(id) {
-                entries.push(stored);
-            }
-        }
-        if entries.is_empty()
-            && let Ok(last) = self.last_images.lock()
-        {
-            for id in last.iter() {
-                if let Ok((_, stored)) = self.read_image(id) {
-                    entries.push(stored);
-                }
-            }
-        }
-        if entries.is_empty() {
-            return Err(ToolFailure::plain("没有可展示的图片附件"));
-        }
-        let refs: Vec<&tools::attachments::StoredAttachment> = entries.iter().collect();
-        Ok(ToolResult::success_with_meta(
-            &call.id,
-            format!("给你看 {} 张图。", entries.len()),
-            Self::image_meta(&refs),
-        ))
-    }
-
-    fn materialize(
-        &self,
-        _call: &ToolCall,
-        args: &Value,
-        call_id: &str,
-        _context: &ToolContext,
-    ) -> Result<ToolResult, ToolFailure> {
-        let id = Self::arg_string(args, "attachment_id")?;
-        let target = Self::arg_string(args, "path")?;
-        let (bytes, stored) = self.read_image(&id)?;
-        let target_path = if std::path::Path::new(&target).is_absolute() {
-            std::path::PathBuf::from(&target)
-        } else {
-            _context.cwd.join(&target)
-        };
-        tools::check_write(_context, &target_path)?;
-        if let Some(parent) = target_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| ToolFailure::plain(error.to_string()))?;
-        }
-        std::fs::write(&target_path, bytes)
-            .map_err(|error| ToolFailure::plain(error.to_string()))?;
-        Ok(ToolResult::success(
-            call_id,
-            format!(
-                "已放到 {}（{} 字节）。",
-                target_path.display(),
-                stored.bytes
-            ),
-        ))
-    }
-
-    fn html_screenshot(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
-        let html = args.get("html").and_then(Value::as_str);
-        let path = args.get("path").and_then(Value::as_str);
-        let url = args.get("url").and_then(Value::as_str);
-        let width = args.get("width").and_then(Value::as_u64).unwrap_or(1280);
-        let height = args.get("height").and_then(Value::as_u64).unwrap_or(900);
-        let root = self.data_dir.join("vision").join("tmp");
-        std::fs::create_dir_all(&root).map_err(|error| ToolFailure::plain(error.to_string()))?;
-        let source = if let Some(html) = html {
-            let file = root.join(format!("{}.html", call.id));
-            std::fs::write(&file, html).map_err(|error| ToolFailure::plain(error.to_string()))?;
-            file
-        } else if let Some(url) = url {
-            let file = root.join(format!("{}.url", call.id));
-            std::fs::write(&file, url).map_err(|error| ToolFailure::plain(error.to_string()))?;
-            file
-        } else if let Some(path) = path {
-            std::path::PathBuf::from(path)
-        } else {
-            return Err(ToolFailure::plain("要 html、path 或 url"));
-        };
-        let output = root.join(format!("{}.png", call.id));
-        let chrome = find_chrome().ok_or_else(|| {
-            ToolFailure::coded(
-                "VISION_CHROME_UNAVAILABLE",
-                "没找到系统 Chrome，网页截图用不了。",
-            )
-        })?;
-        // 每次独立临时 profile，不碰用户默认 Chrome；结束就删。
-        let profile = tempfile::Builder::new()
-            .prefix("chrome-profile-")
-            .tempdir_in(&root)
-            .map_err(|error| ToolFailure::plain(error.to_string()))?;
-        let chrome_output = std::process::Command::new(chrome)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--no-sandbox",
-                "--hide-scrollbars",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-sync",
-                "--disable-default-apps",
-                "--no-first-run",
-                "--metrics-recording-only",
-                "--disable-features=OptimizationHints,MediaRouter,Translate",
-                "--virtual-time-budget=3000",
-                "--host-resolver-rules=MAP * ~NOTFOUND",
-                // 外网统一指向一个关闭的本地代理，连接必然失败；本地 file:// 不受影响。
-                "--proxy-server=127.0.0.1:9",
-            ])
-            .arg(format!("--user-data-dir={}", profile.path().display()))
-            .arg(format!("--window-size={width},{height}"))
-            .arg(format!("--screenshot={}", output.display()))
-            .arg(if url.is_some() {
-                url.unwrap_or_default().to_owned()
-            } else {
-                format!("file://{}", source.display())
-            })
-            .output()
-            .map_err(|error| ToolFailure::coded("VISION_CHROME_UNAVAILABLE", error.to_string()))?;
-        let stderr = String::from_utf8_lossy(&chrome_output.stderr);
-        let stderr_tail: String = stderr
-            .chars()
-            .rev()
-            .take(4000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        let profile_dir = profile.path().to_path_buf();
-        drop(profile);
-        if !chrome_output.status.success() || !output.exists() {
-            return Err(ToolFailure::coded(
-                "VISION_CHROME_UNAVAILABLE",
-                format!("Chrome 截图失败：{}", stderr_tail.trim()),
-            ));
-        }
-        let bytes =
-            std::fs::read(&output).map_err(|error| ToolFailure::plain(error.to_string()))?;
-        let stored = self.store_png("web-screenshot.png", &bytes)?;
-        let mut meta = Self::image_meta(&[&stored]);
-        meta["offline"] = json!(true);
-        meta["chromeStderr"] = json!(stderr_tail);
-        meta["profileDirRemoved"] = json!(!profile_dir.exists());
-        Ok(ToolResult::success_with_meta(
-            &call.id,
-            "网页截图好了（Chrome 临时 profile，外网被代理挡住）。",
-            meta,
-        ))
-    }
-
-    fn desktop_screenshot(&self, call_id: &str) -> Result<ToolResult, ToolFailure> {
-        let settings = self.settings();
-        if !settings.screen_capture {
-            return Err(ToolFailure::coded(
-                "VISION_SCREENSHOT_DISABLED",
-                "截桌面开关关着；要先在设置 › 模型与连接 › 看图里打开。",
-            ));
-        }
-        match self.permission.check() {
-            ScreenPermissionState::Granted => {}
-            ScreenPermissionState::Denied | ScreenPermissionState::Unknown => {
-                return Err(ToolFailure::coded(
-                    "VISION_SCREEN_PERMISSION_DENIED",
-                    format!(
-                        "系统没给屏幕录制权限；去「系统设置 › 隐私与安全性 › 录屏与系统录音」打开（{SCREEN_SETTINGS_URL}）。"
-                    ),
-                ));
-            }
-        }
-        let root = self.data_dir.join("vision").join("tmp");
-        std::fs::create_dir_all(&root).map_err(|error| ToolFailure::plain(error.to_string()))?;
-        let output = root.join(format!("desktop-{call_id}.png"));
-        let status = std::process::Command::new("screencapture")
-            .args(["-x", "-t", "png"])
-            .arg(&output)
-            .status()
-            .map_err(|error| {
-                ToolFailure::coded("VISION_SCREEN_PERMISSION_DENIED", error.to_string())
-            })?;
-        if !status.success() || !output.exists() {
-            return Err(ToolFailure::coded(
-                "VISION_SCREEN_PERMISSION_DENIED",
-                "截桌面失败；去系统设置检查录屏权限。",
-            ));
-        }
-        let bytes =
-            std::fs::read(&output).map_err(|error| ToolFailure::plain(error.to_string()))?;
-        let stored = self.store_png("desktop.png", &bytes)?;
-        Ok(ToolResult::success_with_meta(
-            call_id,
-            "桌面截图好了。",
-            Self::image_meta(&[&stored]),
+            text,
+            json!({ "attachmentId": id, "imageAttachments": [id] }),
         ))
     }
 }
@@ -779,81 +426,83 @@ impl Tool for VisionTool {
     }
 }
 
-fn find_chrome() -> Option<std::path::PathBuf> {
-    for candidate in [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/usr/bin/google-chrome",
-    ] {
-        let path = std::path::PathBuf::from(candidate);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-fn parse_bbox(text: &str) -> Option<[i64; 4]> {
-    let start = text.find('[')?;
-    let end = text[start..].find(']')? + start;
-    let values: Vec<i64> = text[start + 1..end]
-        .split(',')
-        .filter_map(|item| {
-            item.trim()
-                .parse::<f64>()
-                .ok()
-                .map(|value| value.round() as i64)
-        })
-        .collect();
-    (values.len() == 4).then(|| [values[0], values[1], values[2], values[3]])
-}
-
 fn schema(name: &str) -> Value {
     match name {
-        "vision_bootstrap" => json!({"type":"object","properties":{}}),
+        "vision_bootstrap" => json!({"type":"object","properties":{},"required":[]}),
         "vision_describe" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"}},"required":["attachment_id"]})
         }
-        "vision_ground" | "vision_detect" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"query":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"}}},"required":["attachment_id"]})
+        "vision_ground" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"query":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"required":["attachment_id"]})
+        }
+        "vision_detect" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"target":{"type":"string"},"annotate":{"type":"boolean"}},"required":["attachment_id"]})
         }
         "vision_crop" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"}}},"required":["attachment_id"]})
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"required":["attachment_id"]})
         }
         "vision_pixel_diff" => {
-            json!({"type":"object","properties":{"first_attachment_id":{"type":"string"},"second_attachment_id":{"type":"string"},"threshold":{"type":"number"}},"required":["first_attachment_id","second_attachment_id"]})
+            json!({"type":"object","properties":{"first_attachment_id":{"type":"string"},"second_attachment_id":{"type":"string"},"threshold":{"type":"number","minimum":0,"maximum":255}},"required":["first_attachment_id","second_attachment_id"]})
         }
         "vision_colors" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"count":{"type":"number"}},"required":["attachment_id"]})
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"count":{"type":"number","minimum":1,"maximum":64}},"required":["attachment_id"]})
         }
         "vision_present" => {
-            json!({"type":"object","properties":{"attachment_ids":{"type":"array","items":{"type":"string"}}},"required":["attachment_ids"]})
+            json!({"type":"object","properties":{"attachment_ids":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["attachment_ids"]})
+        }
+        "vision_ocr" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"}},"required":["attachment_id"]})
+        }
+        "vision_long_screenshot_ocr" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"chunk_height":{"type":"number","minimum":400,"maximum":2000},"overlap":{"type":"number","minimum":0}},"required":["attachment_id"]})
+        }
+        "vision_screenshot" => json!({"type":"object","properties":{},"required":[]}),
+        "vision_trace" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"color":{"type":"boolean"},"colors":{"type":"number","minimum":1,"maximum":16},"steps":{"type":"number","minimum":1,"maximum":16}},"required":["attachment_id"]})
+        }
+        "vision_extract_foreground" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"tolerance":{"type":"number","minimum":0,"maximum":255}},"required":["attachment_id"]})
         }
         "vision_materialize" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"},"path":{"type":"string"}},"required":["attachment_id","path"]})
         }
         "vision_html_screenshot" => {
-            json!({"type":"object","properties":{"html":{"type":"string"},"path":{"type":"string"},"width":{"type":"number"},"height":{"type":"number"}}})
+            json!({"type":"object","properties":{"html":{"type":"string"},"path":{"type":"string"},"url":{"type":"string"},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1}},"required":[],"anyOf":[{"required":["html"]},{"required":["url"]},{"required":["path"]}]})
         }
-        _ => json!({"type":"object","properties":{}}),
+        _ => json!({"type":"object","properties":{},"required":[]}),
     }
 }
 
 fn description(name: &str) -> &'static str {
     match name {
         "vision_bootstrap" => "看当前看图能力：后端个数和截桌面开关。",
-        "vision_describe" => "用看图模型描述一个图片附件（明确调用，不走自动转述）。",
-        "vision_ground" | "vision_detect" => "在图片里找位置：给标注图和局部放大图。",
+        "vision_describe" => {
+            "看图：主模型看不了图时，用 attachment_id 调它拿视觉模型描述，不要编图里的内容；没填看图模型就指用户去设置 › 模型与连接 › 看图。回看早前发的图也用 attachment_id；如果问的是「在哪」，改用 vision_ground 再 vision_present。"
+        }
+        "vision_ground" => {
+            "问「在哪」才用它：找位置并给标注图和局部放大图；看图本身用 vision_describe，不要拿 ground 代替描述。调用后用 vision_present 把 ground 返回的两张图 id 原样传入，两张图才会出现在回答下。"
+        }
+        "vision_detect" => {
+            "盘点图片里一类元素（按钮、输入框、链接…）：给编号清单和标注图，可用「第 3 个」再调 vision_crop 或 vision_describe。"
+        }
         "vision_crop" => "按 0–1000 的方框裁一块图。",
         "vision_pixel_diff" => "比较两张图的像素差异。",
         "vision_colors" => "取图片的主要颜色和占比。",
-        "vision_ocr" => "本机识别图片文字（下一张票接）。",
-        "vision_long_screenshot_ocr" => "长截图本机识别文字（下一张票接）。",
-        "vision_trace" => "描图（下一张票接）。",
-        "vision_extract_foreground" => "抠图（下一张票接）。",
+        "vision_ocr" => {
+            "本机识别图片文字：只读文字，不冒充整图描述；读截图里的报错、单据也用它。返回 OCR_MODEL_MISSING 时载入 aios-settings，出一次 install_package 卡（pp-ocrv6-small），不要自己下载。"
+        }
+        "vision_long_screenshot_ocr" => {
+            "长截图本机识别文字：按高度分片、相邻片重叠，逐片识别后按阅读顺序合并。"
+        }
+        "vision_trace" => {
+            "把图片矢量化成 SVG（本机 vtracer 0.6.4，不调模型）；默认保色，colors=1–16 限制主色数；color=false 按 steps=1–16 做灰度分层。"
+        }
+        "vision_extract_foreground" => "抠图：按边界洪泛去掉接近背景色的底，输出透明 PNG。",
         "vision_html_screenshot" => "用系统 Chrome 无头截本地 HTML；外网地址被断网策略挡住。",
         "vision_screenshot" => "截桌面；开关默认关，没录屏权限会指系统设置。",
-        "vision_present" => "把图片附件给用户看，结果带图片附件 id。",
+        "vision_present" => {
+            "把图片附件给用户看；ground 之后把它返回的两张图 id 原样传进来，两张才都会出现在回答下。"
+        }
         "vision_materialize" => "把图片附件复制到工作区文件（只写任务）。",
         _ => "看图工具。",
     }
@@ -861,6 +510,9 @@ fn description(name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::ground::{extract_json, normalize_detect};
+    use super::ocr::merge_long_ocr;
+    use super::screenshot::find_chrome;
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tools::ToolSessionState;
@@ -903,6 +555,204 @@ mod tests {
     }
 
     #[test]
+    fn long_ocr_merge_drops_the_overlap_lines() {
+        let mut merged = String::new();
+        merge_long_ocr(&mut merged, "第一行\n第二行");
+        merge_long_ocr(&mut merged, "第二行\n第三行");
+        merge_long_ocr(&mut merged, "第三行\n第四行");
+        assert_eq!(merged, "第一行\n第二行\n第三行\n第四行");
+        merge_long_ocr(&mut merged, "第五行");
+        assert_eq!(merged, "第一行\n第二行\n第三行\n第四行\n第五行");
+    }
+
+    #[test]
+    fn ocr_tools_declare_attachment_id_and_have_no_placeholder_wording() {
+        for name in ["vision_ocr", "vision_long_screenshot_ocr"] {
+            let value = schema(name);
+            assert_eq!(value["required"], json!(["attachment_id"]), "{name}");
+            assert!(
+                !description(name).contains(concat!("下一张", "票接")),
+                "{name} 说明不能留占位话"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_descriptions_carry_vision_routing_and_ocr_install_rules() {
+        let describe = description("vision_describe");
+        assert!(describe.contains("vision_ground"), "{describe}");
+        assert!(describe.contains("vision_present"), "{describe}");
+        assert!(describe.contains("设置 › 模型与连接 › 看图"), "{describe}");
+        let ground = description("vision_ground");
+        assert!(ground.contains("vision_describe"), "{ground}");
+        assert!(ground.contains("vision_present"), "{ground}");
+        assert!(ground.contains("两张图 id 原样传入"), "{ground}");
+        let ocr = description("vision_ocr");
+        assert!(ocr.contains("OCR_MODEL_MISSING"), "{ocr}");
+        assert!(ocr.contains("install_package"), "{ocr}");
+        assert!(ocr.contains("pp-ocrv6-small"), "{ocr}");
+    }
+
+    const TOOL_CONTRACTS: &[(&str, &[&str], &[&str])] = &[
+        ("vision_bootstrap", &[], &[]),
+        ("vision_describe", &["attachment_id"], &["attachment_id"]),
+        (
+            "vision_ground",
+            &["attachment_id"],
+            &["attachment_id", "bbox", "query"],
+        ),
+        (
+            "vision_detect",
+            &["attachment_id"],
+            &["annotate", "attachment_id", "target"],
+        ),
+        (
+            "vision_crop",
+            &["attachment_id"],
+            &["attachment_id", "bbox"],
+        ),
+        (
+            "vision_pixel_diff",
+            &["first_attachment_id", "second_attachment_id"],
+            &["first_attachment_id", "second_attachment_id", "threshold"],
+        ),
+        (
+            "vision_colors",
+            &["attachment_id"],
+            &["attachment_id", "count"],
+        ),
+        ("vision_ocr", &["attachment_id"], &["attachment_id"]),
+        (
+            "vision_long_screenshot_ocr",
+            &["attachment_id"],
+            &["attachment_id", "chunk_height", "overlap"],
+        ),
+        (
+            "vision_trace",
+            &["attachment_id"],
+            &["attachment_id", "color", "colors", "steps"],
+        ),
+        (
+            "vision_extract_foreground",
+            &["attachment_id"],
+            &["attachment_id", "tolerance"],
+        ),
+        (
+            "vision_html_screenshot",
+            &[],
+            &["height", "html", "path", "url", "width"],
+        ),
+        ("vision_screenshot", &[], &[]),
+        ("vision_present", &["attachment_ids"], &["attachment_ids"]),
+        (
+            "vision_materialize",
+            &["attachment_id", "path"],
+            &["attachment_id", "path"],
+        ),
+    ];
+
+    fn sorted(values: &[&str]) -> Vec<String> {
+        let mut values: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+        values.sort();
+        values
+    }
+
+    #[test]
+    fn all_fifteen_tools_declare_the_executor_parameters() {
+        let (_dir, tools, _) = setup(ScreenPermissionState::Denied);
+        let writable = tools.writable();
+        assert_eq!(writable.len(), TOOL_CONTRACTS.len());
+        for (name, required, properties) in TOOL_CONTRACTS {
+            let tool = writable
+                .iter()
+                .find(|tool| tool.name() == *name)
+                .unwrap_or_else(|| panic!("没注册 {name}"));
+            let schema = tool.parameters();
+            let declared_required: Vec<String> = schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(declared_required, sorted(required), "{name} required");
+            let mut declared_properties: Vec<String> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            declared_properties.sort();
+            assert_eq!(declared_properties, sorted(properties), "{name} properties");
+            assert!(!tool.description().is_empty(), "{name} 说明不能空");
+            for placeholder in [concat!("本轮", "不可用"), concat!("下一张", "票"), "占位"]
+            {
+                assert!(
+                    !tool.description().contains(placeholder),
+                    "{name} 说明留了占位话：{placeholder}"
+                );
+            }
+        }
+        for tool in &writable {
+            assert!(
+                TOOL_CONTRACTS
+                    .iter()
+                    .any(|(name, _, _)| *name == tool.name()),
+                "工具表漏了 {}",
+                tool.name()
+            );
+        }
+        let html = schema("vision_html_screenshot");
+        assert_eq!(html["anyOf"].as_array().unwrap().len(), 3, "{html}");
+    }
+
+    #[tokio::test]
+    async fn schema_required_fields_are_required_at_runtime() {
+        let (dir, tools, session) = setup(ScreenPermissionState::Denied);
+        let context = tool_context(&dir, session);
+        let writable = tools.writable();
+        let find = |name: &str| {
+            writable
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap_or_else(|| panic!("没注册 {name}"))
+                .clone()
+        };
+        for (name, required, _) in TOOL_CONTRACTS {
+            let Some(first) = required.first() else {
+                continue;
+            };
+            let result = execute(find(name), &context, json!({})).await;
+            assert!(result.is_error, "{name} 空参数应报错：{}", result.content);
+            if *name == "vision_present" {
+                assert!(
+                    result.content.contains("至少要一张图"),
+                    "{name}: {}",
+                    result.content
+                );
+            } else {
+                assert!(
+                    result.content.contains(&format!("缺少参数 {first}")),
+                    "{name}: {}",
+                    result.content
+                );
+            }
+        }
+        let bootstrap = execute(find("vision_bootstrap"), &context, json!({})).await;
+        assert!(!bootstrap.is_error, "{}", bootstrap.content);
+        let screenshot = execute(find("vision_screenshot"), &context, json!({})).await;
+        assert_eq!(
+            screenshot.error_code.as_deref(),
+            Some("VISION_SCREENSHOT_DISABLED")
+        );
+        let html = execute(find("vision_html_screenshot"), &context, json!({})).await;
+        assert!(
+            html.content.contains("要 html、path 或 url"),
+            "{}",
+            html.content
+        );
+    }
+
+    #[test]
     fn role_lists_are_fourteen_and_fifteen() {
         let (dir, tools, _) = setup(ScreenPermissionState::Denied);
         let readonly = tools.readonly();
@@ -921,6 +771,34 @@ mod tests {
                 .any(|tool| tool.name() == "vision_materialize")
         );
         drop(dir);
+    }
+
+    #[test]
+    fn registered_names_are_exactly_the_readonly_and_materialize_lists() {
+        let (_dir, tools, _) = setup(ScreenPermissionState::Denied);
+        let mut names: Vec<String> = tools
+            .writable()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        names.sort();
+        let mut expected: Vec<String> = READONLY
+            .iter()
+            .map(|name| (*name).to_owned())
+            .chain(std::iter::once(MATERIALIZE.to_owned()))
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        let mut readonly: Vec<String> = tools
+            .readonly()
+            .iter()
+            .map(|tool| tool.name().to_owned())
+            .collect();
+        readonly.sort();
+        let mut expected_readonly: Vec<String> =
+            READONLY.iter().map(|name| (*name).to_owned()).collect();
+        expected_readonly.sort();
+        assert_eq!(readonly, expected_readonly);
     }
 
     #[tokio::test]
@@ -952,13 +830,70 @@ mod tests {
         let result = execute(
             ground,
             &context,
-            json!({"attachment_id": stored.id, "query": "按钮"}),
+            json!({"attachment_id": stored.id, "query": "按钮", "bbox": [0, 0, 500, 500]}),
         )
         .await;
         assert!(!result.is_error, "{}", result.content);
         let meta = result.meta.unwrap();
         assert_eq!(meta["images"].as_array().unwrap().len(), 2);
         assert!(meta["bbox"].as_array().is_some());
+    }
+
+    #[tokio::test]
+    async fn trace_returns_svg_and_extract_returns_a_cutout_png() {
+        let (dir, tools, session) = setup(ScreenPermissionState::Denied);
+        let context = tool_context(&dir, session);
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let trace = tools
+            .readonly()
+            .into_iter()
+            .find(|tool| tool.name() == "vision_trace")
+            .unwrap();
+        let result = execute(
+            trace.clone(),
+            &context,
+            json!({"attachment_id": stored.id, "colors": 3}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        let meta = result.meta.unwrap();
+        let svg_bytes = meta["svgBytes"].as_u64().unwrap_or(0);
+        assert!(svg_bytes > 0, "{meta}");
+        assert_eq!(meta["colors"], 3);
+        assert!(result.content.contains("主色上限 3"), "{}", result.content);
+        let result = execute(
+            trace,
+            &context,
+            json!({"attachment_id": stored.id, "color": false, "steps": 2}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        let meta = result.meta.unwrap();
+        assert!(meta["svgBytes"].as_u64().unwrap_or(0) > 0, "{meta}");
+        assert_eq!(meta["steps"], 2);
+        assert!(result.content.contains("灰度 2 级"), "{}", result.content);
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/e2e/fixtures/ocr-mixed.png");
+        let bytes = std::fs::read(fixture).unwrap();
+        let photo = tools::attachments::store(dir.path(), "ocr-mixed.png", &bytes).unwrap();
+        let extract = tools
+            .readonly()
+            .into_iter()
+            .find(|tool| tool.name() == "vision_extract_foreground")
+            .unwrap();
+        let result = execute(
+            extract,
+            &context,
+            json!({"attachment_id": photo.id, "tolerance": 40}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        let meta = result.meta.unwrap();
+        assert_eq!(meta["images"].as_array().unwrap().len(), 1, "{meta}");
+        assert!(meta["width"].as_u64().unwrap() >= 1, "{meta}");
     }
 
     #[tokio::test]
@@ -1170,7 +1105,7 @@ mod tests {
         let ground_result = execute(
             ground,
             &context,
-            json!({"attachment_id": stored.id, "query": "红色"}),
+            json!({"attachment_id": stored.id, "query": "红色", "bbox": [0, 0, 500, 500]}),
         )
         .await;
         assert!(!ground_result.is_error, "{}", ground_result.content);
@@ -1220,6 +1155,250 @@ mod tests {
             assert_eq!(
                 result.error_code.as_deref(),
                 Some("VISION_CHROME_UNAVAILABLE")
+            );
+        }
+    }
+
+    struct QueueDescriber {
+        results: std::sync::Mutex<Vec<Result<String, DescribeFailure>>>,
+        prompts: std::sync::Mutex<Vec<String>>,
+        calls: AtomicUsize,
+    }
+
+    impl QueueDescriber {
+        fn new(results: Vec<Result<String, DescribeFailure>>) -> Arc<Self> {
+            Arc::new(Self {
+                results: std::sync::Mutex::new(results),
+                prompts: std::sync::Mutex::new(Vec::new()),
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl crate::vision_runtime::Describer for QueueDescriber {
+        fn describe<'a>(
+            &'a self,
+            _row: &'a vision::VisionModelRef,
+            image: &'a crate::vision_runtime::DescribeImage,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(prompt) = &image.prompt {
+                self.prompts
+                    .lock()
+                    .expect("prompts 锁被毒化")
+                    .push(prompt.clone());
+            }
+            let result = {
+                let mut results = self.results.lock().expect("results 锁被毒化");
+                if results.is_empty() {
+                    Err(DescribeFailure::Other("测试队列空了".to_owned()))
+                } else {
+                    results.remove(0)
+                }
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    fn save_chain(dir: &std::path::Path) {
+        let mut settings = crate::settings::Settings::default();
+        settings.vision.models = vec![vision::VisionModelRef {
+            connection: "v".to_owned(),
+            model: "m".to_owned(),
+        }];
+        crate::settings::save(dir, &settings).unwrap();
+    }
+
+    fn setup_with_describer(
+        describer: Arc<QueueDescriber>,
+    ) -> (tempfile::TempDir, Arc<VisionTools>, Arc<ToolSessionState>) {
+        let dir = tempfile::tempdir().unwrap();
+        save_chain(dir.path());
+        let runtime = Arc::new(VisionRuntime::with_describer(
+            dir.path().to_path_buf(),
+            None,
+            describer,
+        ));
+        let tools = Arc::new(VisionTools::new(
+            dir.path().to_path_buf(),
+            runtime,
+            Arc::new(FakePermission(ScreenPermissionState::Denied)),
+        ));
+        let session = Arc::new(ToolSessionState::new(dir.path(), "vision-detect-test"));
+        (dir, tools, session)
+    }
+
+    fn find_tool(tools: &Arc<VisionTools>, name: &str) -> Arc<dyn Tool> {
+        tools
+            .readonly()
+            .into_iter()
+            .find(|tool| tool.name() == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn detect_json_parser_accepts_fences_and_rejects_partial_inventories() {
+        let fenced = "\u{0060}\u{0060}\u{0060}json\n{\"elements\":[{\"label\":\"按钮\",\"box\":{\"x1\":1,\"y1\":2,\"x2\":8,\"y2\":9}}]}\n\u{0060}\u{0060}\u{0060}";
+        let parsed = extract_json(fenced).expect("围栏 JSON 要能解析");
+        let elements = normalize_detect(&parsed, 10, 10).expect("合法清单");
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].number, 1);
+        assert_eq!(elements[0].label, "按钮");
+        assert_eq!((elements[0].box_.x1, elements[0].box_.y2), (1, 9));
+
+        let empty = extract_json("{\"elements\":[]}").unwrap();
+        assert!(normalize_detect(&empty, 10, 10).unwrap().is_empty());
+
+        let missing_box = extract_json("{\"elements\":[{\"label\":\"按钮\"}]}").unwrap();
+        assert!(normalize_detect(&missing_box, 10, 10).is_none());
+
+        let outside = extract_json(
+            "{\"elements\":[{\"label\":\"按钮\",\"box\":{\"x1\":20,\"y1\":2,\"x2\":30,\"y2\":9}}]}",
+        )
+        .unwrap();
+        assert!(normalize_detect(&outside, 10, 10).is_none());
+
+        let clamped = extract_json(
+            "{\"elements\":[{\"label\":\"按钮\",\"box\":{\"x1\":-2,\"y1\":-2,\"x2\":12,\"y2\":12}}]}",
+        )
+        .unwrap();
+        let elements = normalize_detect(&clamped, 10, 10).unwrap();
+        assert_eq!(
+            (
+                elements[0].box_.x1,
+                elements[0].box_.y1,
+                elements[0].box_.x2,
+                elements[0].box_.y2
+            ),
+            (0, 0, 10, 10)
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_retries_once_when_the_inventory_is_invalid() {
+        let describer = QueueDescriber::new(vec![
+            Ok("这不是 JSON".to_owned()),
+            Ok("{\"elements\":[{\"label\":\"按钮\",\"box\":{\"x1\":1,\"y1\":2,\"x2\":8,\"y2\":9}}]}"
+                .to_owned()),
+        ]);
+        let (dir, tools, session) = setup_with_describer(Arc::clone(&describer));
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let result = execute(
+            find_tool(&tools, "vision_detect"),
+            &tool_context(&dir, session),
+            json!({"attachment_id": stored.id, "target": "按钮"}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(describer.calls.load(Ordering::SeqCst), 2);
+        assert!(result.content.contains("1. 按钮"), "{}", result.content);
+        assert!(
+            result.content.contains("标注图附件 id="),
+            "{}",
+            result.content
+        );
+        let meta = result.meta.unwrap();
+        assert_eq!(meta["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(meta["images"].as_array().unwrap().len(), 1);
+        assert_eq!(meta["width"], 16);
+        assert_eq!(meta["height"], 16);
+        let prompts = describer.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains("EXACTLY as"));
+        assert!(prompts[0].contains("ORIGINAL image pixels"));
+        assert!(prompts[1].contains("previous answer was invalid"));
+        assert!(prompts[1].contains("ONLY the complete JSON object"));
+    }
+
+    #[tokio::test]
+    async fn detect_fails_after_one_strict_retry_and_keeps_the_raw_output() {
+        let describer = QueueDescriber::new(vec![
+            Ok("\u{0060}\u{0060}\u{0060}json\n{\"elements\":[{\"label\":\"按钮\"}]}\n\u{0060}\u{0060}\u{0060}".to_owned()),
+            Ok("\u{0060}\u{0060}\u{0060}json\n{\"elements\":[{\"label\":\"\",\"box\":{\"x1\":1,\"y1\":2,\"x2\":8,\"y2\":9}}]}\n\u{0060}\u{0060}\u{0060}"
+                .to_owned()),
+        ]);
+        let (dir, tools, session) = setup_with_describer(Arc::clone(&describer));
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let result = execute(
+            find_tool(&tools, "vision_detect"),
+            &tool_context(&dir, session),
+            json!({"attachment_id": stored.id}),
+        )
+        .await;
+        assert_eq!(result.error_code.as_deref(), Some("VISION_DETECT_INVALID"));
+        assert_eq!(describer.calls.load(Ordering::SeqCst), 2);
+        assert!(result.content.contains("原始输出"), "{}", result.content);
+        assert!(result.content.contains("elements"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn detect_does_not_reword_a_real_backend_failure() {
+        let describer =
+            QueueDescriber::new(vec![Ok("不是 JSON".to_owned()), Err(DescribeFailure::Auth)]);
+        let (dir, tools, session) = setup_with_describer(Arc::clone(&describer));
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let result = execute(
+            find_tool(&tools, "vision_detect"),
+            &tool_context(&dir, session),
+            json!({"attachment_id": stored.id}),
+        )
+        .await;
+        assert_eq!(result.error_code.as_deref(), Some("VISION_AUTH_FAILED"));
+        assert_eq!(describer.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn detect_can_skip_the_annotation_and_handles_empty_inventories() {
+        let describer = QueueDescriber::new(vec![Ok("{\"elements\":[]}".to_owned())]);
+        let (dir, tools, session) = setup_with_describer(Arc::clone(&describer));
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let result = execute(
+            find_tool(&tools, "vision_detect"),
+            &tool_context(&dir, session),
+            json!({"attachment_id": stored.id, "annotate": false}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("没有找到"), "{}", result.content);
+        let meta = result.meta.unwrap();
+        assert!(meta.get("images").is_none());
+        assert_eq!(meta["elements"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn vision_model_tools_report_the_missing_chain_instead_of_a_fake_success() {
+        let (dir, tools, session) = setup(ScreenPermissionState::Denied);
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let context = tool_context(&dir, session);
+        for (name, args) in [
+            (
+                "vision_describe",
+                json!({"attachment_id": stored.id.clone()}),
+            ),
+            (
+                "vision_ground",
+                json!({"attachment_id": stored.id.clone(), "query": "按钮"}),
+            ),
+            ("vision_detect", json!({"attachment_id": stored.id.clone()})),
+        ] {
+            let result = execute(find_tool(&tools, name), &context, args).await;
+            assert_eq!(
+                result.error_code.as_deref(),
+                Some("VISION_CHAIN_NOT_CONFIGURED"),
+                "{name}: {}",
+                result.content
             );
         }
     }
