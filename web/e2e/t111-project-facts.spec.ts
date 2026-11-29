@@ -28,8 +28,8 @@ test('从项目点进记忆页：带项目过滤、空态写原因、可切回�
     const projectId = await createProject(page, '清河县农技站', '把农技站的事管起来');
     expect(projectId).toBeTruthy();
 
-    // 项目页的「项目记忆」入口带着项目 scope 进记忆页。
-    await page.locator('[data-kind="project-memory-link"]').click();
+    // 项目页右栏的「记忆」入口带着项目 scope 进记忆页。
+    await page.locator('[data-kind="carry-memory"]').click();
     await expect(page).toHaveURL(/#memory/);
     expect(page.url()).toContain('scope=project');
     await expect(page.locator('[data-memory-section="entries"]')).toBeVisible({ timeout: 30_000 });

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import type { FixtureOptions } from './support/options';
 import { startReplay } from './support/replay';
 import { seedT064Calendar } from './fixtures/t064-seed.mjs';
+import { seedT111ProjectCarries } from './fixtures/t111-seed.mjs';
 
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
@@ -69,6 +70,9 @@ export async function startKernelFixture(
   const dataDir = await mkdtemp(path.join(tmpdir(), 'aios-t007-'));
   if (options.t064Calendar) {
     await seedT064Calendar(dataDir);
+  }
+  if (options.t111Carries) {
+    await seedT111ProjectCarries(dataDir);
   }
   if (options.t073Cards) {
     await copyFile(

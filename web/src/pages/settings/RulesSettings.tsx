@@ -5,6 +5,13 @@ import { projectList, ruleDelete, ruleSave, rulesRead } from '@/data/service';
 import { useSettingsChanged } from '@/data/settingsEvents';
 import type { ProjectView } from '@/data/generated/ProjectView';
 import { toast } from 'sonner';
+import { go } from '@/app/navigate';
+import { useRouteStore } from '@/app/routeStore';
+
+/** 规则页的路由（原型 rulesRoute）：全局是 settings:rules，项目是 settings:rules?s=<scope>。 */
+export function rulesRoute(scope: string): string {
+  return 'settings:rules' + (scope === 'global' ? '' : '?s=' + encodeURIComponent(scope));
+}
 
 const EMPTY: Rule = {
   id: '',
@@ -22,7 +29,21 @@ export function RulesSettings() {
   const [draft, setDraft] = useState<Rule>(EMPTY);
   const [busy, setBusy] = useState(false);
   const [projects, setProjects] = useState<ProjectView[]>([]);
-  const [activeScope, setActiveScope] = useState('global');
+  const route = useRouteStore((state) => state.route);
+  const [activeScope, setActiveScope] = useState(
+    route.query.get('s')?.startsWith('project:') ? route.query.get('s')! : 'global',
+  );
+
+  // 从项目页的「规则」一行进来时带着 ?s=project:<id>：直接落在这个项目的规则上。
+  useEffect(() => {
+    const requested = route.query.get('s');
+    setActiveScope(requested?.startsWith('project:') ? requested : 'global');
+  }, [route]);
+
+  const pickScope = (scope: string) => {
+    setActiveScope(scope);
+    go(rulesRoute(scope));
+  };
 
   const load = useCallback(async () => {
     try {
@@ -92,7 +113,7 @@ export function RulesSettings() {
             type="button"
             data-rules-scope-tab={scope}
             aria-pressed={activeScope === scope}
-            onClick={() => setActiveScope(scope)}
+            onClick={() => pickScope(scope)}
             className={
               'rounded-btn border px-2 py-1 text-2 ' +
               (activeScope === scope ? 'border-ink/30 bg-active text-ink' : 'border-line text-ink-2 hover:bg-hover')

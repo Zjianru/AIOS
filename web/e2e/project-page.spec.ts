@@ -32,9 +32,11 @@ test('项目页：跟 Kind 说、目录说明/建于、项目记忆/监控入口
     await expect(page.locator('[data-kind="project-created-at"]')).toHaveText(
       today.getMonth() + 1 + ' 月 ' + today.getDate() + ' 日',
     );
-    await expect(page.locator('[data-kind="project-memory-count"]')).toHaveAttribute('data-project-memory-mine', '0');
-    await expect(page.locator('[data-kind="project-memory-count"]')).toHaveAttribute('data-project-memory-kinds', '0');
-    await expect(page.locator('[data-kind="project-memory-link"]')).toContainText('项目记忆');
+    // 右栏「这个项目带着的」：记忆数读真事实（空项目 0 条），监控入口在右栏下面。
+    const memoryLine = page.locator('[data-kind="carry-memory"]');
+    await expect(memoryLine).toHaveAttribute('data-project-memory-mine', '0');
+    await expect(memoryLine).toHaveAttribute('data-project-memory-kinds', '0');
+    await expect(memoryLine).toContainText('记忆');
     await expect(page.locator('[data-kind="project-monitor-link"]')).toContainText('监控');
     await expect(page.locator('[data-kind="project-work-link"]')).toContainText('在工作页看这个项目');
     await expect(page.locator('[data-kind="project-empty"]')).toContainText('这个项目还没有任务');
