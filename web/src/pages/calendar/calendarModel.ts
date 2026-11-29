@@ -40,6 +40,8 @@ export interface Appointment {
   id: string;
   kind: ApptKind;
   words: string;
+  /** 用户原话（创建时用户消息全文）；旧记录没有。 */
+  rawText: string | null;
   rule: string;
   trigger: string;
   timezone: string;
@@ -127,6 +129,7 @@ export function appointmentOf(view: CalendarAppointmentView): Appointment {
     id: view.id,
     kind: kindOf(view),
     words: view.condition,
+    rawText: view.rawText ?? null,
     rule: view.rule,
     trigger: view.trigger,
     timezone: view.timezone,

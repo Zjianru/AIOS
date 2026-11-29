@@ -117,6 +117,12 @@ async fn propose_create_and_update_facts_and_stale_version_refusal() {
     let store = calendar::CalendarStore::open(data.join("calendar.sqlite")).unwrap();
     let created = store.appointment(&appointment_id).unwrap().unwrap();
     assert_eq!(created.title, "提醒喝水");
+    // 新建约定存用户原话（那条用户消息全文），不是只存解析后的字段。
+    assert_eq!(
+        created.raw_text.as_deref(),
+        Some("每天九点提醒我喝水"),
+        "约定要记用户原话"
+    );
 
     let update = registry.get("update_appointment").expect("update 动作");
     let unsaid_condition = json!({

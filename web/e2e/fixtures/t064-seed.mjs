@@ -58,6 +58,7 @@ export async function seedT064Calendar(dataDir) {
       version: 1,
       title: '早报',
       condition: '每个工作日早上 9 点，把昨天报回的任务和今天等我的事列给我',
+      raw_text: '每个工作日早上 9 点，把昨天报回的任务和今天等我的事列给我，最后发我一份早报',
       rule: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',
       timezone: 'Asia/Shanghai',
       start_at: monday,
@@ -171,7 +172,7 @@ export async function seedT064Calendar(dataDir) {
       const columns = [
         'id', 'status', 'version', 'title', 'condition', 'rule', 'timezone', 'start_at',
         'binding_kind', 'binding_ref', 'watch_kind', 'watch_target', 'cycle_task_id',
-        'cycle_max_rounds', 'next_trigger_at', 'source_turn', 'duration_minutes', 'created_at', 'updated_at',
+        'cycle_max_rounds', 'next_trigger_at', 'source_turn', 'duration_minutes', 'raw_text', 'created_at', 'updated_at',
       ];
       const values = [
         sqlQuote(a.id), sqlQuote(a.status), String(a.version), sqlQuote(a.title),
@@ -182,6 +183,7 @@ export async function seedT064Calendar(dataDir) {
         a.next_trigger_at ? String(a.next_trigger_at) : 'NULL',
         a.source_turn ? String(a.source_turn) : 'NULL',
         a.duration_minutes ? String(a.duration_minutes) : 'NULL',
+        a.raw_text ? sqlQuote(a.raw_text) : 'NULL',
         String(a.created_at), String(a.created_at),
       ];
       return 'INSERT INTO appointment (' + columns.join(',') + ') VALUES (' + values.join(',') + ');';
@@ -212,7 +214,7 @@ export async function seedT064Calendar(dataDir) {
     'PRAGMA journal_mode=WAL;',
     'CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);',
     "INSERT INTO kv VALUES ('schema_version','5');",
-    'CREATE TABLE appointment (id TEXT PRIMARY KEY,status TEXT NOT NULL,version INTEGER NOT NULL,title TEXT NOT NULL,condition TEXT NOT NULL,rule TEXT NOT NULL,timezone TEXT NOT NULL,start_at INTEGER NOT NULL,binding_kind TEXT NOT NULL,binding_ref TEXT NOT NULL,watch_kind TEXT,watch_target TEXT,cycle_task_id TEXT,cycle_max_rounds INTEGER,next_trigger_at INTEGER,source_turn INTEGER,duration_minutes INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);',
+    'CREATE TABLE appointment (id TEXT PRIMARY KEY,status TEXT NOT NULL,version INTEGER NOT NULL,title TEXT NOT NULL,condition TEXT NOT NULL,rule TEXT NOT NULL,timezone TEXT NOT NULL,start_at INTEGER NOT NULL,binding_kind TEXT NOT NULL,binding_ref TEXT NOT NULL,watch_kind TEXT,watch_target TEXT,cycle_task_id TEXT,cycle_max_rounds INTEGER,next_trigger_at INTEGER,source_turn INTEGER,duration_minutes INTEGER,raw_text TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);',
     'CREATE TABLE appointment_version (appointment_id TEXT NOT NULL,version INTEGER NOT NULL,title TEXT NOT NULL,condition TEXT NOT NULL,rule TEXT NOT NULL,timezone TEXT NOT NULL,start_at INTEGER NOT NULL,binding_kind TEXT NOT NULL,binding_ref TEXT NOT NULL,watch_kind TEXT,watch_target TEXT,cycle_task_id TEXT,cycle_max_rounds INTEGER,duration_minutes INTEGER,reason TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY (appointment_id, version));',
     'CREATE TABLE run (id INTEGER PRIMARY KEY AUTOINCREMENT,appointment_id TEXT NOT NULL,nominal_at INTEGER NOT NULL,manual INTEGER NOT NULL,trigger_kind TEXT NOT NULL,result TEXT NOT NULL,reason TEXT NOT NULL DEFAULT \'\',merged_count INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,sent_turn INTEGER,report_id TEXT,task_id TEXT,UNIQUE (appointment_id, nominal_at, manual));',
     'CREATE INDEX run_appointment ON run(appointment_id, nominal_at);',

@@ -117,7 +117,7 @@ function ApptRow({ appt, on, onSelect }: { appt: Appointment; on: boolean; onSel
       <span className="flex min-w-0 items-center gap-2">
         <Icon className="size-3.5 shrink-0 text-ink-3" />
         <span className="min-w-0 flex-1 truncate text-2 text-ink" title={appt.words}>
-          「{appt.words}」
+          「{appt.rawText ?? appt.words}」
         </span>
         <span className={cn('shrink-0 text-1', appt.state === 'waiting' ? 'text-wait' : appt.state === 'active' ? 'text-done' : 'text-ink-3')}>
           {STATE_WORD[appt.state]}
@@ -177,8 +177,16 @@ function ApptDetail({ appt }: { appt: Appointment }) {
           {STATE_WORD[appt.state]}
         </span>
       </div>
-      <h2 className="mt-2 text-3 leading-6 text-ink" data-kind="detail-words">「{appt.words}」</h2>
+      <h2 className="mt-2 text-3 leading-6 text-ink" data-kind="detail-words">
+        「{appt.rawText ?? appt.words}」
+      </h2>
       <dl className="mt-3 space-y-1.5 text-2">
+        {appt.rawText ? (
+          <div className="flex gap-2" data-kind="appt-raw-words">
+            <dt className="w-20 shrink-0 text-ink-3">原话</dt>
+            <dd className="min-w-0 break-words text-ink-2">{appt.rawText}</dd>
+          </div>
+        ) : null}
         <div className="flex gap-2"><dt className="w-20 shrink-0 text-ink-3">触发</dt><dd className="text-ink-2">{appt.trigger}</dd></div>
         <div className="flex gap-2"><dt className="w-20 shrink-0 text-ink-3">绑定</dt><dd className="text-ink-2">{appt.binding === 'task' ? '任务 ' + (appt.boundTaskId ?? '') : 'Kind'}</dd></div>
         {appt.sourceTurn ? (

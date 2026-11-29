@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_49() {
+fn protocol_version_is_50() {
     assert_eq!(
-        PROTOCOL_VERSION, 49,
-        "协议 49：对象说明（task-read 头部 note 视图）"
+        PROTOCOL_VERSION, 50,
+        "协议 50：日历约定带用户原话（calendar 读接口 raw_text）"
     );
 }
 
