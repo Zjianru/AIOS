@@ -267,3 +267,23 @@ fn kind_rewrite_keeps_old_versions_and_refuses_while_verifying() {
         Err(TaskError::GateWhileRunning)
     ));
 }
+
+#[test]
+fn suggested_gates_can_be_dropped_before_confirm() {
+    let (_directory, store, _gate_id) = store_with_gate();
+    let root = store
+        .task_ids()
+        .unwrap()
+        .into_iter()
+        .filter_map(|id| store.task(&id).ok().flatten())
+        .find(|task| task.is_graph_root())
+        .expect("总任务");
+    assert_eq!(store.drop_graph_gates(&root.id).unwrap(), 1);
+    assert_eq!(store.children(&root.id).unwrap().len(), 1, "门整项删掉");
+    assert_eq!(store.drop_graph_gates(&root.id).unwrap(), 0, "再删是空操作");
+    store.confirm_graph(&root.id, T0 + 100).unwrap();
+    assert!(matches!(
+        store.drop_graph_gates(&root.id),
+        Err(TaskError::GraphAlreadyConfirmed)
+    ));
+}

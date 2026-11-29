@@ -19,6 +19,7 @@ mod select_model;
 mod set_paused;
 mod settings_actions;
 mod start_task_graph;
+mod start_task_graph_without_gates;
 mod task_actions;
 mod update_gate_commands;
 mod update_task_requirement;
@@ -141,6 +142,11 @@ impl ActionRegistry {
         registry.register(Arc::new(start_task_graph::StartTaskGraphAction::new(
             data_dir.clone(),
         )));
+        registry.register(Arc::new(
+            start_task_graph_without_gates::StartTaskGraphWithoutGatesAction::new(
+                data_dir.clone(),
+            ),
+        ));
         registry.register(Arc::new(
             update_task_requirement::UpdateTaskRequirementAction::new(data_dir.clone()),
         ));

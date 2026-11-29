@@ -512,6 +512,35 @@ impl Store {
         Ok(root)
     }
 
+    /// T120：确认前把图里建议的检查里程碑整项删掉（D184：用户删掉建议就不放）。
+    ///
+    /// 只删门子任务的行；图校验保证没有别的子任务 after 指向门，不用改依赖。
+    /// 图已确认/已取消时拒；返回删掉的门数（0 表示图里本来就没有门）。
+    pub fn drop_graph_gates(&self, root: &TaskId) -> Result<usize, TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let root_task = load_task_required(&transaction, root)?;
+        let Some(arrangement) = root_task.arrangement.as_ref() else {
+            return Err(TaskError::NotGraphRoot);
+        };
+        if arrangement.confirmed.is_some() {
+            return Err(TaskError::GraphAlreadyConfirmed);
+        }
+        if arrangement.cancelled.is_some() {
+            return Err(TaskError::GraphCancelled);
+        }
+        let mut removed = 0;
+        for child in children_in(&transaction, root)? {
+            if !child.is_gate() {
+                continue;
+            }
+            transaction.execute("DELETE FROM task WHERE id = ?1", params![child.id.as_str()])?;
+            removed += 1;
+        }
+        transaction.commit()?;
+        Ok(removed)
+    }
+
     /// T053：取消一张任务图；同一个原因重复取消返回已有的取消记录。
     pub fn cancel_graph(
         &self,

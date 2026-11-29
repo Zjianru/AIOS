@@ -130,3 +130,46 @@ test('里程碑先写检查：结果卡逐条退出码，任务页两版检查/�
     await fixture.close();
   }
 });
+test('Kind 建议检查里程碑：卡上两行选项，选不带里程碑就删掉不放', async ({ page }) => {
+  test.setTimeout(180_000);
+  const fixture = await startKernelFixture({ t053Gate: true });
+  try {
+    await page.goto(urlOf(fixture, '#kind'));
+    await page
+      .getByPlaceholder('和 Kind 说…')
+      .fill('先查 notes.md 有几行，改完找个独立的核查看一眼，我来拍板，过了再写结果');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const confirm = page.locator('[data-kind="confirm-card"]').first();
+    await expect(confirm).toBeVisible({ timeout: 40_000 });
+    // 建议列在卡上：里程碑那行照实写；另给一行「不要检查里程碑」。
+    await expect(confirm).toContainText('里程碑，结果由你判');
+    const options = confirm.locator('[data-action="card-option"]');
+    await expect(options).toHaveCount(2);
+    await expect(options.nth(1)).toContainText('不要检查里程碑，直接开跑');
+    await options.nth(1).click();
+    await confirm.locator('[data-action="card-confirm"]').click();
+    await expect(confirm).toHaveAttribute('data-state', 'done', { timeout: 40_000 });
+    await expect(confirm).toContainText('没放检查里程碑');
+    // 图里没有里程碑：任务库里没有门任务，也没有「独立核查」卡。
+    const db = new DatabaseSync(path.join(fixture.dataDir, 'tasks.sqlite'), { readOnly: true });
+    let gates = 0;
+    let roots = 0;
+    try {
+      const rows = db.prepare('SELECT value FROM task ORDER BY rowid').all() as {
+        value: string;
+      }[];
+      for (const row of rows) {
+        const task = JSON.parse(row.value) as { gate?: unknown; parent?: string | null };
+        if (task.gate) gates += 1;
+        if (!task.parent) roots += 1;
+      }
+    } finally {
+      db.close();
+    }
+    expect(gates).toBe(0);
+    expect(roots).toBe(1);
+    await expect(resultCard(page, '独立核查')).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});

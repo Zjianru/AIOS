@@ -29,7 +29,10 @@ test('任务图里程碑：B 报回 → C 不跑 → 门卡等你判 → 通过 
     // 确认卡三行：核查那行写明只读 + 里程碑，结果由用户判。
     const confirm = page.locator('[data-kind="confirm-card"]').first();
     await expect(confirm).toBeVisible({ timeout: 40_000 });
-    const facts = confirm.locator('[data-kind="confirm-fact"]');
+    const facts = confirm
+      .locator('[data-action="card-option"]')
+      .first()
+      .locator('[data-kind="confirm-fact"]');
     await expect(facts).toHaveCount(3);
     await expect(facts.nth(1)).toContainText('独立核查');
     await expect(facts.nth(1)).toContainText('里程碑，结果由你判');
