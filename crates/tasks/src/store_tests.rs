@@ -354,13 +354,15 @@ fn note_is_written_read_back_and_idempotent_by_request_id() {
 }
 
 #[test]
-fn empty_note_and_empty_request_id_are_rejected() {
+fn empty_text_clears_the_note_and_empty_request_id_is_rejected() {
     let (_directory, store) = open_store();
     let task = store.create_task(draft(), T0).unwrap();
-    assert!(matches!(
-        store.write_note(&task.id, "   ", "req-1", T0 + 1),
-        Err(TaskError::EmptyNote)
-    ));
+    let written = store.write_note(&task.id, "旧说明", "req-1", T0 + 1).unwrap();
+    assert!(written.task.note.is_some());
+    // 空文字=清掉说明，不是错误。
+    let cleared = store.write_note(&task.id, "   ", "req-2", T0 + 2).unwrap();
+    assert!(cleared.created);
+    assert!(cleared.task.note.is_none(), "空文字清掉说明");
     assert!(matches!(
         store.write_note(&task.id, "说明", "  ", T0 + 1),
         Err(TaskError::EmptyNoteRequestId)

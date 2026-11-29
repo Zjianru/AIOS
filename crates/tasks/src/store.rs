@@ -1575,10 +1575,8 @@ impl Store {
         request_id: &str,
         now: i64,
     ) -> Result<crate::error::NoteWritten, TaskError> {
+        // 空文字=清掉说明（情况变了，Kind 要能拿掉旧说明），不算错误。
         let text = text.trim();
-        if text.is_empty() {
-            return Err(TaskError::EmptyNote);
-        }
         let request_id = request_id.trim();
         if request_id.is_empty() {
             return Err(TaskError::EmptyNoteRequestId);
@@ -1601,7 +1599,7 @@ impl Store {
             });
         }
         let mut task = load_task_required(&transaction, id)?;
-        task.note = Some(crate::task::ObjectNote {
+        task.note = (!text.is_empty()).then(|| crate::task::ObjectNote {
             text: text.to_owned(),
             written_at: now,
         });

@@ -488,18 +488,13 @@ impl TaskRuntime {
         task_id: &tasks::TaskId,
         text: &str,
         request_id: &str,
-    ) -> Result<(tasks::ObjectNote, bool), tools::ToolFailure> {
+    ) -> Result<(Option<tasks::ObjectNote>, bool), tools::ToolFailure> {
         let written = self
             .store
             .write_note(task_id, text, request_id, Self::now())
             .map_err(|error| tools::ToolFailure::plain(error.to_string()))?;
         self.notify_changed(task_id);
-        let note = written
-            .task
-            .note
-            .clone()
-            .ok_or_else(|| tools::ToolFailure::plain("说明没写进任务库".to_owned()))?;
-        Ok((note, written.created))
+        Ok((written.task.note.clone(), written.created))
     }
 
     /// 退出收尾：先挡新 Attempt，再停所有在跑/保留宿主的命令，关宿主，清表。

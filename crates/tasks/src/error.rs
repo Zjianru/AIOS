@@ -192,9 +192,6 @@ pub enum TaskError {
     RequirementUnchanged,
     #[error("门的最近报告不是这份，或者候选已经变了")]
     GateReportChanged,
-    /// D182：对象说明不能为空。
-    #[error("说明不能为空")]
-    EmptyNote,
     /// D182：写说明的 request id 不能为空。
     #[error("写说明的 request id 不能为空")]
     EmptyNoteRequestId,

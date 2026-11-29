@@ -322,12 +322,16 @@ fn write_note_fixture() {
     let with_note = store
         .create_task(draft(cwd, "有说明的任务"), T0)
         .unwrap();
+    drain_launches(&store, T0 + 1);
+    store.begin_attempt(&with_note.id, T0 + 2).unwrap();
     store
         .write_note(&with_note.id, "等你确认颜色", "fixture-note-1", T0 + 5)
         .unwrap();
-    store
+    let without_note = store
         .create_task(draft(cwd, "没说明的任务"), T0 + 10)
         .unwrap();
+    drain_launches(&store, T0 + 11);
+    store.begin_attempt(&without_note.id, T0 + 12).unwrap();
     drop(store);
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
     std::fs::copy(
@@ -336,4 +340,37 @@ fn write_note_fixture() {
     )
     .unwrap();
     println!("wrote t118-task-note.sqlite");
+}
+
+
+/// 等你顺序的页面夹具：一个红线已过的任务和一个没线的任务，都交了结果等你接受。
+/// 内核把红线那件排最前；工作页右栏照内核顺序平铺，不按原因分组。
+#[test]
+#[ignore = "写 web/e2e/fixtures/t118-wait-order.sqlite；重生成等你顺序夹具时手动跑"]
+fn write_wait_order_fixture() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = Path::new("/tmp");
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let red = store
+        .create_task(draft(cwd, "红线紧的任务"), T0)
+        .unwrap();
+    // 硬期限已过（T0 是固定旧时刻，跑 e2e 时一定已过）。
+    drain_launches(&store, T0 + 1);
+    store
+        .update_red_line(&red.id, |line| line.deadline_at = Some(T0 + 1))
+        .unwrap();
+    finish_ready(&store, &red, "已经做完，等你看结果", T0 + 5);
+    let none = store
+        .create_task(draft(cwd, "没线的任务"), T0 + 10)
+        .unwrap();
+    drain_launches(&store, T0 + 11);
+    finish_ready(&store, &none, "已经做完，等你看结果", T0 + 20);
+    drop(store);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
+    std::fs::copy(
+        directory.path().join("tasks.sqlite"),
+        fixtures.join("t118-wait-order.sqlite"),
+    )
+    .unwrap();
+    println!("wrote t118-wait-order.sqlite");
 }

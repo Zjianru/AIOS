@@ -28,11 +28,8 @@ impl ObjectNoteTool {
             return Err(ToolFailure::plain("object 不能为空，写法是 \"task:<任务 id>\""));
         };
         let Some(text) = value.get("text").and_then(Value::as_str) else {
-            return Err(ToolFailure::plain("text 不能为空：一句话说明，不要模板话"));
+            return Err(ToolFailure::plain("text 必须是字符串；空字符串=清掉说明"));
         };
-        if text.trim().is_empty() {
-            return Err(ToolFailure::plain("text 不能为空：没有值得写的就不调用这个工具"));
-        }
         let Some((kind, id)) = object.trim().split_once(':') else {
             return Err(ToolFailure::plain(
                 "object 要写成 <类型>:<id>，例如 task:<任务 id>",
@@ -51,7 +48,7 @@ impl Tool for ObjectNoteTool {
     }
 
     fn description(&self) -> &str {
-        "Write the one-line note (description) that the user sees under an AIOS object. Use it when you know something about a task that the user should see at a glance — why it stopped, who is using it, what happened, why a file cannot be opened — and no stable status word already says it. One short factual sentence in the user's language; no template phrasing, no labels, no restating the status word. Today only task:<task id> is supported (other kinds are rejected). Writing a note is your own action: no confirmation card, no new fact, no external effect. Repeat calls with the same tool call id are applied once."
+        "Write (or clear) the one-line note (description) that the user sees under an AIOS object. Use it when you know something about a task that the user should see at a glance — why it stopped, who is using it, what happened, why a file cannot be opened — and no stable status word already says it. One short factual sentence in the user's language; no template phrasing, no labels, no restating the status word. Pass an empty text to clear the old note when the situation changed (for example the password arrived and it opens now). Today only task:<task id> is supported (other kinds are rejected). Writing a note is your own action: no confirmation card, no new fact, no external effect. Repeat calls with the same tool call id are applied once."
     }
 
     fn parameters(&self) -> &Value {
@@ -61,7 +58,7 @@ impl Tool for ObjectNoteTool {
                 "type": "object",
                 "properties": {
                     "object": {"type": "string", "description": "Object reference <kind>:<id>. Today only task:<task id>."},
-                    "text": {"type": "string", "description": "One short factual sentence the user sees under the object, in the user's language. No template phrasing, no label, no status word. Omit the call when there is nothing worth saying."}
+                    "text": {"type": "string", "description": "One short factual sentence the user sees under the object, in the user's language. No template phrasing, no label, no status word. Pass an empty string to clear the old note. Omit the call when there is nothing worth saying."}
                 },
                 "required": ["object", "text"]
             })
@@ -109,18 +106,22 @@ impl Tool for ObjectNoteTool {
                 .runtime
                 .record_object_note(&TaskId::from(id.as_str()), &text, &call.id)
             {
-                Ok((note, true)) => ToolResult::success(
+                Ok((Some(note), true)) => ToolResult::success(
                     call.id,
                     format!(
                         "已记下任务 {} 的说明（用户任务页可见）：{}",
                         id, note.text
                     ),
                 ),
+                Ok((None, true)) => ToolResult::success(
+                    call.id,
+                    format!("已清掉任务 {} 的说明", id),
+                ),
                 Ok((note, false)) => ToolResult::success(
                     call.id,
                     format!(
-                        "这条说明已经记过（同一个调用不重复写）：{}",
-                        note.text
+                        "这个调用已经处理过（同一个调用不重复写）；当前说明：{}",
+                        note.map(|note| note.text).unwrap_or_else(|| "无".to_owned())
                     ),
                 ),
                 Err(failure) => ToolResult::error(call.id, failure),
@@ -255,24 +256,32 @@ mod tests {
             )
             .await;
         assert!(!again.is_error, "{}", again.content);
-        assert!(again.content.contains("已经记过"), "{}", again.content);
+        assert!(again.content.contains("已经处理过"), "{}", again.content);
         let saved = runtime.store.task(&task.id).unwrap().unwrap();
         assert_eq!(
             saved.note.as_ref().map(|note| note.text.as_str()),
             Some("在等你确认目标目录")
         );
+
+        // 情况变了：空文字清掉旧说明（不算错误）。
+        let cleared = tool
+            .execute(task_call("call-note-2", &object, "   "), &ctx)
+            .await;
+        assert!(!cleared.is_error, "{}", cleared.content);
+        assert!(cleared.content.contains("清掉"), "{}", cleared.content);
+        let saved = runtime.store.task(&task.id).unwrap().unwrap();
+        assert!(saved.note.is_none(), "空文字清掉说明");
     }
 
     #[tokio::test]
-    async fn rejects_bad_references_empty_text_and_unknown_kinds() {
+    async fn rejects_bad_references_and_unknown_kinds() {
         let (directory, runtime) = runtime();
         let tool = ObjectNoteTool::new(Arc::clone(&runtime));
         let ctx = context(directory.path());
         for (call_id, object, text) in [
             ("c1", "没有冒号", "说明"),
             ("c2", "task:", "说明"),
-            ("c3", "task:t1", "  "),
-            ("c4", "project:p1", "说明"),
+            ("c3", "project:p1", "说明"),
         ] {
             let result = tool.execute(task_call(call_id, object, text), &ctx).await;
             assert!(result.is_error, "{call_id} 应该被拒：{}", result.content);
