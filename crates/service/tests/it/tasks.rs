@@ -185,13 +185,14 @@ const RECOVERY_NOTE: &str = "AIOS 在这个任务进行中重启了。先看当�
 const BASH_JOB_TOOLS: [&str; 4] = ["bash", "job_output", "job_list", "job_kill"];
 
 /// 只读 9 件：开关打开也不能给只读任务加。
-const READ_ONLY_TOOLS: [&str; 26] = [
+const READ_ONLY_TOOLS: [&str; 27] = [
     "read",
     "glob",
     "grep",
     "office_read",
     "skill",
     "todo_write",
+    "web_search_sources",
     "web_search",
     "web_fetch",
     "task_report",
@@ -214,8 +215,8 @@ const READ_ONLY_TOOLS: [&str; 26] = [
     "vision_present",
 ];
 
-/// 写任务 15 件（关着 bash；含 office_read/office_create）。
-const WRITE_TOOLS: [&str; 30] = [
+/// 写任务 31 件（关着 bash；含 office_read/office_create 与 web_search_sources）。
+const WRITE_TOOLS: [&str; 31] = [
     "read",
     "glob",
     "grep",
@@ -225,6 +226,7 @@ const WRITE_TOOLS: [&str; 30] = [
     "edit",
     "skill",
     "todo_write",
+    "web_search_sources",
     "web_search",
     "web_fetch",
     "task_report",
@@ -248,8 +250,8 @@ const WRITE_TOOLS: [&str; 30] = [
     "vision_materialize",
 ];
 
-/// 写任务 19 件（开着 bash：15 件加 bash 和后台任务三件）。
-const WRITE_BASH_TOOLS: [&str; 34] = [
+/// 写任务 35 件（开着 bash：31 件加 bash 和后台任务四件）。
+const WRITE_BASH_TOOLS: [&str; 35] = [
     "read",
     "glob",
     "grep",
@@ -263,6 +265,7 @@ const WRITE_BASH_TOOLS: [&str; 34] = [
     "job_kill",
     "skill",
     "todo_write",
+    "web_search_sources",
     "web_search",
     "web_fetch",
     "task_report",

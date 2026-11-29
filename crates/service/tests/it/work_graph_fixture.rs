@@ -310,3 +310,30 @@ fn write_two_layer_fixture() {
     .unwrap();
     println!("wrote t105-two-layer-4.sqlite / t105-two-layer-5.sqlite");
 }
+
+
+/// 对象说明的页面夹具：两个任务，一个有 Kind 写的说明、一个没有（正文槽用例）。
+#[test]
+#[ignore = "写 web/e2e/fixtures/t118-task-note.sqlite；重生成说明夹具时手动跑"]
+fn write_note_fixture() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = Path::new("/tmp");
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let with_note = store
+        .create_task(draft(cwd, "有说明的任务"), T0)
+        .unwrap();
+    store
+        .write_note(&with_note.id, "等你确认颜色", "fixture-note-1", T0 + 5)
+        .unwrap();
+    store
+        .create_task(draft(cwd, "没说明的任务"), T0 + 10)
+        .unwrap();
+    drop(store);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
+    std::fs::copy(
+        directory.path().join("tasks.sqlite"),
+        fixtures.join("t118-task-note.sqlite"),
+    )
+    .unwrap();
+    println!("wrote t118-task-note.sqlite");
+}

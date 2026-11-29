@@ -819,6 +819,15 @@ pub struct TaskProgressView {
     pub total: u32,
 }
 
+/// 对象说明（D182）：Kind 按实际情况写的一句人话 + 写的时间。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectNoteView {
+    pub text: String,
+    #[serde(rename = "writtenAt")]
+    pub written_at: i64,
+}
+
 /// 任务对话头部的用量（总任务各层合计；子任务自己那份）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -862,6 +871,9 @@ pub struct TaskReadHeader {
     /// 用量（总任务各层合计；子任务自己的）；旧任务为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TaskUsageView>,
+    /// 这个任务的说明（Kind 写）；没写为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<ObjectNoteView>,
     pub title: String,
     pub requirement: String,
     /// 每一版要求的用户原话、版本号、Kind 补充和继承来源；旧任务为空，页面不出「你说的」。
@@ -2432,7 +2444,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 48;
+pub const PROTOCOL_VERSION: u64 = 49;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
