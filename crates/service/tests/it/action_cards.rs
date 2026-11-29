@@ -1964,14 +1964,14 @@ fn appointment_pause_describes_status() {
     assert_eq!(facts[2].value, "暂停这条约定");
 }
 
-/// memory_delete 移隔离区；memory_forget 只有用户说彻底删才出卡。
+/// memory_delete 移隔离区；memory_forget 不再核会话里的字样，出卡由 Kind 判断。
 #[tokio::test]
 async fn memory_delete_and_forget_are_distinct() {
     let scenario = scenario(vec![skill_script()], Arc::new(ActionRegistry::empty())).await;
     let data_dir = scenario.data_dir.clone();
     scenario
         .host
-        .append_user_message_for_test("忘掉这条；另一条彻底删")
+        .append_user_message_for_test("忘掉这条")
         .await
         .expect("用户原话");
     let conversation = scenario.host.info().session_id.expect("根会话");
@@ -2067,11 +2067,6 @@ fn memory_correct_requires_the_users_words() {
 #[tokio::test]
 async fn memory_delete_quarantines_and_forget_removes() {
     let scenario = settings_scenario(vec![skill_script()]).await;
-    scenario
-        .host
-        .append_user_message_for_test("把这条彻底删掉")
-        .await
-        .expect("用户原话");
     let data_dir = scenario.data_dir.clone();
     let store = memory::MemoryStore::open(data_dir.join("memory.sqlite")).unwrap();
     let remember = |title: &str| {
@@ -2255,10 +2250,10 @@ fn builtin_dream_appointment_card_is_reachable() {
     assert_eq!(facts[2].value, "关闭做梦");
 }
 
-/// 直接 action_act 带 details 也不能绕过彻底删/更正的原话核。
+/// 直接 action_act：彻底删由用户点卡授权，不再核会话字样；更正仍要核原话。
 #[tokio::test]
-async fn direct_action_act_still_checks_memory_words() {
-    let scenario = scenario(vec![skill_script()], Arc::new(ActionRegistry::empty())).await;
+async fn direct_action_act_still_checks_memory_correction_words() {
+    let scenario = settings_scenario(vec![skill_script()]).await;
     let data_dir = scenario.data_dir.clone();
     scenario
         .host
@@ -2266,43 +2261,50 @@ async fn direct_action_act_still_checks_memory_words() {
         .await
         .expect("用户原话");
     let store = memory::MemoryStore::open(data_dir.join("memory.sqlite")).unwrap();
-    let item = store
-        .write(
-            memory::types::WriteOp::Remember {
-                title: "旧标题".to_owned(),
-                summary: "旧摘要".to_owned(),
-                body: "旧正文".to_owned(),
-                source_kind: "user".to_owned(),
-                source_ref: "test".to_owned(),
-            },
-            &memory::types::WriteContext::user(),
-        )
-        .unwrap()
-        .item
-        .expect("条目");
-    let forget = scenario
-        .host
-        .dispatch(Call::ActionAct(service::ActionActRequest {
-            action: "memory_forget".to_owned(),
-            details: json!({ "id": item.id }),
-        }));
-    assert!(forget.await.is_err(), "没有彻底删原话不能彻底删");
-    assert_eq!(
-        store.item(&item.id).unwrap().expect("还在").status,
-        "active",
-        "被拒绝后不能删"
-    );
+    let remember = |title: &str| {
+        store
+            .write(
+                memory::types::WriteOp::Remember {
+                    title: title.to_owned(),
+                    summary: "旧摘要".to_owned(),
+                    body: "旧正文".to_owned(),
+                    source_kind: "user".to_owned(),
+                    source_ref: "test".to_owned(),
+                },
+                &memory::types::WriteContext::user(),
+            )
+            .unwrap()
+            .item
+            .expect("条目")
+    };
+    let to_correct = remember("旧标题");
+    let to_forget = remember("要彻底删的");
     let correct = scenario
         .host
         .dispatch(Call::ActionAct(service::ActionActRequest {
             action: "memory_correct".to_owned(),
-            details: json!({ "id": item.id, "title": "Kind 改的" }),
+            details: json!({ "id": to_correct.id, "title": "Kind 改的" }),
         }));
     assert!(correct.await.is_err(), "Kind 改的文字不能直接更正");
     assert_eq!(
-        store.item(&item.id).unwrap().expect("还在").title,
+        store.item(&to_correct.id).unwrap().expect("还在").title,
         "旧标题",
         "被拒绝后不能改"
+    );
+    let forget = scenario
+        .host
+        .dispatch(Call::ActionAct(service::ActionActRequest {
+            action: "memory_forget".to_owned(),
+            details: json!({ "id": to_forget.id }),
+        }));
+    forget.await.expect("用户点卡就是授权，程序不再核会话字样");
+    assert_eq!(
+        store
+            .item(&to_forget.id)
+            .unwrap()
+            .expect("留 tombstone")
+            .status,
+        "forgotten"
     );
 }
 
@@ -2655,7 +2657,7 @@ async fn keyring_relocate_act_moves_the_identity_file() {
     assert_eq!(view.key_file.path, moved);
 }
 
-/// 替换卡和关于你草稿卡：第一行是判断对象，写清卡名和选哪边。
+/// 替换卡和关于你草稿卡：第一行写用户读得懂的标题/草稿文字，不写内部卡 id。
 #[test]
 fn memory_card_judgments_name_the_card_and_the_choice() {
     let directory = tempfile::tempdir().unwrap();
@@ -2712,8 +2714,16 @@ fn memory_card_judgments_name_the_card_and_the_choice() {
         .expect("replace details");
     let facts = replace.describe(&details, &env).expect("replace 卡");
     assert_eq!(facts[0].name, "这是你的判断");
-    assert!(facts[0].value.contains(&replace_card), "{}", facts[0].value);
-    assert!(facts[0].value.contains("替换旧的"), "{}", facts[0].value);
+    assert!(
+        facts[0].value.contains("旧偏好") && facts[0].value.contains("新偏好"),
+        "第一行要写旧条/新条标题：{}",
+        facts[0].value
+    );
+    assert!(
+        facts[0].value.contains("换成") && !facts[0].value.contains(&replace_card),
+        "第一行不写卡 id：{}",
+        facts[0].value
+    );
     let details = replace
         .details(&json!({ "card": replace_card, "replace": false }))
         .expect("replace details");
@@ -2726,8 +2736,16 @@ fn memory_card_judgments_name_the_card_and_the_choice() {
         .expect("about details");
     let facts = about.describe(&details, &env).expect("about 卡");
     assert_eq!(facts[0].name, "这是你的判断");
-    assert!(facts[0].value.contains(&about_card), "{}", facts[0].value);
-    assert!(facts[0].value.contains("保存"), "{}", facts[0].value);
+    assert!(
+        facts[0].value.contains("喜欢周五对稿") && facts[0].value.contains("保存"),
+        "第一行要写草稿文字和选哪边：{}",
+        facts[0].value
+    );
+    assert!(
+        !facts[0].value.contains(&about_card),
+        "第一行不写卡 id：{}",
+        facts[0].value
+    );
     let details = about
         .details(&json!({ "card": about_card, "save": false }))
         .expect("about details");

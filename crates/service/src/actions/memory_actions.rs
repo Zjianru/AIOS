@@ -125,6 +125,19 @@ impl MemoryAction {
             .ok_or_else(|| format!("找不到这条记忆：{id}"))
     }
 
+    /// 关于你草稿的一处改动，给用户读的短句。
+    fn about_edit_text(edit: &Value) -> String {
+        let op = edit["op"].as_str().unwrap_or_default();
+        let old = edit["old"].as_str().unwrap_or_default();
+        let text = edit["text"].as_str().unwrap_or_default();
+        match op {
+            "add" => format!("加「{text}」"),
+            "replace" => format!("「{old}」→「{text}」"),
+            "delete" => format!("删「{old}」"),
+            _ => String::new(),
+        }
+    }
+
     fn judgment(name: String, object: String) -> Vec<CardFact> {
         vec![
             CardFact {
@@ -186,22 +199,6 @@ impl MemoryAction {
             .session_id
             .ok_or_else(|| "根会话没开，核不了用户原话".to_owned())?;
         match self.kind {
-            Kind::Forget => {
-                if crate::ledger::find_user_words(&host.options.data_dir, &conversation, "彻底删")?
-                    .is_none()
-                    && crate::ledger::find_user_words(
-                        &host.options.data_dir,
-                        &conversation,
-                        "永久删",
-                    )?
-                    .is_none()
-                {
-                    return Err(
-                        "只有用户明说「彻底删」或「永久删」才彻底删；否则用 memory_delete（移隔离区，7 天可恢复）。"
-                            .to_owned(),
-                    );
-                }
-            }
             Kind::Correct => {
                 let (current, title, summary, body, reason) = self.corrected(details)?;
                 if title == current.title
@@ -349,18 +346,6 @@ impl ActionKind for MemoryAction {
             }
             Kind::Forget => {
                 let item = self.item(&Self::id(details)?)?;
-                let conversation = env
-                    .conversation
-                    .ok_or_else(|| "没有发起会话 id，核不了彻底删".to_owned())?;
-                if crate::ledger::find_user_words(env.data_dir, conversation, "彻底删")?.is_none()
-                    && crate::ledger::find_user_words(env.data_dir, conversation, "永久删")?
-                        .is_none()
-                {
-                    return Err(
-                        "只有用户明说「彻底删」或「永久删」才彻底删；否则用 memory_delete（移隔离区，7 天可恢复）。"
-                            .to_owned(),
-                    );
-                }
                 Ok(vec![
                     CardFact {
                         name: "彻底删，不能恢复".to_owned(),
@@ -502,16 +487,22 @@ impl ActionKind for MemoryAction {
                     .map_err(|error| format!("卡片读不出来：{error}"))?
                     .ok_or_else(|| format!("找不到这张卡：{card}"))?;
                 let replace = Self::flag(details, "replace")?;
+                let old_title = record.payload["old_title"]
+                    .as_str()
+                    .unwrap_or("旧条")
+                    .to_owned();
+                let new_title = record.payload["new_id"]
+                    .as_str()
+                    .and_then(|id| self.item(id).ok())
+                    .map(|item| item.title)
+                    .unwrap_or_else(|| "新条".to_owned());
                 let mut facts = Self::judgment(
-                    card.clone(),
-                    format!(
-                        "替换卡「{card}」：{}",
-                        if replace {
-                            "替换旧的，留新的"
-                        } else {
-                            "两条都留，旧的照旧"
-                        }
-                    ),
+                    old_title.clone(),
+                    if replace {
+                        format!("替换卡：把「{old_title}」换成「{new_title}」")
+                    } else {
+                        format!("替换卡：「{old_title}」和「{new_title}」两条都留")
+                    },
                 );
                 facts.push(CardFact {
                     name: "卡片状态".to_owned(),
@@ -527,10 +518,21 @@ impl ActionKind for MemoryAction {
                     .map_err(|error| format!("卡片读不出来：{error}"))?
                     .ok_or_else(|| format!("找不到这张卡：{card}"))?;
                 let save = Self::flag(details, "save")?;
+                let mut parts: Vec<String> = record.payload["edits"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(Self::about_edit_text)
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                if parts.is_empty() {
+                    parts.push("一处改动".to_owned());
+                }
+                let summary = parts.join("；");
                 let mut facts = Self::judgment(
-                    card.clone(),
+                    summary.clone(),
                     format!(
-                        "关于你草稿「{card}」：{}",
+                        "关于你草稿：{summary}；{}",
                         if save {
                             "保存，进「关于你」"
                         } else {
