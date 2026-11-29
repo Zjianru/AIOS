@@ -1,6 +1,11 @@
 {
   "routes": [
     {
+      "contains": "\"name\":\"gate_checks_write\"",
+      "file": "t053-gate-write.jsonl",
+      "paceMs": 50
+    },
+    {
       "contains": "\"name\":\"task_graph_propose\"",
       "file": "t053-kind.jsonl",
       "paceMs": 50

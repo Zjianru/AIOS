@@ -333,6 +333,17 @@ impl TaskRuntime {
                                 "requirement_version": version.requirement_version,
                                 "reason": version.reason,
                                 "at": version.at,
+                                "items": version
+                                    .items
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, item)| json!({
+                                        "index": index,
+                                        "kind": gate_check_kind_key(item.kind),
+                                        "text": item.text,
+                                        "command": item.command,
+                                    }))
+                                    .collect::<Vec<_>>(),
                             }))
                             .collect::<Vec<_>>(),
                     });

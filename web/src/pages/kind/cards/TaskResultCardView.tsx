@@ -30,7 +30,14 @@ import { OfficeDeliverable } from '@/office/DeliverableList';
 import { usageResumeLine } from '@/data/usageWait.ts';
 import { useKindStore } from '@/pages/kind/kindStore';
 import type { LucideIcon } from 'lucide-react';
-import type { TaskCardState, TaskResultSlots } from '@/data/taskResult';
+import type {
+  GateCheckItemFact,
+  GateCheckResultFact,
+  GateChecksFact,
+  TaskCardState,
+  TaskResultSlots,
+} from '@/data/taskResult';
+import { gateChecksDiff } from '@/data/taskResult';
 import type { CardViewProps } from './model';
 import { RichBody } from '@/components/RichBody';
 import { cn } from '@/lib/utils';
@@ -163,6 +170,145 @@ function ProgramChecks({ program }: { program: NonNullable<TaskResultSlots['prog
   );
 }
 
+/** 里程碑检查的逐条结果 + 版本链（形状照程序门的逐条命令结果；判据项显示证据）。 */
+function milestoneCheckWord(
+  item: GateCheckItemFact,
+  result: GateCheckResultFact | undefined,
+): { text: string; tone: string } {
+  if (!result) return { text: '还没核', tone: 'text-ink-3' };
+  if (result.outcome === 'timed_out') return { text: '超时', tone: 'text-wait' };
+  if (result.outcome === 'spawn_failed') return { text: '起不来', tone: 'text-fail' };
+  if (result.outcome === 'stopped') return { text: '被停', tone: 'text-ink-3' };
+  if (result.outcome === 'skipped') return { text: '没跑', tone: 'text-ink-3' };
+  if (item.kind === 'criteria') {
+    return result.passed === true
+      ? { text: '判过', tone: 'text-done' }
+      : { text: '没过', tone: 'text-fail' };
+  }
+  return result.exit_code === 0
+    ? { text: '退出码 0', tone: 'text-done' }
+    : { text: '退出码 ' + String(result.exit_code ?? '?'), tone: 'text-fail' };
+}
+
+function MilestoneCheckRows({ checks }: { checks: GateChecksFact }) {
+  const byIndex = new Map(checks.results.map((result) => [result.index, result]));
+  return (
+    <div className="mt-2 space-y-1.5" data-kind="gate-checks">
+      {checks.items.map((item) => {
+        const result = byIndex.get(item.index);
+        const word = milestoneCheckWord(item, result);
+        const bad = result !== undefined && result.passed === false;
+        return (
+          <div
+            key={item.index}
+            data-kind="gate-check-result"
+            data-kind-item={item.kind}
+            data-passed={result?.passed === undefined ? 'unknown' : String(result.passed)}
+            data-exit={result?.exit_code ?? 'none'}
+            className="min-w-0 text-2 leading-5"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="brand-type w-4 shrink-0 text-right text-1 text-ink-3">
+                {item.index + 1}
+              </span>
+              <span className="shrink-0 rounded-badge bg-hover px-1 text-1 text-ink-3">
+                {item.kind === 'executable' ? '命令' : '判据'}
+              </span>
+              <span className="min-w-0 flex-1 break-words text-ink-2">{item.text}</span>
+              <span className={cn('shrink-0 text-1', word.tone)}>{word.text}</span>
+            </div>
+            {bad && result?.tail ? (
+              <pre
+                className="ml-6 mt-1 max-h-[120px] overflow-auto whitespace-pre-wrap break-words rounded-btn bg-hover/60 px-2 py-1 font-mono text-1 leading-4 text-ink-2"
+                data-kind="gate-check-evidence"
+              >
+                {result.tail}
+              </pre>
+            ) : null}
+            {bad && result?.spill ? (
+              <div className="ml-6 mt-0.5 text-1 text-ink-3" data-kind="gate-check-spill">
+                完整输出：<span className="process-path">{result.spill}</span>
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+      {checks.version > 1 || checks.reason ? (
+        <div className="text-1 text-ink-3" data-kind="gate-check-current-reason">
+          检查第 {checks.version} 版
+          {checks.reason ? '：' + checks.reason : ''}
+        </div>
+      ) : null}
+      <CheckVersionChain checks={checks} />
+    </div>
+  );
+}
+
+function CheckVersionChain({ checks }: { checks: GateChecksFact }) {
+  const [open, setOpen] = useState(false);
+  const versions =
+    checks.versions.length > 0
+      ? checks.versions
+      : [
+          {
+            version: checks.version,
+            requirement_version: checks.requirement_version,
+            reason: checks.reason,
+            at: 0,
+            items: checks.items,
+          },
+        ];
+  return (
+    <>
+      <button
+        type="button"
+        data-kind="gate-checks-versions-toggle"
+        onClick={() => setOpen((value) => !value)}
+        className="text-1 text-ink-3 transition-colors hover:text-ink-2"
+      >
+        {open ? '收起检查版本' : '检查共 ' + String(versions.length) + ' 版：看每版和差异'}
+      </button>
+      {open ? (
+        <div className="mt-1 space-y-1 border-l border-line pl-2" data-kind="gate-checks-versions">
+          {versions.map((version, index) => {
+            const previous = index > 0 ? versions[index - 1] : undefined;
+            const diff = previous ? gateChecksDiff(previous.items, version.items) : undefined;
+            return (
+              <div key={version.version} data-kind="gate-check-version" data-version={version.version}>
+                <div className="flex flex-wrap items-baseline gap-x-2 text-1">
+                  <span className="text-ink-2">第 {version.version} 版检查</span>
+                  <span className="text-ink-3">要求第 {version.requirement_version} 版</span>
+                  {version.reason ? (
+                    <span className="text-ink-3" data-kind="gate-check-version-reason">
+                      理由：{version.reason}
+                    </span>
+                  ) : null}
+                </div>
+                {diff && (diff.added.length > 0 || diff.removed.length > 0) ? (
+                  <div className="text-1 text-ink-3" data-kind="gate-check-version-diff">
+                    和上一版比：
+                    {diff.added.length > 0 ? '新增 ' + diff.added.join('、') : '没有新增'}
+                    {diff.removed.length > 0 ? '；删掉 ' + diff.removed.join('、') : ''}
+                  </div>
+                ) : diff ? (
+                  <div className="text-1 text-ink-3" data-kind="gate-check-version-diff">
+                    和上一版比：条目没变
+                  </div>
+                ) : null}
+                {version.items.map((item) => (
+                  <div key={item.index} className="text-1 leading-4 text-ink-3">
+                    {item.index + 1}. {item.kind === 'executable' ? '命令' : '判据'} · {item.text}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+    </>
+  );
+}
+
 /** D115：结果卡上的「你说的」：默认一行，点一下看整句。 */
 function SaidLine({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
@@ -284,6 +430,7 @@ export function TaskResultCardView({ envelope, slots, host }: CardViewProps<Task
           核查的是「{gate.guarded.title}」第 {gate.candidate.ordinal} 次交的结果
         </div>
       ) : null}
+      {slots.gateChecks ? <MilestoneCheckRows checks={slots.gateChecks} /> : null}
       {slots.verdictChanged ? (
         <div className="mt-2 text-2 leading-5 text-fail" data-kind="gate-changed">
           已经变了：没有记判定
