@@ -325,6 +325,7 @@ fn program_gate_serializes_commands_and_version() {
             timeout_ms: Some(5_000),
         }],
         commands_version: 2,
+        checks: None,
     };
     let json = serde_json::to_string(&gate).unwrap();
     assert!(json.contains("commands_version"));

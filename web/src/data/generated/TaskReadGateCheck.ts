@@ -3,4 +3,16 @@
 /**
  * T057：程序门任务页的一条检查结果。
  */
-export type TaskReadGateCheck = { index: number, command: string, exitCode?: number | null, outcome: string, durationMs: number, tail?: string, spill?: string | null, };
+export type TaskReadGateCheck = { index: number, command: string,
+/**
+ * T120：检查项种类（executable/criteria）；程序门命令结果为空。
+ */
+kind?: string | null,
+/**
+ * T120：检查项文本；程序门命令结果为空。
+ */
+text?: string | null,
+/**
+ * T120：这一条过没过；旧行/程序门结果为空。
+ */
+passed?: boolean | null, exitCode?: number | null, outcome: string, durationMs: number, tail?: string, spill?: string | null, };

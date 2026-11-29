@@ -7,8 +7,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tasks::{
-    Acceptance, GateCheck, GateCheckOutcome, GateConclusion, Report, ReportId, ReportOrigin,
-    ReportState, Task, VersionSource,
+    Acceptance, GateCheck, GateCheckKind, GateCheckOutcome, GateConclusion, Report, ReportId,
+    ReportOrigin, ReportState, Task, VersionSource,
 };
 use ts_rs::TS;
 
@@ -640,10 +640,20 @@ fn skipped_commands(checks: &[GateCheck]) -> Vec<String> {
         .collect()
 }
 
+fn check_kind_key(kind: GateCheckKind) -> &'static str {
+    match kind {
+        GateCheckKind::Executable => "executable",
+        GateCheckKind::Criteria => "criteria",
+    }
+}
+
 fn read_check(check: &GateCheck) -> TaskReadGateCheck {
     TaskReadGateCheck {
         index: check.index,
         command: check.command.clone(),
+        kind: check.kind.map(check_kind_key).map(str::to_owned),
+        text: check.text.clone(),
+        passed: check.passed,
         exit_code: check.exit_code,
         outcome: match check.outcome {
             GateCheckOutcome::Ran => "ran",

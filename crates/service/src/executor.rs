@@ -1090,6 +1090,9 @@ impl TaskRuntime {
                 .map(|check| crate::protocol::TaskReadGateCheck {
                     index: check.index,
                     command: check.command.clone(),
+                    kind: check.kind.map(gate_check_kind_key).map(str::to_owned),
+                    text: check.text.clone(),
+                    passed: check.passed,
                     exit_code: check.exit_code,
                     outcome: gate_check_outcome_key(check.outcome).to_owned(),
                     duration_ms: check.duration_ms,
@@ -1161,6 +1164,32 @@ impl TaskRuntime {
                     })
                     .collect(),
                 commands_version: gate.commands_version,
+                checks: gate.checks.as_ref().map(|checks| {
+                    crate::protocol::TaskReadGateChecksView {
+                        version: checks.version,
+                        requirement_version: checks.requirement_version,
+                        frozen_at: checks.frozen_at,
+                        versions: checks
+                            .versions
+                            .iter()
+                            .map(|version| crate::protocol::TaskReadGateCheckVersion {
+                                version: version.version,
+                                requirement_version: version.requirement_version,
+                                items: version
+                                    .items
+                                    .iter()
+                                    .map(|item| crate::protocol::TaskReadGateCheckItem {
+                                        kind: gate_check_kind_key(item.kind).to_owned(),
+                                        text: item.text.clone(),
+                                        command: item.command.clone(),
+                                    })
+                                    .collect(),
+                                reason: version.reason.clone(),
+                                at: version.at,
+                            })
+                            .collect(),
+                    }
+                }),
                 judged_by: verdict.map(|verdict| match verdict.judged_by {
                     tasks::VerdictSource::User => "user".to_owned(),
                     tasks::VerdictSource::Program => "program".to_owned(),

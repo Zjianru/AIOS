@@ -19,11 +19,11 @@ use crate::ledger::{LedgerNote, LedgerNoteCounts, LedgerNoteKind, NewLedgerNote}
 use crate::task::{
     AcceptBatch, AcceptOutcome, Acceptance, Arrangement, Attempt, AttemptEnd, AttemptStop,
     AttemptTrigger, Cancellation, CancellationReason, CancellationSource, Confirmation,
-    FrozenPolicy, GateCandidate, GateConclusion, GateVerdict, Handoff, Input, InputAttachment,
-    InputSource, MilestoneGate, MissingItem, Need, NewGraph, NewInput, NewReport, NewSubtask,
-    NewTask, RedLineSettings, Report, ReportOrigin, ReportState, RequirementVersion, Run,
-    SayOutcome, Task, TaskCancellation, TaskPolicy, VerdictSource, VersionSource, Worktree,
-    resolve_write_scope,
+    FrozenPolicy, GateCandidate, GateCheckItem, GateCheckVersion, GateChecks, GateConclusion,
+    GateVerdict, Handoff, Input, InputAttachment, InputSource, MilestoneGate, MissingItem, Need,
+    NewGraph, NewInput, NewReport, NewSubtask, NewTask, RedLineSettings, Report, ReportOrigin,
+    ReportState, RequirementVersion, Run, SayOutcome, Task, TaskCancellation, TaskPolicy,
+    VerdictSource, VersionSource, Worktree, resolve_write_scope,
 };
 
 /// 任务库 schema 版本；比这新的库拒绝打开。
@@ -492,6 +492,7 @@ impl Store {
                         Some(MilestoneGate {
                             commands: subtask.program_gate.clone(),
                             commands_version: 1,
+                            checks: None,
                         })
                     }
                 } else {
@@ -1113,10 +1114,103 @@ impl Store {
         gate.gate = Some(crate::task::MilestoneGate {
             commands,
             commands_version: data.commands_version.saturating_add(1),
+            checks: data.checks,
         });
         save_task(Some(self), &transaction, &gate)?;
         transaction.commit()?;
         let _ = now;
+        Ok(gate)
+    }
+
+    /// T120：写/改里程碑的检查。第一版由写检查 Attempt 写；改检查记理由、版本加一，旧版留着。
+    ///
+    /// 检查绑被把关任务当前的要求版本；要求版本对不上要重写一版而不是硬改。
+    /// 核验 Attempt（带候选 handoff）开始后不能再改检查；写检查 Attempt 开着时也不许再写。
+    pub fn write_gate_checks(
+        &self,
+        gate_id: &TaskId,
+        requirement_version: u32,
+        items: Vec<GateCheckItem>,
+        reason: &str,
+        now: i64,
+    ) -> Result<Task, TaskError> {
+        let mut items = items;
+        for item in &mut items {
+            item.text = item.text.trim().to_owned();
+            if let Some(command) = item.command.as_mut() {
+                *command = command.trim().to_owned();
+            }
+        }
+        crate::task::validate_gate_check_items(&items)?;
+        let reason = reason.trim();
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut gate = load_task_required(&transaction, gate_id)?;
+        if !gate.is_gate() {
+            return Err(TaskError::NotMilestoneGate);
+        }
+        if gate.is_program_gate() {
+            return Err(TaskError::ProgramGateHasNoChecks);
+        }
+        // 核验 Attempt 带候选（handoff）后检查就冻住了；写检查 Attempt 开着时也不许再写。
+        if let Some(latest) = gate.latest_attempt()
+            && (latest.ended_at.is_none()
+                || latest
+                    .handoffs
+                    .first()
+                    .is_some_and(|handoff| !handoff.report_id.as_str().is_empty()))
+        {
+            return Err(TaskError::GateChecksInVerification);
+        }
+        let need = gate
+            .needs
+            .first()
+            .cloned()
+            .ok_or(TaskError::NotMilestoneGate)?;
+        let guarded = load_task_required(&transaction, &need.from)?;
+        let current_requirement = guarded.requirement_version();
+        if requirement_version != current_requirement {
+            return Err(TaskError::GateChecksRequirementStale {
+                wrote: requirement_version,
+                current: current_requirement,
+            });
+        }
+        let existing = gate.gate.as_ref().and_then(|data| data.checks.clone());
+        let version = match &existing {
+            None => GateCheckVersion {
+                version: 1,
+                requirement_version,
+                items,
+                reason: String::new(),
+                at: now,
+            },
+            Some(checks) => {
+                if reason.is_empty() {
+                    return Err(TaskError::EmptyGateCheckReason);
+                }
+                GateCheckVersion {
+                    version: checks.version.saturating_add(1),
+                    requirement_version,
+                    items,
+                    reason: reason.to_owned(),
+                    at: now,
+                }
+            }
+        };
+        let mut versions = existing.map(|checks| checks.versions).unwrap_or_default();
+        versions.push(version.clone());
+        let checks = GateChecks {
+            version: version.version,
+            requirement_version,
+            frozen_at: now,
+            versions,
+        };
+        let Some(data) = gate.gate.as_mut() else {
+            return Err(TaskError::NotMilestoneGate);
+        };
+        data.checks = Some(checks);
+        save_task(Some(self), &transaction, &gate)?;
+        transaction.commit()?;
         Ok(gate)
     }
 

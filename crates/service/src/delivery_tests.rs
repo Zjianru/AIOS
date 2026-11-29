@@ -255,6 +255,9 @@ fn gate_check(
 ) -> tasks::GateCheck {
     tasks::GateCheck {
         index,
+        kind: None,
+        text: None,
+        passed: None,
         command: command.to_owned(),
         exit_code: exit,
         outcome,

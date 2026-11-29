@@ -693,6 +693,15 @@ pub struct TaskReadGateCommand {
 pub struct TaskReadGateCheck {
     pub index: usize,
     pub command: String,
+    /// T120：检查项种类（executable/criteria）；程序门命令结果为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// T120：检查项文本；程序门命令结果为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// T120：这一条过没过；旧行/程序门结果为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub outcome: String,
@@ -732,6 +741,9 @@ pub struct TaskReadGateAttempt {
 pub struct TaskReadGate {
     pub commands: Vec<TaskReadGateCommand>,
     pub commands_version: u32,
+    /// T120：里程碑先写后核的检查事实（版本链）；程序门/旧门为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<TaskReadGateChecksView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judged_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -745,6 +757,40 @@ pub struct TaskReadGate {
     /// T059 F4：这次/历次核查 Attempt（最新在前）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<TaskReadGateAttempt>,
+}
+
+/// T120：里程碑检查事实的只读视图（绑要求版本 + 版本链）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReadGateChecksView {
+    pub version: u32,
+    pub requirement_version: u32,
+    pub frozen_at: i64,
+    /// 每一版（升序，最后一项是当前版）。
+    pub versions: Vec<TaskReadGateCheckVersion>,
+}
+
+/// T120：检查的一版（逐条项 + 理由 + 时间）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReadGateCheckVersion {
+    pub version: u32,
+    pub requirement_version: u32,
+    pub items: Vec<TaskReadGateCheckItem>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    pub at: i64,
+}
+
+/// T120：一条检查项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskReadGateCheckItem {
+    /// executable / criteria。
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// T057：任务页一次程序检查（报告 + 判定）。
@@ -2450,10 +2496,12 @@ pub struct ActionActResponse {
 ///   推送 memory/changed { version }（seq=0 的合成事件，页面收到重读）。只增，旧页忽略。
 ///
 /// - 52：项目视图带 note {text, writtenAt}（D182 项目说明；只增字段，旧页忽略）。
+/// - 53：里程碑门检查事实（D183/D184）——TaskReadGate.checks 版本链、检查项；
+///   TaskReadGateCheck 加 kind/text/passed（只增可选字段，旧页忽略）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 52;
+pub const PROTOCOL_VERSION: u64 = 53;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

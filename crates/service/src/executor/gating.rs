@@ -20,6 +20,9 @@ pub(crate) fn task_read_gate_checks(
         .map(|check| crate::protocol::TaskReadGateCheck {
             index: check.index,
             command: check.command.clone(),
+            kind: check.kind.map(gate_check_kind_key).map(str::to_owned),
+            text: check.text.clone(),
+            passed: check.passed,
             exit_code: check.exit_code,
             outcome: gate_check_outcome_key(check.outcome).to_owned(),
             duration_ms: check.duration_ms,
@@ -27,6 +30,13 @@ pub(crate) fn task_read_gate_checks(
             spill: check.spill.clone(),
         })
         .collect()
+}
+
+pub(crate) fn gate_check_kind_key(kind: tasks::GateCheckKind) -> &'static str {
+    match kind {
+        tasks::GateCheckKind::Executable => "executable",
+        tasks::GateCheckKind::Criteria => "criteria",
+    }
 }
 
 pub(crate) fn gate_check_outcome_key(outcome: GateCheckOutcome) -> &'static str {
@@ -52,6 +62,9 @@ pub(crate) fn stop_reason(running: &RunningGate) -> String {
 pub(crate) fn gate_check_skipped(index: usize, command: &GateCommand, why: &str) -> GateCheck {
     GateCheck {
         index,
+        kind: None,
+        text: None,
+        passed: None,
         command: command.command.trim().to_owned(),
         exit_code: None,
         outcome: GateCheckOutcome::Skipped,
@@ -283,6 +296,9 @@ impl TaskRuntime {
                 let reason = stop_reason(&running);
                 checks.push(GateCheck {
                     index,
+                    kind: None,
+                    text: None,
+                    passed: None,
                     command: command.command.trim().to_owned(),
                     exit_code: None,
                     outcome: GateCheckOutcome::Stopped,
@@ -315,6 +331,9 @@ impl TaskRuntime {
                 Err(error) => {
                     checks.push(GateCheck {
                         index,
+                        kind: None,
+                        text: None,
+                        passed: None,
                         command: command.command.trim().to_owned(),
                         exit_code: None,
                         outcome: GateCheckOutcome::SpawnFailed,
@@ -400,6 +419,9 @@ impl TaskRuntime {
                 .saturating_sub(read.view.started_at);
             checks.push(GateCheck {
                 index,
+                kind: None,
+                text: None,
+                passed: None,
                 command: command.command.trim().to_owned(),
                 exit_code: read.view.exit_code,
                 outcome,
