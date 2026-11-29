@@ -29,7 +29,9 @@ pub use effect::{
 pub use error::TaskError;
 pub use id::{AttemptId, BootId, ConversationId, InputId, ReportId, RunId, TaskId};
 pub use ledger::{LedgerNote, LedgerNoteCounts, LedgerNoteKind, NewLedgerNote};
-pub use project::{NewProject, PROJECTS_DB_FILE, Project, ProjectError, ProjectStore};
+pub use project::{
+    NewProject, PROJECTS_DB_FILE, Project, ProjectError, ProjectNoteWritten, ProjectStore,
+};
 pub use slots::{Later, SlotKind, WorkerSlots};
 pub use stage::Stage;
 pub use store::{BootScan, GateJudgeOutcome, SCHEMA_VERSION, StopAttempt, Store};

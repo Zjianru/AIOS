@@ -379,6 +379,117 @@ async fn project_create_tool_creates_directly_and_refuses_a_duplicate() {
 }
 
 #[tokio::test]
+async fn object_note_tool_writes_and_clears_a_project_note() {
+    let fixture = Fixture::new().await;
+    let created = fixture
+        .host
+        .dispatch(Call::ProjectCreate(ProjectCreateRequest {
+            name: "有说明的项目".to_owned(),
+            goal: "把说明写出来".to_owned(),
+            dir: None,
+        }))
+        .await
+        .unwrap();
+    let Response::ProjectCreate(created) = created else {
+        panic!("不是 project_create");
+    };
+    let object = format!("project:{}", created.project.id);
+
+    fixture.router.push_kind(crate::common::tool_use_sse(
+        0,
+        "call-project-note",
+        "object_note",
+        &serde_json::json!({ "object": object, "text": "等你确认授权范围" }).to_string(),
+    ));
+    fixture.router.push_kind(crate::common::text_sse("记下了"));
+    fixture
+        .host
+        .dispatch(Call::Send(send(
+            &fixture.host,
+            "kind-project-note",
+            "给这个项目写条说明",
+        )))
+        .await
+        .unwrap();
+    crate::common::wait_turns(&fixture.host, fixture.data(), 1).await;
+
+    // 项目读接口带着说明回来（页面从这里读，不走另一套接口）。
+    let listed = fixture
+        .host
+        .dispatch(Call::ProjectList(service::ProjectListRequest {}))
+        .await
+        .unwrap();
+    let Response::ProjectList(listed) = listed else {
+        panic!("不是 project_list");
+    };
+    let project = listed
+        .projects
+        .iter()
+        .find(|project| project.id == created.project.id)
+        .expect("项目还在");
+    let note = project.note.as_ref().expect("项目说明写回读接口");
+    assert_eq!(note.text, "等你确认授权范围");
+
+    let events = crate::common::read_root_events(fixture.data());
+    let results: Vec<String> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            session::EventKind::ToolResult { message, .. } => Some(
+                message
+                    .content
+                    .iter()
+                    .filter_map(model::ContentBlock::as_text)
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        results
+            .iter()
+            .any(|text| text.contains("已记下项目「有说明的项目」的说明")),
+        "{results:?}"
+    );
+
+    // 情况变了：空文字清掉，读接口不再带说明。
+    fixture.router.push_kind(crate::common::tool_use_sse(
+        0,
+        "call-project-note-clear",
+        "object_note",
+        &serde_json::json!({ "object": object, "text": "" }).to_string(),
+    ));
+    fixture.router.push_kind(crate::common::text_sse("清掉了"));
+    fixture
+        .host
+        .dispatch(Call::Send(send(
+            &fixture.host,
+            "kind-project-note-clear",
+            "把说明清掉",
+        )))
+        .await
+        .unwrap();
+    crate::common::wait_turns(&fixture.host, fixture.data(), 2).await;
+    let listed = fixture
+        .host
+        .dispatch(Call::ProjectList(service::ProjectListRequest {}))
+        .await
+        .unwrap();
+    let Response::ProjectList(listed) = listed else {
+        panic!("不是 project_list");
+    };
+    assert!(
+        listed
+            .projects
+            .iter()
+            .find(|project| project.id == created.project.id)
+            .expect("项目还在")
+            .note
+            .is_none(),
+        "空文字清掉说明"
+    );
+}
+
+#[tokio::test]
 async fn project_list_is_in_the_dynamic_fixed_block_and_updates_at_the_tail() {
     let fixture = Fixture::new().await;
     fixture.router.push_kind(crate::common::text_sse("第一轮"));

@@ -497,6 +497,29 @@ impl TaskRuntime {
         Ok((written.task.note.clone(), written.created))
     }
 
+    /// D182：Kind 给一个项目写说明（对象自己的 note 属性）；写完通知项目页重读。
+    /// 返回写后的说明、这次写没写（同 request id 重复发时 false）和项目名字。
+    pub(crate) fn record_project_note(
+        &self,
+        project_id: &str,
+        text: &str,
+        request_id: &str,
+    ) -> Result<(Option<tasks::ObjectNote>, bool, String), tools::ToolFailure> {
+        let store = self
+            .projects
+            .as_ref()
+            .ok_or_else(|| tools::ToolFailure::plain("项目库没打开"))?;
+        let written = store
+            .write_note(project_id, text, request_id, Self::now())
+            .map_err(|error| tools::ToolFailure::plain(error.to_string()))?;
+        self.notify_projects_changed();
+        Ok((
+            written.project.note.clone(),
+            written.created,
+            written.project.name,
+        ))
+    }
+
     /// 退出收尾：先挡新 Attempt，再停所有在跑/保留宿主的命令，关宿主，清表。
     pub(crate) async fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);

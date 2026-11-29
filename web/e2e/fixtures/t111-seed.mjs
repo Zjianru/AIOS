@@ -62,10 +62,12 @@ export async function seedT111ProjectCarries(dataDir) {
     '  dir TEXT,',
     '  created_at INTEGER NOT NULL,',
     '  touched_at INTEGER NOT NULL DEFAULT 0,',
-    "  color TEXT NOT NULL DEFAULT ''",
+    "  color TEXT NOT NULL DEFAULT '',",
+    "  note_text TEXT NOT NULL DEFAULT '',",
+    '  note_written_at INTEGER NOT NULL DEFAULT 0',
     ');',
-    `INSERT INTO project (id, name, goal, dir, created_at, touched_at, color) VALUES (${quote(T111_PROJECT_WITH_FACTS)}, '带事实的项目', '把项目页的计数和说明读出来', NULL, ${T0}, ${T0}, '#3987e5');`,
-    `INSERT INTO project (id, name, goal, dir, created_at, touched_at, color) VALUES (${quote(T111_PROJECT_PLAIN)}, '空项目', '还没有规则和记忆', NULL, ${T0}, ${T0 + 1000}, '#d95926');`,
+    `INSERT INTO project (id, name, goal, dir, created_at, touched_at, color, note_text, note_written_at) VALUES (${quote(T111_PROJECT_WITH_FACTS)}, '带事实的项目', '把项目页的计数和说明读出来', NULL, ${T0}, ${T0}, '#3987e5', '等你确认授权范围', ${T0 + 2000});`,
+    `INSERT INTO project (id, name, goal, dir, created_at, touched_at, color, note_text, note_written_at) VALUES (${quote(T111_PROJECT_PLAIN)}, '空项目', '还没有规则和记忆', NULL, ${T0}, ${T0 + 1000}, '#d95926', '', 0);`,
   ].join('\n');
   runSqlite(path.join(dataDir, 'projects.sqlite'), projectsSql);
 

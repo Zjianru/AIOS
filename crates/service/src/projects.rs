@@ -195,6 +195,13 @@ fn view(project: &tasks::Project) -> ProjectView {
         created_at: project.created_at,
         touched_at: project.touched_at,
         color: project.color.clone(),
+        note: project
+            .note
+            .as_ref()
+            .map(|note| crate::protocol::ObjectNoteView {
+                text: note.text.clone(),
+                written_at: note.written_at,
+            }),
     }
 }
 

@@ -9,6 +9,7 @@ import { useRouteStore } from '@/app/routeStore';
 import { go } from '@/app/navigate';
 import type { TaskFact } from '@/data/generated/TaskFact';
 import { displayPath, ServiceHttpError } from '@/data/service';
+import { RichBody } from '@/components/RichBody';
 import { useWorkPolling, useWorkStore } from '@/pages/work/workStore';
 import { STAGE_LABEL, columnOf, filterWorkForProject, nextOf } from '@/pages/work/workModel';
 import { useProjectStore, projectCode, projectColor } from './projectStore';
@@ -333,6 +334,15 @@ function ProjectPage() {
           <p data-kind="project-save-error" className="mt-2 text-1 text-fail">
             {saveError}
           </p>
+        ) : null}
+
+        {project.note ? (
+          <RichBody
+            text={project.note.text}
+            foldAt={600}
+            dataKind="project-note"
+            className="mt-3 break-words text-2 leading-5 text-ink-2"
+          />
         ) : null}
 
         <div className="mt-6 grid gap-8 lg:grid-cols-[minmax(0,1fr)_280px]">
