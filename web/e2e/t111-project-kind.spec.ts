@@ -31,6 +31,17 @@ async function ruleSave(fixture: KernelFixture, request: any, scope: string, tex
   expect(saved.ok()).toBeTruthy();
 }
 
+/** 项目读接口里的最近动过时间。 */
+async function touchedAt(
+  fixture: KernelFixture,
+  request: any,
+  projectId: string,
+): Promise<number> {
+  const response = await apiPost(request, fixture, { method: 'project_list' });
+  const body = (await response.json()) as { projects: { id: string; touchedAt: number }[] };
+  return body.projects.find((project) => project.id === projectId)?.touchedAt ?? 0;
+}
+
 /** 根 Kind 会话日志（用户消息块、页面来源、项目规则都在里面）。 */
 async function rootLog(fixture: KernelFixture): Promise<string> {
   const root = JSON.parse(
@@ -60,6 +71,9 @@ test('项目页跟 Kind 说：打开页 Kind 面板，来源是 project:<id>，�
       'placeholder',
       /跟 Kind 说项目 · 带事实的项目的事/,
     );
+
+    const touchedBefore = await touchedAt(fixture, request, T111_PROJECT_WITH_FACTS);
+    expect(touchedBefore).toBeGreaterThan(0);
 
     await page.locator('[data-kind="page-kind-input"]').fill('这个项目的规则是什么？');
     await page.locator('[data-kind="page-kind-send"]').click();
@@ -98,6 +112,10 @@ test('项目页跟 Kind 说：打开页 Kind 面板，来源是 project:<id>，�
     await expect(panel.locator('[data-kind="page-kind-conversation"]')).not.toContainText(
       RULE_TEXT,
     );
+    // 项目页上跟 Kind 说话算「动过」：新消息受理后 touchedAt 前进（09 篇第 9 节）。
+    await expect
+      .poll(() => touchedAt(fixture, request, T111_PROJECT_WITH_FACTS), { timeout: 20_000 })
+      .toBeGreaterThan(touchedBefore);
 
     // 关上不新造会话：Kind 页还是原来那条根会话（面板关掉、页还在项目页）。
     await page.locator('[data-kind="page-kind"] [aria-label="关上"]').click();

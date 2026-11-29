@@ -104,7 +104,10 @@ async fn project_protocol_create_update_list_and_task_assignment() {
     };
     assert_eq!(renamed.project.name, "清河农技站");
     assert_eq!(renamed.project.dir.as_deref(), Some("/tmp"));
-    assert_eq!(renamed.project.color, created.project.color, "改项目不改颜色");
+    assert_eq!(
+        renamed.project.color, created.project.color,
+        "改项目不改颜色"
+    );
     assert!(
         renamed.project.touched_at >= created.project.touched_at,
         "改项目算碰过"
@@ -155,6 +158,56 @@ async fn project_protocol_create_update_list_and_task_assignment() {
     };
     assert_eq!(cleared.project_id, None);
     assert_eq!(store.task(&task.id).unwrap().unwrap().project_id, None);
+}
+
+#[tokio::test]
+async fn a_kind_turn_from_the_project_page_touches_the_project() {
+    let fixture = Fixture::new().await;
+    let projects = tasks::ProjectStore::open(fixture.data().join(tasks::PROJECTS_DB_FILE)).unwrap();
+    let project = projects
+        .create(
+            tasks::NewProject {
+                name: "项目页对话".to_owned(),
+                goal: "看看动过没有".to_owned(),
+                dir: None,
+            },
+            100,
+        )
+        .unwrap();
+    assert!(projects.touch(&project.id, 1).unwrap());
+
+    // 普通 Kind 轮不算项目里的对话：touched_at 不动。
+    fixture.router.push_kind(crate::common::text_sse("在"));
+    fixture
+        .host
+        .dispatch(Call::Send(send(&fixture.host, "kind-plain", "你好")))
+        .await
+        .expect("普通轮发送");
+    crate::common::wait_turns(&fixture.host, fixture.data(), 1).await;
+    assert_eq!(
+        projects.get(&project.id).unwrap().unwrap().touched_at,
+        1,
+        "普通 Kind 轮不推进项目 touched_at"
+    );
+
+    // 从项目页来的那一轮：新消息受理后推进 touched_at。
+    fixture.router.push_kind(crate::common::text_sse("在"));
+    let mut from_page = send(&fixture.host, "kind-project-page", "这个项目最近动过吗？");
+    from_page.source = Some(service::SendPageSource {
+        path: format!("project:{}", project.id),
+        title: "项目 · 项目页对话".to_owned(),
+        group: "project".to_owned(),
+    });
+    fixture
+        .host
+        .dispatch(Call::Send(from_page))
+        .await
+        .expect("项目页发送");
+    crate::common::wait_turns(&fixture.host, fixture.data(), 2).await;
+    assert!(
+        projects.get(&project.id).unwrap().unwrap().touched_at > 1,
+        "项目页上跟 Kind 说话要推进 touched_at"
+    );
 }
 
 #[tokio::test]

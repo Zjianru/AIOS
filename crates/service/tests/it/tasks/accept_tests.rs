@@ -436,7 +436,10 @@ async fn the_kind_system_prompt_is_neutral_with_only_routing() {
             .and_then(|tool| tool["input_schema"]["properties"]["cwd"]["description"].as_str())
             .unwrap_or_else(|| panic!("{name} 的 cwd 说明"))
     };
-    for name in ["task_accept", "task_graph_propose"] {
+    for (name, single_project_phrase) in [
+        ("task_accept", "a sole project is not a reason"),
+        ("task_graph_propose", "only one project is not a reason"),
+    ] {
         let tool = request["tools"]
             .as_array()
             .expect("tools 数组")
@@ -446,14 +449,11 @@ async fn the_kind_system_prompt_is_neutral_with_only_routing() {
         let project = tool["input_schema"]["properties"]["project"]["description"]
             .as_str()
             .expect("project 说明");
-        // 两个工具的描述措辞不同（task_accept / task_graph_propose），语义相同：
-        // 「默认目录不存在要告诉用户」+「只有一个项目本身不是归属理由」。
-        let single_project_phrase = project.contains("a sole project is not a reason")
-            || project.contains("only one project is not a reason");
+        // 两个工具的措辞不同，各自断言自己那一句；不再两种都接受。
         assert!(
             project.contains("default directory does not exist")
                 && project.contains("tell the user")
-                && single_project_phrase,
+                && project.contains(single_project_phrase),
             "{name} 的 project 说明要写默认目录不存在、只一个项目不算理由：{project}"
         );
         let cwd = cwd_description(name);
