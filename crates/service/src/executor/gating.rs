@@ -629,10 +629,12 @@ impl TaskRuntime {
         running: Arc<RunningGate>,
     ) {
         let Some(task) = self.store.task(&gate_id).ok().flatten() else {
+            self.take_gate_job(&gate_id, attempt_id);
             self.release_seat(gate_id.as_str());
             return;
         };
         let Some(checks) = task.gate_checks().cloned() else {
+            self.take_gate_job(&gate_id, attempt_id);
             self.release_seat(gate_id.as_str());
             return;
         };
