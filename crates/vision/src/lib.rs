@@ -10,4 +10,4 @@ mod text;
 
 pub use notes::{GlobalNote, GlobalNotes, NoteKind, SessionNotes, VisionNote};
 pub use settings::{VisionModelRef, VisionSettings};
-pub use text::{DESCRIPTION_LIMIT, backend_failed_text, described_text, omitted_text};
+pub use text::{DESCRIPTION_LIMIT, backend_failed_text, described_now_text, described_text, omitted_text};
