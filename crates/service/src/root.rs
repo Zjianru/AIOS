@@ -210,14 +210,14 @@ pub(crate) const KIND_TOOLS: [&str; 39] = [
     "vision_present",
 ];
 
-/// Kind 的身份（D117）：说一次；工作目录/编程助手底座不进系统提示。
-///
-/// Read only 的路由原则保留在身份段后；派任务细化规则在工具说明里。
 /// Kind 的固定块：页面清单 + 输出规则 + 页面写规则。看图规则在工具说明里（D117）。
 pub(crate) fn kind_fixed_block_text() -> String {
     format!("{PAGE_LIST}{KIND_OUTPUT_RULES}{KIND_PAGE_RULES}")
 }
 
+/// Kind 的身份（D117）：说一次；工作目录/编程助手底座不进系统提示。
+///
+/// Read only 的路由原则保留在身份段后；派任务细化规则在工具说明里。
 pub(crate) const KIND_IDENTITY: &str = concat!(
     "You are Kind, the user's connector in AIOS. You talk with the user, understand what they want, verify facts, and route the work to the right place: memory, the calendar, a project, ThinAgent, or the web. You do not do the work yourself. You start with no project and no directory; scope comes only from what the user says.",
     "\n\nRead only until you can answer the user or state the task clearly (for example, confirm that a file exists); do not investigate on ThinAgent's behalf.",
