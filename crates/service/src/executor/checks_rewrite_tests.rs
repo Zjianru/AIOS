@@ -133,9 +133,7 @@ fn gate_with_checks(items: Vec<GateCheckItem>) -> (tempfile::TempDir, Arc<TaskRu
     let gate_attempt = store
         .begin_attempt_with(&gate.id, 5, AttemptTrigger::GateCheckWrite, Vec::new())
         .unwrap();
-    store
-        .write_gate_checks(&gate.id, 1, items, "", 6)
-        .unwrap();
+    store.write_gate_checks(&gate.id, 1, items, "", 6).unwrap();
     store
         .end_attempt(&gate.id, gate_attempt, 7, AttemptEnd::Reported)
         .unwrap();
@@ -288,10 +286,7 @@ async fn stopping_milestone_checks_stops_the_command_and_keeps_the_verifier_clos
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     let attempt = stopped.expect("被停的检查 Attempt 应记 stopped");
-    assert!(
-        attempt.conversation.is_none(),
-        "被停的检查不开核验会话"
-    );
+    assert!(attempt.conversation.is_none(), "被停的检查不开核验会话");
     let task = store.task(&gate.id).unwrap().unwrap();
     assert!(task.reports.is_empty(), "被停的检查不写核验报告");
 }

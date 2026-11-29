@@ -681,9 +681,7 @@ impl TaskRuntime {
             .await;
         // 开会话期间被停：把刚开的会话掐掉，不留一个还在核的会话。
         if self.take_gate_job(&gate_id, attempt_id) {
-            if opened
-                && let Some(running) = self.running_for(&gate_id, attempt_id)
-            {
+            if opened && let Some(running) = self.running_for(&gate_id, attempt_id) {
                 running.host.agent().cancel_with(session::AbortCause::User);
                 self.forget_running(running.host.agent().id().as_str());
             }
@@ -1136,12 +1134,7 @@ impl TaskRuntime {
     }
 
     /// 程序门与里程碑共用：置停因、结束当前命令进程组；返回是否找到在跑的检查。
-    async fn stop_gate_commands(
-        &self,
-        id: &TaskId,
-        attempt_id: AttemptId,
-        reason: &str,
-    ) -> bool {
+    async fn stop_gate_commands(&self, id: &TaskId, attempt_id: AttemptId, reason: &str) -> bool {
         let running = self
             .gate_jobs
             .lock()

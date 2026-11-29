@@ -5,7 +5,6 @@ fn protocol_version_is_56() {
     assert_eq!(
         PROTOCOL_VERSION, 56,
         "协议 56：里程碑门检查事实（D183/D184）；55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
-
     );
 }
 
