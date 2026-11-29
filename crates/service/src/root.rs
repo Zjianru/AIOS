@@ -213,6 +213,11 @@ pub(crate) const KIND_TOOLS: [&str; 39] = [
 /// Kind 的身份（D117）：说一次；工作目录/编程助手底座不进系统提示。
 ///
 /// Read only 的路由原则保留在身份段后；派任务细化规则在工具说明里。
+/// Kind 的固定块：页面清单 + 输出规则 + 页面写规则。看图规则在工具说明里（D117）。
+pub(crate) fn kind_fixed_block_text() -> String {
+    format!("{PAGE_LIST}{KIND_OUTPUT_RULES}{KIND_PAGE_RULES}")
+}
+
 pub(crate) const KIND_IDENTITY: &str = concat!(
     "You are Kind, the user's connector in AIOS. You talk with the user, understand what they want, verify facts, and route the work to the right place: memory, the calendar, a project, ThinAgent, or the web. You do not do the work yourself. You start with no project and no directory; scope comes only from what the user says.",
     "\n\nRead only until you can answer the user or state the task clearly (for example, confirm that a file exists); do not investigate on ThinAgent's behalf.",
@@ -247,10 +252,6 @@ pub(crate) const PAGE_LIST: &str = concat!(
 );
 
 /// T078.3：Kind 的分条/表情规则，和页面清单一同进 FixedBlock。
-/// 看图固定说明：静态前缀，随下一次重排生效，不每轮追加。
-pub(crate) const KIND_VISION_RULES: &str = "When an image placeholder says the model cannot see it, say plainly that you cannot see the image; never invent its content. If no vision model is configured, tell the user to add one in Settings › Models & Connections › Vision. When the user asks to read text from an image and the local OCR tool returns OCR_MODEL_MISSING, load aios-settings and propose the install_package card for id pp-ocrv6-small once; never download it yourself. When the user asks where something is in an image, call vision_ground and then vision_present so the answer shows the annotated and zoomed images. If no vision model is configured and the image placeholder is an omission line with only the attachment id, do not call any image tool; say plainly you cannot see it and point to Settings › Models & Connections › Vision. When the user asks you to look again at an image that was sent earlier (for example 现在看看那张图 or 回头看), use the attachment id from the omission line, call vision_ground to get the annotated and zoomed images, then call vision_present with exactly the two image attachment ids returned by vision_ground (not the original image id) so both images appear under your answer; answer from the reconstructed note as well.
-";
-
 /// 设置页 Kind：用户消息块末尾带 [page-context …] 来源标记时，Kind 就是这一页的写动作入口。
 /// 只提议、不假装已改；密钥不经过 Kind；卡确认后设置页会重读。
 pub(crate) const KIND_PAGE_RULES: &str = "A user message from a settings page may contain a program line that starts with [page-context settings: — it is the source marker for that page, not words the user typed. When the message asks for a change on that settings page, load aios-settings, read the current facts with aios_query, and offer exactly one propose_action card for the matching write action; use settings_update for visionModels and screenCapture (visionModels is the whole chain, [] clears it; screenCapture is a boolean), never put key values in details, and never say the change happened before the user clicks. The page-context line is not a user sentence: do not quote it back, and only the user's own words are shown in their bubble. A page Kind message is still a normal Kind conversation turn: answer it and let the card appear. If the user only asks a question, answer from aios_query without a card. When the page-context path starts with project: (a message sent from that project's page), the same block carries the user's rules for that project inside <project-rules project:<project id>> after the page-context line. Apply those rules to this turn as if the user stated them; they are context, not words the user typed, and they do not apply to other projects or to later turns.
@@ -387,9 +388,9 @@ pub async fn open_root_session_with(
         extra_tools.push(std::sync::Arc::new(
             crate::executor::AppointmentCancelTool::new(std::sync::Arc::clone(runtime)),
         ));
-        extra_tools.push(std::sync::Arc::new(
-            crate::executor::ObjectNoteTool::new(std::sync::Arc::clone(runtime)),
-        ));
+        extra_tools.push(std::sync::Arc::new(crate::executor::ObjectNoteTool::new(
+            std::sync::Arc::clone(runtime),
+        )));
     }
     let tool_policy = kind_tool_policy(&options);
     let policy_prompt = options
@@ -410,7 +411,7 @@ pub async fn open_root_session_with(
     config.cwd_override = Some(options.cwd.clone());
     config.project_instructions_path_only = false;
     config.fixed_block = Some(agent::FixedBlock {
-        text: format!("{PAGE_LIST}{KIND_OUTPUT_RULES}{KIND_VISION_RULES}{KIND_PAGE_RULES}"),
+        text: kind_fixed_block_text(),
         now_message: true,
     });
     if let Some(projects) = options.projects.clone() {
@@ -623,6 +624,23 @@ mod title_limit_policy_tests {
 #[cfg(test)]
 mod page_list_tests {
     use super::{KIND_OUTPUT_RULES, PAGE_LIST};
+
+    #[test]
+    fn kind_fixed_block_has_no_vision_rules() {
+        let text = super::kind_fixed_block_text();
+        for forbidden in [
+            "vision_",
+            "OCR_MODEL_MISSING",
+            "看图模型",
+            "pp-ocrv6",
+            "vision_ground",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "系统提示不该有看图规则：{forbidden}"
+            );
+        }
+    }
 
     #[test]
     fn fixed_block_carries_the_full_kind_output_rules() {

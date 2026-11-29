@@ -1322,9 +1322,11 @@ fn schema(name: &str) -> Value {
 fn description(name: &str) -> &'static str {
     match name {
         "vision_bootstrap" => "看当前看图能力：后端个数和截桌面开关。",
-        "vision_describe" => "用看图模型描述一个图片附件（明确调用，不走自动转述）。",
+        "vision_describe" => {
+            "看图：主模型看不了图时，用 attachment_id 调它拿视觉模型描述，不要编图里的内容；没填看图模型就指用户去设置 › 模型与连接 › 看图。回看早前发的图也用 attachment_id；如果问的是「在哪」，改用 vision_ground 再 vision_present。"
+        }
         "vision_ground" => {
-            "在图片里找位置：给标注图和局部放大图；问「在哪」用它，之后用 vision_present 把两张图发给用户。"
+            "问「在哪」才用它：找位置并给标注图和局部放大图；看图本身用 vision_describe，不要拿 ground 代替描述。调用后用 vision_present 把 ground 返回的两张图 id 原样传入，两张图才会出现在回答下。"
         }
         "vision_detect" => {
             "盘点图片里一类元素（按钮、输入框、链接…）：给编号清单和标注图，可用「第 3 个」再调 vision_crop 或 vision_describe。"
@@ -1332,7 +1334,9 @@ fn description(name: &str) -> &'static str {
         "vision_crop" => "按 0–1000 的方框裁一块图。",
         "vision_pixel_diff" => "比较两张图的像素差异。",
         "vision_colors" => "取图片的主要颜色和占比。",
-        "vision_ocr" => "本机识别图片文字：只读文字，不冒充整图描述；读截图里的报错、单据也用它。",
+        "vision_ocr" => {
+            "本机识别图片文字：只读文字，不冒充整图描述；读截图里的报错、单据也用它。返回 OCR_MODEL_MISSING 时载入 aios-settings，出一次 install_package 卡（pp-ocrv6-small），不要自己下载。"
+        }
         "vision_long_screenshot_ocr" => {
             "长截图本机识别文字：按高度分片、相邻片重叠，逐片识别后按阅读顺序合并。"
         }
@@ -1342,7 +1346,9 @@ fn description(name: &str) -> &'static str {
         "vision_extract_foreground" => "抠图：按边界洪泛去掉接近背景色的底，输出透明 PNG。",
         "vision_html_screenshot" => "用系统 Chrome 无头截本地 HTML；外网地址被断网策略挡住。",
         "vision_screenshot" => "截桌面；开关默认关，没录屏权限会指系统设置。",
-        "vision_present" => "把图片附件给用户看，结果带图片附件 id。",
+        "vision_present" => {
+            "把图片附件给用户看；ground 之后把它返回的两张图 id 原样传进来，两张才都会出现在回答下。"
+        }
         "vision_materialize" => "把图片附件复制到工作区文件（只写任务）。",
         _ => "看图工具。",
     }
@@ -1412,6 +1418,22 @@ mod tests {
                 "{name} 说明不能留占位话"
             );
         }
+    }
+
+    #[test]
+    fn tool_descriptions_carry_vision_routing_and_ocr_install_rules() {
+        let describe = description("vision_describe");
+        assert!(describe.contains("vision_ground"), "{describe}");
+        assert!(describe.contains("vision_present"), "{describe}");
+        assert!(describe.contains("设置 › 模型与连接 › 看图"), "{describe}");
+        let ground = description("vision_ground");
+        assert!(ground.contains("vision_describe"), "{ground}");
+        assert!(ground.contains("vision_present"), "{ground}");
+        assert!(ground.contains("两张图 id 原样传入"), "{ground}");
+        let ocr = description("vision_ocr");
+        assert!(ocr.contains("OCR_MODEL_MISSING"), "{ocr}");
+        assert!(ocr.contains("install_package"), "{ocr}");
+        assert!(ocr.contains("pp-ocrv6-small"), "{ocr}");
     }
 
     #[test]
