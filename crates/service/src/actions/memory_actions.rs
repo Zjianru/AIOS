@@ -198,29 +198,26 @@ impl MemoryAction {
             .info()
             .session_id
             .ok_or_else(|| "根会话没开，核不了用户原话".to_owned())?;
-        match self.kind {
-            Kind::Correct => {
-                let (current, title, summary, body, reason) = self.corrected(details)?;
-                if title == current.title
-                    && summary == current.summary
-                    && body == current.body
-                    && reason.is_empty()
-                {
-                    return Err("没有改任何文字".to_owned());
-                }
-                Self::check_user_words(
-                    &host.options.data_dir,
-                    &conversation,
-                    &[
-                        ("title", &title),
-                        ("summary", &summary),
-                        ("body", &body),
-                        ("reason", &reason),
-                    ],
-                    &current,
-                )?;
+        if self.kind == Kind::Correct {
+            let (current, title, summary, body, reason) = self.corrected(details)?;
+            if title == current.title
+                && summary == current.summary
+                && body == current.body
+                && reason.is_empty()
+            {
+                return Err("没有改任何文字".to_owned());
             }
-            _ => {}
+            Self::check_user_words(
+                &host.options.data_dir,
+                &conversation,
+                &[
+                    ("title", &title),
+                    ("summary", &summary),
+                    ("body", &body),
+                    ("reason", &reason),
+                ],
+                &current,
+            )?;
         }
         Ok(())
     }
