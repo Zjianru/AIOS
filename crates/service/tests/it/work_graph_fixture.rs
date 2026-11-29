@@ -220,3 +220,90 @@ fn write_task_graphs_fixture() {
     std::fs::copy(directory.path().join("tasks.sqlite"), &fixtures).unwrap();
     println!("wrote {}", fixtures.display());
 }
+
+
+/// T105.6：两层图夹具（总任务 → 3 个子任务，其中一个再拆 2 个）。
+///
+/// 叶子 4 个、关 1 个 → 做到 1/4；再拆一个 → 分母 5 → 1/5。另加一个单派在跑任务（没分步）。
+/// 只给 e2e 手工重生成用；生成后由 normalize-task-graphs.mjs 做确定性 id 重映射。
+#[test]
+#[ignore = "写 web/e2e/fixtures/t105-two-layer-*.sqlite；重生成两层图夹具时手动跑"]
+fn write_two_layer_fixture() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = Path::new("/tmp");
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let root = store
+        .create_graph(
+            NewGraph {
+                root: draft(cwd, "两层图：先把范围拆开"),
+                subtasks: vec![
+                    subtask(cwd, "拆开范围", vec![], false),
+                    subtask(cwd, "写结论", vec![0], false),
+                    subtask(cwd, "核一遍", vec![1], false),
+                ],
+            },
+            T0,
+        )
+        .unwrap();
+    store.confirm_graph(&root.id, T0 + 1).unwrap();
+    drain_launches(&store, T0 + 2);
+    // 线：花费上限 $5、硬期限开跑后 400 天（e2e 跑时时间线约一成多，默认 33% 还是绿）。
+    store
+        .update_red_line(&root.id, |line| {
+            line.cost_limit_cents = Some(500);
+            line.deadline_at = Some(T0 + 1 + 400 * 86_400_000);
+        })
+        .unwrap();
+    let children = store.children(&root.id).unwrap();
+    let split = children[0].clone();
+    let first_leaf = store
+        .append_subtask(&split.id, draft(cwd, "拆开范围 甲"), policy(None), T0 + 10)
+        .unwrap();
+    store
+        .append_subtask(&split.id, draft(cwd, "拆开范围 乙"), policy(None), T0 + 10)
+        .unwrap();
+    // 关一个叶子（接受即关闭）。
+    let attempt = store.begin_attempt(&first_leaf.id, T0 + 20).unwrap();
+    store
+        .record_report(
+            &first_leaf.id,
+            attempt,
+            report(ReportState::Ready, "甲做完了"),
+            T0 + 21,
+        )
+        .unwrap();
+    store
+        .end_attempt(&first_leaf.id, attempt, T0 + 22, AttemptEnd::Reported)
+        .unwrap();
+    let first_leaf = store.task(&first_leaf.id).unwrap().unwrap();
+    let leaf_report = first_leaf.latest_report().cloned().unwrap();
+    store
+        .accept(&first_leaf.id, &leaf_report.id, T0 + 23)
+        .unwrap();
+    // 单派一个在跑的任务：现在页显示「没分步」。
+    let single = store
+        .create_task(draft(cwd, "单派的一件事"), T0 + 30)
+        .unwrap();
+    drain_launches(&store, T0 + 31);
+    store.begin_attempt(&single.id, T0 + 32).unwrap();
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
+    drop(store);
+    std::fs::copy(
+        directory.path().join("tasks.sqlite"),
+        fixtures.join("t105-two-layer-4.sqlite"),
+    )
+    .unwrap();
+    // 再拆一个：同一张图底下多一个叶子（分母 5）。
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    store
+        .append_subtask(&split.id, draft(cwd, "拆开范围 丙"), policy(None), T0 + 40)
+        .unwrap();
+    drop(store);
+    std::fs::copy(
+        directory.path().join("tasks.sqlite"),
+        fixtures.join("t105-two-layer-5.sqlite"),
+    )
+    .unwrap();
+    println!("wrote t105-two-layer-4.sqlite / t105-two-layer-5.sqlite");
+}

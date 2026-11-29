@@ -320,6 +320,39 @@ impl Store {
         Ok(task)
     }
 
+    /// T105：在已有父任务下追加一个子任务（不带 needs）。给两层图夹具用；
+    /// 生产里「Kind 往下再拆」的入口等拆票再接，这里先把事实形状建好。
+    #[doc(hidden)]
+    pub fn append_subtask(
+        &self,
+        parent: &TaskId,
+        draft: NewTask,
+        policy: TaskPolicy,
+        now: i64,
+    ) -> Result<Task, TaskError> {
+        draft.validate()?;
+        let frozen = policy.freeze(&draft.cwd)?;
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        load_task_required(&transaction, parent)?;
+        let task = task_row(
+            &transaction,
+            None,
+            draft,
+            &frozen,
+            now,
+            Some(parent.clone()),
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+        )?;
+        insert_task_row(&transaction, &task)?;
+        transaction.commit()?;
+        self.task_changed(&task.id);
+        Ok(task)
+    }
+
     /// T052：把一张任务图在一个事务里落库：总任务 + 子任务 + needs。
     ///
     /// 图不在这里开跑：确认卡上点「确认」才把没有 needs 的子任务放进 launch 队列。
@@ -1513,6 +1546,21 @@ impl Store {
         closed_at_in(&conn, id)
     }
 
+    /// T105：在库锁里读-改-写一个任务的线事实；Kind 改线、到线暂停、越线提醒、结束结算都走它。
+    pub fn update_red_line(
+        &self,
+        id: &TaskId,
+        change: impl FnOnce(&mut RedLineSettings),
+    ) -> Result<Task, TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, id)?;
+        change(&mut task.red_line);
+        save_task(Some(self), &transaction, &task)?;
+        transaction.commit()?;
+        Ok(task)
+    }
+
     /// 排一条效果；同一个键还在等的时候合并，保留原来的 seq。
     pub fn enqueue_effect(&self, payload: EffectPayload, now: i64) -> Result<(), TaskError> {
         let conn = self.lock()?;
@@ -1768,6 +1816,39 @@ impl Store {
     }
 
     /// 按 ordered 语义领一条效果：先看这条种类里队列最前的一行，没到期就谁也不领，
+    /// T105：某一类效果里现在到期的全部行（按 seq 排），调用方自己挑一个领。
+    ///
+    /// 只读不占：和 claim_effect 一样，真正的完成/推迟由调用方按 seq+generation 写回。
+    pub fn due_effects(&self, kind: EffectKind, now: i64) -> Result<Vec<EffectClaim>, TaskError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT key, value, seq, generation, attempts, due, since
+             FROM effect WHERE kind = ?1 AND due <= ?2 ORDER BY seq",
+        )?;
+        let rows = statement.query_map(params![kind.as_str(), now], effect_row)?;
+        let mut claims = Vec::new();
+        for row in rows {
+            let (key, value, seq, generation, attempts, due, since) = row?;
+            let payload: EffectPayload = serde_json::from_str(&value)?;
+            if payload.kind() != kind || payload.key() != key {
+                return Err(TaskError::CorruptEffect {
+                    kind: kind.as_str(),
+                    key,
+                });
+            }
+            claims.push(EffectClaim {
+                payload,
+                key,
+                seq,
+                generation,
+                attempts: attempts as u32,
+                due,
+                since,
+            });
+        }
+        Ok(claims)
+    }
+
     /// 后面的行不能越队（照 DSH effects 的 ordered 处理）。
     pub fn claim_effect_ordered(
         &self,

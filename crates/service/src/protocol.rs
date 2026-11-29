@@ -819,6 +819,27 @@ pub struct TaskProgressView {
     pub total: u32,
 }
 
+/// T105：任务对话头部的用量（总任务各层合计；子任务自己那份）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskUsageView {
+    pub tokens: u64,
+    /// 已知部分的合计（美元分）；None = 一层价格都没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cents: Option<i64>,
+    /// 有几层缺价格（部分未知；缺的不补 0、不估）。
+    #[serde(default)]
+    pub cost_unknown: u32,
+    /// 总任务：做到 N/M；子任务/没分步为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u32>,
+    /// 干活用时：各项实际在跑的合计（毫秒；和按钟点走的时间线分开）。
+    #[serde(default, rename = "busyMs")]
+    pub busy_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReadHeader {
@@ -838,6 +859,9 @@ pub struct TaskReadHeader {
         skip_serializing_if = "Option::is_none"
     )]
     pub parent_title: Option<String>,
+    /// T105：用量（总任务各层合计；子任务自己的）；旧任务为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TaskUsageView>,
     pub title: String,
     pub requirement: String,
     /// 每一版要求的用户原话、版本号、Kind 补充和继承来源；旧任务为空，页面不出「你说的」。

@@ -40,6 +40,7 @@ pub use task::{
     GateCheckOutcome, GateCommand, GateConclusion, GateVerdict, Handoff, Input, InputAttachment,
     InputObjectRef, InputQuote, InputSource, MilestoneGate, MissingItem, ModelChoice, Need,
     NewGraph, NewInput, NewReport, NewSubtask, NewTask, ProgramGateOutcome, QuoteSource, Report,
-    ReportOrigin, ReportState, RequirementVersion, RoundEnd, Run, SayOutcome, Task,
-    TaskCancellation, TaskPolicy, VerdictSource, VersionSource, Worktree, validate_gate_commands,
+    ReportOrigin, ReportState, RedLinePause, RedLineSettings, RedLineSettlement,
+    RequirementVersion, RoundEnd, Run, SayOutcome, Task, TaskCancellation, TaskPolicy,
+    VerdictSource, VersionSource, Worktree, validate_gate_commands,
 };

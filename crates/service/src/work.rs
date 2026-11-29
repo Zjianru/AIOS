@@ -12,21 +12,46 @@ use crate::protocol::WorkResponse;
 use crate::settings;
 use tasks::{EffectKind, ReportState, Stage, Store, Task};
 
+const KIND_CONTROL: &str = "control";
 const KIND_RESUME: &str = "resume";
 const KIND_CONFIRM: &str = "confirm";
 const KIND_ANSWER: &str = "answer";
+const KIND_PAUSED: &str = "paused";
 const KIND_JUDGE: &str = "judge";
 const KIND_ACCEPT: &str = "accept";
+const KIND_UPDATE: &str = "update";
+
+/// T105（D160 第四条、11 篇 4.2）：「等你」只有这一张种类表，内核排一次，页面照顺序平铺。
+///
+/// 顺序就是「同一个任务命中几种原因时取哪一个」和「不属于总任务时谁先」。第 1 和第 8 种
+/// 对应的功能（控制结果、技能新版）还没上事实，表里先占位，不另造原因。
+const WAIT_KINDS: [(&str, &str); 8] = [
+    (KIND_CONTROL, "控制结果待确认"),
+    (KIND_RESUME, "等你同意接续"),
+    (KIND_CONFIRM, "要你确认"),
+    (KIND_ANSWER, "有问题要你答"),
+    (KIND_PAUSED, "花费到了上限或到了硬期限，已暂停"),
+    (KIND_JUDGE, "里程碑等你判"),
+    (KIND_ACCEPT, "结果等你接受"),
+    (KIND_UPDATE, "技能的原件出了新版"),
+];
 
 fn kind_priority(kind: &str) -> u8 {
-    match kind {
-        KIND_RESUME => 0,
-        KIND_CONFIRM => 1,
-        KIND_ANSWER => 2,
-        KIND_JUDGE => 3,
-        KIND_ACCEPT => 4,
-        _ => 5,
-    }
+    WAIT_KINDS
+        .iter()
+        .position(|(name, _)| *name == kind)
+        .map(|index| index as u8)
+        .unwrap_or(u8::MAX)
+}
+
+/// 不绑任务的「等你」项的次序词（详情里列 also 用）。
+#[allow(dead_code)]
+pub(crate) fn wait_kind_label(kind: &str) -> &'static str {
+    WAIT_KINDS
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .map(|(_, label)| *label)
+        .unwrap_or("等你")
 }
 
 /// 任务等待项的一句话：照原型 waitModel.ts 按事实拼（写/调查、第几版、失败/卡住）。
@@ -111,7 +136,16 @@ pub struct LineFact {
     /// 时间线用掉百分比；没有期限为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_pct: Option<u8>,
-    /// green / yellow / red；花费未知时按时间线。
+    /// 花费线用掉百分比；全部未知/没上限为 None（不参与变色）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_pct: Option<u8>,
+    /// 已知花费的合计（美元分；部分未知时是下限）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cents: Option<i64>,
+    /// 有几层缺价格（部分未知；缺的不补 0、不估）。
+    #[serde(default)]
+    pub cost_unknown: u32,
+    /// green / yellow / red；两条线里落后得重的那条定颜色。
     pub zone: String,
     /// 拖线那件（没做完的叶子里开得最久的）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +213,9 @@ pub struct TaskFact {
     /// 正在跑的那个 Attempt 的开始时间；没在跑为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_since: Option<i64>,
+    /// T105：单派任务自己的两条线（图上的总任务走 WorkGraphFact.line）；没填线为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<LineFact>,
     /// 这是里程碑门任务。
     pub gate: bool,
     /// T057：这是程序门（有命令）。
@@ -550,8 +587,9 @@ fn edge_runtime(
 fn project_graphs(
     all: &[Task],
     by_id: &HashMap<String, Task>,
-    facts: &[TaskFact],
+    members_of: &HashMap<String, Vec<&Task>>,
     settings: &settings::Settings,
+    usage: &dyn crate::red_line::UsageSource,
     now: i64,
 ) -> Vec<WorkGraphFact> {
     let mut graphs = Vec::new();
@@ -652,121 +690,15 @@ fn project_graphs(
                 right.kind.as_str(),
             ))
         });
-        let parent_of: HashMap<&str, Option<&str>> = facts
-            .iter()
-            .map(|fact| (fact.id.as_str(), fact.parent.as_deref()))
-            .collect();
-        let mut under: Vec<&TaskFact> = Vec::new();
-        for fact in facts {
-            let mut cursor = Some(fact.id.as_str());
-            while let Some(id) = cursor {
-                if id == root.id.as_str() {
-                    under.push(fact);
-                    break;
-                }
-                cursor = parent_of.get(id).copied().flatten();
-            }
-        }
-        let child_parents: std::collections::HashSet<&str> = under
-            .iter()
-            .filter_map(|fact| fact.parent.as_deref())
-            .collect();
-        let leaves: Vec<&&TaskFact> = under
-            .iter()
-            .filter(|fact| !child_parents.contains(fact.id.as_str()))
-            .collect();
-        let progress = if leaves.is_empty() {
-            None
-        } else {
-            Some(GraphProgress {
-                done: leaves.iter().filter(|fact| fact.stage == "closed").count() as u32,
-                total: leaves.len() as u32,
-            })
-        };
-        let owned = {
-            let mut owned = Vec::new();
-            if root.red_line.cost_limit_cents.is_some() {
-                owned.push("cost".to_owned());
-            }
-            if root.red_line.deadline_at.is_some() {
-                owned.push("deadline".to_owned());
-            }
-            if root.red_line.yellow_pct.is_some() {
-                owned.push("yellowPct".to_owned());
-            }
-            if root.red_line.red_pct.is_some() {
-                owned.push("redPct".to_owned());
-            }
-            if root.red_line.color.is_some() {
-                owned.push("color".to_owned());
-            }
-            if root.red_line.notify.is_some() {
-                owned.push("notify".to_owned());
-            }
-            owned
-        };
-        let yellow_pct = root.red_line.yellow_pct.unwrap_or(settings.exec.yellow_pct);
-        let red_pct = root.red_line.red_pct.unwrap_or(settings.exec.red_pct);
-        let color = root.red_line.color.unwrap_or(settings.exec.color);
-        let notify = root.red_line.notify.unwrap_or(settings.exec.notify);
-        let deadline_at = root.red_line.deadline_at;
-        let time_pct = deadline_at.filter(|end| *end > root.created_at).map(|end| {
-            let used = (now - root.created_at).max(0);
-            let total = end - root.created_at;
-            (((used * 100) / total).clamp(0, 100)) as u8
-        });
-        let done_frac = progress
-            .map(|value| {
-                if value.total == 0 {
-                    0.0
-                } else {
-                    f64::from(value.done) / f64::from(value.total)
-                }
-            })
-            .unwrap_or(0.0);
-        let yellow_at = f64::from(yellow_pct) + (100.0 - f64::from(yellow_pct)) * done_frac;
-        let red_at = f64::from(red_pct) + (100.0 - f64::from(red_pct)) * done_frac;
-        let zone = match time_pct {
-            Some(pct) if f64::from(pct) >= red_at => "red",
-            Some(pct) if f64::from(pct) >= yellow_at => "yellow",
-            _ => "green",
-        }
-        .to_owned();
-        let drag = facts
-            .iter()
-            .filter(|fact| fact.stage != "closed")
-            .filter(|fact| {
-                let mut cursor = fact.parent.as_deref();
-                while let Some(id) = cursor {
-                    if id == root.id.as_str() {
-                        return true;
-                    }
-                    cursor = facts
-                        .iter()
-                        .find(|item| item.id == id)
-                        .and_then(|item| item.parent.as_deref());
-                }
-                false
-            })
-            .filter_map(|fact| fact.running_since.map(|since| (fact, since)))
-            .min_by_key(|(_, since)| *since)
-            .map(|(fact, since)| DragFact {
-                title: fact.title.clone(),
-                hours: (((now - since).max(0) / 3_600_000) as u32),
-                cost_cents: None,
-            });
-        let line = Some(LineFact {
-            cost_limit_cents: root.red_line.cost_limit_cents,
-            deadline_at,
-            yellow_pct,
-            red_pct,
-            color,
-            notify,
-            owned,
-            time_pct,
-            zone,
-            drag,
-        });
+        // T105：进度和两条线都由内核算（红线模块一处定义），这里只组装图。
+        let members = members_of
+            .get(root.id.as_str())
+            .cloned()
+            .unwrap_or_else(|| vec![root]);
+        let progress = crate::red_line::graph_progress(all, root.id.as_str());
+        let line = Some(crate::red_line::line_fact(
+            root, &members, all, settings, usage, now,
+        ));
         graphs.push(WorkGraphFact {
             id: root.id.as_str().to_owned(),
             title: root.title.clone(),
@@ -814,7 +746,7 @@ pub(crate) fn pending_questions(events: &[session::Event]) -> Vec<agent::Questio
     pending
 }
 
-/// 组装一份工作快照。
+/// 组装一份工作快照（不读用量：只给不关心两条线的地方用）。
 pub(crate) fn snapshot(
     store: &Store,
     events: &[session::Event],
@@ -830,6 +762,19 @@ pub(crate) fn snapshot(
     )
 }
 
+/// 生产入口：生效线按当前设置默认合，用量从会话日志现算。
+pub(crate) fn snapshot_with_usage(
+    store: &Store,
+    events: &[session::Event],
+    pending_questions: &[agent::Question],
+    now: i64,
+    settings: &settings::Settings,
+    usage: &dyn crate::red_line::UsageSource,
+) -> Result<WorkResponse, tasks::TaskError> {
+    snapshot_with(store, events, pending_questions, now, settings, usage)
+}
+
+/// 只测时间线/排队、不读用量的入口（旧测试和内部分析用）。
 pub(crate) fn snapshot_with_settings(
     store: &Store,
     events: &[session::Event],
@@ -837,11 +782,47 @@ pub(crate) fn snapshot_with_settings(
     now: i64,
     settings: &settings::Settings,
 ) -> Result<WorkResponse, tasks::TaskError> {
+    snapshot_with(
+        store,
+        events,
+        pending_questions,
+        now,
+        settings,
+        &crate::red_line::NoUsage,
+    )
+}
+
+fn snapshot_with(
+    store: &Store,
+    events: &[session::Event],
+    pending_questions: &[agent::Question],
+    now: i64,
+    settings: &settings::Settings,
+    usage: &dyn crate::red_line::UsageSource,
+) -> Result<WorkResponse, tasks::TaskError> {
     let all = store.all_tasks()?;
     let by_id: HashMap<String, Task> = all
         .iter()
         .map(|task| (task.id.as_str().to_owned(), task.clone()))
         .collect();
+    // T105：每个总任务下的各层（含它自己）；线事实和「等你」排序共用。
+    let mut members_of: HashMap<String, Vec<&Task>> = HashMap::new();
+    let mut root_keys: HashMap<String, crate::red_line::LineKey> = HashMap::new();
+    for task in &all {
+        let root = crate::red_line::root_of(task, &all);
+        members_of
+            .entry(root.id.as_str().to_owned())
+            .or_default()
+            .push(task);
+    }
+    for (root_id, members) in &members_of {
+        if let Some(root) = all.iter().find(|task| task.id.as_str() == root_id.as_str()) {
+            root_keys.insert(
+                root_id.clone(),
+                crate::red_line::line_key(root, members, &all, settings, usage, now),
+            );
+        }
+    }
     let mut facts = Vec::new();
     let mut waits: HashMap<String, Vec<WaitItem>> = HashMap::new();
     let mut stage_keys: HashMap<String, String> = HashMap::new();
@@ -934,6 +915,13 @@ pub(crate) fn snapshot_with_settings(
                 .latest_attempt()
                 .filter(|attempt| attempt.ended_at.is_none())
                 .map(|attempt| attempt.started_at),
+            line: task.parent.is_none().then(|| {
+                let members = members_of
+                    .get(task.id.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| vec![task]);
+                crate::red_line::line_fact(task, &members, &all, settings, usage, now)
+            }),
             gate,
             program: task.is_program_gate(),
             program_commands: task.gate_commands().len(),
@@ -1071,6 +1059,39 @@ pub(crate) fn snapshot_with_settings(
             });
     }
 
+    // T105：到线暂停的总任务（图的总任务不在看板上，单独挂一项；单派的已在板上但这里统一加）。
+    for root in all.iter().filter(|task| task.parent.is_none()) {
+        let Some(paused) = root.red_line.paused.as_ref() else {
+            continue;
+        };
+        if root.cancelled.is_some() {
+            continue;
+        }
+        let stage = store.stage(&root.id)?;
+        waits
+            .entry(format!("task:{}", root.id))
+            .or_default()
+            .push(WaitItem {
+                kind: KIND_PAUSED.to_owned(),
+                task_id: Some(root.id.as_str().to_owned()),
+                title: root.title.clone(),
+                stage: Some(stage_key(stage).to_owned()),
+                need: "花费到了上限或到了硬期限，已暂停".to_owned(),
+                body: if paused.cause == "deadline" {
+                    "到了硬期限，程序把它停了；接着做、改线还是取消，你定".to_owned()
+                } else {
+                    "花费到了上限，程序把它停了；接着做、改线还是取消，你定".to_owned()
+                },
+                at: paused.at,
+                turn: None,
+                also: Vec::new(),
+                pick: None,
+                write: None,
+                version: None,
+                appointment_id: None,
+            });
+    }
+
     let mut wait = Vec::new();
     for (_, mut candidates) in waits {
         if candidates.is_empty() {
@@ -1091,19 +1112,49 @@ pub(crate) fn snapshot_with_settings(
         primary.also = also;
         wait.push(primary);
     }
-    wait.sort_by(|left, right| {
-        kind_priority(&left.kind)
-            .cmp(&kind_priority(&right.kind))
-            .then_with(|| right.at.cmp(&left.at))
-            .then_with(|| left.title.cmp(&right.title))
-    });
-    let graphs = project_graphs(&all, &by_id, &facts, settings, now);
+    // D160 第四条：按所属总任务的线排一次（红的先、同色越过黄点多的先、再按等了多久）；
+    // 不属于总任务的排最后，按种类、再按等得久。页面照这个顺序平铺，不自己再排。
+    let line_key_of = |item: &WaitItem| -> Option<crate::red_line::LineKey> {
+        let task_id = item.task_id.as_deref()?;
+        let task = by_id.get(task_id)?;
+        let root = crate::red_line::root_of(task, &all);
+        Some(
+            *root_keys
+                .get(root.id.as_str())
+                .unwrap_or(&crate::red_line::LineKey::NONE),
+        )
+    };
+    sort_waits(&mut wait, &line_key_of);
+    let graphs = project_graphs(&all, &by_id, &members_of, settings, usage, now);
     Ok(WorkResponse {
         generated_at: now,
         tasks: facts,
         wait,
         graphs,
     })
+}
+
+/// T105：D160 第四条的「等你」排序（一处定义，work 快照和合并日历项共用）。
+fn sort_waits(
+    wait: &mut [WaitItem],
+    line_key_of: &dyn Fn(&WaitItem) -> Option<crate::red_line::LineKey>,
+) {
+    wait.sort_by(|left, right| {
+        match (line_key_of(left), line_key_of(right)) {
+            (Some(ka), Some(kb)) => kb
+                .rank
+                .cmp(&ka.rank)
+                .then_with(|| kb.over.cmp(&ka.over))
+                .then_with(|| left.at.cmp(&right.at))
+                .then_with(|| left.title.cmp(&right.title)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => kind_priority(&left.kind)
+                .cmp(&kind_priority(&right.kind))
+                .then_with(|| left.at.cmp(&right.at))
+                .then_with(|| left.title.cmp(&right.title)),
+        }
+    });
 }
 
 fn now_millis() -> i64 {
@@ -1156,18 +1207,53 @@ pub(crate) fn calendar_pause_waits(
     Ok(waits)
 }
 
-/// 把日历等额外的「等你」项并进工作快照，按同一种排序。
-pub(crate) fn merge_waits(response: &mut WorkResponse, mut extra: Vec<WaitItem>) {
+/// 把日历等额外的「等你」项并进工作快照，再按 D160 同一条排序重排一次。
+pub(crate) fn merge_waits(
+    response: &mut WorkResponse,
+    mut extra: Vec<WaitItem>,
+    store: &Store,
+    settings: &settings::Settings,
+    usage: &dyn crate::red_line::UsageSource,
+    now: i64,
+) -> Result<(), tasks::TaskError> {
     if extra.is_empty() {
-        return;
+        return Ok(());
     }
     response.wait.append(&mut extra);
-    response.wait.sort_by(|left, right| {
-        kind_priority(&left.kind)
-            .cmp(&kind_priority(&right.kind))
-            .then_with(|| right.at.cmp(&left.at))
-            .then_with(|| left.title.cmp(&right.title))
-    });
+    let all = store.all_tasks()?;
+    let mut root_keys: HashMap<String, crate::red_line::LineKey> = HashMap::new();
+    for item in &response.wait {
+        let Some(task_id) = item.task_id.as_deref() else {
+            continue;
+        };
+        let Some(task) = all.iter().find(|task| task.id.as_str() == task_id) else {
+            continue;
+        };
+        let root = crate::red_line::root_of(task, &all);
+        if root_keys.contains_key(root.id.as_str()) {
+            continue;
+        }
+        let members: Vec<&Task> = all
+            .iter()
+            .filter(|candidate| crate::red_line::is_under(candidate, &all, root.id.as_str()))
+            .collect();
+        root_keys.insert(
+            root.id.as_str().to_owned(),
+            crate::red_line::line_key(root, &members, &all, settings, usage, now),
+        );
+    }
+    let line_key_of = |item: &WaitItem| -> Option<crate::red_line::LineKey> {
+        let task_id = item.task_id.as_deref()?;
+        let task = all.iter().find(|task| task.id.as_str() == task_id)?;
+        let root = crate::red_line::root_of(task, &all);
+        Some(
+            *root_keys
+                .get(root.id.as_str())
+                .unwrap_or(&crate::red_line::LineKey::NONE),
+        )
+    };
+    sort_waits(&mut response.wait, &line_key_of);
+    Ok(())
 }
 
 impl crate::root_lifecycle::RootHost {
@@ -1189,16 +1275,27 @@ impl crate::root_lifecycle::RootHost {
             }
         };
         let settings = settings::load(&self.options.data_dir);
-        let mut response = snapshot_with_settings(
+        let now = now_millis();
+        let usage = crate::red_line::DiskUsage::new(&self.options.data_dir);
+        let mut response = snapshot_with_usage(
             runtime.tasks_store(),
             &events,
             &pending,
-            now_millis(),
+            now,
             &settings,
+            &usage,
         )
         .map_err(|error| crate::error::ServiceError::TaskUnavailable(error.to_string()))?;
         if let Ok(waits) = runtime.calendar_pause_waits() {
-            merge_waits(&mut response, waits);
+            merge_waits(
+                &mut response,
+                waits,
+                runtime.tasks_store(),
+                &settings,
+                &usage,
+                now,
+            )
+            .map_err(|error| crate::error::ServiceError::TaskUnavailable(error.to_string()))?;
         }
         Ok(response)
     }
@@ -1256,10 +1353,70 @@ impl crate::root_lifecycle::RootHost {
                 refused: outcome.refused,
             });
         }
+        // T105：接受后总任务若因此全关，记下两条线估的和实际的（只记不显示）。
+        self.settle_closed_roots(&runtime, &outcomes);
         Ok(crate::protocol::TaskAcceptManyResponse {
             accepted_at,
             outcomes,
         })
+    }
+
+    /// T105：总任务结束时记结算（估的/实际的花费和时间）；界面不显示，留给 Kind 以后填线。
+    fn settle_closed_roots(
+        &self,
+        runtime: &crate::executor::TaskRuntime,
+        outcomes: &[crate::protocol::TaskAcceptManyOutcome],
+    ) {
+        let store = runtime.tasks_store();
+        let Ok(all) = store.all_tasks() else {
+            return;
+        };
+        let settings = settings::load(&self.options.data_dir);
+        let usage = crate::red_line::DiskUsage::new(&self.options.data_dir);
+        for outcome in outcomes.iter().filter(|outcome| outcome.refused.is_none()) {
+            let Some(task) = all
+                .iter()
+                .find(|task| task.id.as_str() == outcome.task_id)
+            else {
+                continue;
+            };
+            let root = crate::red_line::root_of(task, &all);
+            let line = crate::red_line::effective_line(root, &settings);
+            if !line.has_line() || root.red_line.settled.is_some() {
+                continue;
+            }
+            let Ok(stage) = store.stage(&root.id) else {
+                continue;
+            };
+            if stage != tasks::Stage::Closed {
+                continue;
+            }
+            let members: Vec<&tasks::Task> = all
+                .iter()
+                .filter(|candidate| {
+                    crate::red_line::is_under(candidate, &all, root.id.as_str())
+                })
+                .collect();
+            let used = crate::red_line::root_usage(&members, &usage);
+            let start = crate::red_line::start_at(root);
+            let now = now_millis();
+            // 50% 规则反过来：线 = 估计 × 1.5，所以估计 = 线 / 1.5。
+            let estimated_cost_cents = line
+                .cost_limit_cents
+                .map(|limit| (limit as f64 / 1.5).round() as i64);
+            let estimated_seconds = line
+                .deadline_at
+                .map(|deadline| ((deadline - start) as f64 / 1.5).round() as i64);
+            let settlement = tasks::RedLineSettlement {
+                estimated_cost_cents,
+                actual_cost_cents: used.cost_cents,
+                estimated_seconds,
+                actual_seconds: Some((now - start).max(0) / 1000),
+            };
+            let _ = store.update_red_line(&root.id, |line| {
+                line.settled = Some(settlement);
+            });
+        }
     }
 }
 

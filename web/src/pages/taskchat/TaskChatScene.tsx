@@ -44,6 +44,7 @@ import { NO_CANVAS, NO_COUNTS, reasonOf } from './parts/helpers';
 import { subscribeRootFrames } from '@/data/liveRoot';
 import { usageResumeLine } from '@/data/usageWait.ts';
 import { reconnectDelayMs } from '@/data/reconnect';
+import { lineUsedText, usageText } from '@/data/redLines';
 import { useTaskChatSideData } from './parts/useTaskChatSideData';
 import { releaseTaskSocketRefs } from './parts/taskStream';
 
@@ -679,7 +680,7 @@ export function TaskChatScene() {
               {task.title}
             </h1>
             {program ? (
-              <ProgramState running={task.program_running} gate={program} />
+              <ProgramState running={task.programRunning} gate={program} />
             ) : (
               <TaskState
                 running={task.running}
@@ -744,10 +745,10 @@ export function TaskChatScene() {
               ) : null}
             </span>
             {task.line ? (
-              <span data-kind="task-line">
-                变黄 {task.line.yellowPct}% · 变红 {task.line.redPct}% · 时间线{' '}
-                {task.line.timePct != null ? task.line.timePct + '%' : '未知'} · {task.line.zone}
-              </span>
+              <span data-kind="task-line">{lineUsedText(task.line)}</span>
+            ) : null}
+            {task.usage ? (
+              <span data-kind="task-usage">{usageText(task.usage)}</span>
             ) : null}
             {task.parentId ? (
               <button
@@ -772,8 +773,8 @@ export function TaskChatScene() {
           {program ? (
             <ProgramSection
               gate={program}
-              running={task.program_running}
-              index={task.program_index ?? null}
+              running={task.programRunning}
+              index={task.programIndex ?? null}
             />
           ) : (
             <>

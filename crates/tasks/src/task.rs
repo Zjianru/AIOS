@@ -311,6 +311,31 @@ pub struct RedLineSettings {
     pub color: Option<bool>,
     pub notify: Option<bool>,
     pub settled: Option<RedLineSettlement>,
+    /// T105：到硬期限或花费到上限，程序经正常控制路径暂停了这一件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<RedLinePause>,
+    /// T105：暂停后用户又让接着做；在改线之前同一条线不再第二次暂停。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_at: Option<i64>,
+    /// T105：已经发过「只要知道」通知的越线点（time:yellow / cost:red …）；来回抖动不再发。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notified: Vec<String>,
+}
+
+/// T105：到线暂停的事实（原因 + 时刻）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedLinePause {
+    /// deadline（硬期限到点）/ cost（花费到上限）。
+    pub cause: String,
+    pub at: i64,
+}
+
+impl RedLineSettings {
+    /// 两条线里至少填了一条才算这个总任务有线。
+    pub fn has_line(&self) -> bool {
+        self.cost_limit_cents.is_some() || self.deadline_at.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

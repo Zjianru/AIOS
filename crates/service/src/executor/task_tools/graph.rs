@@ -14,9 +14,7 @@ pub(crate) struct TaskGraphProposeTool {
 
 impl TaskGraphProposeTool {
     pub(crate) fn new(runtime: Arc<TaskRuntime>) -> Self {
-        Self {
-            runtime,
-            parameters: json!({
+        let mut parameters = json!({
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": TASK_ACCEPT_TITLE_DESCRIPTION},
@@ -27,6 +25,7 @@ impl TaskGraphProposeTool {
                     "cwd": {"type": "string", "description": "The starting path the user pointed at (a file or directory). Omit for a read-only task to use the project's default directory, then $HOME; write-task placement is settled by its write scope. A path you pass must already exist; only pass a path the user actually pointed at, never infer one."},
                     "project": {"type": "string", "description": "Project id from the fixed block's project list for the whole graph. Decide it from what the user is talking about: which client or matter, and whether they named a project. Never infer it from cwd. The project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question (including the personal choice) before dispatching. If the project's default directory does not exist, tell the user and ask what to do. Any directory you pass must be one the user pointed at."},
                     "constraints": {"type": "array", "items": {"type": "string"}, "description": "The user's hard requirements for the whole graph, each copied verbatim from a user message. Omit when none. Checked against the originating conversation; one non-verbatim string rejects the whole call."},
+
                     "subtasks": {
                         "type": "array",
                         "minItems": 2,
@@ -48,9 +47,25 @@ impl TaskGraphProposeTool {
                     }
                 },
                 "required": ["title", "quote", "requirement", "dod", "subtasks"]
-            }),
-        }
+        });
+        red_line_params(&mut parameters["properties"]);
+        Self { runtime, parameters }
     }
+}
+
+/// T105：两条红线的估算参数（单独加，避免 json! 展开超过递归上限）。
+pub(crate) fn red_line_params(properties: &mut Value) {
+    let Some(object) = properties.as_object_mut() else {
+        return;
+    };
+    object.insert(
+        "estimate_cost_usd".to_owned(),
+        json!({"type": "number", "description": "Your estimate of the normal (not worst-case) spend in USD, e.g. 0.05 for a single task or 0.15 for a whole graph. Always pass it: the program multiplies it by 1.5 to set the spend red line (50% rule). Do not multiply by 1.5 yourself and do not copy it into quote or requirement."}),
+    );
+    object.insert(
+        "estimate_minutes".to_owned(),
+        json!({"type": "number", "description": "Your estimate of the normal (not worst-case) wall-clock duration in minutes, e.g. 30 for a single task or 60 for a whole graph. Always pass it: the program multiplies it by 1.5 and converts it to the hard deadline (local time), which is never shown to the ThinAgent."}),
+    );
 }
 
 impl Tool for TaskGraphProposeTool {
@@ -266,5 +281,7 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
         project,
         subtasks,
         constraints: parse_constraints(args)?,
+        estimate_cost_usd: estimate_arg(args, "estimate_cost_usd")?,
+        estimate_minutes: estimate_arg(args, "estimate_minutes")?,
     })
 }

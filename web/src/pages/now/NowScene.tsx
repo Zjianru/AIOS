@@ -22,6 +22,7 @@ import type { TaskFact } from '@/data/generated/TaskFact';
 import type { LineFact } from '@/data/generated/LineFact';
 import { plainText } from '@/lib/plain';
 import { cn } from '@/lib/utils';
+import { lineUsedText, money } from '@/data/redLines';
 
 const MAX_PER_GROUP = 3;
 
@@ -207,6 +208,7 @@ function buildAdvancing(
         waiting: waitCount.get(task.id) ?? 0,
         troubled: task.stage === 'needs_conditions',
         progress: '没分步',
+        line: task.line ?? null,
       });
     }
   }
@@ -270,7 +272,8 @@ function AdvancingRow({ card }: { card: AdvancingCard }) {
       </p>
       {card.line?.zone === 'red' && card.line.drag ? (
         <div className="mt-1 text-1 text-fail" data-kind="now-drag">
-          拖线的是「{card.line.drag.title}」· 开了 {card.line.drag.hours} 小时
+          拖线的是「{card.line.drag.title}」· 开了 {card.line.drag.hours} 小时 · 花了{' '}
+          {card.line.drag.costCents != null ? money(card.line.drag.costCents) : '未知'}
         </div>
       ) : null}
       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-1 text-ink-3" data-kind="now-advancing-meta">
@@ -282,10 +285,7 @@ function AdvancingRow({ card }: { card: AdvancingCard }) {
         {card.line ? (
           <>
             <span>·</span>
-            <span data-kind="now-line">
-              变黄 {card.line.yellowPct}% · 变红 {card.line.redPct}% · 时间线{' '}
-              {card.line.timePct != null ? card.line.timePct + '%' : '未知'} · {card.line.zone}
-            </span>
+            <span data-kind="now-line">{lineUsedText(card.line)}</span>
           </>
         ) : null}
         <span>·</span>

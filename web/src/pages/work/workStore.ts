@@ -111,6 +111,16 @@ export function useWorkPolling(): void {
       unsubscribe = subscribeRootFrames((frame) => {
         if (frame.type === 'task-changed' || frame.type === 'ready') {
           void useWorkStore.getState().refresh();
+          return;
+        }
+        // D175/T109：改设置「执行」的默认，没单独改过的总任务（含在跑的）当场重算，页面重读。
+        if (
+          frame.type === 'event' &&
+          frame.event.type === 'settings/changed' &&
+          Array.isArray(frame.event.data?.keys) &&
+          (frame.event.data.keys as unknown[]).includes('exec')
+        ) {
+          void useWorkStore.getState().refresh();
         }
       });
     }

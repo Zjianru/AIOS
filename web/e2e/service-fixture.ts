@@ -81,6 +81,11 @@ export async function startKernelFixture(
     await copyFile(path.join(FIXTURE_DIR, 't062-task-graphs.sqlite'), path.join(dataDir, 'tasks.sqlite'));
     await writeFile(path.join(dataDir, 'hello.txt'), 'hello from fixture\n');
   }
+  if (options.t105TwoLayer) {
+    // T105.6：两层图夹具（真任务库，work/task-read 由真内核现算，不 page.route）。
+    const name = options.t105TwoLayer === 5 ? 't105-two-layer-5.sqlite' : 't105-two-layer-4.sqlite';
+    await copyFile(path.join(FIXTURE_DIR, name), path.join(dataDir, 'tasks.sqlite'));
+  }
   // 路径夹具里的绝对路径要在起回放之前换成真实目录：工作目录内的那一份用规范化路径，
   // 和会话 header 的 cwd（serve 会 canonicalize）一致；之外的一份单独建一个临时目录。
   let paths: KernelFixture['paths'];

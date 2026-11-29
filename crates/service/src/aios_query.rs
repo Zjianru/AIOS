@@ -173,15 +173,21 @@ impl QueryTool {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or_default();
-        let mut response = crate::work::snapshot(&store, &events, &pending, now)
-            .map_err(|error| ToolFailure::plain(format!("工作快照读不出来：{error}")))?;
+        let settings = crate::settings::load(&self.data_dir);
+        let usage = crate::red_line::DiskUsage::new(&self.data_dir);
+        let mut response =
+            crate::work::snapshot_with_usage(&store, &events, &pending, now, &settings, &usage)
+                .map_err(|error| ToolFailure::plain(format!("工作快照读不出来：{error}")))?;
         // 页面 work_snapshot 还会合并日历暂停的等你项；这里必须走同一个合并，否则件数对不上。
         let calendar_path = self.data_dir.join("calendar.sqlite");
         if calendar_path.exists()
             && let Ok(calendar) = calendar::CalendarStore::open(&calendar_path)
             && let Ok(waits) = crate::work::calendar_pause_waits(&calendar)
         {
-            crate::work::merge_waits(&mut response, waits);
+            crate::work::merge_waits(&mut response, waits, &store, &settings, &usage, now)
+                .map_err(|error| {
+                    ToolFailure::plain(format!("等你排序读不出来：{error}"))
+                })?;
         }
         Ok(project_work(&response, now))
     }
@@ -962,7 +968,12 @@ mod tests {
         crate::work::merge_waits(
             &mut page,
             crate::work::calendar_pause_waits(&calendar).unwrap(),
-        );
+            &store,
+            &crate::settings::Settings::default(),
+            &crate::red_line::NoUsage,
+            now,
+        )
+        .unwrap();
         assert_eq!(page.wait.len(), 1, "页面会合并日历暂停项");
 
         let tool = QueryTool::new(data.path(), None);
