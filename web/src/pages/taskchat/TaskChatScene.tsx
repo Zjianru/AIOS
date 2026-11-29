@@ -44,7 +44,9 @@ import { NO_CANVAS, NO_COUNTS, reasonOf } from './parts/helpers';
 import { subscribeRootFrames } from '@/data/liveRoot';
 import { usageResumeLine } from '@/data/usageWait.ts';
 import { reconnectDelayMs } from '@/data/reconnect';
-import { lineUsedText, usageText } from '@/data/redLines';
+import { usageText } from '@/data/redLines';
+import { LineProgress } from '@/components/LineProgress';
+import { RichBody } from '@/components/RichBody';
 import { useTaskChatSideData } from './parts/useTaskChatSideData';
 import { releaseTaskSocketRefs } from './parts/taskStream';
 
@@ -744,9 +746,7 @@ export function TaskChatScene() {
                 <span data-kind="task-cwd-source">项目默认目录</span>
               ) : null}
             </span>
-            {task.line ? (
-              <span data-kind="task-line">{lineUsedText(task.line)}</span>
-            ) : null}
+            <LineProgress line={task.line} parts="line" />
             {task.usage ? (
               <span data-kind="task-usage">{usageText(task.usage)}</span>
             ) : null}
@@ -760,15 +760,21 @@ export function TaskChatScene() {
                 {task.parentTitle ? '总任务「' + task.parentTitle + '」' : '总任务'}
               </button>
             ) : (
-              <span data-kind="task-progress">
-                {task.progress ? '做到 ' + task.progress.done + '/' + task.progress.total : '没分步'}
-              </span>
+              <LineProgress line={task.line} progress={task.progress} parts="progress" />
             )}
             <span>{program ? '程序门 · 自动检查' : 'ThinAgent · ' + task.model}</span>
             {!program && task.attempts > 1 ? (
               <span data-kind="task-attempt">第 {task.attempts} 次 Attempt</span>
             ) : null}
           </div>
+          {task.note ? (
+            <RichBody
+              text={task.note.text}
+              foldAt={600}
+              dataKind="task-note"
+              className="mt-1 break-words text-2 leading-5 text-ink-2"
+            />
+          ) : null}
           <Said task={task} />
           {program ? (
             <ProgramSection

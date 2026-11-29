@@ -338,6 +338,17 @@ impl RedLineSettings {
     }
 }
 
+/// 对象说明（D182）：Kind 按实际情况写的一句人话，加写的时间。
+///
+/// 说明是对象自己的属性，不是独立集合；旧行没有按 None 读。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectNote {
+    pub text: String,
+    #[serde(rename = "writtenAt")]
+    pub written_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedLineSettlement {
@@ -428,6 +439,9 @@ pub struct Task {
     pub round_end: Option<RoundEnd>,
     #[serde(default)]
     pub red_line: RedLineSettings,
+    /// 这个任务的说明（Kind 写）；旧任务行按 None 读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<ObjectNote>,
 }
 
 /// 一次任务开出来的 git 工作树：第一次 Attempt 前落下，之后沿用，不自动合并/清理（D86）。

@@ -53,6 +53,12 @@ const CREATE_TABLES: &str = "
         closed_why TEXT
     );
     CREATE INDEX IF NOT EXISTS ledger_note_task ON ledger_note(task_id, at);
+    -- D182：写说明的 request id 去重（重复发只生效一次）；旧库打开时补建。
+    CREATE TABLE IF NOT EXISTS note_write (
+        request_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
 ";
 
 /// 任务库写入后的变化通知（任务 id）。
@@ -1561,6 +1567,54 @@ impl Store {
         Ok(task)
     }
 
+    /// D182：给一个任务写说明。request id 幂等：同一个 id 重复发返回原说明、不再改写。
+    pub fn write_note(
+        &self,
+        id: &TaskId,
+        text: &str,
+        request_id: &str,
+        now: i64,
+    ) -> Result<crate::error::NoteWritten, TaskError> {
+        // 空文字=清掉说明（情况变了，Kind 要能拿掉旧说明），不算错误。
+        let text = text.trim();
+        let request_id = request_id.trim();
+        if request_id.is_empty() {
+            return Err(TaskError::EmptyNoteRequestId);
+        }
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> = transaction
+            .query_row(
+                "SELECT task_id FROM note_write WHERE request_id = ?1",
+                params![request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(task_id) = existing {
+            let task = load_task_required(&transaction, &TaskId::from(task_id.as_str()))?;
+            transaction.commit()?;
+            return Ok(crate::error::NoteWritten {
+                task,
+                created: false,
+            });
+        }
+        let mut task = load_task_required(&transaction, id)?;
+        task.note = (!text.is_empty()).then(|| crate::task::ObjectNote {
+            text: text.to_owned(),
+            written_at: now,
+        });
+        save_task(Some(self), &transaction, &task)?;
+        transaction.execute(
+            "INSERT INTO note_write (request_id, task_id, at) VALUES (?1, ?2, ?3)",
+            params![request_id, id.as_str(), now],
+        )?;
+        transaction.commit()?;
+        Ok(crate::error::NoteWritten {
+            task,
+            created: true,
+        })
+    }
+
     /// 排一条效果；同一个键还在等的时候合并，保留原来的 seq。
     pub fn enqueue_effect(&self, payload: EffectPayload, now: i64) -> Result<(), TaskError> {
         let conn = self.lock()?;
@@ -2972,6 +3026,7 @@ fn task_row(
         origin: None,
         round_end: None,
         red_line: RedLineSettings::default(),
+        note: None,
     })
 }
 

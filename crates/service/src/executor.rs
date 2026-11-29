@@ -48,6 +48,8 @@ mod calendar_watch;
 mod task_tools;
 #[doc(hidden)]
 pub use task_tools::TaskStopTool;
+mod object_note;
+pub(crate) use object_note::ObjectNoteTool;
 pub(crate) use task_tools::*;
 
 mod delivery;
@@ -478,6 +480,21 @@ impl TaskRuntime {
         if let Err(error) = self.store.set_attempt_meta(task_id, attempt_id, Some(meta)) {
             eprintln!("任务 {task_id} 的规则版本没写进 Attempt：{error}");
         }
+    }
+
+    /// D182：Kind 给一个任务写说明（对象自己的 note 属性）；写完通知任务页重读。
+    pub(crate) fn record_object_note(
+        &self,
+        task_id: &tasks::TaskId,
+        text: &str,
+        request_id: &str,
+    ) -> Result<(Option<tasks::ObjectNote>, bool), tools::ToolFailure> {
+        let written = self
+            .store
+            .write_note(task_id, text, request_id, Self::now())
+            .map_err(|error| tools::ToolFailure::plain(error.to_string()))?;
+        self.notify_changed(task_id);
+        Ok((written.task.note.clone(), written.created))
     }
 
     /// 退出收尾：先挡新 Attempt，再停所有在跑/保留宿主的命令，关宿主，清表。
@@ -1277,6 +1294,10 @@ impl TaskRuntime {
                     .and_then(|id| self.store.task(id).ok().flatten())
                     .map(|parent| parent.title),
                 usage: Some(usage_view),
+                note: task.note.as_ref().map(|note| crate::protocol::ObjectNoteView {
+                    text: note.text.clone(),
+                    written_at: note.written_at,
+                }),
                 id: task.id.as_str().to_owned(),
                 title: task.title.clone(),
                 requirement: task.requirement.clone(),

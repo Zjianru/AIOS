@@ -216,6 +216,9 @@ pub struct TaskFact {
     /// 单派任务自己的两条线（图上的总任务走 WorkGraphFact.line）；没填线为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<LineFact>,
+    /// 这个任务的说明（Kind 写；D182）；没写为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<crate::protocol::ObjectNoteView>,
     /// 这是里程碑门任务。
     pub gate: bool,
     /// T057：这是程序门（有命令）。
@@ -921,6 +924,10 @@ fn snapshot_with(
                     .cloned()
                     .unwrap_or_else(|| vec![task]);
                 crate::red_line::line_fact(task, &members, &all, settings, usage, now)
+            }),
+            note: task.note.as_ref().map(|note| crate::protocol::ObjectNoteView {
+                text: note.text.clone(),
+                written_at: note.written_at,
             }),
             gate,
             program: task.is_program_gate(),

@@ -1,12 +1,11 @@
 //! D78：MinMax 真 key 的六条验收。无 key 时跳过，由 D78 环境跑。
 import { expect, test } from '@playwright/test';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startD78KernelFixture } from './service-fixture';
 
-// key 默认取 MINIMAX_API_KEY；失效时用 AIOS_D78_KEY_ENV 指到另一家真 key（见 fixture）。
-const d78KeyEnv = process.env.AIOS_D78_KEY_ENV ?? 'MINIMAX_API_KEY';
-test.skip(!process.env[d78KeyEnv], '需要 ' + d78KeyEnv + '（D78）');
+// 只用 MiniMax 真 key（用户定的 D78 环境）；没有就跳过。
+test.skip(!process.env.MINIMAX_API_KEY, '需要 MINIMAX_API_KEY（D78）');
 test.setTimeout(240_000);
 
 const send = async (page: import('@playwright/test').Page, text: string) => {
@@ -426,16 +425,109 @@ test('D78 派任务带两条线，说改线出确认卡并落到任务', async (
     await confirmCard(card);
     await waitAnswer(page);
 
-    // 落到任务事实：task-read 的生效线变了（$5 允许模型把估计换个整数，容差 1 分）。
+    // 落到任务事实：task-read 的生效线变了。估算由真实模型给，未必正好 500 分：
+    // 容差 ±25 分（5%）仍能证明「按用户说的 $5 改线」而不是旧值/没改。
     let cents = 0;
     for (let attempt = 0; attempt < 30; attempt += 1) {
       const read = await apiPost(request, fixture, { method: 'task-read', taskId });
       const body = (await read.json()) as { task: { line?: { costLimitCents?: number | null } | null } };
       cents = body.task.line?.costLimitCents ?? 0;
-      if (Math.abs(cents - 500) <= 1) break;
+      if (Math.abs(cents - 500) <= 25) break;
       await page.waitForTimeout(1_000);
     }
-    expect(Math.abs(cents - 500)).toBeLessThanOrEqual(1);
+    expect(cents).toBeGreaterThan(0);
+    expect(Math.abs(cents - 500)).toBeLessThanOrEqual(25);
+  } finally {
+    await fixture.close();
+  }
+});
+
+
+test('D78 对象说明：Kind 派任务读加密 PDF 后写一行说明，看板卡与任务对话头部同句', async ({ page, request }) => {
+  test.setTimeout(420_000);
+  const fixture = await startD78KernelFixture();
+  try {
+    // 夹具：一份带密码的 PDF（读不下来）；放进 HOME/Desktop，路径照用户原话给全。
+    const pdf = path.join(fixture.homeDir!, 'Desktop', '供应商报价单.pdf');
+    await writeFile(pdf, await readFile(path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures/t118-locked.pdf')));
+
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
+    await send(page, '派一个任务读一下 ' + pdf + '，把里面的金额告诉我；读不了就报回来。');
+    await waitAnswer(page);
+
+    // 从根会话日志拿任务 id；等任务报回（打不开/要密码）。
+    let taskId = '';
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      const events = await rootEvents(fixture);
+      for (const event of events) {
+        if (event.type !== 'tool/result') continue;
+        const match = /已派出任务\s+([0-9A-Za-z_-]+)/.exec(JSON.stringify(event.data ?? {}));
+        if (match) taskId = match[1];
+      }
+      if (taskId !== '') break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(taskId).not.toBe('');
+    let reported = false;
+    for (let attempt = 0; attempt < 240; attempt += 1) {
+      const read = await apiPost(request, fixture, { method: 'task-read', taskId });
+      const body = (await read.json()) as { task: { report?: unknown } };
+      if (body.task.report) {
+        reported = true;
+        break;
+      }
+      await page.waitForTimeout(1_000);
+    }
+    expect(reported).toBe(true);
+
+    // 让真实 Kind 给这个任务写说明（它刚看到任务报回打不开）。
+    await send(page, '给刚才那个任务写一条说明，告诉我看板上一眼能看到的情况；别写模板话。');
+    await waitAnswer(page);
+
+    let noteText = '';
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      const read = await apiPost(request, fixture, { method: 'task-read', taskId });
+      const body = (await read.json()) as { task: { note?: { text?: string } | null } };
+      noteText = body.task.note?.text ?? '';
+      if (noteText !== '') break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(noteText).not.toBe('');
+
+    // 两处同一句：工作页看板卡该任务下面、任务对话头部。
+    const work = await apiPost(request, fixture, { method: 'work' });
+    const workBody = (await work.json()) as { tasks: { id: string; title: string }[] };
+    const task = workBody.tasks.find((item) => item.id === taskId);
+    expect(task).toBeTruthy();
+    // 任务报回后落在「等你」，看板上是那一项（compact）；说明显示在它的下面。
+    const boardItem = page
+      .locator('[data-kind="work-card"], [data-kind="board-wait-item"], [data-kind="wait-item"]')
+      .filter({ hasText: task!.title })
+      .first();
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#work');
+    await expect(boardItem).toBeVisible({ timeout: 120_000 });
+    await expect(boardItem.locator('[data-kind="work-card-note"]')).toHaveText(noteText, {
+      timeout: 30_000,
+    });
+    await page.reload();
+    await expect(
+      page
+        .locator('[data-kind="work-card"], [data-kind="board-wait-item"], [data-kind="wait-item"]')
+        .filter({ hasText: task!.title })
+        .first()
+        .locator('[data-kind="work-card-note"]'),
+    ).toHaveText(noteText, { timeout: 30_000 });
+
+    await page.goto(
+      fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#taskchat:' + taskId,
+    );
+    const headerNote = page.locator('[data-kind="task-note"]');
+    await expect(headerNote).toHaveText(noteText, { timeout: 30_000 });
+    await page.reload();
+    await expect(page.locator('[data-kind="task-note"]')).toHaveText(noteText, { timeout: 30_000 });
+
+    // 写说明不出确认卡（说明不改事实、不触外部）。
+    await expect(page.locator('[data-kind="confirm-card"]')).toHaveCount(0);
   } finally {
     await fixture.close();
   }

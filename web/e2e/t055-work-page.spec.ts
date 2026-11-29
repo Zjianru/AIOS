@@ -123,7 +123,7 @@ test('在你等：任务 blocked 的问题进「有问题要你答」，点去�
     await sendKind(page, '帮我查一下新闻归档里的判重规则');
     await expect(page.locator('[data-kind="task-result"]').last()).toBeVisible({ timeout: 30_000 });
     await page.goto(urlOf(fixture, '#work'));
-    const group = page.locator('[data-kind="wait-group"][data-wait-group="answer"]');
+    const group = page.locator('[data-kind="wait-list"] [data-kind="wait-item"][data-wait-kind="answer"]');
     await expect(group).toBeVisible({ timeout: 30_000 });
     await expect(group).toContainText('有问题要你答');
     await expect(group).toContainText('用哪个版本？');
@@ -142,10 +142,10 @@ test('在你等：Kind 的待答提问全部合成一项「Kind 问你」，去�
     await sendKind(page, '帮我看看这个设置该怎么配');
     await expect(page.locator('[data-kind="question"]').first()).toBeVisible({ timeout: 30_000 });
     await page.goto(urlOf(fixture, '#work'));
-    const group = page.locator('[data-kind="wait-group"][data-wait-group="answer"]');
+    const group = page.locator('[data-kind="wait-list"] [data-kind="wait-item"][data-wait-kind="answer"]');
     await expect(group).toBeVisible({ timeout: 30_000 });
     await expect(group).toContainText('Kind 问你');
-    await expect(group.locator('[data-kind="wait-item"]')).toHaveCount(1);
+    await expect(page.locator('[data-kind="wait-list"] [data-kind="wait-item"][data-wait-kind="answer"]')).toHaveCount(1);
     await group.locator('[data-action="wait-open"]').first().click();
     await expect(page.locator('[data-kind="question"]').first()).toBeVisible({ timeout: 30_000 });
   } finally {
@@ -194,7 +194,7 @@ test('在你等：没绑任务的确认卡单列，点去看回到 Kind 那张�
     const confirm = page.locator('[data-kind="confirm-card"]').first();
     await expect(confirm).toBeVisible({ timeout: 60_000 });
     await page.goto(urlOf(fixture, '#work'));
-    const group = page.locator('[data-kind="wait-group"][data-wait-group="confirm"]');
+    const group = page.locator('[data-kind="wait-list"] [data-kind="wait-item"][data-wait-kind="confirm"]');
     await expect(group).toBeVisible({ timeout: 30_000 });
     await expect(group).toContainText('要你确认');
     await expect(group).toContainText('暂停新任务');
@@ -314,7 +314,7 @@ test('门：判通过前进在做/排队，判完等接受，接受后它和门�
     await page.goto(urlOf(fixture, '#now'));
     await expect(page.locator('[data-kind="now-problems"]')).not.toContainText('再写结果');
     await page.goto(urlOf(fixture, '#work'));
-    const judge = page.locator('[data-kind="wait-group"][data-wait-group="judge"]');
+    const judge = page.locator('[data-kind="wait-list"] [data-kind="wait-item"][data-wait-kind="judge"]');
     await expect(judge).toBeVisible({ timeout: 60_000 });
     await expect(judge).toContainText('独立核查');
 
@@ -421,7 +421,7 @@ test('未确认图：子任务不上看板，确认卡还在等你；确认后�
     await page.goto(urlOf(fixture, '#work'));
     await expect(page.locator('[data-kind="work-card"]')).toHaveCount(0, { timeout: 30_000 });
     const waiting = page.locator('[data-pane="waiting"]');
-    await expect(waiting.locator('[data-kind="wait-group"][data-wait-group="confirm"]')).toBeVisible({
+    await expect(waiting.locator('[data-kind="wait-item"][data-wait-kind="confirm"]')).toBeVisible({
       timeout: 30_000,
     });
 

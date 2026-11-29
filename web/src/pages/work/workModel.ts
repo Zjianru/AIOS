@@ -172,21 +172,6 @@ export function boardOf(tasks: TaskFact[], wait: WaitItem[]): BoardModel {
   return { queue, doing, wait, done, waitTaskIds };
 }
 
-export interface WaitGroup {
-  kind: string;
-  label: string;
-  items: WaitItem[];
-}
-
-/** 按五种固定顺序分组，每组只出有的；组内保持服务端顺序（新的在上）。 */
-export function waitGroups(wait: WaitItem[]): WaitGroup[] {
-  return WAIT_KIND_ORDER.map((kind) => ({
-    kind,
-    label: WAIT_LABEL[kind],
-    items: wait.filter((item) => item.kind === kind),
-  })).filter((group) => group.items.length > 0);
-}
-
 export type DoneRange = 'today' | '7d' | '30d' | 'all';
 
 export const DONE_RANGES: { key: DoneRange; label: string }[] = [

@@ -22,6 +22,7 @@ import { go } from '@/app/navigate';
 import { taskRead } from '@/data/service';
 import type { TaskReadResponse } from '@/data/generated/TaskReadResponse';
 import { cn } from '@/lib/utils';
+import { LineProgress } from '@/components/LineProgress';
 import { useWorkStore } from './workStore';
 import { COL_GAP, NODE_H, NODE_W, PAD, deriveGraphs, dotOf, layoutGraph, neighbours, shapeOf } from './graphModel';
 import type { GraphEdge, GraphNode, GraphPoint, RoutedEdge, TaskGraph } from './graphModel';
@@ -495,6 +496,7 @@ export function GraphPane({
   const currentIndex = Math.max(0, graphs.findIndex((item) => item.id === graph.id));
   const color = LINE_COLORS[currentIndex % LINE_COLORS.length];
   const header = (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-1">
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <button type="button" className="flex min-w-0 items-center gap-1.5 rounded-btn px-1.5 py-0.5 text-ink hover:bg-hover" data-kind="graph-pick">
@@ -520,7 +522,15 @@ export function GraphPane({
           ))}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
-    </DropdownMenu>
+      </DropdownMenu>
+      <LineProgress
+        line={graph.line}
+        progress={graph.progress}
+        parts="both"
+        lineKind="graph-line"
+        progressKind="graph-progress"
+      />
+    </div>
   );
 
   return (
