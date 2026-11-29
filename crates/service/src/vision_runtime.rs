@@ -10,6 +10,8 @@ use std::sync::Arc;
 use model::{ContentBlock, Message, Role, StreamChunk, UserMessage};
 use vision::{GlobalNote, GlobalNotes, NoteKind, SessionNotes};
 
+use crate::backend_chain::{Cooldowns, Failure, FailureKind};
+
 /// 描述一条失败时给上层的类别；只用于选下一个后端/冷却。
 #[derive(Debug, Clone)]
 pub enum DescribeFailure {
@@ -22,6 +24,20 @@ pub enum DescribeFailure {
     UnsupportedContent(String),
     #[allow(dead_code)]
     Other(String),
+}
+
+impl From<&DescribeFailure> for Failure {
+    fn from(value: &DescribeFailure) -> Self {
+        match value {
+            DescribeFailure::RateLimited { retry_after_ms } => {
+                Failure::rate_limited(*retry_after_ms)
+            }
+            DescribeFailure::Auth => Failure::new(FailureKind::Auth),
+            DescribeFailure::Timeout => Failure::new(FailureKind::Timeout),
+            DescribeFailure::UnsupportedContent(_) => Failure::new(FailureKind::UnsupportedContent),
+            DescribeFailure::Other(_) => Failure::new(FailureKind::Other),
+        }
+    }
 }
 
 /// 自动描述需要的最少输入。
@@ -53,8 +69,8 @@ const DESCRIBE_PROMPT: &str = "只描述这张图片里可见的内容，供另�
 pub struct VisionRuntime {
     data_dir: PathBuf,
     describer: Arc<dyn Describer>,
-    /// connection/model -> 冷却截止（Unix 毫秒）。
-    cooldowns: std::sync::Mutex<BTreeMap<String, u64>>,
+    /// connection/model -> 冷却截止（Unix 毫秒）；规则与联网搜索共用。
+    cooldowns: Cooldowns,
 }
 
 impl std::fmt::Debug for VisionRuntime {
@@ -136,7 +152,7 @@ impl VisionRuntime {
         Self {
             data_dir,
             describer,
-            cooldowns: std::sync::Mutex::new(BTreeMap::new()),
+            cooldowns: Cooldowns::new(),
         }
     }
 
@@ -149,7 +165,7 @@ impl VisionRuntime {
         Self {
             data_dir,
             describer,
-            cooldowns: std::sync::Mutex::new(BTreeMap::new()),
+            cooldowns: Cooldowns::new(),
         }
     }
 
@@ -164,31 +180,12 @@ impl VisionRuntime {
     }
 
     fn in_cooldown(&self, row: &vision::VisionModelRef) -> bool {
-        let now = Self::now_ms();
-        self.cooldowns
-            .lock()
-            .expect("看图冷却锁被毒化")
-            .get(&Self::cooldown_key(row))
-            .is_some_and(|until| *until > now)
+        self.cooldowns.blocked(&Self::cooldown_key(row))
     }
 
     fn cool(&self, row: &vision::VisionModelRef, failure: &DescribeFailure) {
-        let now = Self::now_ms();
-        // 照 DSH vision-resilience：429 优先 Retry-After，默认 60s；QUOTA/AUTH 默认 10 分钟。
-        let extra = match failure {
-            DescribeFailure::RateLimited { retry_after_ms } => retry_after_ms.unwrap_or(60_000),
-            DescribeFailure::Auth => 10 * 60_000,
-            DescribeFailure::Timeout
-            | DescribeFailure::UnsupportedContent(_)
-            | DescribeFailure::Other(_) => 0,
-        };
-        if extra == 0 {
-            return;
-        }
         self.cooldowns
-            .lock()
-            .expect("看图冷却锁被毒化")
-            .insert(Self::cooldown_key(row), now + extra);
+            .record(&Self::cooldown_key(row), failure.into());
     }
 
     /// 设置页「测试看图」：只问指定后端，不换备用，不写设置/会话；返回毫秒数。
@@ -853,7 +850,10 @@ mod tests {
             model: "m1".to_owned(),
         };
         let now = VisionRuntime::now_ms();
-        let until = runtime.cooldowns.lock().unwrap()[&VisionRuntime::cooldown_key(&row)];
+        let until = runtime
+            .cooldowns
+            .until(&VisionRuntime::cooldown_key(&row))
+            .expect("冷却表里有这条");
         assert!(
             until >= now + 12_000 && until <= now + 13_000,
             "retry-after 400ms 优先"
@@ -900,7 +900,10 @@ mod tests {
             model: "m1".to_owned(),
         };
         let now = VisionRuntime::now_ms();
-        let until = runtime.cooldowns.lock().unwrap()[&VisionRuntime::cooldown_key(&row)];
+        let until = runtime
+            .cooldowns
+            .until(&VisionRuntime::cooldown_key(&row))
+            .expect("冷却表里有这条");
         assert!(until >= now + 9 * 60_000, "AUTH 冷却 10 分钟");
         let second = runtime
             .prepare(
@@ -1044,7 +1047,10 @@ mod tests {
             model: "m1".to_owned(),
         };
         let now = VisionRuntime::now_ms();
-        let until = runtime.cooldowns.lock().unwrap()[&VisionRuntime::cooldown_key(&row)];
+        let until = runtime
+            .cooldowns
+            .until(&VisionRuntime::cooldown_key(&row))
+            .expect("冷却表里有这条");
         assert!(
             until >= now + 59_000 && until <= now + 61_000,
             "默认冷却 60 秒"

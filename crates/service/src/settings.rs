@@ -103,10 +103,6 @@ impl WebSearchSettings {
                 seen.insert(id.clone());
             }
         }
-        match self.schedule.mode.as_str() {
-            "balanced" | "quality" | "cheap" => {}
-            _ => self.schedule.mode = "balanced".to_owned(),
-        }
         if !matches!(self.schedule.per_provider, 3 | 5 | 10) {
             self.schedule.per_provider = 5;
         }
@@ -124,11 +120,9 @@ pub struct WebSearchHealth {
     pub last_failure: Option<String>,
 }
 
-/// 没点名时的调度：平衡/质量/省钱，每家取几条。
+/// 没点名时每家取几条；用哪家照 priority 顺序（D152/D188）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebSearchSchedule {
-    #[serde(default = "default_schedule_mode")]
-    pub mode: String,
     #[serde(default = "default_per_provider")]
     pub per_provider: u8,
 }
@@ -136,14 +130,9 @@ pub struct WebSearchSchedule {
 impl Default for WebSearchSchedule {
     fn default() -> Self {
         Self {
-            mode: default_schedule_mode(),
             per_provider: default_per_provider(),
         }
     }
-}
-
-fn default_schedule_mode() -> String {
-    "balanced".to_owned()
 }
 
 fn default_per_provider() -> u8 {

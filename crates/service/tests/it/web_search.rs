@@ -30,7 +30,6 @@ async fn web_search_read_has_twenty_providers_and_never_returns_a_key() {
     let empty = read_view(&host).await;
     assert_eq!(empty.providers.len(), 20);
     assert!(empty.enabled.is_empty(), "默认不开");
-    assert_eq!(empty.schedule.mode, "balanced");
     assert_eq!(empty.schedule.per_provider, 5);
     assert!(
         empty
@@ -283,13 +282,10 @@ async fn web_search_open_close_priority_and_schedule_round_trip() {
         view.priority,
         vec!["duckduckgo".to_owned(), "exa".to_owned()]
     );
-    assert_eq!(view.schedule.mode, "balanced");
-    let cheap = match host
+    assert_eq!(view.schedule.per_provider, 5);
+    let scheduled = match host
         .dispatch(Call::WebSearchScheduleSet(
-            service::WebSearchScheduleSetRequest {
-                mode: "cheap".to_owned(),
-                per_provider: 3,
-            },
+            service::WebSearchScheduleSetRequest { per_provider: 3 },
         ))
         .await
         .expect("schedule")
@@ -297,8 +293,7 @@ async fn web_search_open_close_priority_and_schedule_round_trip() {
         Response::WebSearchScheduleSet(view) => view,
         other => panic!("期望 schedule：{other:?}"),
     };
-    assert_eq!(cheap.schedule.mode, "cheap");
-    assert_eq!(cheap.schedule.per_provider, 3);
+    assert_eq!(scheduled.schedule.per_provider, 3);
     let closed = match host
         .dispatch(Call::WebSearchClose(service::WebSearchOpenRequest {
             id: "exa".to_owned(),
@@ -311,22 +306,35 @@ async fn web_search_open_close_priority_and_schedule_round_trip() {
     };
     assert_eq!(closed.enabled, vec!["duckduckgo".to_owned()]);
     assert_eq!(closed.priority, vec!["duckduckgo".to_owned()]);
-    let bad = host
-        .dispatch(Call::WebSearchScheduleSet(
-            service::WebSearchScheduleSetRequest {
-                mode: "fast".to_owned(),
-                per_provider: 5,
-            },
-        ))
-        .await;
-    assert!(bad.is_err(), "非法调度要拒");
     let bad_count = host
         .dispatch(Call::WebSearchScheduleSet(
-            service::WebSearchScheduleSetRequest {
-                mode: "balanced".to_owned(),
-                per_provider: 7,
-            },
+            service::WebSearchScheduleSetRequest { per_provider: 7 },
         ))
         .await;
     assert!(bad_count.is_err(), "每家取几条只收 3/5/10");
+
+    // 旧请求里带的 mode 当未知字段忽略，不再改任何东西。
+    let old: service::WebSearchScheduleSetRequest =
+        serde_json::from_str(r#"{"mode":"cheap","perProvider":5}"#).expect("旧请求可读");
+    assert_eq!(old.per_provider, 5);
+}
+
+#[tokio::test]
+async fn old_settings_file_with_a_schedule_mode_still_loads_and_drops_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("settings.json"),
+        r#"{"web_search":{"enabled":[],"priority":[],"schedule":{"mode":"cheap","per_provider":3}}}"#,
+    )
+    .unwrap();
+    let settings = service::settings::load(&data);
+    assert_eq!(settings.web_search.schedule.per_provider, 3);
+    service::settings::save(&data, &settings).expect("save");
+    let written = std::fs::read_to_string(data.join("settings.json")).unwrap();
+    assert!(
+        !written.contains("\"mode\""),
+        "写回时不再带 mode：{written}"
+    );
 }

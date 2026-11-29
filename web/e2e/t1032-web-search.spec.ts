@@ -28,12 +28,11 @@ test('联网搜索：20 家目录、选 Exa、填 key、改地址、检测', asy
     await section.locator('[data-web-check]').click();
     await expect(section.locator('[data-settings="web-search-detail"]')).toContainText('上次检查', { timeout: 20_000 });
 
-    // 多开一家、标优先、改调度都能落库，关掉后 key/地址仍保留。
+    // 多开一家、标优先、改每家取几条都能落库，关掉后 key/地址仍保留。
     await section.locator('[data-web-toggle="duckduckgo"]').click();
     await expect(section.locator('[data-web-toggle="duckduckgo"]')).toHaveText('开');
     await section.locator('[data-web-provider="duckduckgo"]').locator('[data-web-up]').click();
-    await section.locator('[data-web-schedule-mode]').selectOption('cheap');
-    await expect(section.locator('[data-web-schedule-mode]')).toHaveValue('cheap', { timeout: 20_000 });
+    await expect(section.locator('[data-web-schedule-mode]')).toHaveCount(0);
     await section.locator('[data-web-schedule-count]').selectOption('3');
     await expect(section.locator('[data-web-schedule-count]')).toHaveValue('3', { timeout: 20_000 });
     await section.locator('[data-web-provider="exa"]').locator('button').nth(1).click();

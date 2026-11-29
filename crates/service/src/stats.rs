@@ -10,6 +10,7 @@ use credentials::ConnectionInfo;
 use model::Usage;
 use model::catalog::CatalogSnapshot;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use session::EventKind;
 use ts_rs::TS;
 
@@ -262,6 +263,25 @@ pub fn session_stats(
                 connection, model, ..
             } => {
                 pending_selection = Some((connection.clone(), model.clone()));
+            }
+            EventKind::ToolResult {
+                meta: Some(meta), ..
+            } => {
+                let Some(usage) = meta.get("webSearchUsage") else {
+                    continue;
+                };
+                if let Some(known) = usage.get("knownCostUsd").and_then(Value::as_f64) {
+                    cost += known;
+                    priced += 1;
+                }
+                if usage
+                    .get("unknownProviders")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+                {
+                    stats.unpriced = true;
+                }
             }
             EventKind::AssistantMessage { message, usage, .. } => {
                 let Some(usage) = usage else { continue };
@@ -894,5 +914,55 @@ mod tests {
             .is_none(),
             "坏 usage 不当 0"
         );
+    }
+
+    #[test]
+    fn web_search_usage_adds_known_price_and_marks_unknown_as_unpriced() {
+        let tool_event = |seq: u64, meta: serde_json::Value| {
+            session::Event::new(
+                seq,
+                1_000,
+                session::EventKind::ToolResult {
+                    turn: 1,
+                    step: 1,
+                    message: model::Message::tool_result("call-1", "ok", false),
+                    error: None,
+                    meta: Some(meta),
+                },
+            )
+        };
+        let known = tool_event(
+            1,
+            json!({"webSearchUsage":{"providers":["searxng"],"knownCostUsd":0.0}}),
+        );
+        let stats = session_stats(
+            std::slice::from_ref(&known),
+            &[],
+            &catalog(),
+            &selection(),
+            0,
+            0,
+        );
+        assert_eq!(stats.cost_usd, Some(0.0), "免费来源是已知价 0");
+        assert!(!stats.unpriced);
+
+        let unknown = tool_event(
+            2,
+            json!({"webSearchUsage":{"providers":["exa"],"unknownProviders":1}}),
+        );
+        let stats = session_stats(
+            std::slice::from_ref(&unknown),
+            &[],
+            &catalog(),
+            &selection(),
+            0,
+            0,
+        );
+        assert!(stats.cost_usd.is_none(), "未知价不补 0");
+        assert!(stats.unpriced, "未知价要标 unpriced");
+
+        let stats = session_stats(&[known, unknown], &[], &catalog(), &selection(), 0, 0);
+        assert_eq!(stats.cost_usd, Some(0.0), "已知部分是下限，不按 0 冒充完整");
+        assert!(stats.unpriced);
     }
 }

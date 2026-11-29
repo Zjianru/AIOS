@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_54() {
+fn protocol_version_is_55() {
     assert_eq!(
-        PROTOCOL_VERSION, 54,
-        "协议 54：监控排行行带 lastUsedAt / failed / durationMs（只增，旧页面忽略）；53 带消息 origin"
+        PROTOCOL_VERSION, 55,
+        "协议 55：删联网搜索调度的 mode，只留 perProvider；54 是监控排行行带 lastUsedAt / failed / durationMs"
     );
 }
 

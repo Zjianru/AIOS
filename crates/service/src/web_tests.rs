@@ -51,6 +51,49 @@ fn save_key(dir: &Path) {
         .expect("存 Exa 的 key");
 }
 
+fn save_search_key(dir: &Path, id: &str, key: &str) {
+    credentials::Keyring::open(dir, Some(&dir.join("identity.txt")))
+        .expect("Keyring")
+        .save_search_key(id, key)
+        .expect("存搜索 key");
+}
+
+/// 开哪几家、优先顺序、每家地址一次写好（测试不再走设置页协议）。
+fn configure(dir: &Path, hosts: &[(&str, &str)]) {
+    let mut settings = crate::settings::load_for_write(dir).expect("settings");
+    let ids: Vec<String> = hosts.iter().map(|(id, _)| (*id).to_owned()).collect();
+    settings.web_search.enabled = ids.clone();
+    settings.web_search.priority = ids;
+    for (id, url) in hosts {
+        settings
+            .web_search
+            .hosts
+            .insert((*id).to_owned(), (*url).to_owned());
+    }
+    crate::settings::save(dir, &settings).expect("保存搜索设置");
+}
+
+fn cool_down(dir: &Path, id: &str) {
+    let mut settings = crate::settings::load_for_write(dir).expect("settings");
+    settings.web_search.health.insert(
+        id.to_owned(),
+        crate::settings::WebSearchHealth {
+            failures: 0,
+            cooldown_until: crate::settings_surface::now_seconds() + 600,
+            last_failure: None,
+        },
+    );
+    crate::settings::save(dir, &settings).expect("保存冷却");
+}
+
+async fn post_search_ok(server: &MockServer, body: serde_json::Value) {
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
 async fn exa_mock(server: &MockServer, query: &str, body: serde_json::Value) {
     Mock::given(method("POST"))
         .and(path("/search"))
@@ -374,4 +417,380 @@ async fn web_search_sources_lists_enabled_providers_capabilities_price_and_statu
         "缺 key 也列出来并写缺什么：{}",
         missing.content
     );
+}
+
+#[tokio::test]
+async fn unnamed_search_uses_the_first_priority_provider() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_search_key(data, "exa", EXA_KEY);
+    save_search_key(data, "tavily", "tavily-key");
+    let exa = MockServer::start().await;
+    let tavily = MockServer::start().await;
+    post_search_ok(
+        &exa,
+        json!({"results": [{"url": "https://exa.example/1", "title": "Exa", "highlights": ["exa one"]}]}),
+    )
+    .await;
+    post_search_ok(
+        &tavily,
+        json!({"results": [{"url": "https://tavily.example/1", "title": "Tavily", "content": "tavily one"}]}),
+    )
+    .await;
+    let exa_url = exa.uri();
+    let tavily_url = tavily.uri();
+    configure(
+        data,
+        &[("exa", exa_url.as_str()), ("tavily", tavily_url.as_str())],
+    );
+
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.content.contains("exa one"), "{}", result.content);
+    assert_eq!(
+        tavily.received_requests().await.expect("Tavily 请求").len(),
+        0,
+        "第一家能用就不试第二家"
+    );
+}
+
+#[tokio::test]
+async fn unnamed_search_skips_a_cooled_provider() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_search_key(data, "exa", EXA_KEY);
+    save_search_key(data, "tavily", "tavily-key");
+    let exa = MockServer::start().await;
+    let tavily = MockServer::start().await;
+    post_search_ok(
+        &exa,
+        json!({"results": [{"url": "https://exa.example/1", "title": "Exa", "highlights": ["exa one"]}]}),
+    )
+    .await;
+    post_search_ok(
+        &tavily,
+        json!({"results": [{"url": "https://tavily.example/1", "title": "Tavily", "content": "tavily one"}]}),
+    )
+    .await;
+    let exa_url = exa.uri();
+    let tavily_url = tavily.uri();
+    configure(
+        data,
+        &[("exa", exa_url.as_str()), ("tavily", tavily_url.as_str())],
+    );
+    cool_down(data, "exa");
+
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.content.contains("tavily one"), "{}", result.content);
+    assert!(result.content.contains("冷却中"), "{}", result.content);
+    assert_eq!(
+        exa.received_requests().await.expect("Exa 请求").len(),
+        0,
+        "冷却中的不派"
+    );
+}
+
+#[tokio::test]
+async fn unnamed_search_switches_after_a_rate_limit_and_records_the_failure() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_search_key(data, "exa", EXA_KEY);
+    save_search_key(data, "tavily", "tavily-key");
+    let exa = MockServer::start().await;
+    let tavily = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&exa)
+        .await;
+    post_search_ok(
+        &tavily,
+        json!({"results": [{"url": "https://tavily.example/1", "title": "Tavily", "content": "tavily one"}]}),
+    )
+    .await;
+    let exa_url = exa.uri();
+    let tavily_url = tavily.uri();
+    configure(
+        data,
+        &[("exa", exa_url.as_str()), ("tavily", tavily_url.as_str())],
+    );
+
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.content.contains("tavily one"), "{}", result.content);
+    assert!(
+        result.content.contains("Failed providers"),
+        "{}",
+        result.content
+    );
+    assert!(result.content.contains("exa"), "{}", result.content);
+    let health = crate::settings::load(data).web_search.health;
+    assert_eq!(health.get("exa").expect("Exa 健康").failures, 1);
+    let usage = result.meta.as_ref().expect("用量 meta")["webSearchUsage"].clone();
+    assert_eq!(usage["providers"], json!(["exa", "tavily"]));
+    assert_eq!(usage["unknownProviders"], json!(2));
+    assert!(usage.get("knownCostUsd").is_none(), "都是未知价");
+}
+
+#[tokio::test]
+async fn three_failures_cool_the_provider_and_the_next_search_skips_it() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_search_key(data, "exa", EXA_KEY);
+    save_search_key(data, "tavily", "tavily-key");
+    let exa = MockServer::start().await;
+    let tavily = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&exa)
+        .await;
+    post_search_ok(
+        &tavily,
+        json!({"results": [{"url": "https://tavily.example/1", "title": "Tavily", "content": "tavily one"}]}),
+    )
+    .await;
+    let exa_url = exa.uri();
+    let tavily_url = tavily.uri();
+    configure(
+        data,
+        &[("exa", exa_url.as_str()), ("tavily", tavily_url.as_str())],
+    );
+
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    for _ in 0..3 {
+        let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
+        assert!(!result.is_error, "{}", result.content);
+    }
+    let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.content.contains("冷却中"), "{}", result.content);
+    assert_eq!(
+        exa.received_requests().await.expect("Exa 请求").len(),
+        3,
+        "第三次失败后进冷却，第四次不再派"
+    );
+    let sources_tool = crate::web::WebSourcesTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    let sources = sources_tool
+        .execute(
+            ToolCall {
+                id: "call_sources".to_owned(),
+                name: "web_search_sources".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+            &context(data),
+        )
+        .await;
+    assert!(
+        sources.content.contains("cooldown_until="),
+        "来源清单和搜索用的是同一份冷却：{}",
+        sources.content
+    );
+}
+
+#[tokio::test]
+async fn named_search_skips_a_cooled_provider_without_substitution() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_search_key(data, "exa", EXA_KEY);
+    save_search_key(data, "tavily", "tavily-key");
+    let exa = MockServer::start().await;
+    let tavily = MockServer::start().await;
+    post_search_ok(
+        &exa,
+        json!({"results": [{"url": "https://exa.example/1", "title": "Exa", "highlights": ["exa one"]}]}),
+    )
+    .await;
+    post_search_ok(
+        &tavily,
+        json!({"results": [{"url": "https://tavily.example/1", "title": "Tavily", "content": "tavily one"}]}),
+    )
+    .await;
+    let exa_url = exa.uri();
+    let tavily_url = tavily.uri();
+    configure(
+        data,
+        &[("exa", exa_url.as_str()), ("tavily", tavily_url.as_str())],
+    );
+    cool_down(data, "exa");
+
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    let result = run(
+        &tool,
+        data,
+        json!({"queries": ["alpha"], "providers": ["exa"]}),
+    )
+    .await;
+    assert!(
+        result.is_error,
+        "点名的那家用不了要报错：{}",
+        result.content
+    );
+    assert!(result.content.contains("冷却中"), "{}", result.content);
+    assert_eq!(
+        tavily.received_requests().await.expect("Tavily 请求").len(),
+        0,
+        "点名的用不了不换别家"
+    );
+    assert_eq!(
+        exa.received_requests().await.expect("Exa 请求").len(),
+        0,
+        "冷却中的不派"
+    );
+}
+
+#[tokio::test]
+async fn all_search_providers_failing_returns_a_clear_error() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_search_key(data, "exa", EXA_KEY);
+    save_search_key(data, "tavily", "tavily-key");
+    let exa = MockServer::start().await;
+    let tavily = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&exa)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&tavily)
+        .await;
+    let exa_url = exa.uri();
+    let tavily_url = tavily.uri();
+    configure(
+        data,
+        &[("exa", exa_url.as_str()), ("tavily", tavily_url.as_str())],
+    );
+
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
+    assert!(result.is_error, "{}", result.content);
+    assert!(
+        result.content.contains("联网搜索失败"),
+        "{}",
+        result.content
+    );
+    assert!(result.content.contains("exa"), "{}", result.content);
+    assert!(result.content.contains("tavily"), "{}", result.content);
+    let health = crate::settings::load(data).web_search.health;
+    assert_eq!(health.get("exa").expect("Exa 健康").failures, 1);
+    assert_eq!(health.get("tavily").expect("Tavily 健康").failures, 1);
+}
+
+#[tokio::test]
+async fn search_decisions_count_duplicates_and_distinct_contributors() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_search_key(data, "exa", EXA_KEY);
+    save_search_key(data, "tavily", "tavily-key");
+    let exa = MockServer::start().await;
+    let tavily = MockServer::start().await;
+    post_search_ok(
+        &exa,
+        json!({"results": [
+            {"url": "https://shared.example/x", "title": "Shared exa", "highlights": ["shared exa"]},
+            {"url": "https://exa.example/a", "title": "Exa A", "highlights": ["exa one"]}
+        ]}),
+    )
+    .await;
+    post_search_ok(
+        &tavily,
+        json!({"results": [
+            {"url": "https://shared.example/x", "title": "Shared tavily", "content": "shared tavily"},
+            {"url": "https://tavily.example/b", "title": "Tavily B", "content": "tavily one"}
+        ]}),
+    )
+    .await;
+    let exa_url = exa.uri();
+    let tavily_url = tavily.uri();
+    configure(
+        data,
+        &[("exa", exa_url.as_str()), ("tavily", tavily_url.as_str())],
+    );
+
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    let result = run(
+        &tool,
+        data,
+        json!({"queries": ["alpha"], "providers": ["exa", "tavily"]}),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(
+        result.content.contains(
+            "Search decisions: 1 duplicate result(s) removed; 2 provider(s) contributed."
+        ),
+        "{}",
+        result.content
+    );
+    assert_eq!(
+        result.content.matches("https://shared.example/x").count(),
+        1,
+        "同 URL 只留一条：{}",
+        result.content
+    );
+    assert!(
+        result.content.contains("also found by:"),
+        "{}",
+        result.content
+    );
+}
+
+#[tokio::test]
+async fn search_usage_records_a_known_free_price() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{"url": "https://searx.example/1", "title": "SearX", "content": "searx one"}]
+        })))
+        .mount(&server)
+        .await;
+    let url = server.uri();
+    configure(data, &[("searxng", url.as_str())]);
+
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+    });
+    let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(result.content.contains("searx one"), "{}", result.content);
+    assert!(result.content.contains("price $0.00"), "{}", result.content);
+    let usage = result.meta.as_ref().expect("用量 meta")["webSearchUsage"].clone();
+    assert_eq!(usage["providers"], json!(["searxng"]));
+    assert_eq!(usage["knownCostUsd"], json!(0.0));
+    assert!(usage.get("unknownProviders").is_none());
 }
