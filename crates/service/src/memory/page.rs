@@ -26,7 +26,7 @@ fn item_view(item: &MemoryItem) -> MemoryItemView {
         id: item.id.clone(),
         layer: item.layer.as_str().to_owned(),
         binding: item.binding.as_str().to_owned(),
-        scope: item.scope.as_str().to_owned(),
+        scope: item.effective_scope().as_str().to_owned(),
         project_id: item.project_id.clone(),
         title: item.title.clone(),
         summary: item.summary.clone(),
@@ -247,10 +247,10 @@ pub fn read(
     let personal_scope = request.scope.as_deref() == Some("personal");
     let keep_item = |item: &MemoryItem| {
         if let Some(project_id) = project_scope.as_deref() {
-            item.scope == memory::types::Scope::Project
-                && item.project_id.as_deref() == Some(project_id)
+            // 项目读口：项目范围的记忆，加上打了这个项目标签的个人笔记（D189）。
+            item.project_id.as_deref() == Some(project_id)
         } else if personal_scope {
-            item.scope == memory::types::Scope::Personal
+            item.effective_scope() == memory::types::Scope::Personal
         } else {
             true
         }

@@ -72,12 +72,14 @@ export async function seedT111ProjectCarries(dataDir) {
   runSqlite(path.join(dataDir, 'projects.sqlite'), projectsSql);
 
   const memoryRows = [
-    ['mem-t111-binding', 'about_you', 'binding', '你定的做法', '先问清楚再动手'],
-    ['mem-t111-entry', 'entry', 'fallible', '上次的结论', '先看设备再报价'],
-  ].map(([id, layer, binding, title, body]) =>
+    ['mem-t111-binding', 'about_you', 'binding', 'project', '你定的做法', '先问清楚再动手'],
+    ['mem-t111-entry', 'entry', 'fallible', 'project', '上次的结论', '先看设备再报价'],
+    // 个人范围、只打这个项目的标签（D189）：项目页计数也要算上。
+    ['mem-t111-note', 'note', 'fallible', 'personal', 'Kind 的笔记', '这个项目先做数据'],
+  ].map(([id, layer, binding, scope, title, body]) =>
     `INSERT INTO memory (${MEMORY_COLUMNS.join(',')}) VALUES (` +
     [
-      quote(id), quote(layer), quote(binding), "'project'", quote(T111_PROJECT_WITH_FACTS), 'NULL',
+      quote(id), quote(layer), quote(binding), quote(scope), quote(T111_PROJECT_WITH_FACTS), 'NULL',
       quote(title), quote(''), quote(body), quote('user'), quote('u-' + id),
       String(T0), String(T0), 'NULL', 'NULL', "'active'", '1', '0', '0', 'NULL', 'NULL', 'NULL', '0',
     ].join(',') + ');',

@@ -236,9 +236,7 @@ impl QueryTool {
                     .chain(view.notes.iter())
                     .chain(view.about_you.iter())
                 {
-                    if item.scope == memory::types::Scope::Project
-                        && item.project_id.as_deref() == Some(project_id)
-                    {
+                    if item.project_id.as_deref() == Some(project_id) {
                         rows.push(json!({
                             "id": item.id,
                             "title": item.title,
