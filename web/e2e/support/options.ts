@@ -187,7 +187,7 @@ export interface FixtureOptions {
   t118TaskNote?: boolean;
   /// 等你顺序夹具：红线已过的接受项 + 没线的接受项（右栏平铺顺序用例）。
   t118WaitOrder?: boolean;
-  /// T123.4 等你排序夹具：两个没线的接受项，用例用 task_red_lines 直接给值设线后验排序变化。
+  /// 等你排序夹具：两个没线的接受项，用例用 task_red_lines 直接给值设线后验排序变化。
   t123WaitLinePush?: boolean;
   /// 项目页右栏夹具：两个项目（一个预置项目范围记忆、一个空），规则由用例现写。
   t111Carries?: boolean;
