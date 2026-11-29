@@ -478,8 +478,8 @@ async fn thin_agent_handback_rule_and_tool_stay_off_kind() {
     assert!(!kind_system.contains("这超出了任务范围，要不要改任务？"));
     assert_eq!(
         service::THIN_TOOLS.len(),
-        26,
-        "ThinAgent 的工具表 26 件（12 基础 + 14 看图）"
+        27,
+        "ThinAgent 的工具表 27 件（13 基础 + 14 看图；web_search_sources 已在产品名单里）"
     );
 }
 

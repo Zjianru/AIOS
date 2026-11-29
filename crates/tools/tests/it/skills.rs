@@ -56,7 +56,13 @@ fn bundled_skills_follow_the_assembled_tools() {
     assert!(!cli_names.contains(&"web"), "{cli_names:?}");
 
     let mut root = ToolSet::builtin();
-    for name in ["aios_query", "propose_action", "web_search", "web_fetch"] {
+    for name in [
+        "aios_query",
+        "propose_action",
+        "web_search_sources",
+        "web_search",
+        "web_fetch",
+    ] {
         root.push_shared(Arc::new(NamedTool(name)));
     }
     let skills = bundled_skills_for(&root);
@@ -470,15 +476,15 @@ fn user_invocable_loader_ignores_model_policy_and_honors_user_policy() {
     assert_eq!(normal.unwrap().body, "Normal body.");
 }
 
-/// 程序自带的 web：要 Exa 的 key 才进目录；没 key 时留一句为什么、去哪里填。
+/// 程序自带的 web：要一家可用的搜索服务商才进目录；没 key 时留一句为什么、去哪里填。
 /// 正文写清什么时候搜、怎么读、内容不可信、引用 URL。
 #[test]
-fn bundled_web_skill_needs_the_exa_key_and_names_its_tools() {
+fn bundled_web_skill_needs_the_search_key_and_names_its_tools() {
     let web = tools::bundled_skills()
         .iter()
         .find(|skill| skill.name == "web")
         .expect("程序自带 web");
-    assert_eq!(web.requires, Some(tools::ToolKey::Exa));
+    assert_eq!(web.requires, Some(tools::ToolKey::WebSearch));
     assert!(
         !web.available(
             &std::collections::BTreeSet::new(),
@@ -487,7 +493,7 @@ fn bundled_web_skill_needs_the_exa_key_and_names_its_tools() {
         "没 key 不进目录"
     );
     assert!(web.available(
-        &std::collections::BTreeSet::from([tools::ToolKey::Exa]),
+        &std::collections::BTreeSet::from([tools::ToolKey::WebSearch]),
         &tools::PluginSwitches::new()
     ));
     assert!(
@@ -521,7 +527,7 @@ fn bundled_web_skill_needs_the_exa_key_and_names_its_tools() {
 #[test]
 fn investigator_skill_is_only_visible_where_task_report_is_assembled() {
     let mut thin = ToolSet::empty();
-    for name in ["web_search", "web_fetch", "task_report"] {
+    for name in ["web_search_sources", "web_search", "web_fetch", "task_report"] {
         thin.push_shared(Arc::new(NamedTool(name)));
     }
     let names: Vec<&str> = bundled_skills_for(&thin)
@@ -534,7 +540,14 @@ fn investigator_skill_is_only_visible_where_task_report_is_assembled() {
 
     // 写任务：THIN_WRITE_TOOLS 有 write/edit，investigator 只读，不进目录。
     let mut writing = ToolSet::empty();
-    for name in ["web_search", "web_fetch", "task_report", "write", "edit"] {
+    for name in [
+        "web_search_sources",
+        "web_search",
+        "web_fetch",
+        "task_report",
+        "write",
+        "edit",
+    ] {
         writing.push_shared(Arc::new(NamedTool(name)));
     }
     let names: Vec<&str> = bundled_skills_for(&writing)

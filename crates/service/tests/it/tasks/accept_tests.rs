@@ -9,11 +9,8 @@ async fn accept_freezes_the_task_and_the_launch_uses_it() {
     mount(&server, &router).await;
     let data = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
-    // 存 Exa key 只是为了加载 web skill 后两件联网工具能开出（条件照旧），不真的联网。
-    credentials::Keyring::open(data.path(), Some(&data.path().join("identity.txt")))
-        .unwrap()
-        .save_exa_key("test-exa-key")
-        .unwrap();
+    // 联网工具面在测试里可用是为了加载 web skill 后能开出（不真的联网）。
+    save_search_key(data.path());
     let host = open_host(&server, data.path(), cwd.path()).await;
     host.task_runtime()
         .expect("任务执行者")
@@ -391,10 +388,14 @@ async fn the_kind_system_prompt_is_neutral_with_only_routing() {
         let project = tool["input_schema"]["properties"]["project"]["description"]
             .as_str()
             .expect("project 说明");
+        // 两个工具的描述措辞不同（task_accept / task_graph_propose），语义相同：
+        // 「默认目录不存在要告诉用户」+「只有一个项目本身不是归属理由」。
+        let single_project_phrase = project.contains("a sole project is not a reason")
+            || project.contains("only one project is not a reason");
         assert!(
             project.contains("default directory does not exist")
                 && project.contains("tell the user")
-                && project.contains("only one project is not a reason"),
+                && single_project_phrase,
             "{name} 的 project 说明要写默认目录不存在、只一个项目不算理由：{project}"
         );
         let cwd = cwd_description(name);

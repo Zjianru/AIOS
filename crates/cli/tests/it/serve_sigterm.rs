@@ -166,12 +166,17 @@ async fn serve_sigterm_kills_task_background_commands() {
         .spawn()
         .expect("起 serve");
 
+    // 文件是先被 shell 重定向创建、再写 pid 的：存在不等于内容已写完。
+    // 轮询到读到非空 pid 再解析，避免高并发下抢到空文件（全量跑出的偶发红）。
     let pid_file = cwd.join("serve-pid");
-    let mut ready = false;
+    let mut pid = 0_i32;
     for _ in 0..1500 {
-        if pid_file.exists() {
-            ready = true;
-            break;
+        if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                pid = trimmed.parse().unwrap_or_else(|error| panic!("serve-pid 内容坏了：{error}"));
+                break;
+            }
         }
         if let Ok(Some(status)) = child.try_wait() {
             let mut stderr = String::new();
@@ -182,13 +187,13 @@ async fn serve_sigterm_kills_task_background_commands() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(ready, "任务后台命令没起来");
-    let pid: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(pgid_alive(pid));
+    assert!(pid > 0, "任务后台命令没起来");
+    // 失败时别把 serve 留在后台：先杀掉再报。
+    if !pgid_alive(pid) {
+        drop(child.kill());
+        drop(child.wait());
+        panic!("任务后台进程组 {pid} 没在跑");
+    }
 
     // SIGTERM 走 serve 的收尾路径。
     Command::new("kill")
