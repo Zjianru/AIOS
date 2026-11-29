@@ -247,11 +247,12 @@ fn write_two_layer_fixture() {
         .unwrap();
     store.confirm_graph(&root.id, T0 + 1).unwrap();
     drain_launches(&store, T0 + 2);
-    // 线：花费上限 $5、硬期限开跑后 400 天（e2e 跑时时间线约一成多，默认 33% 还是绿）。
+    // 线：花费上限 $5、硬期限开跑后 180 天（e2e 跑时时间线约三成七；做到 1/4 后默认 33% 仍绿，
+    // 把默认黄点改到 10 后斜线黄点约 32.5%，当场变黄——D175 用例）。
     store
         .update_red_line(&root.id, |line| {
             line.cost_limit_cents = Some(500);
-            line.deadline_at = Some(T0 + 1 + 400 * 86_400_000);
+            line.deadline_at = Some(T0 + 1 + 180 * 86_400_000);
         })
         .unwrap();
     let children = store.children(&root.id).unwrap();
@@ -280,6 +281,8 @@ fn write_two_layer_fixture() {
     store
         .accept(&first_leaf.id, &leaf_report.id, T0 + 23)
         .unwrap();
+    // 让图里第一步在跑：现在页的「在推进」按在跑的任务出卡。
+    store.begin_attempt(&split.id, T0 + 5).unwrap();
     // 单派一个在跑的任务：现在页显示「没分步」。
     let single = store
         .create_task(draft(cwd, "单派的一件事"), T0 + 30)

@@ -915,7 +915,7 @@ fn snapshot_with(
                 .latest_attempt()
                 .filter(|attempt| attempt.ended_at.is_none())
                 .map(|attempt| attempt.started_at),
-            line: task.parent.is_none().then(|| {
+            line: (task.parent.is_none() && task.red_line.has_line()).then(|| {
                 let members = members_of
                     .get(task.id.as_str())
                     .cloned()

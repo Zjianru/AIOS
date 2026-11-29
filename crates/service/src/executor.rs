@@ -1261,7 +1261,7 @@ impl TaskRuntime {
         } else {
             None
         };
-        let line = is_line_root.then(|| {
+        let line = (is_line_root && task.red_line.has_line()).then(|| {
             crate::red_line::line_fact(&task, &member_refs, &all, &settings, &usage_source, now)
         });
         let usage_view =
