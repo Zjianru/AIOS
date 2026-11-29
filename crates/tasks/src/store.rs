@@ -19,11 +19,11 @@ use crate::ledger::{LedgerNote, LedgerNoteCounts, LedgerNoteKind, NewLedgerNote}
 use crate::task::{
     AcceptBatch, AcceptOutcome, Acceptance, Arrangement, Attempt, AttemptEnd, AttemptStop,
     AttemptTrigger, Cancellation, CancellationReason, CancellationSource, Confirmation,
-    FrozenPolicy, GateCandidate, GateConclusion, GateVerdict, Handoff, Input, InputAttachment,
-    InputSource, MilestoneGate, MissingItem, Need, NewGraph, NewInput, NewReport, NewSubtask,
-    NewTask, RedLineSettings, Report, ReportOrigin, ReportState, RequirementVersion, Run,
-    SayOutcome, Task, TaskCancellation, TaskPolicy, VerdictSource, VersionSource, Worktree,
-    resolve_write_scope,
+    FrozenPolicy, GateCandidate, GateCheckItem, GateCheckVersion, GateChecks, GateConclusion,
+    GateVerdict, Handoff, Input, InputAttachment, InputSource, MilestoneGate, MissingItem, Need,
+    NewGraph, NewInput, NewReport, NewSubtask, NewTask, RedLineSettings, Report, ReportOrigin,
+    ReportState, RequirementVersion, Run, SayOutcome, Task, TaskCancellation, TaskPolicy,
+    VerdictSource, VersionSource, Worktree, resolve_write_scope,
 };
 
 /// 任务库 schema 版本；比这新的库拒绝打开。
@@ -96,6 +96,13 @@ pub struct BootScan {
 }
 
 /// 任务库。一个 SQLite 连接放在锁后；所有方法同步。
+/// 谁在写里程碑检查：开着的写检查 Attempt，还是 Kind 按用户要求直接改一版。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateCheckWriter {
+    Attempt,
+    Kind,
+}
+
 pub struct Store {
     pub(crate) conn: Mutex<Connection>,
     /// 任务事实写入的唯一出口回调（服务挂 changed 广播）。
@@ -492,6 +499,7 @@ impl Store {
                         Some(MilestoneGate {
                             commands: subtask.program_gate.clone(),
                             commands_version: 1,
+                            checks: None,
                         })
                     }
                 } else {
@@ -502,6 +510,18 @@ impl Store {
             insert_task_row(transaction, &task)?;
         }
         Ok(root)
+    }
+
+    /// 确认前把图里建议的检查里程碑整项删掉（D184：用户删掉建议就不放）。
+    ///
+    /// 只删门子任务的行；图校验保证没有别的子任务 after 指向门，不用改依赖。
+    /// 图已确认/已取消时拒；返回删掉的门数（0 表示图里本来就没有门）。
+    pub fn drop_graph_gates(&self, root: &TaskId) -> Result<usize, TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let removed = drop_graph_gates_in(&transaction, root)?;
+        transaction.commit()?;
+        Ok(removed)
     }
 
     /// T053：取消一张任务图；同一个原因重复取消返回已有的取消记录。
@@ -551,7 +571,36 @@ impl Store {
     pub fn confirm_graph(&self, root: &TaskId, now: i64) -> Result<usize, TaskError> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut root_task = load_task_required(&transaction, root)?;
+        let launched = self.confirm_graph_in(&transaction, root, now)?;
+        transaction.commit()?;
+        Ok(launched)
+    }
+
+    /// 用户选了「不要检查里程碑」：同一个事务里删掉建议门再确认图。
+    ///
+    /// 删门与确认必须同事务（D184）：分两个事务时，两步之间崩溃或并发确认会留下
+    /// 「门已删、图未确认」或「图已确认、门还在」。返回（删掉的门数，先开跑的子任务数）。
+    pub fn confirm_graph_without_gates(
+        &self,
+        root: &TaskId,
+        now: i64,
+    ) -> Result<(usize, usize), TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let dropped = drop_graph_gates_in(&transaction, root)?;
+        let launched = self.confirm_graph_in(&transaction, root, now)?;
+        transaction.commit()?;
+        Ok((dropped, launched))
+    }
+
+    /// 已有事务里的确认：记确认并把没有 needs 的子任务排进 launch。
+    fn confirm_graph_in(
+        &self,
+        connection: &Connection,
+        root: &TaskId,
+        now: i64,
+    ) -> Result<usize, TaskError> {
+        let mut root_task = load_task_required(connection, root)?;
         let Some(arrangement) = root_task.arrangement.clone() else {
             return Err(TaskError::NotGraphRoot);
         };
@@ -569,12 +618,12 @@ impl Store {
             }),
             cancelled: None,
         });
-        save_task(Some(self), &transaction, &root_task)?;
+        save_task(Some(self), connection, &root_task)?;
         let mut launched = 0_usize;
-        for child in children_in(&transaction, root)? {
+        for child in children_in(connection, root)? {
             if child.needs.is_empty() {
                 self.enqueue_effect_in(
-                    &transaction,
+                    connection,
                     &EffectPayload::Launch {
                         task_id: child.id.clone(),
                     },
@@ -583,7 +632,6 @@ impl Store {
                 launched += 1;
             }
         }
-        transaction.commit()?;
         Ok(launched)
     }
 
@@ -1114,10 +1162,165 @@ impl Store {
         gate.gate = Some(crate::task::MilestoneGate {
             commands,
             commands_version: data.commands_version.saturating_add(1),
+            checks: data.checks,
         });
         save_task(Some(self), &transaction, &gate)?;
         transaction.commit()?;
         let _ = now;
+        Ok(gate)
+    }
+
+    /// 写/改里程碑的检查。第一版由写检查 Attempt 写；改检查记理由、版本加一，旧版留着。
+    ///
+    /// 检查绑被把关任务当前的要求版本；要求版本对不上要重写一版而不是硬改。
+    /// 核验 Attempt（带候选 handoff）开始后不能再改检查；写检查 Attempt 开着时也不许再写。
+    pub fn write_gate_checks(
+        &self,
+        gate_id: &TaskId,
+        requirement_version: u32,
+        items: Vec<GateCheckItem>,
+        reason: &str,
+        now: i64,
+    ) -> Result<Task, TaskError> {
+        self.write_gate_checks_in(
+            gate_id,
+            requirement_version,
+            items,
+            reason,
+            GateCheckWriter::Attempt,
+            now,
+        )
+    }
+
+    /// Kind 按用户要求改一版检查：记理由、版本加一、旧版留着。
+    ///
+    /// 不走写检查 Attempt（用户已经说了要改哪），但核验 Attempt 在跑时同样拒，理由必填。
+    pub fn rewrite_gate_checks(
+        &self,
+        gate_id: &TaskId,
+        requirement_version: u32,
+        items: Vec<GateCheckItem>,
+        reason: &str,
+        now: i64,
+    ) -> Result<Task, TaskError> {
+        self.write_gate_checks_in(
+            gate_id,
+            requirement_version,
+            items,
+            reason,
+            GateCheckWriter::Kind,
+            now,
+        )
+    }
+
+    fn write_gate_checks_in(
+        &self,
+        gate_id: &TaskId,
+        requirement_version: u32,
+        items: Vec<GateCheckItem>,
+        reason: &str,
+        writer: GateCheckWriter,
+        now: i64,
+    ) -> Result<Task, TaskError> {
+        let mut items = items;
+        for item in &mut items {
+            item.text = item.text.trim().to_owned();
+            if let Some(command) = item.command.as_mut() {
+                *command = command.trim().to_owned();
+            }
+        }
+        crate::task::validate_gate_check_items(&items)?;
+        let reason = reason.trim();
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut gate = load_task_required(&transaction, gate_id)?;
+        if !gate.is_gate() {
+            return Err(TaskError::NotMilestoneGate);
+        }
+        if gate.is_program_gate() {
+            return Err(TaskError::ProgramGateHasNoChecks);
+        }
+        match writer {
+            // 写检查 Attempt：只有开着的那个能写；核验 Attempt（带候选 handoff）开始后、
+            // 或写检查 Attempt 已经结束，检查就冻住了。
+            GateCheckWriter::Attempt => {
+                if let Some(latest) = gate.latest_attempt() {
+                    let write_check_open = latest.trigger == AttemptTrigger::GateCheckWrite
+                        && latest.ended_at.is_none();
+                    if !write_check_open {
+                        if latest
+                            .handoffs
+                            .first()
+                            .is_some_and(|handoff| !handoff.report_id.as_str().is_empty())
+                        {
+                            return Err(TaskError::GateChecksInVerification);
+                        }
+                        return Err(TaskError::GateChecksFrozen);
+                    }
+                }
+            }
+            // Kind 直接改版：必须先有一版冻住的检查；门在跑就先停或用 gate_check_again 那类路径。
+            GateCheckWriter::Kind => {
+                if gate.gate.as_ref().and_then(|data| data.checks.as_ref()).is_none() {
+                    return Err(TaskError::GateChecksMissing);
+                }
+                if gate
+                    .latest_attempt()
+                    .is_some_and(|attempt| attempt.ended_at.is_none())
+                {
+                    return Err(TaskError::GateWhileRunning);
+                }
+            }
+        }
+        let need = gate
+            .needs
+            .first()
+            .cloned()
+            .ok_or(TaskError::NotMilestoneGate)?;
+        let guarded = load_task_required(&transaction, &need.from)?;
+        let current_requirement = guarded.requirement_version();
+        if requirement_version != current_requirement {
+            return Err(TaskError::GateChecksRequirementStale {
+                wrote: requirement_version,
+                current: current_requirement,
+            });
+        }
+        let existing = gate.gate.as_ref().and_then(|data| data.checks.clone());
+        let version = match &existing {
+            None => GateCheckVersion {
+                version: 1,
+                requirement_version,
+                items,
+                reason: String::new(),
+                at: now,
+            },
+            Some(checks) => {
+                if reason.is_empty() {
+                    return Err(TaskError::EmptyGateCheckReason);
+                }
+                GateCheckVersion {
+                    version: checks.version.saturating_add(1),
+                    requirement_version,
+                    items,
+                    reason: reason.to_owned(),
+                    at: now,
+                }
+            }
+        };
+        let mut versions = existing.map(|checks| checks.versions).unwrap_or_default();
+        versions.push(version.clone());
+        let checks = GateChecks {
+            version: version.version,
+            requirement_version,
+            frozen_at: now,
+            versions,
+        };
+        let Some(data) = gate.gate.as_mut() else {
+            return Err(TaskError::NotMilestoneGate);
+        };
+        data.checks = Some(checks);
+        save_task(Some(self), &transaction, &gate)?;
+        transaction.commit()?;
         Ok(gate)
     }
 
@@ -2485,7 +2688,20 @@ impl Store {
         report: NewReport,
         now: i64,
     ) -> Result<ReportId, TaskError> {
-        self.record_report_in(id, attempt_id, report, now)
+        self.record_report_in(id, attempt_id, report, Vec::new(), now)
+            .map(|(report_id, _)| report_id)
+    }
+
+    /// 带检查逐条结果的报告（里程碑核验用）：和 record_report 同一事务语义。
+    pub fn record_report_with_checks(
+        &self,
+        id: &TaskId,
+        attempt_id: AttemptId,
+        report: NewReport,
+        checks: Vec<crate::task::GateCheck>,
+        now: i64,
+    ) -> Result<ReportId, TaskError> {
+        self.record_report_in(id, attempt_id, report, checks, now)
             .map(|(report_id, _)| report_id)
     }
 
@@ -2498,7 +2714,7 @@ impl Store {
         report: NewReport,
         now: i64,
     ) -> Result<(ReportId, bool), TaskError> {
-        self.record_report_in(id, attempt_id, report, now)
+        self.record_report_in(id, attempt_id, report, Vec::new(), now)
     }
 
     fn record_report_in(
@@ -2506,6 +2722,7 @@ impl Store {
         id: &TaskId,
         attempt_id: AttemptId,
         report: NewReport,
+        checks: Vec<crate::task::GateCheck>,
         now: i64,
     ) -> Result<(ReportId, bool), TaskError> {
         report.validate()?;
@@ -2558,7 +2775,7 @@ impl Store {
             question: report.question,
             at: now,
             version: task.requirement_version(),
-            checks: Vec::new(),
+            checks,
             changed_count: None,
         });
         save_task(Some(self), &transaction, &task)?;
@@ -3194,6 +3411,31 @@ fn validate_graph(subtasks: &[NewSubtask], frozen: &[FrozenPolicy]) -> Result<()
 }
 
 /// T052：总任务的子任务（按落库顺序；图很小，扫全表）。
+/// 已有事务里删掉图里建议的检查里程碑；图已确认/已取消时拒。
+///
+/// 只删门子任务的行；图校验保证没有别的子任务 after 指向门，不用改依赖。
+fn drop_graph_gates_in(connection: &Connection, root: &TaskId) -> Result<usize, TaskError> {
+    let root_task = load_task_required(connection, root)?;
+    let Some(arrangement) = root_task.arrangement.as_ref() else {
+        return Err(TaskError::NotGraphRoot);
+    };
+    if arrangement.confirmed.is_some() {
+        return Err(TaskError::GraphAlreadyConfirmed);
+    }
+    if arrangement.cancelled.is_some() {
+        return Err(TaskError::GraphCancelled);
+    }
+    let mut removed = 0;
+    for child in children_in(connection, root)? {
+        if !child.is_gate() {
+            continue;
+        }
+        connection.execute("DELETE FROM task WHERE id = ?1", params![child.id.as_str()])?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 fn children_in(connection: &Connection, parent: &TaskId) -> Result<Vec<Task>, TaskError> {
     let mut statement = connection.prepare("SELECT value FROM task ORDER BY rowid")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;

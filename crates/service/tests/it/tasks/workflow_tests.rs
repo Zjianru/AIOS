@@ -1453,6 +1453,7 @@ async fn gate_blocked_keeps_guarded_task_and_downstream_untouched() {
             r#"{"state":"ready","summary":"第一次结果：3 行"}"#,
         ),
     );
+    push_gate_checks_write(&router, gate.id.as_str());
     router.push_thin_for(
         gate.id.as_str(),
         crate::common::tool_use_sse(
@@ -1687,8 +1688,11 @@ async fn gate_needs_fix_continue_and_auto_recheck_end_to_end() {
             .is_some_and(|task| {
                 task.runs
                     .iter()
-                    .map(|run| run.attempts.len())
-                    .sum::<usize>()
+                    .flat_map(|run| run.attempts.iter())
+                    .filter(|attempt| {
+                        matches!(attempt.trigger, tasks::AttemptTrigger::GateRecheck { .. })
+                    })
+                    .count()
                     == 2
                     && task
                         .latest_report()

@@ -179,6 +179,39 @@ pub enum TaskError {
     GraphTwoMilestonesForGuarded { first: usize, second: usize },
     #[error("这个任务不是里程碑门")]
     NotMilestoneGate,
+    /// 检查至少要一条。
+    #[error("检查至少要一条")]
+    EmptyGateCheck,
+    /// 检查条数上限。
+    #[error("检查条太多了：{0} 条，上限 50")]
+    TooManyGateChecks(usize),
+    /// 检查文本上限。
+    #[error("检查文本太长：{0} 字，上限 500")]
+    GateCheckTextTooLong(usize),
+    /// 可执行检查项必须有命令。
+    #[error("可执行检查没有命令：{0}")]
+    ExecutableGateCheckNeedsCommand(String),
+    /// 判据项不能带命令。
+    #[error("判据检查不该有命令：{0}")]
+    CriteriaGateCheckHasCommand(String),
+    /// 检查已经冻住；核验 Attempt 不能再写。
+    #[error("检查已经冻住；核验 Attempt 不能改检查")]
+    GateChecksFrozen,
+    /// 改检查必须写理由。
+    #[error("改检查要写理由")]
+    EmptyGateCheckReason,
+    /// 改检查必须先有第一版。
+    #[error("还没有检查；先写第一版")]
+    GateChecksMissing,
+    /// 程序门不写检查（程序门走命令，不走检查链）。
+    #[error("程序门不写检查")]
+    ProgramGateHasNoChecks,
+    /// 检查绑定的要求版本必须是被把关任务的当前版本。
+    #[error("检查绑的要求版本不对：写的是第 {wrote} 版，被把关任务当前是第 {current} 版")]
+    GateChecksRequirementStale { wrote: u32, current: u32 },
+    /// 检查已经进入核验（Attempt 带候选），不能再改。
+    #[error("检查已经进入核验，不能再改")]
+    GateChecksInVerification,
     #[error("这张任务图已经取消了")]
     GraphCancelled,
     /// T054.2：这一轮还在跑，不能改要求。

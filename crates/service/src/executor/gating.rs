@@ -20,6 +20,9 @@ pub(crate) fn task_read_gate_checks(
         .map(|check| crate::protocol::TaskReadGateCheck {
             index: check.index,
             command: check.command.clone(),
+            kind: check.kind.map(gate_check_kind_key).map(str::to_owned),
+            text: check.text.clone(),
+            passed: check.passed,
             exit_code: check.exit_code,
             outcome: gate_check_outcome_key(check.outcome).to_owned(),
             duration_ms: check.duration_ms,
@@ -27,6 +30,13 @@ pub(crate) fn task_read_gate_checks(
             spill: check.spill.clone(),
         })
         .collect()
+}
+
+pub(crate) fn gate_check_kind_key(kind: tasks::GateCheckKind) -> &'static str {
+    match kind {
+        tasks::GateCheckKind::Executable => "executable",
+        tasks::GateCheckKind::Criteria => "criteria",
+    }
 }
 
 pub(crate) fn gate_check_outcome_key(outcome: GateCheckOutcome) -> &'static str {
@@ -52,6 +62,9 @@ pub(crate) fn stop_reason(running: &RunningGate) -> String {
 pub(crate) fn gate_check_skipped(index: usize, command: &GateCommand, why: &str) -> GateCheck {
     GateCheck {
         index,
+        kind: None,
+        text: None,
+        passed: None,
         command: command.command.trim().to_owned(),
         exit_code: None,
         outcome: GateCheckOutcome::Skipped,
@@ -102,7 +115,696 @@ pub(crate) fn gate_spill(read: &JobRead) -> Option<String> {
     }
 }
 
+/// D98 的跑命令段：按顺序跑命令，逐条记退出码、耗时、输出尾部与完整输出文件；
+/// 中途被停/超时/起不来时，后面的命令记「没跑」并带回原因。
+///
+/// 程序门（`run_program_gate`）与里程碑可执行检查（`run_milestone_checks`）共用
+/// 这一处跑法，不另写一套（D186：复用 D98）。
+pub(crate) async fn run_gate_commands(
+    registry: &Arc<TaskRegistry>,
+    commands: &[GateCommand],
+    cwd: &std::path::Path,
+    running: &RunningGate,
+) -> (Vec<GateCheck>, Option<String>) {
+    let mut checks: Vec<GateCheck> = Vec::new();
+    let mut undetermined: Option<String> = None;
+    for (index, command) in commands.iter().enumerate() {
+        if running.cancelled.load(Ordering::SeqCst) {
+            let reason = stop_reason(running);
+            checks.push(GateCheck {
+                index,
+                kind: None,
+                text: None,
+                passed: None,
+                command: command.command.trim().to_owned(),
+                exit_code: None,
+                outcome: GateCheckOutcome::Stopped,
+                duration_ms: 0,
+                tail: reason.clone(),
+                spill: None,
+            });
+            for rest in commands.iter().skip(index + 1) {
+                checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
+            }
+            undetermined = Some(reason);
+            break;
+        }
+        let spec = JobSpec {
+            command: command.command.trim().to_owned(),
+            cwd: cwd.to_path_buf(),
+            env: tools::command_env(),
+            label: command
+                .command
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned(),
+            tool_call: None,
+            turn: 0,
+        };
+        let job_id = match registry.start(spec, true) {
+            Ok(id) => id,
+            Err(error) => {
+                checks.push(GateCheck {
+                    index,
+                    kind: None,
+                    text: None,
+                    passed: None,
+                    command: command.command.trim().to_owned(),
+                    exit_code: None,
+                    outcome: GateCheckOutcome::SpawnFailed,
+                    duration_ms: 0,
+                    tail: error.message,
+                    spill: None,
+                });
+                for rest in commands.iter().skip(index + 1) {
+                    checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
+                }
+                undetermined = Some(format!("起不来：{}", command.command.trim()));
+                break;
+            }
+        };
+        *running.job_id.lock().expect("程序门 job 锁被毒化") = Some(job_id.clone());
+        *running
+            .current_index
+            .lock()
+            .expect("程序门当前命令锁被毒化") = Some(index);
+        let waited = registry
+            .wait_async(&job_id, Duration::from_millis(command.timeout_ms()))
+            .await;
+        let (read, outcome) = match waited {
+            Ok(read) if read.view.status.is_terminal() => {
+                let outcome = if running.cancelled.load(Ordering::SeqCst) {
+                    GateCheckOutcome::Stopped
+                } else {
+                    GateCheckOutcome::Ran
+                };
+                (read, outcome)
+            }
+            Ok(read) => {
+                if let Err(error) = registry.request_kill(
+                    &job_id,
+                    Some(format!(
+                        "程序门命令超时（{} 秒）",
+                        command.timeout_ms() / 1000
+                    )),
+                    false,
+                ) {
+                    eprintln!("程序门超时结束命令失败：{}", error.message);
+                }
+                let read = registry
+                    .await_termination(&job_id, tools::KILL_GRACE)
+                    .await
+                    .unwrap_or(read);
+                let outcome = if running.cancelled.load(Ordering::SeqCst) {
+                    GateCheckOutcome::Stopped
+                } else {
+                    GateCheckOutcome::TimedOut
+                };
+                (read, outcome)
+            }
+            Err(error) => {
+                let read = JobRead {
+                    view: tools::JobView {
+                        id: job_id.clone(),
+                        kind: "bash",
+                        label: String::new(),
+                        status: tools::JobStatus::Failed,
+                        exit_code: None,
+                        signal: None,
+                        started_at: 0,
+                        finished_at: Some(0),
+                        detail: Some(error.message.clone()),
+                    },
+                    stdout: String::new(),
+                    stderr: error.message,
+                    stdout_dropped: false,
+                    stderr_dropped: false,
+                    stdout_path: PathBuf::new(),
+                    stderr_path: PathBuf::new(),
+                    stdout_spill: None,
+                    stderr_spill: None,
+                };
+                (read, GateCheckOutcome::SpawnFailed)
+            }
+        };
+        let duration_ms = read
+            .view
+            .finished_at
+            .unwrap_or(read.view.started_at)
+            .saturating_sub(read.view.started_at);
+        checks.push(GateCheck {
+            index,
+            kind: None,
+            text: None,
+            passed: None,
+            command: command.command.trim().to_owned(),
+            exit_code: read.view.exit_code,
+            outcome,
+            duration_ms,
+            tail: gate_tail(&read),
+            spill: gate_spill(&read),
+        });
+        *running.job_id.lock().expect("程序门 job 锁被毒化") = None;
+        *running
+            .current_index
+            .lock()
+            .expect("程序门当前命令锁被毒化") = None;
+        if outcome != GateCheckOutcome::Ran {
+            for rest in commands.iter().skip(index + 1) {
+                checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
+            }
+            undetermined = Some(match outcome {
+                GateCheckOutcome::TimedOut => format!(
+                    "超时：{}（{} 秒）",
+                    command.command.trim(),
+                    command.timeout_ms() / 1000
+                ),
+                GateCheckOutcome::Stopped => stop_reason(running),
+                GateCheckOutcome::SpawnFailed => "起不来".to_owned(),
+                _ => "没跑完".to_owned(),
+            });
+            break;
+        }
+    }
+    (checks, undetermined)
+}
+
 impl TaskRuntime {
+    /// 里程碑第一次开跑（或要求改了要重写一版）——单独开写检查 Attempt（候选不载入，D183）。
+    pub(crate) async fn start_write_check(
+        self: &Arc<Self>,
+        claim: &EffectClaim,
+        gate: &Task,
+        rewrite_reason: Option<String>,
+    ) -> bool {
+        let Some(need) = gate.needs.first() else {
+            self.finish_or_fail(claim, Ok(()));
+            return false;
+        };
+        let guarded = match self.store.task(&need.from) {
+            Ok(Some(task)) => task,
+            Ok(None) => {
+                self.finish_or_fail(claim, Ok(()));
+                return false;
+            }
+            Err(error) => {
+                self.finish_or_fail(claim, Err(error.to_string()));
+                return false;
+            }
+        };
+        // 任务包只认要求与 DoD；cwd 用新的空目录，候选工作区不在这次 Attempt 里。
+        let prepared = match self.prepare(gate) {
+            Ok(prepared) => prepared,
+            Err(missing) => {
+                self.record_missing(gate, missing);
+                self.finish_or_fail(claim, Ok(()));
+                return false;
+            }
+        };
+        let scratch = self
+            .data_dir
+            .join("gate-check-writes")
+            .join(format!("{}-{}", gate.id, Self::now()));
+        if let Err(error) = std::fs::create_dir_all(&scratch) {
+            self.finish_or_fail(claim, Err(format!("建写检查工作目录失败：{error}")));
+            return false;
+        }
+        let attempt_id = match self.store.begin_attempt_with(
+            &gate.id,
+            Self::now(),
+            AttemptTrigger::GateCheckWrite,
+            Vec::new(),
+        ) {
+            Ok(attempt_id) => attempt_id,
+            Err(error) => {
+                self.finish_or_fail(claim, Err(error.to_string()));
+                return false;
+            }
+        };
+        let host = match self
+            .open_check_writer(gate, attempt_id, prepared, &scratch)
+            .await
+        {
+            Ok(host) => Arc::new(host),
+            Err(error) => {
+                best_effort(
+                    "写检查会话没开成的失败报告没写进去",
+                    self.store.record_report(
+                        &gate.id,
+                        attempt_id,
+                        NewReport {
+                            state: ReportState::Failed,
+                            origin: ReportOrigin::Executor,
+                            summary: format!("写检查会话没开成：{error}"),
+                            question: None,
+                        },
+                        Self::now(),
+                    ),
+                );
+                best_effort(
+                    "没开成的写检查 Attempt 没收尾",
+                    self.store
+                        .end_attempt(&gate.id, attempt_id, Self::now(), AttemptEnd::NotOpened),
+                );
+                self.finish_or_fail(claim, Ok(()));
+                return false;
+            }
+        };
+        let conversation = host.agent().id().clone();
+        if let Err(error) =
+            self.store
+                .attach_session(&gate.id, attempt_id, ConversationId::new(conversation.as_str()))
+        {
+            host.shutdown().await;
+            self.finish_or_fail(claim, Err(error.to_string()));
+            return false;
+        }
+        let events = host.agent().subscribe();
+        self.running.lock().expect("thinagent 表锁被毒化").insert(
+            conversation.as_str().to_owned(),
+            RunningThin {
+                host: Arc::clone(&host),
+                task_id: gate.id.clone(),
+                attempt_id,
+                retained: false,
+            },
+        );
+        self.monitor(gate.id.clone(), attempt_id, conversation.clone(), events);
+        self.notify_changed(&gate.id);
+        let assignment =
+            self.check_writer_assignment_text(gate, &guarded, rewrite_reason.as_deref());
+        let sent = host
+            .send_message(
+                &format!("assignment:{}", gate.id),
+                UserMessage::text(assignment),
+                DeliveryMode::FollowUp,
+            )
+            .await;
+        if let Err(error) = sent {
+            host.shutdown().await;
+            best_effort(
+                "写检查 assignment 没送进去的失败报告没写进去",
+                self.store.record_report(
+                    &gate.id,
+                    attempt_id,
+                    NewReport {
+                        state: ReportState::Failed,
+                        origin: ReportOrigin::Executor,
+                        summary: format!("写检查任务书没送进去：{error}"),
+                        question: None,
+                    },
+                    Self::now(),
+                ),
+            );
+            best_effort(
+                "没送进任务书的写检查 Attempt 没收尾",
+                self.store
+                    .end_attempt(&gate.id, attempt_id, Self::now(), AttemptEnd::NotOpened),
+            );
+            self.finish_or_fail(claim, Ok(()));
+            return false;
+        }
+        self.finish_or_fail(claim, Ok(()));
+        false
+    }
+
+    /// 写检查 Attempt 的任务书：只放被把关任务的要求、DoD 与要求版本（不放候选）。
+    ///
+    /// 要求改了要重写一版时带上一版检查与重写原因，ThinAgent 在新要求上重写全量列表。
+    pub(crate) fn check_writer_assignment_text(
+        &self,
+        gate: &Task,
+        guarded: &Task,
+        rewrite_reason: Option<&str>,
+    ) -> String {
+        let previous = gate.gate_checks().map(|checks| {
+            serde_json::json!({
+                "version": checks.version,
+                "requirement_version": checks.requirement_version,
+                "items": checks
+                    .current()
+                    .items
+                    .iter()
+                    .map(|item| {
+                        serde_json::json!({
+                            "kind": gate_check_kind_key(item.kind),
+                            "text": item.text,
+                            "command": item.command,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        });
+        let value = serde_json::json!({
+            "task_id": gate.id.as_str(),
+            "title": gate.title,
+            "guarded_task_id": guarded.id.as_str(),
+            "guarded_title": guarded.title,
+            "requirement_version": guarded.requirement_version(),
+            "requirement": guarded.requirement,
+            "dod": guarded.dod,
+            "previous_checks": previous,
+            "rewrite_reason": rewrite_reason,
+            "instruction": if rewrite_reason.is_some() {
+                CHECK_REWRITE_INSTRUCTION
+            } else {
+                CHECK_WRITER_INSTRUCTION
+            },
+        });
+        value.to_string()
+    }
+
+    /// gate_checks_write 的写入：核对是写检查 Attempt，写并冻住检查，结束 Attempt 再排核验。
+    pub(crate) fn write_checks_from_tool(
+        &self,
+        task_id: &TaskId,
+        attempt_id: AttemptId,
+        items: Vec<tasks::GateCheckItem>,
+        reason: &str,
+    ) -> Result<(String, u32), ToolFailure> {
+        let task = self
+            .store
+            .task(task_id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?
+            .ok_or_else(|| ToolFailure::plain("任务不存在"))?;
+        let latest = task
+            .latest_attempt()
+            .ok_or_else(|| ToolFailure::plain("没有在跑的 Attempt"))?;
+        if latest.id != attempt_id
+            || latest.ended_at.is_some()
+            || latest.trigger != AttemptTrigger::GateCheckWrite
+        {
+            return Err(ToolFailure::plain(
+                "只有开着的写检查 Attempt 能写检查",
+            ));
+        }
+        let guarded = task
+            .needs
+            .first()
+            .and_then(|need| self.store.task(&need.from).ok().flatten())
+            .ok_or_else(|| ToolFailure::plain("没有找到被把关任务"))?;
+        let version = guarded.requirement_version();
+        let written = self
+            .store
+            .write_gate_checks(task_id, version, items, reason, Self::now())
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let checks = written
+            .gate_checks()
+            .ok_or_else(|| ToolFailure::plain("检查没写进去"))?;
+        let check_version = checks.version;
+        let total = checks.current().items.len();
+        let executable = checks
+            .current()
+            .items
+            .iter()
+            .filter(|item| matches!(item.kind, tasks::GateCheckKind::Executable))
+            .count();
+        self.store
+            .end_attempt(task_id, attempt_id, Self::now(), AttemptEnd::Reported)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        self.store
+            .enqueue_effect(
+                EffectPayload::Launch {
+                    task_id: task_id.clone(),
+                },
+                Self::now(),
+            )
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        Ok((
+            format!(
+                "已写好并冻住检查第 {check_version} 版（要求第 {version} 版）：共 {total} 条，可执行 {executable} 条、判据 {} 条。",
+                total - executable
+            ),
+            check_version,
+        ))
+    }
+
+    /// Kind 按用户要求改一版里程碑检查（记理由、版本加一、旧版留着，不出确认卡）。
+    pub(crate) fn rewrite_gate_checks_from_tool(
+        &self,
+        task_id: &TaskId,
+        items: Vec<tasks::GateCheckItem>,
+        reason: &str,
+    ) -> Result<String, ToolFailure> {
+        let task = self
+            .store
+            .task(task_id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?
+            .ok_or_else(|| ToolFailure::plain("任务不存在"))?;
+        if let Some(reason) = task.cancelled_message() {
+            return Err(ToolFailure::plain(reason.to_owned()));
+        }
+        if !task.is_gate() || task.is_program_gate() {
+            return Err(ToolFailure::plain("这不是用户判的里程碑门"));
+        }
+        let guarded = task
+            .needs
+            .first()
+            .and_then(|need| self.store.task(&need.from).ok().flatten())
+            .ok_or_else(|| ToolFailure::plain("没有找到被把关任务"))?;
+        let version = guarded.requirement_version();
+        let written = self
+            .store
+            .rewrite_gate_checks(task_id, version, items, reason, Self::now())
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        self.notify_changed(task_id);
+        let checks = written
+            .gate_checks()
+            .ok_or_else(|| ToolFailure::plain("检查没写进去"))?;
+        Ok(format!(
+            "检查已改成第 {} 版（要求第 {} 版），旧版还留着：共 {} 条。",
+            checks.version,
+            checks.requirement_version,
+            checks.current().items.len()
+        ))
+    }
+
+    /// 记下这次核验 Attempt 程序跑出的可执行结果（报告时合并进 checks）。
+    pub(crate) fn record_gate_check_results(
+        &self,
+        gate_id: &TaskId,
+        attempt_id: AttemptId,
+        results: Vec<GateCheck>,
+    ) {
+        self.gate_check_results
+            .lock()
+            .expect("里程碑检查结果锁被毒化")
+            .insert(gate_id.as_str().to_owned(), (attempt_id, results));
+    }
+
+    /// 取这次 Attempt 的可执行结果；Attempt 对不上就当没有。
+    pub(crate) fn gate_check_results_for(
+        &self,
+        gate_id: &TaskId,
+        attempt_id: AttemptId,
+    ) -> Option<Vec<GateCheck>> {
+        self.gate_check_results
+            .lock()
+            .expect("里程碑检查结果锁被毒化")
+            .get(gate_id.as_str())
+            .filter(|(stored, _)| *stored == attempt_id)
+            .map(|(_, results)| results.clone())
+    }
+
+    /// 报告写入之后清掉这份可执行结果。
+    pub(crate) fn clear_gate_check_results(&self, gate_id: &TaskId) {
+        self.gate_check_results
+            .lock()
+            .expect("里程碑检查结果锁被毒化")
+            .remove(gate_id.as_str());
+    }
+
+    /// 里程碑核验——程序先按冻结版跑可执行项，跑完再开只读 ThinAgent 核文字判据。
+    ///
+    /// 跑命令复用 D98 的 `run_gate_commands`（不经过模型、不堵效果泵）；可执行结果逐条进
+    /// 核验任务书，报告时再合并进 checks（D183/D186）。
+    pub(crate) async fn run_milestone_checks(
+        self: Arc<Self>,
+        gate_id: TaskId,
+        attempt_id: AttemptId,
+        prepared: (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
+        registry: Arc<TaskRegistry>,
+        running: Arc<RunningGate>,
+    ) {
+        let Some(task) = self.store.task(&gate_id).ok().flatten() else {
+            self.take_gate_job(&gate_id, attempt_id);
+            self.release_seat(gate_id.as_str());
+            return;
+        };
+        let Some(checks) = task.gate_checks().cloned() else {
+            self.take_gate_job(&gate_id, attempt_id);
+            self.release_seat(gate_id.as_str());
+            return;
+        };
+        let items = checks.current().items.clone();
+        // 可执行项按检查顺序跑；程序结果先按可执行序列编号，再映射回检查项下标。
+        let mut commands = Vec::new();
+        let mut executable_indices = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            if item.kind == tasks::GateCheckKind::Executable {
+                executable_indices.push(index);
+                commands.push(GateCommand {
+                    command: item.command.clone().unwrap_or_default(),
+                    timeout_ms: None,
+                });
+            }
+        }
+        let cwd = task.effective_cwd().to_path_buf();
+        let (mut results, _) = run_gate_commands(&registry, &commands, &cwd, &running).await;
+        for (position, result) in results.iter_mut().enumerate() {
+            let item_index = executable_indices
+                .get(position)
+                .copied()
+                .unwrap_or(position);
+            result.index = item_index;
+            result.kind = Some(tasks::GateCheckKind::Executable);
+            result.text = items.get(item_index).map(|item| item.text.clone());
+            result.passed =
+                Some(result.outcome == GateCheckOutcome::Ran && result.exit_code == Some(0));
+        }
+        // 命令跑着时被停：不开核验会话，Attempt 记 stopped（停止 relay 由任务库排）。
+        if self.gate_job_cancelled(&gate_id, attempt_id) {
+            self.take_gate_job(&gate_id, attempt_id);
+            self.finish_stopped_gate_checks(&gate_id, attempt_id);
+            return;
+        }
+        self.record_gate_check_results(&gate_id, attempt_id, results.clone());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.clear_gate_check_results(&gate_id);
+            self.take_gate_job(&gate_id, attempt_id);
+            self.release_seat(gate_id.as_str());
+            return;
+        }
+        let assignment = self.verification_assignment_text(&task, &checks, &results);
+        let opened = self
+            .open_attempt(&task, attempt_id, prepared, assignment)
+            .await;
+        // 开会话期间被停：把刚开的会话掐掉，不留一个还在核的会话。
+        if self.take_gate_job(&gate_id, attempt_id) {
+            if opened && let Some(running) = self.running_for(&gate_id, attempt_id) {
+                running.host.agent().cancel_with(session::AbortCause::User);
+                self.forget_running(running.host.agent().id().as_str());
+            }
+            self.finish_stopped_gate_checks(&gate_id, attempt_id);
+            return;
+        }
+        if !opened {
+            self.clear_gate_check_results(&gate_id);
+            self.release_seat(gate_id.as_str());
+        }
+    }
+
+    /// 这个里程碑 Attempt 的检查命令是否已被停（只看表项，不取走）。
+    fn gate_job_cancelled(&self, gate_id: &TaskId, attempt_id: AttemptId) -> bool {
+        self.gate_jobs
+            .lock()
+            .expect("程序门表锁被毒化")
+            .get(gate_id.as_str())
+            .filter(|running| running.attempt_id == attempt_id)
+            .is_some_and(|running| running.cancelled.load(Ordering::SeqCst))
+    }
+
+    /// 取下这个 Attempt 的检查表项；返回它是否在等待期间被停。
+    ///
+    /// 取走之后停止改走核验会话（running_for），不会出现「表里还在、其实没人跑」。
+    fn take_gate_job(&self, gate_id: &TaskId, attempt_id: AttemptId) -> bool {
+        let mut jobs = self.gate_jobs.lock().expect("程序门表锁被毒化");
+        let stopped = jobs
+            .get(gate_id.as_str())
+            .filter(|running| running.attempt_id == attempt_id)
+            .is_some_and(|running| running.cancelled.load(Ordering::SeqCst));
+        if jobs
+            .get(gate_id.as_str())
+            .is_some_and(|running| running.attempt_id == attempt_id)
+        {
+            jobs.remove(gate_id.as_str());
+        }
+        stopped
+    }
+
+    /// 被停的里程碑检查收尾：Attempt 记 stopped（排停止 relay）、清结果、放席位。
+    fn finish_stopped_gate_checks(&self, gate_id: &TaskId, attempt_id: AttemptId) {
+        self.clear_gate_check_results(gate_id);
+        if let Err(error) = self.store.stop_attempt(gate_id, attempt_id, Self::now()) {
+            eprintln!("里程碑检查被停后没收尾：{error}");
+        }
+        self.release_seat(gate_id.as_str());
+        self.notify_changed(gate_id);
+        self.wake();
+    }
+
+    /// 核验 Attempt 的任务书：被把关任务的要求/DoD、候选事实、冻结检查与可执行结果。
+    pub(crate) fn verification_assignment_text(
+        &self,
+        gate: &Task,
+        checks: &tasks::GateChecks,
+        results: &[GateCheck],
+    ) -> String {
+        let guarded = gate
+            .needs
+            .first()
+            .and_then(|need| self.store.task(&need.from).ok().flatten());
+        let candidate = gate.needs.first().and_then(|need| need.handoff.as_ref());
+        let items: Vec<Value> = checks
+            .current()
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                json!({
+                    "index": index,
+                    "kind": gate_check_kind_key(item.kind),
+                    "text": item.text,
+                    "command": item.command,
+                })
+            })
+            .collect();
+        let results: Vec<Value> = results
+            .iter()
+            .map(|check| {
+                json!({
+                    "index": check.index,
+                    "text": check.text,
+                    "passed": check.passed,
+                    "exit_code": check.exit_code,
+                    "outcome": gate_check_outcome_key(check.outcome),
+                    "duration_ms": check.duration_ms,
+                    "tail": check.tail,
+                    "spill": check.spill,
+                })
+            })
+            .collect();
+        json!({
+            "task_id": gate.id.as_str(),
+            "title": gate.title,
+            "requirement": gate.requirement,
+            "dod": gate.dod,
+            "cwd": gate.effective_cwd().to_string_lossy(),
+            "guarded": guarded.as_ref().map(|guarded| json!({
+                "task_id": guarded.id.as_str(),
+                "title": guarded.title,
+                "requirement": guarded.requirement,
+                "dod": guarded.dod,
+            })),
+            "candidate": candidate.map(|handoff| json!({
+                "report_id": handoff.report_id.as_str(),
+                "requirement_version": handoff.requirement_version,
+                "summary": handoff.summary,
+            })),
+            "checks": {
+                "version": checks.version,
+                "requirement_version": checks.requirement_version,
+                "frozen_at": checks.frozen_at,
+                "items": items,
+            },
+            "check_results": results,
+            "instruction": CHECK_VERIFIER_INSTRUCTION,
+        })
+        .to_string()
+    }
+
     /// ：这个任务是不是里程碑门（结果卡判定前先认）。
     pub(crate) fn task_is_gate(&self, id: &TaskId) -> Result<bool, String> {
         self.store
@@ -276,159 +978,8 @@ impl TaskRuntime {
         };
         let commands = task.gate_commands().to_vec();
         let cwd = task.effective_cwd().to_path_buf();
-        let mut checks: Vec<GateCheck> = Vec::new();
-        let mut undetermined: Option<String> = None;
-        for (index, command) in commands.iter().enumerate() {
-            if running.cancelled.load(Ordering::SeqCst) {
-                let reason = stop_reason(&running);
-                checks.push(GateCheck {
-                    index,
-                    command: command.command.trim().to_owned(),
-                    exit_code: None,
-                    outcome: GateCheckOutcome::Stopped,
-                    duration_ms: 0,
-                    tail: reason.clone(),
-                    spill: None,
-                });
-                for rest in commands.iter().skip(index + 1) {
-                    checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
-                }
-                undetermined = Some(reason);
-                break;
-            }
-            let spec = JobSpec {
-                command: command.command.trim().to_owned(),
-                cwd: cwd.clone(),
-                env: tools::command_env(),
-                label: command
-                    .command
-                    .trim()
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_owned(),
-                tool_call: None,
-                turn: 0,
-            };
-            let job_id = match registry.start(spec, true) {
-                Ok(id) => id,
-                Err(error) => {
-                    checks.push(GateCheck {
-                        index,
-                        command: command.command.trim().to_owned(),
-                        exit_code: None,
-                        outcome: GateCheckOutcome::SpawnFailed,
-                        duration_ms: 0,
-                        tail: error.message,
-                        spill: None,
-                    });
-                    for rest in commands.iter().skip(index + 1) {
-                        checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
-                    }
-                    undetermined = Some(format!("起不来：{}", command.command.trim()));
-                    break;
-                }
-            };
-            *running.job_id.lock().expect("程序门 job 锁被毒化") = Some(job_id.clone());
-            *running
-                .current_index
-                .lock()
-                .expect("程序门当前命令锁被毒化") = Some(index);
-            let waited = registry
-                .wait_async(&job_id, Duration::from_millis(command.timeout_ms()))
-                .await;
-            let (read, outcome) = match waited {
-                Ok(read) if read.view.status.is_terminal() => {
-                    let outcome = if running.cancelled.load(Ordering::SeqCst) {
-                        GateCheckOutcome::Stopped
-                    } else {
-                        GateCheckOutcome::Ran
-                    };
-                    (read, outcome)
-                }
-                Ok(read) => {
-                    if let Err(error) = registry.request_kill(
-                        &job_id,
-                        Some(format!(
-                            "程序门命令超时（{} 秒）",
-                            command.timeout_ms() / 1000
-                        )),
-                        false,
-                    ) {
-                        eprintln!("程序门超时结束命令失败：{}", error.message);
-                    }
-                    let read = registry
-                        .await_termination(&job_id, tools::KILL_GRACE)
-                        .await
-                        .unwrap_or(read);
-                    let outcome = if running.cancelled.load(Ordering::SeqCst) {
-                        GateCheckOutcome::Stopped
-                    } else {
-                        GateCheckOutcome::TimedOut
-                    };
-                    (read, outcome)
-                }
-                Err(error) => {
-                    let read = JobRead {
-                        view: tools::JobView {
-                            id: job_id.clone(),
-                            kind: "bash",
-                            label: String::new(),
-                            status: tools::JobStatus::Failed,
-                            exit_code: None,
-                            signal: None,
-                            started_at: 0,
-                            finished_at: Some(0),
-                            detail: Some(error.message.clone()),
-                        },
-                        stdout: String::new(),
-                        stderr: error.message,
-                        stdout_dropped: false,
-                        stderr_dropped: false,
-                        stdout_path: PathBuf::new(),
-                        stderr_path: PathBuf::new(),
-                        stdout_spill: None,
-                        stderr_spill: None,
-                    };
-                    (read, GateCheckOutcome::SpawnFailed)
-                }
-            };
-            let duration_ms = read
-                .view
-                .finished_at
-                .unwrap_or(read.view.started_at)
-                .saturating_sub(read.view.started_at);
-            checks.push(GateCheck {
-                index,
-                command: command.command.trim().to_owned(),
-                exit_code: read.view.exit_code,
-                outcome,
-                duration_ms,
-                tail: gate_tail(&read),
-                spill: gate_spill(&read),
-            });
-            *running.job_id.lock().expect("程序门 job 锁被毒化") = None;
-            *running
-                .current_index
-                .lock()
-                .expect("程序门当前命令锁被毒化") = None;
-            if outcome != GateCheckOutcome::Ran {
-                for rest in commands.iter().skip(index + 1) {
-                    checks.push(gate_check_skipped(checks.len(), rest, "没跑"));
-                }
-                undetermined = Some(match outcome {
-                    GateCheckOutcome::TimedOut => format!(
-                        "超时：{}（{} 秒）",
-                        command.command.trim(),
-                        command.timeout_ms() / 1000
-                    ),
-                    GateCheckOutcome::Stopped => stop_reason(&running),
-                    GateCheckOutcome::SpawnFailed => "起不来".to_owned(),
-                    _ => "没跑完".to_owned(),
-                });
-                break;
-            }
-        }
+        // 跑命令这一段与里程碑可执行检查共用 run_gate_commands（D186：复用 D98 跑法，不另写）。
+        let (checks, undetermined) = run_gate_commands(&registry, &commands, &cwd, &running).await;
         cleanup(&self);
         let conclusion = if undetermined.is_some() {
             GateConclusion::Undetermined
@@ -527,14 +1078,7 @@ impl TaskRuntime {
         attempt_id: AttemptId,
         reason: &str,
     ) -> Result<crate::protocol::TaskStopResponse, ServiceError> {
-        let running = self
-            .gate_jobs
-            .lock()
-            .expect("程序门表锁被毒化")
-            .get(id.as_str())
-            .filter(|running| running.attempt_id == attempt_id)
-            .cloned();
-        let Some(running) = running else {
+        if !self.stop_gate_commands(id, attempt_id, reason).await {
             let stage = self
                 .store
                 .stage(id)
@@ -544,6 +1088,64 @@ impl TaskRuntime {
                 stage: stage_key(stage).to_owned(),
                 message: NOT_RUNNING.to_owned(),
             });
+        }
+        let stage = self
+            .store
+            .stage(id)
+            .map_err(|error| ServiceError::TaskUnavailable(format!("阶段读不出来：{error}")))?;
+        Ok(crate::protocol::TaskStopResponse {
+            stopped: true,
+            stage: stage_key(stage).to_owned(),
+            message: format!(
+                "已停程序门：结束正在跑的命令，这次检查记未确定（任务 {task_id}，阶段：{}）。",
+                stage_label(stage)
+            ),
+        })
+    }
+
+    /// 里程碑可执行检查在跑时立即停：结束命令；Attempt 由 run_milestone_checks 记 stopped。
+    pub(crate) async fn stop_milestone_checks(
+        &self,
+        task_id: &str,
+        id: &TaskId,
+        attempt_id: AttemptId,
+    ) -> Result<crate::protocol::TaskStopResponse, ServiceError> {
+        if !self.stop_gate_commands(id, attempt_id, "被停").await {
+            let stage = self
+                .store
+                .stage(id)
+                .map_err(|error| ServiceError::TaskUnavailable(format!("阶段读不出来：{error}")))?;
+            return Ok(crate::protocol::TaskStopResponse {
+                stopped: false,
+                stage: stage_key(stage).to_owned(),
+                message: NOT_RUNNING.to_owned(),
+            });
+        }
+        let stage = self
+            .store
+            .stage(id)
+            .map_err(|error| ServiceError::TaskUnavailable(format!("阶段读不出来：{error}")))?;
+        Ok(crate::protocol::TaskStopResponse {
+            stopped: true,
+            stage: stage_key(stage).to_owned(),
+            message: format!(
+                "已立即停：结束正在跑的检查命令，这次检查不会开核验（任务 {task_id}，阶段：{}）。",
+                stage_label(stage)
+            ),
+        })
+    }
+
+    /// 程序门与里程碑共用：置停因、结束当前命令进程组；返回是否找到在跑的检查。
+    async fn stop_gate_commands(&self, id: &TaskId, attempt_id: AttemptId, reason: &str) -> bool {
+        let running = self
+            .gate_jobs
+            .lock()
+            .expect("程序门表锁被毒化")
+            .get(id.as_str())
+            .filter(|running| running.attempt_id == attempt_id)
+            .cloned();
+        let Some(running) = running else {
+            return false;
         };
         *running.stop_reason.lock().expect("程序门停因锁被毒化") = Some(reason.to_owned());
         running.cancelled.store(true, Ordering::SeqCst);
@@ -564,18 +1166,7 @@ impl TaskRuntime {
                 eprintln!("等程序门命令结束失败：{}", error.message);
             }
         }
-        let stage = self
-            .store
-            .stage(id)
-            .map_err(|error| ServiceError::TaskUnavailable(format!("阶段读不出来：{error}")))?;
-        Ok(crate::protocol::TaskStopResponse {
-            stopped: true,
-            stage: stage_key(stage).to_owned(),
-            message: format!(
-                "已停程序门：结束正在跑的命令，这次检查记未确定（任务 {task_id}，阶段：{}）。",
-                stage_label(stage)
-            ),
-        })
+        true
     }
 
     /// ：结果卡上的里程碑事实（门卡 = 等你判 + 核查对象；被把关卡 = 等核查）。

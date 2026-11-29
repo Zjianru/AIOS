@@ -83,6 +83,61 @@ export interface ProgramGateFact {
   checks: ProgramGateCheck[];
 }
 
+/** 里程碑检查的一条项（冻结版）。 */
+export interface GateCheckItemFact {
+  index: number;
+  kind: 'executable' | 'criteria';
+  text: string;
+  command?: string | null;
+}
+
+/** 里程碑检查的一条逐条结果（形状照程序门：可执行项带退出码，判据项带证据）。 */
+export interface GateCheckResultFact {
+  index: number;
+  kind?: 'executable' | 'criteria' | null;
+  text?: string | null;
+  passed?: boolean | null;
+  exit_code?: number | null;
+  outcome: 'ran' | 'timed_out' | 'spawn_failed' | 'stopped' | 'skipped';
+  duration_ms: number;
+  tail?: string;
+  spill?: string | null;
+}
+
+/** 里程碑检查的一版（旧版留着的版本链）。 */
+export interface GateCheckVersionFact {
+  version: number;
+  requirement_version: number;
+  reason: string;
+  at: number;
+  items: GateCheckItemFact[];
+}
+
+/** 里程碑结果卡上的检查事实：冻结版、逐条结果、版本链。 */
+export interface GateChecksFact {
+  version: number;
+  requirement_version: number;
+  reason: string;
+  items: GateCheckItemFact[];
+  results: GateCheckResultFact[];
+  versions: GateCheckVersionFact[];
+}
+
+/** 两版检查的差异：按「种类+文本+命令」比，新增/删掉的条目。 */
+export function gateChecksDiff(
+  previous: GateCheckItemFact[],
+  next: GateCheckItemFact[],
+): { added: string[]; removed: string[] } {
+  const keyOf = (item: GateCheckItemFact) =>
+    [item.kind, item.text, item.command ?? ''].join('\u0000');
+  const before = new Set(previous.map(keyOf));
+  const after = new Set(next.map(keyOf));
+  return {
+    added: next.filter((item) => !before.has(keyOf(item))).map((item) => item.text),
+    removed: previous.filter((item) => !after.has(keyOf(item))).map((item) => item.text),
+  };
+}
+
 /** 卡上的状态：报告状态 + 写任务当前版本 ready 的「待你核」（卡状态，不是 Task 阶段）+ 派发卡两态。 */
 export const TASK_CARD_STATES = [...TASK_REPORT_STATES, 'review', ...TASK_DISPATCH_STATES] as const;
 export type TaskCardState = (typeof TASK_CARD_STATES)[number];
@@ -124,6 +179,8 @@ export interface TaskResultFact {
   gate?: GateCardFact;
   /** T057：程序门事实。 */
   programGate?: ProgramGateFact;
+  /** 里程碑检查事实（冻结版、逐条结果、版本链）。 */
+  gateChecks?: GateChecksFact;
   /** T053：这张结果卡对应的报告 id（服务 relay 里的程序事实；旧日志可缺）。 */
   reportId?: string;
   /** T054：这份报告绑的要求版本（服务 relay 给；旧日志可缺）。 */
@@ -185,6 +242,8 @@ export interface TaskResultSlots {
   gate?: GateCardFact;
   /** T057：程序门事实；不是程序门为空。 */
   programGate?: ProgramGateFact;
+  /** 里程碑检查事实；不是带检查的里程碑为空。 */
+  gateChecks?: GateChecksFact;
   /** T053：门判定结论（从 card/decision 回填）。 */
   verdict?: 'pass' | 'needs_fix';
   /** 用户原话（需修正时）。 */
@@ -260,6 +319,50 @@ export const taskResultSlotsSchema = z.object({
           duration_ms: z.number(),
           tail: z.string().optional(),
           spill: z.string().nullable().optional(),
+        }),
+      ),
+    })
+    .optional(),
+  gateChecks: z
+    .object({
+      version: z.number().int(),
+      requirement_version: z.number().int(),
+      reason: z.string().catch(''),
+      items: z.array(
+        z.object({
+          index: z.number(),
+          kind: z.enum(['executable', 'criteria']),
+          text: z.string(),
+          command: z.string().nullable().optional(),
+        }),
+      ),
+      results: z.array(
+        z.object({
+          index: z.number(),
+          kind: z.enum(['executable', 'criteria']).nullable().optional(),
+          text: z.string().nullable().optional(),
+          passed: z.boolean().nullable().optional(),
+          exit_code: z.number().nullable().optional(),
+          outcome: z.enum(['ran', 'timed_out', 'spawn_failed', 'stopped', 'skipped']),
+          duration_ms: z.number(),
+          tail: z.string().optional(),
+          spill: z.string().nullable().optional(),
+        }),
+      ),
+      versions: z.array(
+        z.object({
+          version: z.number().int(),
+          requirement_version: z.number().int(),
+          reason: z.string().catch(''),
+          at: z.number().catch(0),
+          items: z.array(
+            z.object({
+              index: z.number(),
+              kind: z.enum(['executable', 'criteria']),
+              text: z.string(),
+              command: z.string().nullable().optional(),
+            }),
+          ),
         }),
       ),
     })
@@ -469,6 +572,7 @@ export function taskResultCardOf(
     ...(fact.lineText === undefined ? {} : { lineText: fact.lineText }),
     ...(gate === undefined ? {} : { gate }),
     ...(fact.programGate === undefined ? {} : { programGate: fact.programGate }),
+    ...(fact.gateChecks === undefined ? {} : { gateChecks: fact.gateChecks }),
     ...(verdict === undefined ? {} : { verdict }),
     ...(verdictNote === undefined ? {} : { verdictNote }),
     ...(fact.decision?.at === undefined ? {} : { verdictAt: fact.decision.at }),
@@ -570,6 +674,7 @@ export function parseTaskRelay(
   const cardState = body.card_state === 'review' ? ('review' as const) : undefined;
   const gate = parseGateCard(body.gate);
   const programGate = parseProgramGate(body.program_gate);
+  const gateChecks = parseGateChecks(body.gate_checks);
   const reportId = typeof body.report_id === 'string' ? body.report_id : undefined;
   const reportVersion =
     typeof body.requirement_version === 'number' &&
@@ -605,6 +710,7 @@ export function parseTaskRelay(
     ...(autoStarted === undefined ? {} : { autoStarted }),
     ...(gate === undefined ? {} : { gate }),
     ...(programGate === undefined ? {} : { programGate }),
+    ...(gateChecks === undefined ? {} : { gateChecks }),
     ...(reportId === undefined ? {} : { reportId }),
     ...(reportVersion === undefined ? {} : { reportVersion }),
     ...(quote === undefined ? {} : { quote }),
@@ -704,6 +810,104 @@ function parseProgramGate(value: unknown): ProgramGateFact | undefined {
     ...(judgedBy === undefined ? {} : { judged_by: judgedBy }),
     ...(conclusion === undefined ? {} : { conclusion }),
     checks,
+  };
+}
+
+function parseGateCheckItems(value: unknown): GateCheckItemFact[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap((item) => {
+    if (!isRecord(item)) return [];
+    const kind = item.kind === 'executable' || item.kind === 'criteria' ? item.kind : undefined;
+    const index = typeof item.index === 'number' ? item.index : undefined;
+    const text = typeof item.text === 'string' ? item.text : undefined;
+    if (kind === undefined || index === undefined || text === undefined) return [];
+    return [
+      {
+        index,
+        kind,
+        text,
+        ...(typeof item.command === 'string' || item.command === null
+          ? { command: item.command as string | null }
+          : {}),
+      },
+    ];
+  });
+}
+
+function parseGateCheckResults(value: unknown): GateCheckResultFact[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (!isRecord(item)) return [];
+    const outcome =
+      item.outcome === 'ran' ||
+      item.outcome === 'timed_out' ||
+      item.outcome === 'spawn_failed' ||
+      item.outcome === 'stopped' ||
+      item.outcome === 'skipped'
+        ? item.outcome
+        : undefined;
+    if (outcome === undefined || typeof item.index !== 'number') return [];
+    const kind =
+      item.kind === 'executable' || item.kind === 'criteria' ? item.kind : null;
+    return [
+      {
+        index: item.index,
+        ...(kind === null ? {} : { kind }),
+        ...(typeof item.text === 'string' ? { text: item.text } : {}),
+        ...(typeof item.passed === 'boolean' ? { passed: item.passed } : {}),
+        ...(typeof item.exit_code === 'number' || item.exit_code === null
+          ? { exit_code: item.exit_code as number | null }
+          : {}),
+        outcome,
+        duration_ms: typeof item.duration_ms === 'number' ? item.duration_ms : 0,
+        ...(typeof item.tail === 'string' ? { tail: item.tail } : {}),
+        ...(typeof item.spill === 'string' || item.spill === null
+          ? { spill: item.spill as string | null }
+          : {}),
+      },
+    ];
+  });
+}
+
+/** 结果卡上的里程碑检查事实；形状不对当没有（旧卡片照旧只画摘要）。 */
+function parseGateChecks(value: unknown): GateChecksFact | undefined {
+  if (!isRecord(value)) return undefined;
+  const version = typeof value.version === 'number' ? value.version : undefined;
+  const requirementVersion =
+    typeof value.requirement_version === 'number' ? value.requirement_version : undefined;
+  const items = parseGateCheckItems(value.items);
+  if (version === undefined || requirementVersion === undefined || items === undefined) {
+    return undefined;
+  }
+  const versions: GateCheckVersionFact[] = Array.isArray(value.versions)
+    ? value.versions.flatMap((item) => {
+        if (!isRecord(item)) return [];
+        const itemVersion =
+          typeof item.version === 'number' ? item.version : undefined;
+        const itemRequirement =
+          typeof item.requirement_version === 'number' ? item.requirement_version : undefined;
+        const itemItems = parseGateCheckItems(item.items);
+        if (itemVersion === undefined || itemRequirement === undefined || itemItems === undefined) {
+          return [];
+        }
+        return [
+          {
+            version: itemVersion,
+            requirement_version: itemRequirement,
+            reason: typeof item.reason === 'string' ? item.reason : '',
+            at: typeof item.at === 'number' ? item.at : 0,
+            items: itemItems,
+          },
+        ];
+      })
+    : [];
+  return {
+    version,
+    requirement_version: requirementVersion,
+    reason: typeof value.reason === 'string' ? value.reason : '',
+    items,
+    results: parseGateCheckResults(value.results),
+    versions,
   };
 }
 

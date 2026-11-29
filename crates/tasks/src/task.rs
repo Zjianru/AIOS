@@ -43,6 +43,9 @@ pub struct MilestoneGate {
     /// T057：命令版本；改命令 +1，判定要绑它。
     #[serde(default)]
     pub commands_version: u32,
+    /// 先写检查、冻住再核的检查事实；None = 旧门/程序门/纯用户判门，没有这套。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<GateChecks>,
 }
 
 /// T057：程序门的一条命令。
@@ -54,11 +57,129 @@ pub struct GateCommand {
     pub timeout_ms: Option<u64>,
 }
 
+/// 里程碑的检查事实：绑被把关任务的要求版本、带版本号、逐条项。
+///
+/// 第一版由写检查 Attempt 写（程序隔离，候选不载入）；版本链照资料版本链的形状，
+/// 每版都留着，能看两版差异和改的理由（资料版本链建好后再并过去）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateChecks {
+    /// 当前版号（1 起）；等于 versions 最后一版的 version。
+    pub version: u32,
+    /// 当前版绑的要求版本（被把关任务的 requirement_version）。
+    pub requirement_version: u32,
+    /// 当前版冻住的时刻（毫秒）。
+    pub frozen_at: i64,
+    /// 每一版，按版本升序；最后一项就是当前版。
+    pub versions: Vec<GateCheckVersion>,
+}
+
+impl GateChecks {
+    /// 当前版（写检查时保证 versions 非空）。
+    pub fn current(&self) -> &GateCheckVersion {
+        self.versions.last().expect("GateChecks 至少有一版")
+    }
+}
+
+/// 检查的一版：逐条项 + 绑的要求版本 + 为什么改。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateCheckVersion {
+    /// 版本号，1 起，逐次加一。
+    pub version: u32,
+    /// 这一版绑的要求版本。
+    pub requirement_version: u32,
+    /// 逐条检查项。
+    pub items: Vec<GateCheckItem>,
+    /// 为什么写/改这一版（第一版写初始值）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// 写/改的时刻（毫秒）。
+    pub at: i64,
+}
+
+/// 检查项的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateCheckKind {
+    /// 可执行：程序按 D98 的跑法跑 command，看退出码。
+    Executable,
+    /// 判据：文字判据，由只读 ThinAgent 核。
+    Criteria,
+}
+
+/// 一条检查项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateCheckItem {
+    pub kind: GateCheckKind,
+    /// 检查文本：可执行项写这一条检查什么，判据项写判据本身。
+    pub text: String,
+    /// 可执行项的命令；判据项为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// 检查项的条数/文本/命令上限（照程序门命令口径）。
+pub const GATE_CHECK_ITEMS_MAX: usize = 50;
+pub const GATE_CHECK_TEXT_MAX_CHARS: usize = 500;
+
+/// 写检查/改检查共用的一处校验。
+pub fn validate_gate_check_items(items: &[GateCheckItem]) -> Result<(), TaskError> {
+    if items.is_empty() {
+        return Err(TaskError::EmptyGateCheck);
+    }
+    if items.len() > GATE_CHECK_ITEMS_MAX {
+        return Err(TaskError::TooManyGateChecks(items.len()));
+    }
+    for item in items {
+        let text = item.text.trim();
+        if text.is_empty() {
+            return Err(TaskError::EmptyGateCheck);
+        }
+        if text.chars().count() > GATE_CHECK_TEXT_MAX_CHARS {
+            return Err(TaskError::GateCheckTextTooLong(text.chars().count()));
+        }
+        match item.kind {
+            GateCheckKind::Executable => {
+                let Some(command) = item.command.as_deref() else {
+                    return Err(TaskError::ExecutableGateCheckNeedsCommand(text.to_owned()));
+                };
+                let command = command.trim();
+                if command.is_empty() {
+                    return Err(TaskError::ExecutableGateCheckNeedsCommand(text.to_owned()));
+                }
+                if command.chars().count() > GATE_COMMAND_MAX_CHARS {
+                    return Err(TaskError::GateCommandTooLong(command.chars().count()));
+                }
+            }
+            GateCheckKind::Criteria => {
+                if item
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| !command.trim().is_empty())
+                {
+                    return Err(TaskError::CriteriaGateCheckHasCommand(text.to_owned()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// T057：程序门一次检查里一条命令的结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateCheck {
     pub index: usize,
+    /// 程序门命令原文；判据项为空（看 text）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
+    /// 检查项种类；程序门结果没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GateCheckKind>,
+    /// 检查项文本；程序门结果没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// 这一条过没过；可执行项按退出码，判据项由 ThinAgent 给；旧行/程序门结果没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub outcome: GateCheckOutcome,
@@ -745,6 +866,8 @@ pub enum AttemptTrigger {
     RequirementChanged,
     /// 服务层面放门：被把关任务有新 ready 候选，门自动重检。
     GateRecheck { candidate: GateCandidate },
+    /// 里程碑第一次开跑，程序单独开的写检查 Attempt（候选还不载入）。
+    GateCheckWrite,
     /// Kind 用 task_continue 让任务在原要求里接着做。
     KindContinue {
         cause: ContinueCause,
@@ -1165,6 +1288,16 @@ impl Task {
             .as_ref()
             .map(|gate| gate.commands.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// 这道门的检查事实（写检查后才有）。
+    pub fn gate_checks(&self) -> Option<&GateChecks> {
+        self.gate.as_ref().and_then(|gate| gate.checks.as_ref())
+    }
+
+    /// 检查是否已经写好并冻住。
+    pub fn has_gate_checks(&self) -> bool {
+        self.gate_checks().is_some()
     }
 
     pub fn latest_attempt(&self) -> Option<&Attempt> {

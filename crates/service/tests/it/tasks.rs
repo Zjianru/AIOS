@@ -36,6 +36,7 @@ use store_helpers::*;
 mod accept_tests;
 mod background_turn_tests;
 mod cancel_entry_tests;
+mod checks_tests;
 mod dialog_tests;
 mod misc_tests;
 mod pause_tests;
@@ -593,6 +594,31 @@ fn gate_children(store: &Store, root: &Task) -> (Task, Task, Task) {
     (guarded, gate, downstream)
 }
 
+/// 门的第一次开跑是写检查 Attempt；先让它写一版检查再核候选。
+///
+/// 通用门流程测试用可执行项：程序跑、核验脚本不用带逐条判据结果。
+fn push_gate_checks_write(router: &Router, gate_id: &str) {
+    push_gate_checks_write_items(
+        router,
+        gate_id,
+        r#"[{"kind":"executable","text":"输出 ok","command":"true"},{"kind":"executable","text":"再跑一次也过","command":"true"}]"#,
+    );
+}
+
+/// 写检查 Attempt 回指定检查项（可执行项要带 command）。
+fn push_gate_checks_write_items(router: &Router, gate_id: &str, items: &str) {
+    router.push_thin_for(
+        gate_id,
+        crate::common::tool_use_sse(
+            2,
+            "call-gate-checks",
+            "gate_checks_write",
+            &format!("{{\"items\":{items}}}"),
+        ),
+    );
+    router.push_thin_for(gate_id, crate::common::text_sse("好"));
+}
+
 /// 建好门图、确认、B 报回、门报回，返回手头的事实；调用方再判或改动。
 async fn reach_gate_ready(
     host: &RootHost,
@@ -624,6 +650,7 @@ async fn reach_gate_ready(
         ),
     );
     router.push_thin_for(guarded.id.as_str(), crate::common::text_sse("好"));
+    push_gate_checks_write(router, gate.id.as_str());
     router.push_thin_for(
         gate.id.as_str(),
         crate::common::tool_use_sse(

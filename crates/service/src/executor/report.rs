@@ -58,6 +58,15 @@ pub(crate) fn report_state_key(state: ReportState) -> &'static str {
     }
 }
 
+/// 检查里一条文字判据的核验结果（核验 Attempt 的只读 ThinAgent 在 task_report 里报）。
+pub(crate) struct GateCriteriaResult {
+    /// 对应 checks.items 的下标。
+    pub index: usize,
+    pub passed: bool,
+    /// 候选里读到的证据（进结果卡的逐条证据）。
+    pub evidence: String,
+}
+
 /// relay 摘要最多 600 字；更长时带原始字数（照 DSH resultRelay）。
 pub(crate) fn relay_summary(text: &str) -> (String, Option<usize>) {
     let chars = text.chars().count();
@@ -292,6 +301,51 @@ impl TaskRuntime {
                             GateConclusion::Undetermined => "undetermined",
                         }),
                         "checks": report.checks,
+                    });
+                }
+                // 里程碑检查结果卡：当前版逐条项与逐条结果、各版理由（版本链页面用）。
+                if !task.is_program_gate()
+                    && task.has_gate_checks()
+                    && let Some(frozen) = task.gate_checks()
+                {
+                    let current = frozen.current();
+                    body["gate_checks"] = json!({
+                        "version": frozen.version,
+                        "requirement_version": frozen.requirement_version,
+                        "reason": current.reason,
+                        "items": current
+                            .items
+                            .iter()
+                            .enumerate()
+                            .map(|(index, item)| json!({
+                                "index": index,
+                                "kind": gate_check_kind_key(item.kind),
+                                "text": item.text,
+                                "command": item.command,
+                            }))
+                            .collect::<Vec<_>>(),
+                        "results": report.checks,
+                        "versions": frozen
+                            .versions
+                            .iter()
+                            .map(|version| json!({
+                                "version": version.version,
+                                "requirement_version": version.requirement_version,
+                                "reason": version.reason,
+                                "at": version.at,
+                                "items": version
+                                    .items
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, item)| json!({
+                                        "index": index,
+                                        "kind": gate_check_kind_key(item.kind),
+                                        "text": item.text,
+                                        "command": item.command,
+                                    }))
+                                    .collect::<Vec<_>>(),
+                            }))
+                            .collect::<Vec<_>>(),
                     });
                 }
                 // ：卡上要能分清这张结果卡是哪份报告（门判定只作用在它判的那份上）。
@@ -827,12 +881,15 @@ impl TaskRuntime {
     }
 
     /// ThinAgent 报了一份报告：同事务写报告 + 排 relay；终态就是这次 Attempt 的结束，关掉会话。
+    ///
+    /// checks 是里程碑核验逐条结果的合并结果（普通任务为空）。
     pub(crate) fn report(
         &self,
         task_id: &TaskId,
         attempt_id: AttemptId,
         conversation: &str,
         report: NewReport,
+        checks: Vec<GateCheck>,
     ) -> Result<(ReportId, bool), TaskError> {
         let state = report.state;
         let duplicate = self
@@ -840,9 +897,18 @@ impl TaskRuntime {
             .task(task_id)?
             .and_then(|task| task.latest_report().map(|latest| latest.state))
             == Some(state);
-        let id = self
-            .store
-            .record_report(task_id, attempt_id, report, Self::now())?;
+        let id = if checks.is_empty() {
+            self.store
+                .record_report(task_id, attempt_id, report, Self::now())?
+        } else {
+            self.store.record_report_with_checks(
+                task_id,
+                attempt_id,
+                report,
+                checks,
+                Self::now(),
+            )?
+        };
         self.fill_report_changed_count(task_id, attempt_id, &id);
         if matches!(
             state,
@@ -918,6 +984,114 @@ impl TaskRuntime {
         ))
     }
 
+    /// 里程碑核验报告里的逐条检查结果：程序跑的可执行项 + 这次报的判据项，
+    /// 按冻结检查的顺序合并；判据缺一条、可执行项由模型替报，都拒。
+    fn merged_gate_checks(
+        &self,
+        task_id: &TaskId,
+        attempt_id: AttemptId,
+        report: &NewReport,
+        criteria: Option<Vec<GateCriteriaResult>>,
+    ) -> Result<Option<Vec<GateCheck>>, ToolFailure> {
+        let task = self
+            .store
+            .task(task_id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let Some(task) = task else {
+            return Ok(None);
+        };
+        let Some(frozen) = task.gate_checks() else {
+            if criteria.is_some() {
+                return Err(ToolFailure::plain(
+                    "check_results 只给带检查的里程碑核验报告；这个任务没有检查",
+                ));
+            }
+            return Ok(None);
+        };
+        if report.state != ReportState::Ready {
+            if criteria.is_some() {
+                return Err(ToolFailure::plain(
+                    "check_results 只随 ready 报告报；blocked/failed 报告不带逐条检查结果",
+                ));
+            }
+            return Ok(None);
+        }
+        let items = frozen.current().items.clone();
+        let mut merged: Vec<Option<GateCheck>> = vec![None; items.len()];
+        for result in self
+            .gate_check_results_for(task_id, attempt_id)
+            .unwrap_or_default()
+        {
+            if let Some(slot) = merged.get_mut(result.index) {
+                *slot = Some(result);
+            }
+        }
+        let mut by_index: std::collections::HashMap<usize, GateCriteriaResult> =
+            std::collections::HashMap::new();
+        for result in criteria.unwrap_or_default() {
+            let index = result.index;
+            if index >= items.len() {
+                return Err(ToolFailure::plain(format!(
+                    "check_results 里的 index {index} 超出检查条数 {}",
+                    items.len()
+                )));
+            }
+            if items[index].kind == tasks::GateCheckKind::Executable {
+                return Err(ToolFailure::plain(format!(
+                    "第 {} 条是可执行项，由程序跑；check_results 只报判据项",
+                    index + 1
+                )));
+            }
+            if by_index.insert(index, result).is_some() {
+                return Err(ToolFailure::plain(format!(
+                    "check_results 里第 {} 条重复了",
+                    index + 1
+                )));
+            }
+        }
+        let mut missing = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            if item.kind == tasks::GateCheckKind::Executable {
+                if merged[index].is_none() {
+                    return Err(ToolFailure::plain(format!(
+                        "第 {} 条可执行检查的结果不在：程序那一步还没跑完",
+                        index + 1
+                    )));
+                }
+                continue;
+            }
+            let Some(result) = by_index.remove(&index) else {
+                missing.push(item.text.clone());
+                continue;
+            };
+            if result.evidence.trim().is_empty() {
+                return Err(ToolFailure::plain(format!(
+                    "第 {} 条判据没给证据（evidence 不能为空）",
+                    index + 1
+                )));
+            }
+            merged[index] = Some(GateCheck {
+                index,
+                command: String::new(),
+                kind: Some(tasks::GateCheckKind::Criteria),
+                text: Some(item.text.clone()),
+                passed: Some(result.passed),
+                exit_code: None,
+                outcome: GateCheckOutcome::Ran,
+                duration_ms: 0,
+                tail: result.evidence,
+                spill: None,
+            });
+        }
+        if !missing.is_empty() {
+            return Err(ToolFailure::plain(format!(
+                "还有判据没核：{}。用 check_results 逐条给 index/passed/evidence",
+                missing.join("、")
+            )));
+        }
+        Ok(Some(merged.into_iter().flatten().collect()))
+    }
+
     /// task_report 的实际落点：写报告 + 排 relay（store 同一事务），返回回执。
     pub(crate) fn report_from_tool(
         &self,
@@ -925,11 +1099,20 @@ impl TaskRuntime {
         attempt_id: AttemptId,
         conversation: &str,
         report: NewReport,
+        check_results: Option<Vec<GateCriteriaResult>>,
     ) -> Result<String, ToolFailure> {
+        let checks = self.merged_gate_checks(task_id, attempt_id, &report, check_results)?;
         let state = report.state;
         let (id, duplicate) = self
-            .report(task_id, attempt_id, conversation, report)
+            .report(
+                task_id,
+                attempt_id,
+                conversation,
+                report,
+                checks.unwrap_or_default(),
+            )
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        self.clear_gate_check_results(task_id);
         if duplicate {
             Ok(format!(
                 "这个 Attempt 已经报过 {state:?}（报告 {id}）；没有重复上报。"

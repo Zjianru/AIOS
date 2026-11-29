@@ -13,6 +13,10 @@ mod origin_tests;
 #[path = "cancel_tests.rs"]
 mod cancel_tests;
 
+#[cfg(test)]
+#[path = "gate_checks_tests.rs"]
+mod gate_checks_tests;
+
 mod effect;
 mod error;
 mod id;
@@ -39,10 +43,11 @@ pub use task::{
     AcceptBatch, AcceptOutcome, Acceptance, AppointmentOrigin, AppointmentRole, Arrangement,
     Attempt, AttemptEnd, AttemptMeta, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE, Cancellation,
     CancellationReason, CancellationSource, Confirmation, ContinueCause, GateCandidate, GateCheck,
-    GateCheckOutcome, GateCommand, GateConclusion, GateVerdict, Handoff, Input, InputAttachment,
-    InputObjectRef, InputQuote, InputSource, MilestoneGate, MissingItem, ModelChoice, Need,
-    NewGraph, NewInput, NewReport, NewSubtask, NewTask, ObjectNote, ProgramGateOutcome, QuoteSource,
-    Report, ReportOrigin, ReportState, RedLinePause, RedLineSettings, RedLineSettlement,
-    RequirementVersion, RoundEnd, Run, SayOutcome, Task, TaskCancellation, TaskPolicy,
-    VerdictSource, VersionSource, Worktree, validate_gate_commands,
+    GateCheckItem, GateCheckKind, GateCheckOutcome, GateCheckVersion, GateChecks, GateCommand,
+    GateConclusion, GateVerdict, Handoff, Input, InputAttachment, InputObjectRef, InputQuote,
+    InputSource, MilestoneGate, MissingItem, ModelChoice, Need, NewGraph, NewInput, NewReport,
+    NewSubtask, NewTask, ObjectNote, ProgramGateOutcome, QuoteSource, RedLinePause,
+    RedLineSettings, RedLineSettlement, Report, ReportOrigin, ReportState, RequirementVersion,
+    RoundEnd, Run, SayOutcome, Task, TaskCancellation, TaskPolicy, VerdictSource, VersionSource,
+    Worktree, validate_gate_check_items, validate_gate_commands,
 };

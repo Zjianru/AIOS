@@ -285,6 +285,7 @@ pub(crate) fn kind_tool_names(has_tasks: bool) -> Vec<String> {
                 "task_graph_propose",
                 "task_continue",
                 "gate_check_again",
+                "gate_checks_rewrite",
                 "appointment_cancel",
                 "object_note",
             ]
@@ -378,6 +379,9 @@ pub async fn open_root_session_with(
         )));
         extra_tools.push(std::sync::Arc::new(
             crate::executor::GateCheckAgainTool::new(std::sync::Arc::clone(runtime)),
+        ));
+        extra_tools.push(std::sync::Arc::new(
+            crate::executor::GateChecksRewriteTool::new(std::sync::Arc::clone(runtime)),
         ));
         extra_tools.push(std::sync::Arc::new(
             crate::executor::AppointmentCancelTool::new(std::sync::Arc::clone(runtime)),

@@ -20,7 +20,7 @@ impl StartTaskGraphAction {
         Self { data_dir }
     }
 
-    fn task_id(&self, raw: &Value) -> Result<String, String> {
+    pub(crate) fn task_id(&self, raw: &Value) -> Result<String, String> {
         raw.as_object()
             .and_then(|object| object.get("task_id"))
             .and_then(Value::as_str)
@@ -30,7 +30,7 @@ impl StartTaskGraphAction {
             .ok_or_else(|| "details.task_id 必须是非空的任务 id".to_owned())
     }
 
-    fn task(&self, task_id: &str) -> Result<tasks::Task, String> {
+    pub(crate) fn task(&self, task_id: &str) -> Result<tasks::Task, String> {
         let store = tasks::Store::open(self.data_dir.join(crate::TASKS_DB_FILE))
             .map_err(|error| format!("任务库读不出来：{error}"))?;
         store
@@ -40,7 +40,7 @@ impl StartTaskGraphAction {
     }
 
     /// 卡上的事实：每个子任务一行——标题（名称）、等谁 + 写入范围（值）。
-    fn facts(&self, root: &tasks::Task) -> Result<Vec<CardFact>, String> {
+    pub(crate) fn facts(&self, root: &tasks::Task) -> Result<Vec<CardFact>, String> {
         let store = tasks::Store::open(self.data_dir.join(crate::TASKS_DB_FILE))
             .map_err(|error| format!("任务库读不出来：{error}"))?;
         let children = store
@@ -99,22 +99,10 @@ impl StartTaskGraphAction {
         }
         Ok(facts)
     }
-}
 
-impl ActionKind for StartTaskGraphAction {
-    fn name(&self) -> &str {
-        "start_task_graph"
-    }
-
-    fn skill(&self) -> &str {
-        "aios-tasks"
-    }
-
-    fn details(&self, raw: &Value) -> Result<Value, String> {
-        Ok(json!({ "task_id": self.task_id(raw)? }))
-    }
-
-    fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+    /// 两个确认动作（带检查里程碑 / 不带检查里程碑）共用的卡面事实：
+    /// 图没确认、没取消时，一行两条红线（有的话）+ 每个子任务一行。
+    pub(crate) fn describe_graph_details(&self, details: &Value) -> Result<Vec<CardFact>, String> {
         let root = self.task(&self.task_id(details)?)?;
         if !root.is_graph_root() {
             return Err("这个任务不是任务图的总任务".to_owned());
@@ -147,6 +135,24 @@ impl ActionKind for StartTaskGraphAction {
         }
         facts.extend(self.facts(&root)?);
         Ok(facts)
+    }
+}
+
+impl ActionKind for StartTaskGraphAction {
+    fn name(&self) -> &str {
+        "start_task_graph"
+    }
+
+    fn skill(&self) -> &str {
+        "aios-tasks"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        Ok(json!({ "task_id": self.task_id(raw)? }))
+    }
+
+    fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        self.describe_graph_details(details)
     }
 
     fn act<'a>(
