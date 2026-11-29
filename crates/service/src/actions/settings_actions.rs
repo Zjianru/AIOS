@@ -726,13 +726,6 @@ impl ActionKind for WebSearchUpdateAction {
             let schedule = schedule
                 .as_object()
                 .ok_or_else(|| "details.schedule 必须是对象".to_owned())?;
-            let mode = schedule
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("balanced");
-            if !matches!(mode, "balanced" | "quality" | "cheap") {
-                return Err("调度只能是 balanced、quality 或 cheap".to_owned());
-            }
             let per_provider = schedule
                 .get("perProvider")
                 .and_then(Value::as_u64)
@@ -740,10 +733,7 @@ impl ActionKind for WebSearchUpdateAction {
             if !matches!(per_provider, 3 | 5 | 10) {
                 return Err("每家取几条只能是 3、5 或 10".to_owned());
             }
-            out.insert(
-                "schedule".to_owned(),
-                json!({"mode": mode, "perProvider": per_provider}),
-            );
+            out.insert("schedule".to_owned(), json!({"perProvider": per_provider}));
         }
         if out.is_empty() {
             return Err("details 至少要带 enabled、priority 或 schedule".to_owned());
@@ -821,24 +811,13 @@ impl ActionKind for WebSearchUpdateAction {
             });
         }
         if let Some(schedule) = details.get("schedule") {
-            let mode = schedule
-                .get("mode")
-                .and_then(Value::as_str)
-                .unwrap_or("balanced");
             let per = schedule
                 .get("perProvider")
                 .and_then(Value::as_u64)
                 .unwrap_or(5);
             facts.push(CardFact {
                 name: "调度".to_owned(),
-                value: format!(
-                    "{}，每家取 {per} 条",
-                    match mode {
-                        "quality" => "质量",
-                        "cheap" => "省钱",
-                        _ => "平衡",
-                    }
-                ),
+                value: format!("每家取 {per} 条（没点名时照优先顺序挑一家）"),
             });
         }
         Ok(facts)
@@ -888,17 +867,11 @@ impl ActionKind for WebSearchUpdateAction {
                     .map_err(|error| error.to_string())?;
             }
             if let Some(schedule) = object.get("schedule") {
-                let mode = schedule
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("balanced")
-                    .to_owned();
                 let per_provider = schedule
                     .get("perProvider")
                     .and_then(Value::as_u64)
                     .unwrap_or(5) as u8;
                 host.web_search_schedule_set(crate::protocol::WebSearchScheduleSetRequest {
-                    mode,
                     per_provider,
                 })
                 .await

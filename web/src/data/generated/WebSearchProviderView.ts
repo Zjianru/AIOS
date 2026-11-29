@@ -4,4 +4,12 @@ import type { CheckState } from "./CheckState";
 /**
  * 设置页看到的每家服务商事实；没有 key 正文。
  */
-export type WebSearchProviderView = { id: string, name: string, keyNeed: string, keySite: string, site: string, defaultHost: string, host: string, keySaved: boolean, keySavedAt?: number | null, basicSupported: boolean, basicUser: string, basicSaved: boolean, capabilities: Array<string>, pricePerSearch: string, domainFilter: boolean, check: CheckState, };
+export type WebSearchProviderView = { id: string, name: string, keyNeed: string, keySite: string, site: string, defaultHost: string, host: string, keySaved: boolean, keySavedAt?: number | null, basicSupported: boolean, basicUser: string, basicSaved: boolean, capabilities: Array<string>, pricePerSearch: string, domainFilter: boolean, check: CheckState,
+/**
+ * 冷却到几点（Unix 秒）；没有冷却就不写。来源清单和搜索调度用同一份 health。
+ */
+cooldownUntil?: number | null,
+/**
+ * 最近一次失败的原因；成功也不清，页面照实写「最近失败过」。
+ */
+lastFailure?: string | null, };

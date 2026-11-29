@@ -2392,7 +2392,7 @@ fn web_search_update_offers_provider_and_schedule_facts() {
         .details(&json!({
             "enabled": ["exa", "duckduckgo"],
             "priority": ["duckduckgo", "exa"],
-            "schedule": {"mode": "cheap", "perProvider": 3}
+            "schedule": {"perProvider": 3}
         }))
         .expect("details");
     let facts = action
@@ -2412,13 +2412,13 @@ fn web_search_update_offers_provider_and_schedule_facts() {
     assert!(
         facts
             .iter()
-            .any(|fact| fact.name == "调度" && fact.value.contains("省钱")),
+            .any(|fact| fact.name == "调度" && fact.value.contains("每家取 3 条")),
         "{facts:?}"
     );
     assert!(action.details(&json!({"enabled": ["no-such"]})).is_err());
     assert!(
         action
-            .details(&json!({"schedule": {"mode": "fast"}}))
+            .details(&json!({"schedule": {"perProvider": 7}}))
             .is_err()
     );
     assert!(

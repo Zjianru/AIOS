@@ -68,6 +68,7 @@ mod release_legacy_env_tests {
 
 pub mod aios_query;
 pub(crate) mod appointments;
+mod backend_chain;
 pub(crate) mod calendar_trigger;
 mod cards;
 mod date_facts;

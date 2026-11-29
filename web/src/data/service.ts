@@ -577,12 +577,11 @@ export async function webSearchPrioritySet(ids: string[]): Promise<WebSearchRead
   return post({ method: 'web-search-priority-set', ids });
 }
 
-/** 改调度（没点名用哪家、每家取几条）。 */
+/** 改调度（没点名时每家取几条；用哪家照优先顺序）。 */
 export async function webSearchScheduleSet(
-  mode: string,
   perProvider: number,
 ): Promise<WebSearchReadResponse> {
-  return post({ method: 'web-search-schedule-set', mode, perProvider });
+  return post({ method: 'web-search-schedule-set', perProvider });
 }
 
 /** 存/换一家的 key；响应不回显。 */

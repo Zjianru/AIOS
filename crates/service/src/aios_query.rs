@@ -325,7 +325,6 @@ impl QueryTool {
                 "enabled": settings.web_search.enabled,
                 "priority": settings.web_search.priority,
                 "schedule": {
-                    "mode": settings.web_search.schedule.mode,
                     "perProvider": settings.web_search.schedule.per_provider,
                 },
                 "providers": crate::web::providers::PROVIDERS.iter().map(|spec| json!({
