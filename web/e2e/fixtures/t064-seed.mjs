@@ -23,14 +23,30 @@ function nextWeekdayAt(hour) {
   return localAt(1, hour);
 }
 
+function weekStartOf() {
+  const date = new Date();
+  date.setHours(0, 0, 0, 0);
+  const mondayOffset = (date.getDay() + 6) % 7;
+  date.setDate(date.getDate() - mondayOffset);
+  return date.getTime();
+}
+
+/**
+ * 最近几次「工作日 9 点」的运行时刻，必须落在本周内：周视图只画本周的块。
+ * 周一（本周还没有过去的工作日）退回本周二的 9/10/11 点：仍是本周、同一天有多次运行，
+ * 周视图的「重叠并排」与「密集条」断言都还成立。
+ */
 function previousWeekday(index) {
+  const weekStart = weekStartOf();
   const days = [];
-  for (let offset = -1; days.length < index + 1 && offset > -20; offset -= 1) {
-    const stamp = localAt(offset, 9);
+  for (let offset = 0; offset < 8; offset += 1) {
+    const stamp = localAt(-offset, 9);
+    if (stamp < weekStart) break;
     const day = new Date(stamp).getDay();
     if (stamp < Date.now() - 60_000 && day !== 0 && day !== 6) days.push(stamp);
   }
-  return days[index] ?? localAt(-1, 9);
+  if (days.length > index) return days[index];
+  return localAt(1, 9 + index);
 }
 
 function currentWeekAt(dayIndex, hour) {
@@ -51,6 +67,8 @@ export async function seedT064Calendar(dataDir) {
   const run1 = previousWeekday(0);
   const run2 = previousWeekday(1);
   const run3 = previousWeekday(2);
+  // 密规则（HOURLY）的运行点也必须落在本周，周视图才画得出密集条。
+  const watchRun = Math.max(Date.now() - DAY, weekStartOf() + 60 * 60_000);
   const appointments = [
     {
       id: 'ap_morning',
@@ -203,7 +221,7 @@ export async function seedT064Calendar(dataDir) {
     "INSERT INTO run (appointment_id,nominal_at,manual,trigger_kind,result,reason,merged_count,created_at,updated_at,sent_turn,report_id,task_id) VALUES ('ap_morning'," + String(run1) + ",0,'due','sent','',0," + String(run1) + "," + String(run1) + ",3,NULL,'t066-trigger-morning-1');",
     "INSERT INTO run (appointment_id,nominal_at,manual,trigger_kind,result,reason,merged_count,created_at,updated_at,sent_turn,report_id,task_id) VALUES ('ap_morning'," + String(run2) + ",0,'due','skipped','跳过：上一次 Kind 还在处理',0," + String(run2) + "," + String(run2) + ",NULL,NULL,NULL);",
     "INSERT INTO run (appointment_id,nominal_at,manual,trigger_kind,result,reason,merged_count,created_at,updated_at,sent_turn,report_id,task_id) VALUES ('ap_morning'," + String(run3) + ",0,'due','sent','',2," + String(run3) + "," + String(run3) + ",2,NULL,'t066-trigger-morning-3');",
-    "INSERT INTO run (appointment_id,nominal_at,manual,trigger_kind,result,reason,merged_count,created_at,updated_at,sent_turn,report_id,task_id) VALUES ('ap_watch'," + String(Date.now() - DAY) + ",0,'changed','failed','没送成：取不到网页（连接超时）',0," + String(Date.now() - DAY) + "," + String(Date.now() - DAY) + ",NULL,NULL,NULL);",
+    "INSERT INTO run (appointment_id,nominal_at,manual,trigger_kind,result,reason,merged_count,created_at,updated_at,sent_turn,report_id,task_id) VALUES ('ap_watch'," + String(watchRun) + ",0,'changed','failed','没送成：取不到网页（连接超时）',0," + String(watchRun) + "," + String(watchRun) + ",NULL,NULL,NULL);",
     "INSERT INTO run (appointment_id,nominal_at,manual,trigger_kind,result,reason,merged_count,created_at,updated_at,sent_turn,report_id,task_id) VALUES ('ap_loop'," + String(Date.now() - 2 * DAY) + ",0,'report','sent','第 1 轮报回',0," + String(Date.now() - 2 * DAY) + "," + String(Date.now() - 2 * DAY) + ",2,NULL,NULL);",
     "INSERT INTO run (appointment_id,nominal_at,manual,trigger_kind,result,reason,merged_count,created_at,updated_at,sent_turn,report_id,task_id) VALUES ('ap_loop'," + String(Date.now() - DAY) + ",0,'report','sent','第 2 轮报回',0," + String(Date.now() - DAY) + "," + String(Date.now() - DAY) + ",3,NULL,'t066-trigger-loop-3');",
     "INSERT INTO run (appointment_id,nominal_at,manual,trigger_kind,result,reason,merged_count,created_at,updated_at,sent_turn,report_id,task_id) VALUES ('ap_overlap'," + String(run1) + ",0,'due','sent','',0," + String(run1) + "," + String(run1) + ",3,NULL,'t066-trigger-overlap-1');",

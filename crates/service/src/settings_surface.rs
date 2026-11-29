@@ -747,7 +747,30 @@ impl RootHost {
             settings.exec.notify = value;
         }
         settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
+        // 改了哪些默认项（只有这些键会影响没单独改过的总任务）。
+        let mut changed_keys = Vec::new();
+        if request.yellow_pct.is_some() {
+            changed_keys.push("yellowPct");
+        }
+        if request.red_pct.is_some() {
+            changed_keys.push("redPct");
+        }
+        if request.color.is_some() {
+            changed_keys.push("color");
+        }
+        if request.notify.is_some() {
+            changed_keys.push("notify");
+        }
         self.emit_settings_changed(&["exec"]);
+        if let Some(runtime) = self.task_runtime() {
+            // D175：没单独改过的总任务（含在跑的）当场按新默认算，所有显示面一起变。
+            runtime.notify_exec_defaults_changed(&changed_keys);
+            // 阈值/提醒开关变了：立刻按新线检查一遍（不等节流），该发的「只要知道」当场发。
+            runtime
+                .check_red_lines_now(crate::executor::TaskRuntime::now())
+                .await;
+            runtime.wake();
+        }
         Ok(crate::protocol::ExecSettingsView {
             paused: settings.exec.paused,
             seats: settings

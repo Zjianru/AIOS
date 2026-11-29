@@ -1702,7 +1702,9 @@ async fn confirm_write_scope_card_dispatches_through_the_same_path() {
             "title": "写周报",
             "quote": "帮我写一份周报草稿",
             "requirement": "写一份周报草稿",
-            "dod": "草稿写好了"
+            "dod": "草稿写好了",
+            "estimate_cost_usd": 0.05,
+            "estimate_minutes": 30
         }
     });
     let described = fixture

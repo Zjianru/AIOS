@@ -728,7 +728,6 @@ impl ActionKind for GateJudgeAction {
     }
 }
 
-
 /// （D118/D155/D175）：Kind 改一个总任务的两条线——估花费、估时长、阈值/效果覆盖项。
 ///
 /// 用户跟 Kind 说改线，Kind 重新估一遍（正常情况的花费和时长），程序按 50% 规则 ×1.5 算线；
@@ -773,11 +772,63 @@ impl TaskRedLinesAction {
         }
     }
 
+    /// 用户直接给的花费上限（USD）：原样写，不乘 1.5（×1.5 只用于 Kind 的估计）。
+    fn direct_cost_cents(details: &Value) -> Result<Option<i64>, String> {
+        let Some(usd) = Self::positive(details, "cost_limit_usd")? else {
+            return Ok(None);
+        };
+        let cents = (usd * 100.0).round() as i64;
+        if cents <= 0 {
+            return Err("cost_limit_usd 太小，算不出花费上限".to_owned());
+        }
+        Ok(Some(cents))
+    }
+
+    /// 用户直接给的硬期限（本地时间）：原样写，不乘 1.5。
+    fn direct_deadline(details: &Value) -> Result<Option<i64>, String> {
+        let Some(raw) = details
+            .as_object()
+            .and_then(|object| object.get("deadline_local"))
+        else {
+            return Ok(None);
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let Some(text) = raw.as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+            return Err("details.deadline_local 要用本地时间「YYYY-MM-DD HH:MM」".to_owned());
+        };
+        parse_local_deadline(text).map(Some)
+    }
+
     /// 把 details 落成任务上的覆盖项；返回改过哪些项（给事实行和结果用）。
+    ///
+    /// 两条线各有两种给法：用户直接给值（cost_limit_usd / deadline_local，原样写），
+    /// 或 Kind 重新估（estimate_*，按 D160 第一条 ×1.5）；同一条线两种一起给就拒。
     fn apply(task: &tasks::Task, details: &Value) -> Result<tasks::RedLineSettings, String> {
         let mut line = task.red_line.clone();
         let mut changed = Vec::new();
-        if let Some(usd) = Self::positive(details, "estimate_cost_usd")? {
+        let direct_cents = Self::direct_cost_cents(details)?;
+        let direct_deadline = Self::direct_deadline(details)?;
+        let estimate_usd = Self::positive(details, "estimate_cost_usd")?;
+        let estimate_minutes = Self::positive(details, "estimate_minutes")?;
+        if direct_cents.is_some() && estimate_usd.is_some() {
+            return Err(
+                "花费上限只能给一种：用户直接给 cost_limit_usd，或 Kind 估 estimate_cost_usd"
+                    .to_owned(),
+            );
+        }
+        if direct_deadline.is_some() && estimate_minutes.is_some() {
+            return Err(
+                "硬期限只能给一种：用户直接给 deadline_local，或 Kind 估 estimate_minutes"
+                    .to_owned(),
+            );
+        }
+        if let Some(cents) = direct_cents {
+            line.cost_limit_cents = Some(cents);
+            changed.push("花费上限".to_owned());
+        }
+        if let Some(usd) = estimate_usd {
             let cents = (usd * 1.5 * 100.0).round() as i64;
             if cents <= 0 {
                 return Err("estimate_cost_usd 太小，算不出花费上限".to_owned());
@@ -785,7 +836,11 @@ impl TaskRedLinesAction {
             line.cost_limit_cents = Some(cents);
             changed.push("花费上限".to_owned());
         }
-        if let Some(minutes) = Self::positive(details, "estimate_minutes")? {
+        if let Some(at) = direct_deadline {
+            line.deadline_at = Some(at);
+            changed.push("硬期限".to_owned());
+        }
+        if let Some(minutes) = estimate_minutes {
             let ms = (minutes * 1.5 * 60_000.0).round() as i64;
             if ms <= 0 {
                 return Err("estimate_minutes 太小，算不出硬期限".to_owned());
@@ -810,7 +865,7 @@ impl TaskRedLinesAction {
             changed.push("提醒".to_owned());
         }
         if changed.is_empty() {
-            return Err("没说改哪一项：给 estimate_cost_usd / estimate_minutes / yellow_pct / red_pct / color / notify 里的至少一项".to_owned());
+            return Err("没说改哪一项：给 cost_limit_usd / deadline_local / estimate_cost_usd / estimate_minutes / yellow_pct / red_pct / color / notify 里的至少一项".to_owned());
         }
         let yellow = line.yellow_pct.unwrap_or(0);
         let red = line.red_pct.unwrap_or(0);
@@ -819,7 +874,6 @@ impl TaskRedLinesAction {
         }
         Ok(line)
     }
-
 }
 
 impl ActionKind for TaskRedLinesAction {
@@ -840,6 +894,13 @@ impl ActionKind for TaskRedLinesAction {
         let _ = Self::apply(&task, raw)?;
         Ok(json!({
             "task_id": task.id.as_str(),
+            "cost_limit_usd": Self::positive(raw, "cost_limit_usd")?,
+            "deadline_local": raw
+                .as_object()
+                .and_then(|object| object.get("deadline_local"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty()),
             "estimate_cost_usd": Self::positive(raw, "estimate_cost_usd")?,
             "estimate_minutes": Self::positive(raw, "estimate_minutes")?,
             "yellow_pct": Self::pct_opt(raw, "yellow_pct")?,
@@ -879,6 +940,22 @@ impl ActionKind for TaskRedLinesAction {
                 value: format!("{pct}%"),
             });
         }
+        if let Some(usd) = Self::positive(details, "cost_limit_usd")? {
+            facts.push(CardFact {
+                name: "花费上限".to_owned(),
+                value: format!("用户给的 {usd:.2} 美元（原样）"),
+            });
+        }
+        if let Some(text) = details
+            .as_object()
+            .and_then(|object| object.get("deadline_local"))
+            .and_then(Value::as_str)
+        {
+            facts.push(CardFact {
+                name: "硬期限".to_owned(),
+                value: format!("用户给的本地时间「{text}」（原样）"),
+            });
+        }
         Ok(facts)
     }
 
@@ -910,5 +987,107 @@ impl ActionKind for TaskRedLinesAction {
                 summary,
             })
         })
+    }
+}
+
+/// 用户给的硬期限是本地时间（不带时区）；按本机时区解析成毫秒时刻。
+/// 接受「YYYY-MM-DD HH:MM」「YYYY-MM-DD HH:MM:SS」「YYYY-MM-DDTHH:MM」三种写法。
+fn parse_local_deadline(text: &str) -> Result<i64, String> {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    const FORMATS: [&str; 3] = ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"];
+    for format in FORMATS {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(text, format)
+            && let Some(at) = Local.from_local_datetime(&naive).earliest()
+        {
+            return Ok(at.timestamp_millis());
+        }
+    }
+    Err(format!(
+        "deadline_local 要用本地时间「YYYY-MM-DD HH:MM」：{text}"
+    ))
+}
+
+#[cfg(test)]
+mod red_line_direct_value_tests {
+    use super::*;
+    use std::path::Path;
+    use tasks::{ConversationId, ModelChoice, NewTask};
+
+    const T0: i64 = 1_800_000_000_000;
+
+    fn task() -> (tempfile::TempDir, tasks::Task) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = tasks::Store::open(directory.path().join("tasks.sqlite")).unwrap();
+        let task = store
+            .create_task(
+                NewTask {
+                    title: "改线".to_owned(),
+                    requirement: "改".to_owned(),
+                    dod: "好".to_owned(),
+                    cwd: Path::new("/tmp").to_path_buf(),
+                    conversation: ConversationId::new("kind-direct-value"),
+                    model: ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                },
+                T0,
+            )
+            .unwrap();
+        (directory, task)
+    }
+
+    #[test]
+    fn user_given_values_are_written_verbatim() {
+        let (_directory, task) = task();
+        let line = TaskRedLinesAction::apply(
+            &task,
+            &serde_json::json!({"cost_limit_usd": 12.34, "deadline_local": "2026-12-05 18:30"}),
+        )
+        .unwrap();
+        assert_eq!(
+            line.cost_limit_cents,
+            Some(1234),
+            "用户给的花费上限原样写，不乘 1.5"
+        );
+        assert_eq!(
+            line.deadline_at,
+            Some(parse_local_deadline("2026-12-05 18:30").unwrap()),
+            "用户给的硬期限原样写"
+        );
+    }
+
+    #[test]
+    fn kind_estimate_keeps_the_fifty_percent_rule() {
+        let (_directory, task) = task();
+        let line = TaskRedLinesAction::apply(
+            &task,
+            &serde_json::json!({"estimate_cost_usd": 2.0, "estimate_minutes": 10.0}),
+        )
+        .unwrap();
+        assert_eq!(line.cost_limit_cents, Some(300), "Kind 估计 ×1.5");
+        assert_eq!(
+            line.deadline_at,
+            Some(T0 + 15 * 60_000),
+            "Kind 估计时长 ×1.5"
+        );
+    }
+
+    #[test]
+    fn giving_both_a_user_value_and_an_estimate_is_rejected() {
+        let (_directory, task) = task();
+        let error = TaskRedLinesAction::apply(
+            &task,
+            &serde_json::json!({"cost_limit_usd": 10.0, "estimate_cost_usd": 2.0}),
+        )
+        .unwrap_err();
+        assert!(error.contains("只能给一种"), "{error}");
     }
 }

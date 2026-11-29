@@ -601,6 +601,38 @@ impl TaskRuntime {
         drop(self.changed.send(String::new()));
     }
 
+    /// 执行默认（变黄/变红阈值、变色、提醒开关）改了：给受影响的总任务发 task-changed，
+    /// 现在页/工作页右栏/图页头部/任务对话头部/Kind 任务卡一起跟着变（D175）。
+    /// 受影响 = 总任务有线、没取消/没关闭，且至少一项没被这一件单独改过。
+    pub(crate) fn notify_exec_defaults_changed(&self, keys: &[&str]) {
+        let Ok(all) = self.store.all_tasks() else {
+            return;
+        };
+        for root in all.iter().filter(|task| {
+            task.parent.is_none() && task.red_line.has_line() && task.cancelled.is_none()
+        }) {
+            let line = &root.red_line;
+            let affected = keys.iter().any(|key| match *key {
+                "yellowPct" => line.yellow_pct.is_none(),
+                "redPct" => line.red_pct.is_none(),
+                "color" => line.color.is_none(),
+                "notify" => line.notify.is_none(),
+                _ => false,
+            });
+            if !affected {
+                continue;
+            }
+            if self
+                .store
+                .stage(&root.id)
+                .is_ok_and(|stage| stage == tasks::Stage::Closed)
+            {
+                continue;
+            }
+            self.notify_changed(&root.id);
+        }
+    }
+
     /// 任务库（测试和诊断读同一份事实）。
     pub fn store(&self) -> &Arc<Store> {
         &self.store
@@ -750,11 +782,7 @@ impl TaskRuntime {
             return Err("这个任务还没开跑，不能接着做".to_owned());
         };
         // T053：按上游当前可放行报告交接（需重评时拿到的是新结果）。
-        if task.is_stopped()
-            || task
-                .latest_attempt()
-                .is_some_and(|attempt| attempt.end == Some(AttemptEnd::Deferred))
-        {
+        if task.is_stopped() || self.truly_waiting_usage(&task) {
             best_effort(
                 "提前继续时删用量效果",
                 self.store.clear_usage_wait(&task.id),
@@ -1405,12 +1433,38 @@ impl TaskRuntime {
         })
     }
 
-    /// 当前用量等待的只读事实；最新 Attempt 已 Deferred 且 UsageResume 还在才算。
+    /// 「真在等用量」的唯一判断（审查意图差 2）：任务侧 Deferred 且没被 stops 停掉，
+    /// 任务库里到点续跑的 UsageResume 效果还在。红线、usageWait、提前继续都只认它。
+    fn truly_waiting_usage(&self, task: &Task) -> bool {
+        if !task.is_usage_waiting() {
+            return false;
+        }
+        task.latest_attempt().is_some_and(|attempt| {
+            let key = format!("usage-resume:{}:{}", task.id, attempt.id.0);
+            matches!(
+                self.store
+                    .pending_effect(tasks::EffectKind::UsageResume, &key),
+                Ok(Some(_))
+            )
+        })
+    }
+
+    /// 到线暂停时要停的成员：真在等用量的那个跳过（D119 不误伤），其余照常停。
+    /// 抽出来是为了让「只跳过真等的成员」能单独测（没有真在跑宿主也能验）。
+    fn members_to_stop<'a>(&self, members: &[&'a Task]) -> Vec<&'a Task> {
+        members
+            .iter()
+            .copied()
+            .filter(|member| !self.truly_waiting_usage(member))
+            .collect()
+    }
+
+    /// 当前用量等待的只读事实；真在等（见 truly_waiting_usage）且效果载荷读得回才算。
     fn task_usage_wait(&self, task: &Task) -> Option<TaskReadUsageWait> {
-        let attempt = task.latest_attempt()?;
-        if attempt.end != Some(AttemptEnd::Deferred) {
+        if !self.truly_waiting_usage(task) {
             return None;
         }
+        let attempt = task.latest_attempt()?;
         let key = format!("usage-resume:{}:{}", task.id, attempt.id.0);
         match self
             .store
@@ -2040,6 +2094,12 @@ impl TaskRuntime {
         self.check_red_lines(now).await;
     }
 
+    /// 改执行默认后立刻按新阈值检查一遍（不等 5 秒节流）：越过阈值该发的提醒当场发。
+    pub(crate) async fn check_red_lines_now(self: &Arc<Self>, now: i64) {
+        self.red_line_checked_at.store(now, Ordering::SeqCst);
+        self.check_red_lines(now).await;
+    }
+
     async fn check_red_lines(self: &Arc<Self>, now: i64) {
         let Ok(all) = self.store.all_tasks() else {
             return;
@@ -2090,18 +2150,13 @@ impl TaskRuntime {
                         line.notified.push(key.clone());
                     }
                 });
-                self.emit_red_line_notice(root, &name, &threshold, at);
+                let text = Self::red_line_notice_text(root, &name, &threshold, at);
+                self.emit_red_line_notice(root, &name, &threshold, &text);
+                // D156：提醒进「只要知道」并记进根会话历史（不唤醒 Kind、不发系统通知）。
+                self.record_red_line_notice(root, &key, &text).await;
             }
             // 到线暂停：硬期限按时刻、花费按上限；已经暂停/用户让接着做过的（没改线）不重复。
             if root.red_line.paused.is_some() || root.red_line.resumed_at.is_some() {
-                continue;
-            }
-            // 等模型用量恢复的例外不误伤（D119）。
-            if members.iter().any(|member| {
-                member
-                    .latest_attempt()
-                    .is_some_and(|attempt| attempt.end == Some(tasks::AttemptEnd::Deferred))
-            }) {
                 continue;
             }
             let Some(cause) = crate::red_line::pause_cause(&line, used, now) else {
@@ -2114,7 +2169,8 @@ impl TaskRuntime {
                 });
             });
             // 经正常控制路径暂停：在跑的成员 Attempt 全部立即停（留接续点，转「等你决定」）。
-            for member in &members {
+            // 唯一例外是真在等用量的那个成员（D119）：它没有在跑宿主，不误停；其余成员照常停。
+            for member in self.members_to_stop(&members) {
                 if member
                     .latest_attempt()
                     .is_some_and(|attempt| attempt.ended_at.is_none())
@@ -2125,16 +2181,26 @@ impl TaskRuntime {
         }
     }
 
-    fn emit_red_line_notice(&self, root: &tasks::Task, name: &str, threshold: &str, at: f64) {
-        let Some(sender) = self.calendar_events.as_ref() else {
-            return;
-        };
+    fn red_line_notice_text(root: &tasks::Task, name: &str, threshold: &str, at: f64) -> String {
         let which = if name == "time" {
             "时间线"
         } else {
             "花费"
         };
         let word = if threshold == "red" { "红" } else { "黄" };
+        format!(
+            "「{}」{}越过{}点（{}%）",
+            root.title,
+            which,
+            word,
+            at.round() as i64
+        )
+    }
+
+    fn emit_red_line_notice(&self, root: &tasks::Task, name: &str, threshold: &str, text: &str) {
+        let Some(sender) = self.calendar_events.as_ref() else {
+            return;
+        };
         let event = ServiceEvent {
             seq: 0,
             time: Self::now() as u64,
@@ -2144,11 +2210,41 @@ impl TaskRuntime {
                 "title": root.title,
                 "line": name,
                 "threshold": threshold,
-                "text": format!("「{}」{}越过{}点（{}%）", root.title, which, word, at.round() as i64),
+                "text": text,
             }),
             cause: None,
         };
         let _delivered = sender.send(event).unwrap_or(0);
+    }
+
+    /// D156：把提醒记进发起这个总任务的根 Kind 会话（「只要知道」，Inject 不唤醒）。
+    /// 根会话不是当前根宿主时记不上（例如用户在别的根会话），只留页面事件；这是本进程的限制。
+    async fn record_red_line_notice(&self, root: &tasks::Task, key: &str, text: &str) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let guard = inner.lock().await;
+        let Some(host) = guard.as_ref() else {
+            return;
+        };
+        if host.agent().id().as_str() != root.conversation.as_str() {
+            return;
+        }
+        let body = serde_json::json!({
+            "kind": "red_line_notice",
+            "taskId": root.id.as_str(),
+            "title": root.title,
+            "key": key,
+            "text": text,
+        });
+        let request_id = format!("red-line-notice:{}:{}", root.id, key);
+        let _sent = host
+            .send_message(
+                &request_id,
+                UserMessage::text(body.to_string()).as_program("inject"),
+                DeliveryMode::Inject,
+            )
+            .await;
     }
 
     /// 最近一个还没处理的总任务硬期限（效果泵的定时器到点也看它）。
@@ -2226,7 +2322,7 @@ impl TaskRuntime {
         let attempt = task
             .latest_attempt()
             .ok_or_else(|| "任务没有 Attempt".to_owned())?;
-        if attempt.end != Some(AttemptEnd::Deferred) {
+        if !task.is_usage_waiting() {
             return Err("任务不在用量等待".to_owned());
         }
         let key = format!("usage-resume:{}:{}", task.id, attempt.id.0);
@@ -2254,11 +2350,11 @@ impl TaskRuntime {
         &self.store
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.notify.notify_one();
     }
 
-    fn now() -> i64 {
+    pub(crate) fn now() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
@@ -2538,7 +2634,7 @@ impl TaskRuntime {
             self.finish_or_fail(&claim, Ok(()));
             return;
         };
-        if attempt.id != attempt_id || attempt.end != Some(AttemptEnd::Deferred) {
+        if attempt.id != attempt_id || !self.truly_waiting_usage(&task) {
             self.finish_or_fail(&claim, Ok(()));
             return;
         }
@@ -2753,11 +2849,7 @@ impl TaskRuntime {
             self.finish_or_fail(claim, Ok(()));
             return None;
         }
-        if task.is_stopped()
-            || task
-                .latest_attempt()
-                .is_some_and(|attempt| attempt.end == Some(AttemptEnd::Deferred))
-        {
+        if task.is_stopped() || self.truly_waiting_usage(task) {
             best_effort(
                 "任务对话提前继续时删用量效果",
                 self.store.clear_usage_wait(&task.id),
@@ -5013,7 +5105,7 @@ Kind 的补充（不算用户要求）：{note_text}"
         let Some(attempt) = task.latest_attempt() else {
             return Ok(not_running());
         };
-        if attempt.end == Some(AttemptEnd::Deferred) && !task.is_stopped() {
+        if self.truly_waiting_usage(&task) {
             // 用量等待没有在跑宿主：追加 stops、删到点效果；Deferred 本身不改写。
             match self.store.stop_usage_wait(&id, attempt.id, Self::now()) {
                 Ok(true) => {

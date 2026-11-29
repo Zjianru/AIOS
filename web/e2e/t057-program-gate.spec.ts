@@ -55,11 +55,12 @@ test('程序门：命令全绿 → 程序判了通过；任务页/看板读同�
   try {
     const confirm = await startGraph(page, fixture);
     const facts = confirm.locator('[data-kind="confirm-fact"]');
-    await expect(facts).toHaveCount(3);
-    await expect(facts.nth(1)).toContainText('独立核查');
-    await expect(facts.nth(1)).toContainText('程序门，全部退出码为 0 就通过');
-    await expect(facts.nth(1)).toContainText('(1) true');
-    await expect(facts.nth(1)).toContainText('(2) test -d .');
+    await expect(facts).toHaveCount(4);
+    await expect(facts.nth(0)).toContainText('两条红线');
+    await expect(facts.nth(2)).toContainText('独立核查');
+    await expect(facts.nth(2)).toContainText('程序门，全部退出码为 0 就通过');
+    await expect(facts.nth(2)).toContainText('(1) true');
+    await expect(facts.nth(2)).toContainText('(2) test -d .');
     await confirmGraph(confirm);
 
     // 被把关卡：说等核查和程序门自动行。
