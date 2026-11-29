@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tasks::{Store, TaskId};
+use tasks::TaskId;
 
 use super::start_task_graph::StartTaskGraphAction;
 use super::{ActionEnv, ActionFuture, ActionKind, ActionOutcome, CardFact};
@@ -48,16 +48,14 @@ impl ActionKind for StartTaskGraphWithoutGatesAction {
     ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
         Box::pin(async move {
             let task_id = self.graph_action().task_id(details)?;
-            let store = Store::open(self.data_dir.join(crate::TASKS_DB_FILE))
-                .map_err(|error| format!("任务库读不出来：{error}"))?;
-            let dropped = store
-                .drop_graph_gates(&TaskId::from(task_id.clone()))
-                .map_err(|error| error.to_string())?;
             let runtime = host
                 .task_runtime()
                 .ok_or_else(|| "任务执行者没起来，确认不了任务图".to_owned())?;
-            let launched = match runtime.confirm_graph(&TaskId::from(task_id.clone())) {
-                Ok(launched) => launched,
+            // 删建议门与确认图在同一个任务库事务里（窄竞态不会留下半截状态）。
+            let (dropped, launched) = match runtime
+                .confirm_graph_without_gates(&TaskId::from(task_id.clone()))
+            {
+                Ok(counts) => counts,
                 Err(reason) if reason.contains("已经取消了") => {
                     return Err("已经变了".to_owned());
                 }

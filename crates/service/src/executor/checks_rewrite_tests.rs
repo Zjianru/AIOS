@@ -4,13 +4,30 @@ use std::sync::{Arc, Mutex, Weak};
 
 use model::{DEFAULT_CONTEXT_WINDOW, Effort};
 use tasks::{
-    AttemptEnd, AttemptTrigger, ConversationId, GateCandidate, GateCheckItem, GateCheckKind,
-    Handoff, ModelChoice, NewGraph, NewSubtask, NewTask, ReportId, ReportOrigin, ReportState,
-    Store, TaskPolicy,
+    AttemptEnd, AttemptTrigger, ConversationId, EffectKind, EffectPayload, GateCandidate,
+    GateCheckItem, GateCheckKind, Handoff, ModelChoice, NewGraph, NewSubtask, NewTask, ReportId,
+    ReportOrigin, ReportState, Store, TaskPolicy,
 };
 
 use super::*;
 use crate::root::RootSessionOptions;
+
+/// 测试凭证：只过 admit，不真的取 key（这个用例在开核验会话之前就停了）。
+struct TestCredential;
+
+impl model::CredentialSource for TestCredential {
+    fn issue(
+        &self,
+        _purpose: &str,
+        _context: &model::CredentialContext,
+    ) -> Result<String, model::ModelError> {
+        Ok("test-key".to_owned())
+    }
+
+    fn admit(&self, _model: &str) -> Result<(), model::ModelError> {
+        Ok(())
+    }
+}
 
 fn open_runtime(data_dir: &std::path::Path) -> Arc<TaskRuntime> {
     let options = RootSessionOptions {
@@ -28,7 +45,7 @@ fn open_runtime(data_dir: &std::path::Path) -> Arc<TaskRuntime> {
             supports_images: false,
         },
         config: agent::AgentConfig::default(),
-        credentials: None,
+        credentials: Some(Arc::new(TestCredential)),
         identity: None,
         model_factory: None,
         append_hook_factory: None,
@@ -64,6 +81,15 @@ fn draft(title: &str) -> NewTask {
 
 /// 建一张门图，给门写好第 1 版检查（一条判据），返回门任务。
 fn gate_with_first_checks() -> (tempfile::TempDir, Arc<TaskRuntime>, Task) {
+    gate_with_checks(vec![GateCheckItem {
+        kind: GateCheckKind::Criteria,
+        text: "交付里有证据".to_owned(),
+        command: None,
+    }])
+}
+
+/// 建一张门图，给门写好第 1 版检查（给定条目），返回门任务。
+fn gate_with_checks(items: Vec<GateCheckItem>) -> (tempfile::TempDir, Arc<TaskRuntime>, Task) {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().join(TASKS_DB_FILE)).unwrap();
     let graph = NewGraph {
@@ -108,17 +134,7 @@ fn gate_with_first_checks() -> (tempfile::TempDir, Arc<TaskRuntime>, Task) {
         .begin_attempt_with(&gate.id, 5, AttemptTrigger::GateCheckWrite, Vec::new())
         .unwrap();
     store
-        .write_gate_checks(
-            &gate.id,
-            1,
-            vec![GateCheckItem {
-                kind: GateCheckKind::Criteria,
-                text: "交付里有证据".to_owned(),
-                command: None,
-            }],
-            "",
-            6,
-        )
+        .write_gate_checks(&gate.id, 1, items, "", 6)
         .unwrap();
     store
         .end_attempt(&gate.id, gate_attempt, 7, AttemptEnd::Reported)
@@ -203,4 +219,79 @@ async fn kind_tool_rewrites_checks_with_reason_and_keeps_old_version() {
         2,
         "被拒时不加版本"
     );
+}
+
+/// 检查命令跑着时点立即停：结束命令、Attempt 记 stopped、不开核验会话。
+#[tokio::test]
+async fn stopping_milestone_checks_stops_the_command_and_keeps_the_verifier_closed() {
+    let (_directory, runtime, gate) = gate_with_checks(vec![GateCheckItem {
+        kind: GateCheckKind::Executable,
+        text: "跑一个长命令".to_owned(),
+        command: Some("sleep 5".to_owned()),
+    }]);
+    let store = runtime.store();
+    let mut launched = false;
+    loop {
+        let claim = store
+            .claim_effect(EffectKind::Launch, 1_700_000_000_000)
+            .unwrap();
+        let Some(claim) = claim else { break };
+        if matches!(&claim.payload, EffectPayload::Launch { task_id } if *task_id == gate.id) {
+            let _ = runtime.launch(claim).await;
+            launched = true;
+            break;
+        }
+        store.complete_effect(&claim).unwrap();
+    }
+    assert!(launched, "门应被排进 launch");
+    // 等检查命令真的跑起来（job 已登记）。
+    let mut running = false;
+    for _ in 0..300 {
+        let started = runtime
+            .gate_jobs
+            .lock()
+            .expect("程序门表锁被毒化")
+            .get(gate.id.as_str())
+            .is_some_and(|running| {
+                running
+                    .job_id
+                    .lock()
+                    .expect("程序门 job 锁被毒化")
+                    .is_some()
+            });
+        if started {
+            running = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(running, "检查命令应该已经跑起来");
+    let response = runtime
+        .stop_task(gate.id.as_str(), StopMode::Now)
+        .await
+        .unwrap();
+    assert!(response.stopped, "{}", response.message);
+    assert!(
+        response.message.contains("已立即停"),
+        "{}",
+        response.message
+    );
+    let mut stopped = None;
+    for _ in 0..300 {
+        let task = store.task(&gate.id).unwrap().unwrap();
+        if let Some(attempt) = task.latest_attempt() {
+            if attempt.end == Some(AttemptEnd::Stopped) {
+                stopped = Some(attempt.clone());
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let attempt = stopped.expect("被停的检查 Attempt 应记 stopped");
+    assert!(
+        attempt.conversation.is_none(),
+        "被停的检查不开核验会话"
+    );
+    let task = store.task(&gate.id).unwrap().unwrap();
+    assert!(task.reports.is_empty(), "被停的检查不写核验报告");
 }

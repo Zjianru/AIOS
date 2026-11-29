@@ -662,20 +662,77 @@ impl TaskRuntime {
             result.passed =
                 Some(result.outcome == GateCheckOutcome::Ran && result.exit_code == Some(0));
         }
+        // 命令跑着时被停：不开核验会话，Attempt 记 stopped（停止 relay 由任务库排）。
+        if self.gate_job_cancelled(&gate_id, attempt_id) {
+            self.take_gate_job(&gate_id, attempt_id);
+            self.finish_stopped_gate_checks(&gate_id, attempt_id);
+            return;
+        }
         self.record_gate_check_results(&gate_id, attempt_id, results.clone());
         if self.shutting_down.load(Ordering::SeqCst) {
             self.clear_gate_check_results(&gate_id);
+            self.take_gate_job(&gate_id, attempt_id);
             self.release_seat(gate_id.as_str());
             return;
         }
         let assignment = self.verification_assignment_text(&task, &checks, &results);
-        if !self
+        let opened = self
             .open_attempt(&task, attempt_id, prepared, assignment)
-            .await
-        {
+            .await;
+        // 开会话期间被停：把刚开的会话掐掉，不留一个还在核的会话。
+        if self.take_gate_job(&gate_id, attempt_id) {
+            if opened
+                && let Some(running) = self.running_for(&gate_id, attempt_id)
+            {
+                running.host.agent().cancel_with(session::AbortCause::User);
+                self.forget_running(running.host.agent().id().as_str());
+            }
+            self.finish_stopped_gate_checks(&gate_id, attempt_id);
+            return;
+        }
+        if !opened {
             self.clear_gate_check_results(&gate_id);
             self.release_seat(gate_id.as_str());
         }
+    }
+
+    /// 这个里程碑 Attempt 的检查命令是否已被停（只看表项，不取走）。
+    fn gate_job_cancelled(&self, gate_id: &TaskId, attempt_id: AttemptId) -> bool {
+        self.gate_jobs
+            .lock()
+            .expect("程序门表锁被毒化")
+            .get(gate_id.as_str())
+            .filter(|running| running.attempt_id == attempt_id)
+            .is_some_and(|running| running.cancelled.load(Ordering::SeqCst))
+    }
+
+    /// 取下这个 Attempt 的检查表项；返回它是否在等待期间被停。
+    ///
+    /// 取走之后停止改走核验会话（running_for），不会出现「表里还在、其实没人跑」。
+    fn take_gate_job(&self, gate_id: &TaskId, attempt_id: AttemptId) -> bool {
+        let mut jobs = self.gate_jobs.lock().expect("程序门表锁被毒化");
+        let stopped = jobs
+            .get(gate_id.as_str())
+            .filter(|running| running.attempt_id == attempt_id)
+            .is_some_and(|running| running.cancelled.load(Ordering::SeqCst));
+        if jobs
+            .get(gate_id.as_str())
+            .is_some_and(|running| running.attempt_id == attempt_id)
+        {
+            jobs.remove(gate_id.as_str());
+        }
+        stopped
+    }
+
+    /// 被停的里程碑检查收尾：Attempt 记 stopped（排停止 relay）、清结果、放席位。
+    fn finish_stopped_gate_checks(&self, gate_id: &TaskId, attempt_id: AttemptId) {
+        self.clear_gate_check_results(gate_id);
+        if let Err(error) = self.store.stop_attempt(gate_id, attempt_id, Self::now()) {
+            eprintln!("里程碑检查被停后没收尾：{error}");
+        }
+        self.release_seat(gate_id.as_str());
+        self.notify_changed(gate_id);
+        self.wake();
     }
 
     /// 核验 Attempt 的任务书：被把关任务的要求/DoD、候选事实、冻结检查与可执行结果。
@@ -1021,14 +1078,7 @@ impl TaskRuntime {
         attempt_id: AttemptId,
         reason: &str,
     ) -> Result<crate::protocol::TaskStopResponse, ServiceError> {
-        let running = self
-            .gate_jobs
-            .lock()
-            .expect("程序门表锁被毒化")
-            .get(id.as_str())
-            .filter(|running| running.attempt_id == attempt_id)
-            .cloned();
-        let Some(running) = running else {
+        if !self.stop_gate_commands(id, attempt_id, reason).await {
             let stage = self
                 .store
                 .stage(id)
@@ -1038,6 +1088,69 @@ impl TaskRuntime {
                 stage: stage_key(stage).to_owned(),
                 message: NOT_RUNNING.to_owned(),
             });
+        }
+        let stage = self
+            .store
+            .stage(id)
+            .map_err(|error| ServiceError::TaskUnavailable(format!("阶段读不出来：{error}")))?;
+        Ok(crate::protocol::TaskStopResponse {
+            stopped: true,
+            stage: stage_key(stage).to_owned(),
+            message: format!(
+                "已停程序门：结束正在跑的命令，这次检查记未确定（任务 {task_id}，阶段：{}）。",
+                stage_label(stage)
+            ),
+        })
+    }
+
+    /// 里程碑可执行检查在跑时立即停：结束命令；Attempt 由 run_milestone_checks 记 stopped。
+    pub(crate) async fn stop_milestone_checks(
+        &self,
+        task_id: &str,
+        id: &TaskId,
+        attempt_id: AttemptId,
+    ) -> Result<crate::protocol::TaskStopResponse, ServiceError> {
+        if !self.stop_gate_commands(id, attempt_id, "被停").await {
+            let stage = self
+                .store
+                .stage(id)
+                .map_err(|error| ServiceError::TaskUnavailable(format!("阶段读不出来：{error}")))?;
+            return Ok(crate::protocol::TaskStopResponse {
+                stopped: false,
+                stage: stage_key(stage).to_owned(),
+                message: NOT_RUNNING.to_owned(),
+            });
+        }
+        let stage = self
+            .store
+            .stage(id)
+            .map_err(|error| ServiceError::TaskUnavailable(format!("阶段读不出来：{error}")))?;
+        Ok(crate::protocol::TaskStopResponse {
+            stopped: true,
+            stage: stage_key(stage).to_owned(),
+            message: format!(
+                "已立即停：结束正在跑的检查命令，这次检查不会开核验（任务 {task_id}，阶段：{}）。",
+                stage_label(stage)
+            ),
+        })
+    }
+
+    /// 程序门与里程碑共用：置停因、结束当前命令进程组；返回是否找到在跑的检查。
+    async fn stop_gate_commands(
+        &self,
+        id: &TaskId,
+        attempt_id: AttemptId,
+        reason: &str,
+    ) -> bool {
+        let running = self
+            .gate_jobs
+            .lock()
+            .expect("程序门表锁被毒化")
+            .get(id.as_str())
+            .filter(|running| running.attempt_id == attempt_id)
+            .cloned();
+        let Some(running) = running else {
+            return false;
         };
         *running.stop_reason.lock().expect("程序门停因锁被毒化") = Some(reason.to_owned());
         running.cancelled.store(true, Ordering::SeqCst);
@@ -1058,18 +1171,7 @@ impl TaskRuntime {
                 eprintln!("等程序门命令结束失败：{}", error.message);
             }
         }
-        let stage = self
-            .store
-            .stage(id)
-            .map_err(|error| ServiceError::TaskUnavailable(format!("阶段读不出来：{error}")))?;
-        Ok(crate::protocol::TaskStopResponse {
-            stopped: true,
-            stage: stage_key(stage).to_owned(),
-            message: format!(
-                "已停程序门：结束正在跑的命令，这次检查记未确定（任务 {task_id}，阶段：{}）。",
-                stage_label(stage)
-            ),
-        })
+        true
     }
 
     /// ：结果卡上的里程碑事实（门卡 = 等你判 + 核查对象；被把关卡 = 等核查）。

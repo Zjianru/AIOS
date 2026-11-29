@@ -3620,6 +3620,11 @@ impl TaskRuntime {
                 stop_reason: Mutex::new(None),
                 cancelled: AtomicBool::new(false),
             });
+            // 检查命令阶段登记进 gate_jobs：运行中点立即停能结束进程组（D183/D186）。
+            self.gate_jobs
+                .lock()
+                .expect("程序门表锁被毒化")
+                .insert(task.id.as_str().to_owned(), Arc::clone(&running));
             let runtime = Arc::clone(self);
             let gate_id = task.id.clone();
             tokio::spawn(async move {
@@ -4820,6 +4825,19 @@ impl TaskRuntime {
         Ok(launched)
     }
 
+    /// D184：用户选「不要检查里程碑」——同一个事务里删掉建议门再确认图。
+    pub(crate) fn confirm_graph_without_gates(
+        &self,
+        root: &TaskId,
+    ) -> Result<(usize, usize), String> {
+        let (dropped, launched) = self
+            .store
+            .confirm_graph_without_gates(root, Self::now())
+            .map_err(|error| error.to_string())?;
+        self.wake();
+        Ok((dropped, launched))
+    }
+
     /// T053：取消一张任务图（暂不 / 被新卡替换 / 本轮没上卡）。
     pub(crate) fn cancel_graph(
         &self,
@@ -5389,6 +5407,17 @@ Kind 的补充（不算用户要求）：{note_text}"
             return self
                 .stop_program_gate(task_id, &id, attempt.id, "被停")
                 .await;
+        }
+        // D183/D184：里程碑可执行检查在跑时也走立即停；跑完开核验会话后走下面的会话停。
+        if task.is_gate()
+            && self
+                .gate_jobs
+                .lock()
+                .expect("程序门表锁被毒化")
+                .get(id.as_str())
+                .is_some_and(|running| running.attempt_id == attempt.id)
+        {
+            return self.stop_milestone_checks(task_id, &id, attempt.id).await;
         }
         let Some(running) = self.running_for(&id, attempt.id) else {
             return Ok(not_running());

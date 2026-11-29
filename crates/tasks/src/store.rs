@@ -519,24 +519,7 @@ impl Store {
     pub fn drop_graph_gates(&self, root: &TaskId) -> Result<usize, TaskError> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let root_task = load_task_required(&transaction, root)?;
-        let Some(arrangement) = root_task.arrangement.as_ref() else {
-            return Err(TaskError::NotGraphRoot);
-        };
-        if arrangement.confirmed.is_some() {
-            return Err(TaskError::GraphAlreadyConfirmed);
-        }
-        if arrangement.cancelled.is_some() {
-            return Err(TaskError::GraphCancelled);
-        }
-        let mut removed = 0;
-        for child in children_in(&transaction, root)? {
-            if !child.is_gate() {
-                continue;
-            }
-            transaction.execute("DELETE FROM task WHERE id = ?1", params![child.id.as_str()])?;
-            removed += 1;
-        }
+        let removed = drop_graph_gates_in(&transaction, root)?;
         transaction.commit()?;
         Ok(removed)
     }
@@ -588,7 +571,36 @@ impl Store {
     pub fn confirm_graph(&self, root: &TaskId, now: i64) -> Result<usize, TaskError> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut root_task = load_task_required(&transaction, root)?;
+        let launched = self.confirm_graph_in(&transaction, root, now)?;
+        transaction.commit()?;
+        Ok(launched)
+    }
+
+    /// 用户选了「不要检查里程碑」：同一个事务里删掉建议门再确认图。
+    ///
+    /// 删门与确认必须同事务（D184）：分两个事务时，两步之间崩溃或并发确认会留下
+    /// 「门已删、图未确认」或「图已确认、门还在」。返回（删掉的门数，先开跑的子任务数）。
+    pub fn confirm_graph_without_gates(
+        &self,
+        root: &TaskId,
+        now: i64,
+    ) -> Result<(usize, usize), TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let dropped = drop_graph_gates_in(&transaction, root)?;
+        let launched = self.confirm_graph_in(&transaction, root, now)?;
+        transaction.commit()?;
+        Ok((dropped, launched))
+    }
+
+    /// 已有事务里的确认：记确认并把没有 needs 的子任务排进 launch。
+    fn confirm_graph_in(
+        &self,
+        connection: &Connection,
+        root: &TaskId,
+        now: i64,
+    ) -> Result<usize, TaskError> {
+        let mut root_task = load_task_required(connection, root)?;
         let Some(arrangement) = root_task.arrangement.clone() else {
             return Err(TaskError::NotGraphRoot);
         };
@@ -606,12 +618,12 @@ impl Store {
             }),
             cancelled: None,
         });
-        save_task(Some(self), &transaction, &root_task)?;
+        save_task(Some(self), connection, &root_task)?;
         let mut launched = 0_usize;
-        for child in children_in(&transaction, root)? {
+        for child in children_in(connection, root)? {
             if child.needs.is_empty() {
                 self.enqueue_effect_in(
-                    &transaction,
+                    connection,
                     &EffectPayload::Launch {
                         task_id: child.id.clone(),
                     },
@@ -620,7 +632,6 @@ impl Store {
                 launched += 1;
             }
         }
-        transaction.commit()?;
         Ok(launched)
     }
 
@@ -3400,6 +3411,31 @@ fn validate_graph(subtasks: &[NewSubtask], frozen: &[FrozenPolicy]) -> Result<()
 }
 
 /// T052：总任务的子任务（按落库顺序；图很小，扫全表）。
+/// 已有事务里删掉图里建议的检查里程碑；图已确认/已取消时拒。
+///
+/// 只删门子任务的行；图校验保证没有别的子任务 after 指向门，不用改依赖。
+fn drop_graph_gates_in(connection: &Connection, root: &TaskId) -> Result<usize, TaskError> {
+    let root_task = load_task_required(connection, root)?;
+    let Some(arrangement) = root_task.arrangement.as_ref() else {
+        return Err(TaskError::NotGraphRoot);
+    };
+    if arrangement.confirmed.is_some() {
+        return Err(TaskError::GraphAlreadyConfirmed);
+    }
+    if arrangement.cancelled.is_some() {
+        return Err(TaskError::GraphCancelled);
+    }
+    let mut removed = 0;
+    for child in children_in(connection, root)? {
+        if !child.is_gate() {
+            continue;
+        }
+        connection.execute("DELETE FROM task WHERE id = ?1", params![child.id.as_str()])?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 fn children_in(connection: &Connection, parent: &TaskId) -> Result<Vec<Task>, TaskError> {
     let mut statement = connection.prepare("SELECT value FROM task ORDER BY rowid")?;
     let rows = statement.query_map([], |row| row.get::<_, String>(0))?;

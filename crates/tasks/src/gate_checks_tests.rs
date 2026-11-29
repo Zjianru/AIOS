@@ -287,3 +287,52 @@ fn suggested_gates_can_be_dropped_before_confirm() {
         Err(TaskError::GraphAlreadyConfirmed)
     ));
 }
+
+#[test]
+fn confirm_without_gates_drops_gates_and_confirms_in_one_transaction() {
+    let (_directory, store, _gate_id) = store_with_gate();
+    let root = store
+        .task_ids()
+        .unwrap()
+        .into_iter()
+        .filter_map(|id| store.task(&id).ok().flatten())
+        .find(|task| task.is_graph_root())
+        .expect("总任务");
+    let (dropped, launched) = store
+        .confirm_graph_without_gates(&root.id, T0 + 100)
+        .unwrap();
+    assert_eq!(dropped, 1);
+    assert_eq!(launched, 1, "门删掉后只放没有 needs 的干活子任务");
+    assert_eq!(store.children(&root.id).unwrap().len(), 1, "门整项删掉");
+    assert!(matches!(
+        store.drop_graph_gates(&root.id),
+        Err(TaskError::GraphAlreadyConfirmed)
+    ));
+    assert!(matches!(
+        store.confirm_graph(&root.id, T0 + 101),
+        Err(TaskError::GraphAlreadyConfirmed)
+    ));
+}
+
+#[test]
+fn confirm_without_gates_keeps_gates_when_confirm_is_refused() {
+    let (_directory, store, _gate_id) = store_with_gate();
+    let root = store
+        .task_ids()
+        .unwrap()
+        .into_iter()
+        .filter_map(|id| store.task(&id).ok().flatten())
+        .find(|task| task.is_graph_root())
+        .expect("总任务");
+    store.confirm_graph(&root.id, T0 + 10).unwrap();
+    assert_eq!(store.children(&root.id).unwrap().len(), 2);
+    assert!(matches!(
+        store.confirm_graph_without_gates(&root.id, T0 + 11),
+        Err(TaskError::GraphAlreadyConfirmed)
+    ));
+    assert_eq!(
+        store.children(&root.id).unwrap().len(),
+        2,
+        "确认被拒就不能删门（同一事务不提交）"
+    );
+}
