@@ -562,6 +562,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const attachments = pending.flatMap((restore) => restore.attachments);
     const resultCards = pending.flatMap((restore) => restore.resultCards);
     const canvases = pending.flatMap((restore) => restore.canvases);
+    const quotes = pending.flatMap((restore) => restore.quotes);
+    const objectRefs = pending.flatMap((restore) => restore.objectRefs);
     touchedRef.current = true;
     changedDuringSendRef.current = true;
     if (restoredText) {
@@ -589,6 +591,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     if (canvases.length > 0) {
       setFromCanvas(canvases[0] ?? null);
       setExtraCanvases((previous) => previous.concat(canvases.slice(1)));
+    }
+    if (quotes.length > 0) setQuotes((previous) => previous.concat(quotes));
+    if (objectRefs.length > 0) {
+      setObjectRefs((previous) => previous.concat(objectRefs));
     }
     requestAnimationFrame(() => {
       resize();

@@ -6,6 +6,8 @@ const message = (id, text) => ({
   role: 'user',
   content: [{ type: 'text', text }],
   source: { kind: 'user', rpcId: 'uuid-' + id },
+  // 来源字段由服务端随事件下发（旧日志在服务端用同一个 helper 回退后补上）。
+  origin: { kind: 'user' },
 });
 const insert = (seq, messages) => ({
   seq,
@@ -71,6 +73,7 @@ const richMessage = (id, blocks) => ({
   role: 'user',
   content: blocks,
   source: { kind: 'user', rpcId: 'uuid-' + id },
+  origin: { kind: 'user' },
 });
 const rich = foldProjectionPages(
   [
@@ -113,4 +116,50 @@ const unknownType = foldProjectionPages(
   80,
 );
 assert.equal(unknownType.restores[0].attachments[0].mime, null, '认不出扩展名才留 null（Composer 退 text/plain）');
+// T122.5：只带引用/@对象的消息也要放回成卡片，不静默丢。
+const cardOnly = foldProjectionPages(
+  [
+    [
+      insert(90, [
+        richMessage('m4', [
+          {
+            type: 'quote',
+            text: '选中的一段',
+            source: { kind: 'task', id: 'task-a', title: '任务甲', version: 2 },
+          },
+          { type: 'quote', text: '普通选段' },
+          { type: 'object-ref', kind: 'report', id: 'rep-a', title: '报告甲', version: 3, taskId: 'task-a' },
+        ]),
+      ]),
+      cancel(100, 1),
+    ],
+  ],
+  100,
+);
+assert.equal(cardOnly.restores.length, 1, '只有引用/@对象的消息也要放回');
+assert.equal(cardOnly.restores[0].text, '', '不拼正文');
+assert.equal(cardOnly.restores[0].quotes.length, 2, '两张引用卡都放回');
+assert.deepEqual(
+  cardOnly.restores[0].quotes.map((quote) => quote.source?.title ?? null),
+  ['任务甲', null],
+  '带来源的引用有来源，普通选段没来源也留成卡片',
+);
+assert.deepEqual(
+  cardOnly.restores[0].objectRefs.map((ref) => ref.title),
+  ['报告甲'],
+  '@ 对象引用卡放回',
+);
+// 来源=程序的消息不放进回列表（读来源字段，不按 rpcId 猜）。
+const programMessage = {
+  id: 'p1',
+  role: 'user',
+  content: [{ type: 'text', text: '任务报回的话' }],
+  source: { kind: 'user', rpcId: 'task-report:t:r' },
+  origin: { kind: 'program', delivery: 'steer' },
+};
+const programOnly = foldProjectionPages(
+  [[insert(110, [programMessage]), cancel(120, 1)]],
+  120,
+);
+assert.equal(programOnly.restores.length, 0, '程序消息不放回');
 console.log('inbox-pages ok');

@@ -42,6 +42,7 @@ pub use inbox::Delivery;
 pub use instructions::{MAX_CHAIN_BYTES, MAX_SOURCE_BYTES};
 pub use program_messages::{
     is_kind_message, is_program_message, is_program_rpc, is_task_relay_rpc, is_typed_user_message,
+    resolved_origin,
 };
 pub use tool_gate::loaded_skills;
 pub use tool_policy::{DEFAULT_WAIT, NO_WAIT, STOP_AFTER_REPORT};

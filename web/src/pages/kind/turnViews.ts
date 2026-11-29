@@ -14,7 +14,7 @@ import { contextPercent, contextTokens, emptyUsage, mergeUsage, modelLabel, reas
 
 import type { CanvasViewDoc } from './canvas.ts';
 import { gateVerdictOf, upstreamChangedOf, userRpcIdOf } from './relay.ts';
-import { isProgramRpc } from '../../data/programMessages.ts';
+import { isProgramMessage } from '../../data/messageOrigin.ts';
 import type { CompactionView, InterimSay, MemoCardInfo, ToolStep, TurnLabels, TurnUserView, TurnViewData } from './viewTypes.ts';
 
 import type { QuestionView } from './viewTypes.ts';
@@ -595,15 +595,13 @@ export function deriveTurnViews(
           if (!mergeRelayIntoDispatch(relay)) ensure(turn).taskResults.push(relay);
           break;
         }
-        // 固定块补发等程序消息：只进模型请求，不画成用户气泡。
-        // 坏 JSON 的 task-report 解析不出卡，退回原始文本气泡，不按程序消息吞掉。
-        const rpcId = userRpcIdOf(data.message);
-        if (
-          isProgramRpc(rpcId) &&
-          !rpcId?.startsWith('task-report:') &&
-          !rpcId?.startsWith('appointment-wake:')
-        ) {
-          break;
+        // 固定块补发等程序消息：只进模型请求，不画成用户气泡（读来源字段）。
+        // 坏 JSON 的 task-report 解析不出卡，退回原始文本气泡，不按程序消息吞掉（旧行为）。
+        if (isProgramMessage(data.message)) {
+          const rpcId = userRpcIdOf(data.message);
+          const fallbackToBubble =
+            rpcId?.startsWith('task-report:') || rpcId?.startsWith('appointment-wake:');
+          if (!fallbackToBubble) break;
         }
         // T028.5：抄送 Kind 的那条不是用户气泡，单独由 taskCcFacts/ccViewOf 成行。
         if (taskCcOfMessage(data.message)) break;

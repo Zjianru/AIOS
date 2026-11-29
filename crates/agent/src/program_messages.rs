@@ -77,6 +77,23 @@ pub fn is_kind_message(message: &Message) -> bool {
     }
 }
 
+/// 旧日志回退后的来源（推送口用：页面只读 origin，不再自己按 rpcId 形状猜）。
+pub fn resolved_origin(message: &Message) -> MessageOrigin {
+    if !message.origin.is_unknown() {
+        return message.origin.clone();
+    }
+    if legacy_is_program(message) {
+        return MessageOrigin::program("legacy");
+    }
+    match &message.source {
+        MessageSource::Model { .. } => MessageOrigin::Kind,
+        MessageSource::User {
+            rpc_id: Some(rpc_id),
+        } if !rpc_id.contains(':') => MessageOrigin::User,
+        _ => MessageOrigin::Unknown,
+    }
+}
+
 /// 旧日志（没有 origin）的程序消息回退：只有 User source + 前缀表命中才算。
 fn legacy_is_program(message: &Message) -> bool {
     matches!(
