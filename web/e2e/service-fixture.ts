@@ -90,6 +90,10 @@ export async function startKernelFixture(
     // 对象说明夹具：任务库里两个任务，一个有 Kind 写的说明、一个没有。
     await copyFile(path.join(FIXTURE_DIR, 't118-task-note.sqlite'), path.join(dataDir, 'tasks.sqlite'));
   }
+  if (options.t118WaitOrder) {
+    // 等你顺序夹具：红线已过的接受项 + 没线的接受项。
+    await copyFile(path.join(FIXTURE_DIR, 't118-wait-order.sqlite'), path.join(dataDir, 'tasks.sqlite'));
+  }
   // 路径夹具里的绝对路径要在起回放之前换成真实目录：工作目录内的那一份用规范化路径，
   // 和会话 header 的 cwd（serve 会 canonicalize）一致；之外的一份单独建一个临时目录。
   let paths: KernelFixture['paths'];
@@ -1050,22 +1054,17 @@ export async function startT017DodFixture(): Promise<KernelFixture> {
 /**
  * D78：真 key，HOME 指到独立工作目录；从 git 仓库启动（根会话 cwd 仍是 $HOME）。
  *
- * 默认 MiniMax（D78 原本的 env）。key 失效时可用环境变量换成另一家真连接再跑，
- * 不改测试断言：AIOS_D78_KEY_ENV（key 所在环境变量名）、AIOS_D78_PROVIDER（预设 id）、
- * AIOS_D78_CONNECTION_NAME、AIOS_D78_MODEL、AIOS_D78_ENDPOINT、AIOS_D78_EFFORT。
+ * 只用 MiniMax（用户定的 D78 环境）；不提供换厂商/换模型的临时开关。
  */
 export async function startD78KernelFixture(): Promise<KernelFixture> {
-  const keyEnv = process.env.AIOS_D78_KEY_ENV ?? 'MINIMAX_API_KEY';
-  const apiKey = process.env[keyEnv];
-  if (!apiKey) throw new Error('缺少 ' + keyEnv + '（D78）');
-  const provider = process.env.AIOS_D78_PROVIDER ?? 'minimax-cn';
-  const connectionName = process.env.AIOS_D78_CONNECTION_NAME ?? 'MiniMax（国内站）';
-  const model = process.env.AIOS_D78_MODEL ?? 'MiniMax-M3.1-Flash';
-  const endpoint = process.env.AIOS_D78_ENDPOINT ?? 'https://api.minimaxi.com/anthropic';
-  const effort = process.env.AIOS_D78_EFFORT ?? 'max';
-  const root =
-    process.env.AIOS_D78_DOD_ROOT ?? (await mkdtemp(path.join(tmpdir(), 'aios-d78-')));
-  if (process.env.AIOS_D78_DOD_ROOT) await rm(root, { recursive: true, force: true });
+  const apiKey = process.env.MINIMAX_API_KEY;
+  if (!apiKey) throw new Error('缺少 MINIMAX_API_KEY（D78）');
+  const provider = 'minimax-cn';
+  const connectionName = 'MiniMax（国内站）';
+  const model = 'MiniMax-M3.1-Flash';
+  const endpoint = 'https://api.minimaxi.com/anthropic';
+  const effort = 'max';
+  const root = await mkdtemp(path.join(tmpdir(), 'aios-d78-'));
   const homeDir = path.join(root, 'home');
   const dataDir = path.join(root, 'data');
   await mkdir(path.join(homeDir, 'Desktop'), { recursive: true });

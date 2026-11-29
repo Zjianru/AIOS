@@ -8,7 +8,7 @@ import type { WaitItem } from '@/data/generated/WaitItem';
 import { useKindStore, waitForKindChange, waitForKindLoad } from '@/pages/kind/kindStore';
 import { openAppointment } from '@/pages/calendar/CalendarPane';
 import { cn } from '@/lib/utils';
-import { WAIT_ACTION, WAIT_LABEL, stageLabel, waitGroups } from './workModel';
+import { WAIT_ACTION, WAIT_LABEL, stageLabel } from './workModel';
 import { plainText } from '@/lib/plain';
 import { useWorkStore } from './workStore';
 
@@ -219,31 +219,29 @@ function AcceptGroupHeader({ items }: { items: WaitItem[] }) {
   );
 }
 
+/**
+ * 「等你」：照内核给的顺序平铺（D160/D180），不再按原因分组——分组会把内核排好的
+ * 红线优先级拆散，和现在页的顺序也不一致。原因仍在每行的词里。
+ */
 export function WaitList({ items, emptyText }: { items: WaitItem[]; emptyText?: string }) {
-  const groups = waitGroups(items);
   const receipt = useWorkStore((state) => state.receipt);
-  if (groups.length === 0 && !receipt) {
+  if (items.length === 0 && !receipt) {
     return <p className="px-1 py-2 text-1 text-ink-3">{emptyText ?? '没有要你的事。'}</p>;
   }
+  const acceptItems = items.filter((item) => item.kind === 'accept');
   return (
-    <div className="space-y-3" data-kind="wait-list">
+    <div className="space-y-1.5" data-kind="wait-list">
       {receipt ? <AcceptReceipt receipt={receipt} /> : null}
-      {groups.map((group) => (
-        <section key={group.kind} data-kind="wait-group" data-wait-group={group.kind}>
-          <header className="mb-1 flex flex-wrap items-baseline gap-1.5 px-0.5 text-1">
-            <span className="text-wait">{group.label}</span>
-            <span className="brand-type text-ink-3">{group.items.length}</span>
-            {group.kind === 'accept' ? <AcceptGroupHeader items={group.items} /> : null}
-          </header>
-          <div className="space-y-1.5">
-            {group.items.map((item, index) => (
-              <WaitRow
-                key={item.kind + ':' + (item.taskId ?? item.title) + ':' + String(index)}
-                item={item}
-              />
-            ))}
-          </div>
-        </section>
+      {acceptItems.length ? (
+        <div className="flex justify-end px-0.5">
+          <AcceptGroupHeader items={acceptItems} />
+        </div>
+      ) : null}
+      {items.map((item, index) => (
+        <WaitRow
+          key={item.kind + ':' + (item.taskId ?? item.title) + ':' + String(index)}
+          item={item}
+        />
       ))}
     </div>
   );

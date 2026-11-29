@@ -32,32 +32,9 @@ import { useKindStore } from '@/pages/kind/kindStore';
 import type { LucideIcon } from 'lucide-react';
 import type { TaskCardState, TaskResultSlots } from '@/data/taskResult';
 import type { CardViewProps } from './model';
-import { previewOf } from './BodyText';
-import { Markdown } from '@/pages/kind/Markdown';
+import { RichBody } from '@/components/RichBody';
 import { cn } from '@/lib/utils';
 import { SelectionQuote } from '../SelectionQuote';
-
-/** T059 F1：卡里由模型/程序写的正文按 Markdown 渲染；折起时仍按原上限给预览。 */
-function RichBody({ slot, className }: { slot: TaskResultSlots['summary']; className?: string }) {
-  const [open, setOpen] = useState(false);
-  if (!slot.text) return null;
-  const folded = slot.folded && !open;
-  return (
-    <div className={className} data-kind="task-rich-body">
-      <Markdown text={folded ? previewOf(slot.text) : slot.text} />
-      {folded ? (
-        <button
-          type="button"
-          data-action="card-expand"
-          onClick={() => setOpen(true)}
-          className="mt-1 text-1 text-ink-3 transition-colors hover:text-ink"
-        >
-          展开全文
-        </button>
-      ) : null}
-    </div>
-  );
-}
 
 /** 状态键 → 图标和颜色（程序定，不由模型给）。 */
 const STATE_TONE: Record<TaskCardState, { icon: LucideIcon; tone: string }> = {
@@ -337,7 +314,12 @@ export function TaskResultCardView({ envelope, slots, host }: CardViewProps<Task
       {slots.question ? (
         <div className="mt-2 border-l-2 border-wait/60 pl-2.5" data-kind="task-question">
           <div className="text-1 text-ink-3">它问你</div>
-          <RichBody slot={slots.question} className="break-words text-3 leading-5 text-ink" />
+          <RichBody
+            text={slots.question.text}
+            folded={slots.question.folded}
+            dataKind="task-rich-body"
+            className="break-words text-3 leading-5 text-ink"
+          />
         </div>
       ) : null}
       <SelectionQuote
@@ -354,7 +336,12 @@ export function TaskResultCardView({ envelope, slots, host }: CardViewProps<Task
           );
         }}
       >
-        <RichBody slot={slots.summary} className="mt-2 break-words text-2 leading-5 text-ink-2" />
+        <RichBody
+          text={slots.summary.text}
+          folded={slots.summary.folded}
+          dataKind="task-rich-body"
+          className="mt-2 break-words text-2 leading-5 text-ink-2"
+        />
       </SelectionQuote>
       {program ? <ProgramChecks program={program} /> : null}
       {gate?.state === 'waiting' && gate.recheck ? (
