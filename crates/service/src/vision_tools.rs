@@ -298,10 +298,8 @@ impl VisionTools {
             "vision_screenshot" => self.desktop_screenshot(&call.id),
             "vision_ocr" => self.local_ocr(&call, &args, false),
             "vision_long_screenshot_ocr" => self.local_ocr(&call, &args, true),
-            "vision_trace" | "vision_extract_foreground" => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                "这个本机图片操作还在下一张票里。",
-            )),
+            "vision_trace" => self.trace(&call, &args),
+            "vision_extract_foreground" => self.extract_foreground(&call, &args),
             _ => Err(ToolFailure::plain("未知看图工具")),
         };
         match result {
@@ -547,6 +545,68 @@ impl VisionTools {
             stored.name, x, y, w, h, annotated.id, crop.id
         );
         Ok(ToolResult::success_with_meta(&call.id, text, meta))
+    }
+
+    fn trace(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
+        let id = Self::arg_string(args, "attachment_id")?;
+        let (bytes, _stored) = self.read_image(&id)?;
+        let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
+        // 矢量化对超大图没好处：先缩到 1MP 内（与 DSH 同样的上限）。
+        let image = vision::ops::fit_long_edge(&image, 1000);
+        let color = args.get("color").and_then(Value::as_bool).unwrap_or(true);
+        let svg = vision::ops::trace_svg(&image, color)
+            .map_err(|error| ToolFailure::coded("TRACE_FAILED", format!("矢量图生成失败：{error}")))?;
+        let stored = self.store_png("trace.svg", svg.as_bytes())?;
+        Ok(ToolResult::success_with_meta(
+            &call.id,
+            format!(
+                "SVG 矢量化好了：{} 字节（附件 id={}）。",
+                svg.len(),
+                stored.id
+            ),
+            json!({
+                "attachmentId": stored.id,
+                "imageAttachments": [],
+                "svgBytes": svg.len(),
+                "color": color,
+            }),
+        ))
+    }
+
+    fn extract_foreground(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<ToolResult, ToolFailure> {
+        let id = Self::arg_string(args, "attachment_id")?;
+        let (bytes, stored) = self.read_image(&id)?;
+        let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
+        let tolerance = args
+            .get("tolerance")
+            .and_then(Value::as_u64)
+            .unwrap_or(40)
+            .min(255) as u8;
+        let cutout = vision::ops::extract_foreground(&image, tolerance);
+        let cutout_bytes = vision::ops::encode_png(&cutout).map_err(ToolFailure::plain)?;
+        let saved = self.store_png("extract-foreground.png", &cutout_bytes)?;
+        Ok(ToolResult::success_with_meta(
+            &call.id,
+            format!(
+                "抠图好了：源图「{}」去底后 {}×{}（附件 id={}）。",
+                stored.name,
+                cutout.width(),
+                cutout.height(),
+                saved.id
+            ),
+            json!({
+                "attachmentId": saved.id,
+                "imageAttachments": [saved.id.clone()],
+                "images": [{"id": saved.id, "name": saved.name, "kind": "image"}],
+                "width": cutout.width(),
+                "height": cutout.height(),
+                "tolerance": tolerance,
+            }),
+        ))
     }
 
     fn crop(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
@@ -940,6 +1000,12 @@ fn schema(name: &str) -> Value {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"},"chunk_height":{"type":"number"},"overlap":{"type":"number"}},"required":["attachment_id"]})
         }
         "vision_screenshot" => json!({"type":"object","properties":{}}),
+        "vision_trace" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"color":{"type":"boolean"},"colors":{"type":"number"},"steps":{"type":"number"}},"required":["attachment_id"]})
+        }
+        "vision_extract_foreground" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"tolerance":{"type":"number"}},"required":["attachment_id"]})
+        }
         "vision_materialize" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"},"path":{"type":"string"}},"required":["attachment_id","path"]})
         }
@@ -960,8 +1026,8 @@ fn description(name: &str) -> &'static str {
         "vision_colors" => "取图片的主要颜色和占比。",
         "vision_ocr" => "本机识别图片文字：只读文字，不冒充整图描述；读截图里的报错、单据也用它。",
         "vision_long_screenshot_ocr" => "长截图本机识别文字：按高度分片、相邻片重叠，逐片识别后按阅读顺序合并。",
-        "vision_trace" => "描图（下一张票接）。",
-        "vision_extract_foreground" => "抠图（下一张票接）。",
+        "vision_trace" => "把图片矢量化成 SVG（本机 vtracer，不调模型）；color=false 出黑白版。",
+        "vision_extract_foreground" => "抠图：按边界洪泛去掉接近背景色的底，输出透明 PNG。",
         "vision_html_screenshot" => "用系统 Chrome 无头截本地 HTML；外网地址被断网策略挡住。",
         "vision_screenshot" => "截桌面；开关默认关，没录屏权限会指系统设置。",
         "vision_present" => "把图片附件给用户看，结果带图片附件 id。",
@@ -1014,7 +1080,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn long_ocr_merge_drops_the_overlap_lines() {
         let mut merged = String::new();
         merge_long_ocr(&mut merged, "第一行\n第二行");
@@ -1037,6 +1102,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn role_lists_are_fourteen_and_fifteen() {
         let (dir, tools, _) = setup(ScreenPermissionState::Denied);
         let readonly = tools.readonly();
@@ -1093,6 +1159,46 @@ mod tests {
         let meta = result.meta.unwrap();
         assert_eq!(meta["images"].as_array().unwrap().len(), 2);
         assert!(meta["bbox"].as_array().is_some());
+    }
+
+    #[tokio::test]
+    async fn trace_returns_svg_and_extract_returns_a_cutout_png() {
+        let (dir, tools, session) = setup(ScreenPermissionState::Denied);
+        let context = tool_context(&dir, session);
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let trace = tools
+            .readonly()
+            .into_iter()
+            .find(|tool| tool.name() == "vision_trace")
+            .unwrap();
+        let result = execute(trace, &context, json!({"attachment_id": stored.id})).await;
+        assert!(!result.is_error, "{}", result.content);
+        let meta = result.meta.unwrap();
+        let svg_bytes = meta["svgBytes"].as_u64().unwrap_or(0);
+        assert!(svg_bytes > 0, "{meta}");
+        assert!(result.content.contains("SVG"), "{}", result.content);
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/e2e/fixtures/ocr-mixed.png");
+        let bytes = std::fs::read(fixture).unwrap();
+        let photo = tools::attachments::store(dir.path(), "ocr-mixed.png", &bytes).unwrap();
+        let extract = tools
+            .readonly()
+            .into_iter()
+            .find(|tool| tool.name() == "vision_extract_foreground")
+            .unwrap();
+        let result = execute(
+            extract,
+            &context,
+            json!({"attachment_id": photo.id, "tolerance": 40}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        let meta = result.meta.unwrap();
+        assert_eq!(meta["images"].as_array().unwrap().len(), 1, "{meta}");
+        assert!(meta["width"].as_u64().unwrap() >= 1, "{meta}");
     }
 
     #[tokio::test]

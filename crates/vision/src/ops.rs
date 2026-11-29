@@ -162,6 +162,202 @@ pub fn fit_long_edge(image: &RgbaImage, limit: u32) -> RgbaImage {
     )
 }
 
+/// 3×5 数字点阵，用来在标注图上写编号（不依赖字体文件）。
+const DIGITS: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111],
+    [0b010, 0b110, 0b010, 0b010, 0b111],
+    [0b111, 0b001, 0b111, 0b100, 0b111],
+    [0b111, 0b001, 0b111, 0b001, 0b111],
+    [0b101, 0b101, 0b111, 0b001, 0b001],
+    [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
+    [0b111, 0b001, 0b010, 0b010, 0b010],
+    [0b111, 0b101, 0b111, 0b101, 0b111],
+    [0b111, 0b101, 0b111, 0b001, 0b111],
+];
+
+fn draw_rect(
+    image: &mut RgbaImage,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    color: Rgba<u8>,
+    thickness: u32,
+) {
+    let (image_width, image_height) = image.dimensions();
+    if image_width == 0 || image_height == 0 {
+        return;
+    }
+    let x2 = (x + width.saturating_sub(1)).min(image_width.saturating_sub(1));
+    let y2 = (y + height.saturating_sub(1)).min(image_height.saturating_sub(1));
+    for offset in 0..thickness {
+        for px in x..=x2 {
+            if y + offset < image_height {
+                image.put_pixel(px, y + offset, color);
+            }
+            if y2 >= offset && y2 - offset < image_height {
+                image.put_pixel(px, y2 - offset, color);
+            }
+        }
+        for py in y..=y2 {
+            if x + offset < image_width {
+                image.put_pixel(x + offset, py, color);
+            }
+            if x2 >= offset && x2 - offset < image_width {
+                image.put_pixel(x2 - offset, py, color);
+            }
+        }
+    }
+}
+
+/// 画方框 + 左上角编号（1 起）。坐标都是原图像素；越界自动夹回。
+pub fn annotate_numbered(image: &RgbaImage, boxes: &[[i64; 4]]) -> RgbaImage {
+    let mut out = image.clone();
+    let (width, height) = out.dimensions();
+    if width == 0 || height == 0 {
+        return out;
+    }
+    let red = Rgba([230, 30, 30, 255]);
+    let white = Rgba([255, 255, 255, 255]);
+    for (index, bbox) in boxes.iter().enumerate() {
+        let x = bbox[0].clamp(0, i64::from(width - 1)) as u32;
+        let y = bbox[1].clamp(0, i64::from(height - 1)) as u32;
+        let w = bbox[2].max(1) as u32;
+        let h = bbox[3].max(1) as u32;
+        draw_rect(&mut out, x, y, w, h, red, 2);
+        let digits: Vec<u32> = (index + 1)
+            .to_string()
+            .chars()
+            .filter_map(|ch| ch.to_digit(10))
+            .collect();
+        let scale = 2_u32;
+        let text_width = (digits.len() as u32) * 4 * scale;
+        let text_height = 5 * scale;
+        let bx = x.min(width.saturating_sub(text_width + 2));
+        let by = y.saturating_sub(text_height + 2);
+        draw_rect(&mut out, bx, by, text_width + 2, text_height + 2, red, 1);
+        for (position, digit) in digits.iter().enumerate() {
+            let glyph = &DIGITS[*digit as usize];
+            let glyph_x = bx + 1 + (position as u32) * 4 * scale;
+            for (row, bits) in glyph.iter().enumerate() {
+                for column in 0..3_u32 {
+                    if bits & (0b100 >> column) == 0 {
+                        continue;
+                    }
+                    draw_rect(
+                        &mut out,
+                        glyph_x + column * scale,
+                        by + 1 + (row as u32) * scale,
+                        scale,
+                        scale,
+                        white,
+                        1,
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 抠图：从四边对「接近背景色」的像素做洪泛，连通区域 alpha 置 0；再裁到内容外接框。
+pub fn extract_foreground(image: &RgbaImage, tolerance: u8) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return RgbaImage::new(1, 1);
+    }
+    let background = *image.get_pixel(0, 0);
+    let mut out = image.clone();
+    let mut visited = vec![false; (width * height) as usize];
+    let mut queue: std::collections::VecDeque<(u32, u32)> = std::collections::VecDeque::new();
+    let mut push = |x: u32, y: u32, queue: &mut std::collections::VecDeque<(u32, u32)>, visited: &mut [bool]| {
+        let index = (y * width + x) as usize;
+        if !visited[index] {
+            visited[index] = true;
+            queue.push_back((x, y));
+        }
+    };
+    for x in 0..width {
+        push(x, 0, &mut queue, &mut visited);
+        push(x, height - 1, &mut queue, &mut visited);
+    }
+    for y in 0..height {
+        push(0, y, &mut queue, &mut visited);
+        push(width - 1, y, &mut queue, &mut visited);
+    }
+    while let Some((x, y)) = queue.pop_front() {
+        let pixel = *out.get_pixel(x, y);
+        if !is_background(&pixel, &background, tolerance) {
+            continue;
+        }
+        let mut transparent = pixel;
+        transparent[3] = 0;
+        out.put_pixel(x, y, transparent);
+        if x > 0 {
+            push(x - 1, y, &mut queue, &mut visited);
+        }
+        if y > 0 {
+            push(x, y - 1, &mut queue, &mut visited);
+        }
+        if x + 1 < width {
+            push(x + 1, y, &mut queue, &mut visited);
+        }
+        if y + 1 < height {
+            push(x, y + 1, &mut queue, &mut visited);
+        }
+    }
+    trim_transparent(&out)
+}
+
+fn is_background(pixel: &Rgba<u8>, background: &Rgba<u8>, tolerance: u8) -> bool {
+    [0, 1, 2]
+        .iter()
+        .all(|index| pixel[*index].abs_diff(background[*index]) <= tolerance)
+        && pixel[3] > 0
+}
+
+fn trim_transparent(image: &RgbaImage) -> RgbaImage {
+    let (width, height) = image.dimensions();
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0;
+    let mut max_y = 0;
+    let mut found = false;
+    for y in 0..height {
+        for x in 0..width {
+            if image.get_pixel(x, y)[3] > 0 {
+                found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found {
+        return RgbaImage::new(1, 1);
+    }
+    image::imageops::crop_imm(image, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1).to_image()
+}
+
+/// 矢量化成 SVG（vtracer 0.6.4）；color=false 用黑白二值预设，否则保留颜色。
+pub fn trace_svg(image: &RgbaImage, color: bool) -> Result<String, String> {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return Err("图片宽或高为 0".to_owned());
+    }
+    let mut color_image = vtracer::ColorImage::new_w_h(width as usize, height as usize);
+    color_image.pixels = image.as_raw().clone();
+    let config = if color {
+        vtracer::Config::default()
+    } else {
+        vtracer::Config::from_preset(vtracer::Preset::Bw)
+    };
+    let svg = vtracer::convert(color_image, config)?;
+    Ok(svg.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,7 +384,43 @@ mod tests {
         assert_eq!(tiles.len(), 1);
         assert_eq!((tiles[0].1, tiles[0].2), (0, 100));
     }
+
+    #[test]
+    fn extract_foreground_removes_border_background_and_trims() {
+        let mut image = RgbaImage::from_pixel(20, 20, Rgba([255, 255, 255, 255]));
+        for y in 8..12 {
+            for x in 8..12 {
+                image.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+            }
+        }
+        let cutout = extract_foreground(&image, 40);
+        assert_eq!(cutout.dimensions(), (4, 4));
+        assert_eq!(cutout.get_pixel(0, 0)[3], 255);
+    }
+
+    #[test]
+    fn annotate_numbered_draws_box_and_label() {
+        let image = RgbaImage::from_pixel(20, 20, Rgba([0, 0, 0, 255]));
+        let out = annotate_numbered(&image, &[[2, 2, 10, 10]]);
+        assert_eq!(*out.get_pixel(2, 2), Rgba([230, 30, 30, 255]));
+        assert_eq!(*out.get_pixel(11, 8), Rgba([230, 30, 30, 255]));
+    }
+
+    #[test]
+    fn trace_svg_returns_parsable_svg() {
+        let mut image = RgbaImage::from_pixel(24, 24, Rgba([255, 255, 255, 255]));
+        for y in 6..18 {
+            for x in 6..18 {
+                image.put_pixel(x, y, Rgba([200, 30, 30, 255]));
+            }
+        }
+        let svg = trace_svg(&image, true).unwrap();
+        assert!(svg.contains("<svg"), "{svg}");
+        assert!(svg.contains("</svg>"), "{svg}");
+        assert!(svg.contains("width=\"24\""), "{svg}");
+    }
 }
+
 
 /// 内置测试图：16×16 纯红，给「测试看图」用；不读用户文件。
 pub fn test_image() -> Result<Vec<u8>, String> {
