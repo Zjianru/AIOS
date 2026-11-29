@@ -802,7 +802,7 @@ impl Capability for AskCapability {
                 if let Some(direct) = &settled.direct {
                     // 问题卡等回答时用户直接发送（文字/粘贴/附件/引用）= 回答这张卡；
                     // 先把原消息记成 user/message（来源=用户）：原话核对找得到这句，
-                    // 图片/引用/@对象块随消息一起留（T090 b/c）。
+                    // 图片/引用/@对象块随消息一起留。
                     if let Some(message) = direct.message.clone() {
                         event
                             .host()

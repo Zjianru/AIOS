@@ -599,7 +599,7 @@ impl RootHost {
         let canonical_text = canonical.to_string_lossy();
         for event in self.root_session_events().await {
             // 只认用户手打和 Kind 回答的文字块：程序注入的消息（任务报回/日历唤醒）和
-            // 工具结果（glob 一串路径、网页正文）都不算（T082/T078，读来源字段）。
+            // 工具结果（glob 一串路径、网页正文）都不算（读来源字段）。
             let message = match &event.kind {
                 session::EventKind::UserMessage { message, .. }
                     if agent::is_typed_user_message(message) =>
