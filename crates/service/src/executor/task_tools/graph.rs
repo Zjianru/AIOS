@@ -49,7 +49,10 @@ impl TaskGraphProposeTool {
                 "required": ["title", "quote", "requirement", "dod", "subtasks"]
         });
         red_line_params(&mut parameters["properties"]);
-        Self { runtime, parameters }
+        Self {
+            runtime,
+            parameters,
+        }
     }
 }
 

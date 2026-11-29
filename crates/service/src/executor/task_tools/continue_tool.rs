@@ -65,7 +65,10 @@ impl Tool for TaskContinueTool {
                 .map(str::to_owned);
             match self
                 .runtime
-                .continue_task(crate::protocol::TaskContinueRequest { task_id, note })
+                .continue_task(
+                    crate::protocol::TaskContinueRequest { task_id, note },
+                    false,
+                )
                 .await
             {
                 Ok(response) => ToolResult::success(

@@ -121,7 +121,12 @@ fn continue_package_appends_the_ledger_for_every_cause() {
         .unwrap();
     let task = store.task(&task.id).unwrap().unwrap();
     let package = runtime
-        .continue_package(&task, &tasks::ContinueCause::AfterReport { report }, None)
+        .continue_package(
+            &task,
+            &tasks::ContinueCause::AfterReport { report },
+            None,
+            true,
+        )
         .unwrap();
     assert!(package.contains("账本："), "{package}");
     assert!(package.contains("「别加新依赖」"), "{package}");
@@ -156,6 +161,7 @@ fn continue_package_labels_kind_note_as_kind_words_not_user_quote() {
             &task,
             &tasks::ContinueCause::AfterReport { report },
             Some("Kind 自己的判断：先补测试"),
+            false,
         )
         .unwrap();
     assert!(
@@ -630,6 +636,7 @@ fn continue_package_lists_every_version_quote_first() {
                 report: tasks::ReportId::from("report-1"),
             },
             None,
+            true,
         )
         .unwrap();
     assert!(
@@ -653,6 +660,7 @@ fn old_task_continue_package_keeps_plain_requirement_label() {
                 upstream_report: tasks::ReportId::from("upstream-old"),
             },
             None,
+            true,
         )
         .unwrap();
     assert!(package.contains("原要求不变："), "{package}");
@@ -665,6 +673,7 @@ fn old_task_continue_package_keeps_plain_requirement_label() {
                 run_id: 1,
             },
             None,
+            true,
         )
         .unwrap();
     assert!(package.contains("原要求不变："), "{package}");
@@ -692,6 +701,7 @@ fn latest_kind_note_scans_back_for_the_most_recent_note() {
                 upstream_report: tasks::ReportId::from("upstream-1"),
             },
             None,
+            true,
         )
         .unwrap();
     assert!(

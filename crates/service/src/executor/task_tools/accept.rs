@@ -119,7 +119,10 @@ impl TaskAcceptTool {
                 "required": ["title", "quote", "requirement", "dod"]
         });
         super::graph::red_line_params(&mut parameters["properties"]);
-        Self { runtime, parameters }
+        Self {
+            runtime,
+            parameters,
+        }
     }
 }
 

@@ -697,6 +697,7 @@ impl TaskRuntime {
     pub(crate) async fn continue_task(
         self: &Arc<Self>,
         request: TaskContinueRequest,
+        note_from_user: bool,
     ) -> Result<TaskContinueResponse, String> {
         let task_id = TaskId::from(request.task_id.as_str());
         let task = self
@@ -743,7 +744,8 @@ impl TaskRuntime {
         } else {
             self.continue_cause(&task)?
         };
-        let package = self.continue_package(&task, &cause, request.note.as_deref())?;
+        let package =
+            self.continue_package(&task, &cause, request.note.as_deref(), note_from_user)?;
         let Some(attempt) = task.latest_attempt().cloned() else {
             return Err("这个任务还没开跑，不能接着做".to_owned());
         };
@@ -876,7 +878,14 @@ impl TaskRuntime {
         task: &Task,
         cause: &ContinueCause,
         note: Option<&str>,
+        note_from_user: bool,
     ) -> Result<String, String> {
+        // 页面「接着改」带来的 note 是用户原话；Kind 的 task_continue 工具带的是它自己的转述。
+        let note_label = if note_from_user {
+            "用户原话"
+        } else {
+            "Kind 的说明"
+        };
         let mut lines = self.version_quote_lines(task);
         let has_quotes = !lines.is_empty();
         if has_quotes {
@@ -895,7 +904,7 @@ impl TaskRuntime {
                     lines.push(format!("Kind 的补充（不算用户要求）：{note}"));
                 }
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("Kind 的说明：{note}"));
+                    lines.push(format!("{note_label}：{note}"));
                 }
                 if let Some(gate) = self
                     .store
@@ -947,7 +956,7 @@ impl TaskRuntime {
                     lines.push(format!("Kind 的补充（不算用户要求）：{note}"));
                 }
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("Kind 的说明：{note}"));
+                    lines.push(format!("{note_label}：{note}"));
                 }
                 if let Some(report) = task.latest_report() {
                     lines.push(format!("上一轮报告：{}", report.summary));
@@ -973,7 +982,7 @@ impl TaskRuntime {
                     .unwrap_or_else(|| ("unknown".to_owned(), String::new()));
                 lines.push("接着做：上一次没交出可用的结果。".to_owned());
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("Kind 的说明：{note}"));
+                    lines.push(format!("{note_label}：{note}"));
                 }
                 lines.push(format!("上一次报告（{state}）：{summary}"));
                 match task.effective_write_scope() {
@@ -1304,8 +1313,7 @@ impl TaskRuntime {
         let line = (is_line_root && task.red_line.has_line()).then(|| {
             crate::red_line::line_fact(&task, &member_refs, &all, &settings, &usage_source, now)
         });
-        let usage_view =
-            crate::red_line::task_usage_view(&task, &member_refs, &all, &usage_source);
+        let usage_view = crate::red_line::task_usage_view(&task, &member_refs, &all, &usage_source);
         Ok(TaskReadResponse {
             task: TaskReadHeader {
                 progress,
@@ -1317,10 +1325,13 @@ impl TaskRuntime {
                     .and_then(|id| self.store.task(id).ok().flatten())
                     .map(|parent| parent.title),
                 usage: Some(usage_view),
-                note: task.note.as_ref().map(|note| crate::protocol::ObjectNoteView {
-                    text: note.text.clone(),
-                    written_at: note.written_at,
-                }),
+                note: task
+                    .note
+                    .as_ref()
+                    .map(|note| crate::protocol::ObjectNoteView {
+                        text: note.text.clone(),
+                        written_at: note.written_at,
+                    }),
                 id: task.id.as_str().to_owned(),
                 title: task.title.clone(),
                 requirement: task.requirement.clone(),
@@ -2000,17 +2011,11 @@ impl TaskRuntime {
             }
             let members: Vec<&tasks::Task> = all
                 .iter()
-                .filter(|candidate| {
-                    crate::red_line::is_under(candidate, &all, root.id.as_str())
-                })
+                .filter(|candidate| crate::red_line::is_under(candidate, &all, root.id.as_str()))
                 .collect();
-            let order =
-                crate::red_line::launch_order(root, &members, &all, &settings, &usage, now);
+            let order = crate::red_line::launch_order(root, &members, &all, &settings, &usage, now);
             let order = (order.0, order.1, order.2, order.3, claim.key.clone());
-            if best
-                .as_ref()
-                .is_none_or(|(current, _)| order > *current)
-            {
+            if best.as_ref().is_none_or(|(current, _)| order > *current) {
                 best = Some((order, claim));
             }
         }
@@ -2053,9 +2058,7 @@ impl TaskRuntime {
             }
             let members: Vec<&tasks::Task> = all
                 .iter()
-                .filter(|candidate| {
-                    crate::red_line::is_under(candidate, &all, root.id.as_str())
-                })
+                .filter(|candidate| crate::red_line::is_under(candidate, &all, root.id.as_str()))
                 .collect();
             let line = crate::red_line::effective_line(root, &settings);
             let progress = crate::red_line::graph_progress(&all, root.id.as_str());
@@ -2126,7 +2129,11 @@ impl TaskRuntime {
         let Some(sender) = self.calendar_events.as_ref() else {
             return;
         };
-        let which = if name == "time" { "时间线" } else { "花费" };
+        let which = if name == "time" {
+            "时间线"
+        } else {
+            "花费"
+        };
         let word = if threshold == "red" { "红" } else { "黄" };
         let event = ServiceEvent {
             seq: 0,

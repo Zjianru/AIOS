@@ -127,7 +127,7 @@ impl RootHost {
             // T053：Kind 让任务在原要求里接着做（任务库和执行者都在根宿主）。
             Call::TaskContinue(request) => match self.task_runtime() {
                 Some(runtime) => runtime
-                    .continue_task(request)
+                    .continue_task(request, true)
                     .await
                     .map(Response::TaskContinue)
                     .map_err(ServiceError::TaskUnavailable),
