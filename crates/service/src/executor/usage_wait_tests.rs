@@ -279,3 +279,148 @@ async fn due_resume_with_a_missing_package_ends_the_new_attempt_and_completes_th
         "PackageMissing 后效果收掉"
     );
 }
+
+/// 建一张两层图：根任务有硬期限（已过），子任务按数量给；返回根和子任务。
+fn red_line_graph(
+    runtime: &Arc<TaskRuntime>,
+    cwd: &std::path::Path,
+    children: usize,
+) -> (tasks::Task, Vec<tasks::Task>) {
+    // 建图至少要两项；只想用第一个子任务也给两项。
+    let subtasks = (0..children.max(2))
+        .map(|_| tasks::NewSubtask {
+            task: draft(cwd.to_path_buf()),
+            policy: tasks::TaskPolicy {
+                write_scope: None,
+                worktree: false,
+                bash: false,
+            },
+            after: Vec::new(),
+            milestone: false,
+            program_gate: Vec::new(),
+        })
+        .collect();
+    let root = runtime
+        .store
+        .create_graph(
+            tasks::NewGraph {
+                root: draft(cwd.to_path_buf()),
+                subtasks,
+            },
+            T0,
+        )
+        .unwrap();
+    runtime
+        .store
+        .update_red_line(&root.id, |line| line.deadline_at = Some(T0 + 1_000))
+        .unwrap();
+    let children = runtime.store.children(&root.id).unwrap();
+    (runtime.store.task(&root.id).unwrap().unwrap(), children)
+}
+
+fn waiting_child(runtime: &Arc<TaskRuntime>, child: &tasks::Task) -> tasks::AttemptId {
+    let attempt = runtime.store.begin_attempt(&child.id, T0 + 1).unwrap();
+    runtime
+        .store
+        .begin_usage_wait(&child.id, attempt, T0 + 40_000, "deepseek", T0 + 2)
+        .unwrap();
+    attempt
+}
+
+/// T084 意图差 2：子任务真在等用量时，总任务的线照常暂停；等着的那个不被误停、效果留着。
+#[tokio::test]
+async fn red_line_pauses_while_a_member_truly_waits_for_usage() {
+    let (directory, runtime) = runtime();
+    let (root, children) = red_line_graph(&runtime, directory.path(), 1);
+    let child = &children[0];
+    let attempt = waiting_child(&runtime, child);
+    let waiting = runtime.store.task(&child.id).unwrap().unwrap();
+    assert!(
+        runtime.task_usage_wait(&waiting).is_some(),
+        "等待事实读得回"
+    );
+
+    runtime.check_red_lines_for_test(T0 + 5_000).await;
+
+    let root = runtime.store.task(&root.id).unwrap().unwrap();
+    assert_eq!(
+        root.red_line
+            .paused
+            .as_ref()
+            .map(|pause| pause.cause.as_str()),
+        Some("deadline"),
+        "真在等用量的成员不能挡住总任务的时间线"
+    );
+    let child = runtime.store.task(&child.id).unwrap().unwrap();
+    let latest = child.latest_attempt().unwrap();
+    assert_eq!(
+        latest.end,
+        Some(AttemptEnd::Deferred),
+        "Deferred 事实不改写"
+    );
+    assert!(latest.stops.is_empty(), "真在等的成员不被误停");
+    let key = format!("usage-resume:{}:{}", child.id, attempt.0);
+    assert!(
+        runtime
+            .store
+            .pending_effect(EffectKind::UsageResume, &key)
+            .unwrap()
+            .is_some(),
+        "等待效果留着，到点照常续跑"
+    );
+}
+
+/// 只跳过真在等的那个成员：组里另一个成员照常进「要停」名单。
+#[tokio::test]
+async fn only_the_truly_waiting_member_is_skipped_when_the_line_pauses() {
+    let (directory, runtime) = runtime();
+    let (root, children) = red_line_graph(&runtime, directory.path(), 2);
+    let (waiting, running) = (&children[0], &children[1]);
+    waiting_child(&runtime, waiting);
+    runtime.store.begin_attempt(&running.id, T0 + 1).unwrap();
+    let waiting = runtime.store.task(&waiting.id).unwrap().unwrap();
+    let running = runtime.store.task(&running.id).unwrap().unwrap();
+    let members = vec![&waiting, &running];
+    let to_stop = runtime.members_to_stop(&members);
+    assert_eq!(to_stop.len(), 1, "只跳过一个");
+    assert_eq!(to_stop[0].id, running.id, "真在等的跳过，其余照常停");
+    drop(root);
+}
+
+/// 用户停了（stops + 效果删掉）或效果已经删掉：都不算在等，线照常暂停、usageWait 也不再报。
+#[tokio::test]
+async fn stopped_or_cleared_usage_wait_no_longer_blocks_the_line() {
+    let (directory, first_runtime) = runtime();
+    let (root, children) = red_line_graph(&first_runtime, directory.path(), 1);
+    let child = &children[0];
+    let attempt = waiting_child(&first_runtime, child);
+    first_runtime
+        .store
+        .stop_usage_wait(&child.id, attempt, T0 + 3)
+        .unwrap();
+    let stopped = first_runtime.store.task(&child.id).unwrap().unwrap();
+    assert!(!stopped.is_usage_waiting(), "stops 之后不在等");
+    assert!(
+        first_runtime.task_usage_wait(&stopped).is_none(),
+        "usageWait 事实收掉"
+    );
+
+    first_runtime.check_red_lines_for_test(T0 + 5_000).await;
+    let root = first_runtime.store.task(&root.id).unwrap().unwrap();
+    assert!(
+        root.red_line.paused.is_some(),
+        "被停掉的等待不再挡住总任务的线"
+    );
+
+    // 另一种：效果被提前继续删掉，但 stops 还没写。
+    let (directory2, runtime2) = runtime();
+    let (root2, children2) = red_line_graph(&runtime2, directory2.path(), 1);
+    waiting_child(&runtime2, &children2[0]);
+    runtime2.store.clear_usage_wait(&children2[0].id).unwrap();
+    runtime2.check_red_lines_for_test(T0 + 5_000).await;
+    let root2 = runtime2.store.task(&root2.id).unwrap().unwrap();
+    assert!(
+        root2.red_line.paused.is_some(),
+        "效果已删的等待不再挡住总任务的线"
+    );
+}

@@ -750,11 +750,7 @@ impl TaskRuntime {
             return Err("这个任务还没开跑，不能接着做".to_owned());
         };
         // T053：按上游当前可放行报告交接（需重评时拿到的是新结果）。
-        if task.is_stopped()
-            || task
-                .latest_attempt()
-                .is_some_and(|attempt| attempt.end == Some(AttemptEnd::Deferred))
-        {
+        if task.is_stopped() || self.truly_waiting_usage(&task) {
             best_effort(
                 "提前继续时删用量效果",
                 self.store.clear_usage_wait(&task.id),
@@ -1405,12 +1401,38 @@ impl TaskRuntime {
         })
     }
 
-    /// 当前用量等待的只读事实；最新 Attempt 已 Deferred 且 UsageResume 还在才算。
+    /// 「真在等用量」的唯一判断（T084 意图差 2）：任务侧 Deferred 且没被 stops 停掉，
+    /// 任务库里到点续跑的 UsageResume 效果还在。红线、usageWait、提前继续都只认它。
+    fn truly_waiting_usage(&self, task: &Task) -> bool {
+        if !task.is_usage_waiting() {
+            return false;
+        }
+        task.latest_attempt().is_some_and(|attempt| {
+            let key = format!("usage-resume:{}:{}", task.id, attempt.id.0);
+            matches!(
+                self.store
+                    .pending_effect(tasks::EffectKind::UsageResume, &key),
+                Ok(Some(_))
+            )
+        })
+    }
+
+    /// 到线暂停时要停的成员：真在等用量的那个跳过（D119 不误伤），其余照常停。
+    /// 抽出来是为了让「只跳过真等的成员」能单独测（没有真在跑宿主也能验）。
+    fn members_to_stop<'a>(&self, members: &[&'a Task]) -> Vec<&'a Task> {
+        members
+            .iter()
+            .copied()
+            .filter(|member| !self.truly_waiting_usage(member))
+            .collect()
+    }
+
+    /// 当前用量等待的只读事实；真在等（见 truly_waiting_usage）且效果载荷读得回才算。
     fn task_usage_wait(&self, task: &Task) -> Option<TaskReadUsageWait> {
-        let attempt = task.latest_attempt()?;
-        if attempt.end != Some(AttemptEnd::Deferred) {
+        if !self.truly_waiting_usage(task) {
             return None;
         }
+        let attempt = task.latest_attempt()?;
         let key = format!("usage-resume:{}:{}", task.id, attempt.id.0);
         match self
             .store
@@ -2096,14 +2118,6 @@ impl TaskRuntime {
             if root.red_line.paused.is_some() || root.red_line.resumed_at.is_some() {
                 continue;
             }
-            // 等模型用量恢复的例外不误伤（D119）。
-            if members.iter().any(|member| {
-                member
-                    .latest_attempt()
-                    .is_some_and(|attempt| attempt.end == Some(tasks::AttemptEnd::Deferred))
-            }) {
-                continue;
-            }
             let Some(cause) = crate::red_line::pause_cause(&line, used, now) else {
                 continue;
             };
@@ -2114,7 +2128,8 @@ impl TaskRuntime {
                 });
             });
             // 经正常控制路径暂停：在跑的成员 Attempt 全部立即停（留接续点，转「等你决定」）。
-            for member in &members {
+            // 唯一例外是真在等用量的那个成员（D119）：它没有在跑宿主，不误停；其余成员照常停。
+            for member in self.members_to_stop(&members) {
                 if member
                     .latest_attempt()
                     .is_some_and(|attempt| attempt.ended_at.is_none())
@@ -2226,7 +2241,7 @@ impl TaskRuntime {
         let attempt = task
             .latest_attempt()
             .ok_or_else(|| "任务没有 Attempt".to_owned())?;
-        if attempt.end != Some(AttemptEnd::Deferred) {
+        if !task.is_usage_waiting() {
             return Err("任务不在用量等待".to_owned());
         }
         let key = format!("usage-resume:{}:{}", task.id, attempt.id.0);
@@ -2538,7 +2553,7 @@ impl TaskRuntime {
             self.finish_or_fail(&claim, Ok(()));
             return;
         };
-        if attempt.id != attempt_id || attempt.end != Some(AttemptEnd::Deferred) {
+        if attempt.id != attempt_id || !self.truly_waiting_usage(&task) {
             self.finish_or_fail(&claim, Ok(()));
             return;
         }
@@ -2753,11 +2768,7 @@ impl TaskRuntime {
             self.finish_or_fail(claim, Ok(()));
             return None;
         }
-        if task.is_stopped()
-            || task
-                .latest_attempt()
-                .is_some_and(|attempt| attempt.end == Some(AttemptEnd::Deferred))
-        {
+        if task.is_stopped() || self.truly_waiting_usage(task) {
             best_effort(
                 "任务对话提前继续时删用量效果",
                 self.store.clear_usage_wait(&task.id),
@@ -5013,7 +5024,7 @@ Kind 的补充（不算用户要求）：{note_text}"
         let Some(attempt) = task.latest_attempt() else {
             return Ok(not_running());
         };
-        if attempt.end == Some(AttemptEnd::Deferred) && !task.is_stopped() {
+        if self.truly_waiting_usage(&task) {
             // 用量等待没有在跑宿主：追加 stops、删到点效果；Deferred 本身不改写。
             match self.store.stop_usage_wait(&id, attempt.id, Self::now()) {
                 Ok(true) => {
