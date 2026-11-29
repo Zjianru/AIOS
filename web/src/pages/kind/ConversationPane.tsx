@@ -12,6 +12,7 @@ import type { ListRange, VirtuosoHandle } from 'react-virtuoso';
 import { ArrowDown, SendHorizontal, Square, WifiOff } from 'lucide-react';
 import { toast } from 'sonner';
 import { TurnRow } from './TurnRow';
+import { JustKnowNotices } from './JustKnowNotices';
 import { rewindSourceOf, useKindStore } from './kindStore';
 import { RewindPanel } from './RewindPanel';
 import type { RewindAction } from './RewindPanel';
@@ -461,6 +462,7 @@ export function ConversationPane() {
           <span className="text-ink-3">· 断开期间的更新连上后会补齐，不会丢；现在先不能发消息</span>
         </div>
       ) : null}
+      <JustKnowNotices />
       <div className="relative min-h-0 flex-1">
         {initialLoading ? (
           <div className="flex h-full items-center justify-center text-3 text-ink-3">正在取最后一页…</div>
