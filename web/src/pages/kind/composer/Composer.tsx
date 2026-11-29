@@ -399,6 +399,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       setQuotes([]);
       setPastes([]);
       setAttachments([]);
+      setObjectRefs([]);
       setFromCanvas(null);
       setResultCard(null);
       setQuote('');
@@ -425,6 +426,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         resultCard?: unknown;
         canvases?: unknown;
         resultCards?: unknown;
+        objectRefs?: unknown;
         restoredKeys?: unknown;
         cleared?: unknown;
       };
@@ -499,6 +501,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           .map((item) => ({ ...item, mime: item.mime ?? mimeFromFileName(item.name) ?? 'text/plain' }));
         setAttachments(files);
       }
+      if (Array.isArray(draft.objectRefs)) {
+        setObjectRefs(
+          draft.objectRefs.filter(
+            (item): item is FileReferenceObject =>
+              Boolean(item) &&
+              typeof (item as { kind?: unknown }).kind === 'string' &&
+              typeof (item as { id?: unknown }).id === 'string' &&
+              typeof (item as { title?: unknown }).title === 'string',
+          ),
+        );
+      }
       if (Array.isArray(draft.restoredKeys)) {
         restoredKeysRef.current = draft.restoredKeys.filter(
           (item): item is string => typeof item === 'string',
@@ -532,6 +545,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       resultCard,
       canvases: [...(fromCanvas ? [fromCanvas] : []), ...extraCanvases],
       resultCards: [...(resultCard ? [resultCard] : []), ...extraResultCards],
+      objectRefs,
       restoredKeys: restoredKeysRef.current,
       cleared,
     };
@@ -540,7 +554,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     } catch {
       // 存不下（隐私模式）就算了。
     }
-  }, [attachments, cleared, draftScope, extraCanvases, extraResultCards, fromCanvas, pastes, quotes, resultCard, text]);
+  }, [attachments, cleared, draftScope, extraCanvases, extraResultCards, fromCanvas, objectRefs, pastes, quotes, resultCard, text]);
 
   // 停止时内核照 DSH clear 清掉排队消息；把 canceled splice 里被删的、
   // 页面从日志折叠回来的用户消息放回输入框。每条 seq 最多放回一次：放回过的 seq 跟草稿

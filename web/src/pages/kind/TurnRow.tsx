@@ -133,6 +133,7 @@ interface ContinueParts {
   title: string;
   requirement: string | null;
   userWords: string | null;
+  kindNote: string | null;
   finding: string | null;
   notes: string[];
 }
@@ -151,11 +152,13 @@ function parseContinue(text: string): ContinueParts {
   else if (first === '接着做：上一次没交出可用的结果。') title = 'Kind 让你接着做';
   let requirement: string | null = null;
   let userWords: string | null = null;
+  let kindNote: string | null = null;
   let finding: string | null = null;
   const notes: string[] = [];
   for (const line of lines.slice(1)) {
     if (line.startsWith('原要求不变：')) requirement = line.slice('原要求不变：'.length);
     else if (line.startsWith('用户原话：')) userWords = line.slice('用户原话：'.length);
+    else if (line.startsWith('Kind 的说明：')) kindNote = line.slice('Kind 的说明：'.length);
     else if (line.startsWith('核查发现：')) finding = line.slice('核查发现：'.length);
     else if (line.startsWith('上游结果（')) finding = line;
     else if (line.startsWith('上一次报告（')) finding = line;
@@ -167,7 +170,7 @@ function parseContinue(text: string): ContinueParts {
       notes.push(line);
     }
   }
-  return { title, requirement, userWords, finding, notes };
+  return { title, requirement, userWords, kindNote, finding, notes };
 }
 
 function ContinueBlock({ parts }: { parts: ContinueParts }) {
@@ -184,6 +187,12 @@ function ContinueBlock({ parts }: { parts: ContinueParts }) {
         <div className="mt-1.5 border-l-2 border-line-2 pl-2" data-kind="continue-user">
           <div className="text-1 text-ink-3">用户说的</div>
           <div className="whitespace-pre-wrap break-words text-3 text-ink">{parts.userWords}</div>
+        </div>
+      ) : null}
+      {parts.kindNote ? (
+        <div className="mt-1.5 border-l-2 border-line-2 pl-2" data-kind="continue-kind">
+          <div className="text-1 text-ink-3">Kind 的说明</div>
+          <div className="whitespace-pre-wrap break-words text-3 text-ink">{parts.kindNote}</div>
         </div>
       ) : null}
       {parts.finding ? (
