@@ -812,7 +812,11 @@ impl VisionTools {
     fn pixel_diff(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
         let first = Self::arg_string(args, "first_attachment_id")?;
         let second = Self::arg_string(args, "second_attachment_id")?;
-        let threshold = args.get("threshold").and_then(Value::as_u64).unwrap_or(16) as u8;
+        let threshold = args
+            .get("threshold")
+            .and_then(Value::as_u64)
+            .unwrap_or(16)
+            .min(255) as u8;
         let (left_bytes, _) = self.read_image(&first)?;
         let (right_bytes, _) = self.read_image(&second)?;
         let left = vision::ops::decode(&left_bytes).map_err(ToolFailure::plain)?;
@@ -829,7 +833,11 @@ impl VisionTools {
 
     fn colors(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
         let id = Self::arg_string(args, "attachment_id")?;
-        let count = args.get("count").and_then(Value::as_u64).unwrap_or(5) as usize;
+        let count = args
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .clamp(1, 64) as usize;
         let (bytes, _) = self.read_image(&id)?;
         let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
         let colors = vision::ops::dominant_colors(&image, count);
@@ -1274,48 +1282,48 @@ fn normalize_detect(parsed: &Value, width: u32, height: u32) -> Option<Vec<Detec
 
 fn schema(name: &str) -> Value {
     match name {
-        "vision_bootstrap" => json!({"type":"object","properties":{}}),
+        "vision_bootstrap" => json!({"type":"object","properties":{},"required":[]}),
         "vision_describe" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"}},"required":["attachment_id"]})
         }
         "vision_ground" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"query":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"}}},"required":["attachment_id"]})
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"query":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"required":["attachment_id"]})
         }
         "vision_detect" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"},"target":{"type":"string"},"annotate":{"type":"boolean"}},"required":["attachment_id"]})
         }
         "vision_crop" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"}}},"required":["attachment_id"]})
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}},"required":["attachment_id"]})
         }
         "vision_pixel_diff" => {
-            json!({"type":"object","properties":{"first_attachment_id":{"type":"string"},"second_attachment_id":{"type":"string"},"threshold":{"type":"number"}},"required":["first_attachment_id","second_attachment_id"]})
+            json!({"type":"object","properties":{"first_attachment_id":{"type":"string"},"second_attachment_id":{"type":"string"},"threshold":{"type":"number","minimum":0,"maximum":255}},"required":["first_attachment_id","second_attachment_id"]})
         }
         "vision_colors" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"count":{"type":"number"}},"required":["attachment_id"]})
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"count":{"type":"number","minimum":1,"maximum":64}},"required":["attachment_id"]})
         }
         "vision_present" => {
-            json!({"type":"object","properties":{"attachment_ids":{"type":"array","items":{"type":"string"}}},"required":["attachment_ids"]})
+            json!({"type":"object","properties":{"attachment_ids":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["attachment_ids"]})
         }
         "vision_ocr" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"}},"required":["attachment_id"]})
         }
         "vision_long_screenshot_ocr" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"chunk_height":{"type":"number"},"overlap":{"type":"number"}},"required":["attachment_id"]})
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"chunk_height":{"type":"number","minimum":400,"maximum":2000},"overlap":{"type":"number","minimum":0}},"required":["attachment_id"]})
         }
-        "vision_screenshot" => json!({"type":"object","properties":{}}),
+        "vision_screenshot" => json!({"type":"object","properties":{},"required":[]}),
         "vision_trace" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"color":{"type":"boolean"},"colors":{"type":"number"},"steps":{"type":"number"}},"required":["attachment_id"]})
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"color":{"type":"boolean"},"colors":{"type":"number","minimum":1,"maximum":16},"steps":{"type":"number","minimum":1,"maximum":16}},"required":["attachment_id"]})
         }
         "vision_extract_foreground" => {
-            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"tolerance":{"type":"number"}},"required":["attachment_id"]})
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"tolerance":{"type":"number","minimum":0,"maximum":255}},"required":["attachment_id"]})
         }
         "vision_materialize" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"},"path":{"type":"string"}},"required":["attachment_id","path"]})
         }
         "vision_html_screenshot" => {
-            json!({"type":"object","properties":{"html":{"type":"string"},"path":{"type":"string"},"width":{"type":"number"},"height":{"type":"number"}}})
+            json!({"type":"object","properties":{"html":{"type":"string"},"path":{"type":"string"},"url":{"type":"string"},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1}},"required":[],"anyOf":[{"required":["html"]},{"required":["url"]},{"required":["path"]}]})
         }
-        _ => json!({"type":"object","properties":{}}),
+        _ => json!({"type":"object","properties":{},"required":[]}),
     }
 }
 
@@ -1434,6 +1442,164 @@ mod tests {
         assert!(ocr.contains("OCR_MODEL_MISSING"), "{ocr}");
         assert!(ocr.contains("install_package"), "{ocr}");
         assert!(ocr.contains("pp-ocrv6-small"), "{ocr}");
+    }
+
+    const TOOL_CONTRACTS: &[(&str, &[&str], &[&str])] = &[
+        ("vision_bootstrap", &[], &[]),
+        ("vision_describe", &["attachment_id"], &["attachment_id"]),
+        (
+            "vision_ground",
+            &["attachment_id"],
+            &["attachment_id", "bbox", "query"],
+        ),
+        (
+            "vision_detect",
+            &["attachment_id"],
+            &["annotate", "attachment_id", "target"],
+        ),
+        (
+            "vision_crop",
+            &["attachment_id"],
+            &["attachment_id", "bbox"],
+        ),
+        (
+            "vision_pixel_diff",
+            &["first_attachment_id", "second_attachment_id"],
+            &["first_attachment_id", "second_attachment_id", "threshold"],
+        ),
+        (
+            "vision_colors",
+            &["attachment_id"],
+            &["attachment_id", "count"],
+        ),
+        ("vision_ocr", &["attachment_id"], &["attachment_id"]),
+        (
+            "vision_long_screenshot_ocr",
+            &["attachment_id"],
+            &["attachment_id", "chunk_height", "overlap"],
+        ),
+        (
+            "vision_trace",
+            &["attachment_id"],
+            &["attachment_id", "color", "colors", "steps"],
+        ),
+        (
+            "vision_extract_foreground",
+            &["attachment_id"],
+            &["attachment_id", "tolerance"],
+        ),
+        (
+            "vision_html_screenshot",
+            &[],
+            &["height", "html", "path", "url", "width"],
+        ),
+        ("vision_screenshot", &[], &[]),
+        ("vision_present", &["attachment_ids"], &["attachment_ids"]),
+        (
+            "vision_materialize",
+            &["attachment_id", "path"],
+            &["attachment_id", "path"],
+        ),
+    ];
+
+    fn sorted(values: &[&str]) -> Vec<String> {
+        let mut values: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+        values.sort();
+        values
+    }
+
+    #[test]
+    fn all_fifteen_tools_declare_the_executor_parameters() {
+        let (_dir, tools, _) = setup(ScreenPermissionState::Denied);
+        let writable = tools.writable();
+        assert_eq!(writable.len(), TOOL_CONTRACTS.len());
+        for (name, required, properties) in TOOL_CONTRACTS {
+            let tool = writable
+                .iter()
+                .find(|tool| tool.name() == *name)
+                .unwrap_or_else(|| panic!("没注册 {name}"));
+            let schema = tool.parameters();
+            let declared_required: Vec<String> = schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(declared_required, sorted(required), "{name} required");
+            let mut declared_properties: Vec<String> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            declared_properties.sort();
+            assert_eq!(declared_properties, sorted(properties), "{name} properties");
+            assert!(!tool.description().is_empty(), "{name} 说明不能空");
+            for placeholder in ["本轮不可用", "下一张票", "占位"] {
+                assert!(
+                    !tool.description().contains(placeholder),
+                    "{name} 说明留了占位话：{placeholder}"
+                );
+            }
+        }
+        for tool in &writable {
+            assert!(
+                TOOL_CONTRACTS
+                    .iter()
+                    .any(|(name, _, _)| *name == tool.name()),
+                "工具表漏了 {}",
+                tool.name()
+            );
+        }
+        let html = schema("vision_html_screenshot");
+        assert_eq!(html["anyOf"].as_array().unwrap().len(), 3, "{html}");
+    }
+
+    #[tokio::test]
+    async fn schema_required_fields_are_required_at_runtime() {
+        let (dir, tools, session) = setup(ScreenPermissionState::Denied);
+        let context = tool_context(&dir, session);
+        let writable = tools.writable();
+        let find = |name: &str| {
+            writable
+                .iter()
+                .find(|tool| tool.name() == name)
+                .unwrap_or_else(|| panic!("没注册 {name}"))
+                .clone()
+        };
+        for (name, required, _) in TOOL_CONTRACTS {
+            let Some(first) = required.first() else {
+                continue;
+            };
+            let result = execute(find(name), &context, json!({})).await;
+            assert!(result.is_error, "{name} 空参数应报错：{}", result.content);
+            if *name == "vision_present" {
+                assert!(
+                    result.content.contains("至少要一张图"),
+                    "{name}: {}",
+                    result.content
+                );
+            } else {
+                assert!(
+                    result.content.contains(&format!("缺少参数 {first}")),
+                    "{name}: {}",
+                    result.content
+                );
+            }
+        }
+        let bootstrap = execute(find("vision_bootstrap"), &context, json!({})).await;
+        assert!(!bootstrap.is_error, "{}", bootstrap.content);
+        let screenshot = execute(find("vision_screenshot"), &context, json!({})).await;
+        assert_eq!(
+            screenshot.error_code.as_deref(),
+            Some("VISION_SCREENSHOT_DISABLED")
+        );
+        let html = execute(find("vision_html_screenshot"), &context, json!({})).await;
+        assert!(
+            html.content.contains("要 html、path 或 url"),
+            "{}",
+            html.content
+        );
     }
 
     #[test]
