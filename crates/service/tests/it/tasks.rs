@@ -42,9 +42,9 @@ mod misc_tests;
 mod pause_tests;
 mod project_tests;
 mod report_tests;
-mod rules_injection_tests;
 mod restart_tests;
 mod retained_background_tests;
+mod rules_injection_tests;
 mod stop_tests;
 mod trigger_tests;
 mod usage_wait_tests;
@@ -301,8 +301,8 @@ fn sorted(names: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
 /// 让联网工具面在测试里可用：多服务商搜索（D152）起 web skill 要「选中的搜索服务商已就绪」，
 /// 只存旧 Exa key 不够；把 exa 设为启用/优先并存搜索 key（不联网）。
 fn save_search_key(data: &Path) {
-    let keyring = credentials::Keyring::open(data, Some(&data.join("identity.txt")))
-        .expect("keyring");
+    let keyring =
+        credentials::Keyring::open(data, Some(&data.join("identity.txt"))).expect("keyring");
     keyring.save_exa_key("test-exa-key").expect("存 Exa key");
     keyring
         .save_search_key("exa", "test-exa-key")

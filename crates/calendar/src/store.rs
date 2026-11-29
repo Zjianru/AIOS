@@ -1065,8 +1065,7 @@ mod tests {
             .unwrap();
         assert_eq!(created.raw_text.as_deref(), Some(raw.as_str()));
         // 重开库还在；旧式 create 没有原话。
-        let reopened =
-            CalendarStore::open(directory.path().join("calendar.sqlite")).unwrap();
+        let reopened = CalendarStore::open(directory.path().join("calendar.sqlite")).unwrap();
         assert_eq!(
             reopened
                 .appointment(&created.id)

@@ -104,7 +104,10 @@ async fn project_protocol_create_update_list_and_task_assignment() {
     };
     assert_eq!(renamed.project.name, "清河农技站");
     assert_eq!(renamed.project.dir.as_deref(), Some("/tmp"));
-    assert_eq!(renamed.project.color, created.project.color, "改项目不改颜色");
+    assert_eq!(
+        renamed.project.color, created.project.color,
+        "改项目不改颜色"
+    );
     assert!(
         renamed.project.touched_at >= created.project.touched_at,
         "改项目算碰过"
