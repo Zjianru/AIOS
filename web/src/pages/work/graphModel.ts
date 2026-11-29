@@ -48,6 +48,7 @@ export interface TaskGraph {
   counts: { queue: number; doing: number; wait: number; done: number };
   /** T105：最底层子任务 closed/全部；无子任务 null。 */
   progress: { done: number; total: number } | null;
+  line: import('@/data/generated/LineFact').LineFact | null;
 }
 
 function labelOf(edge: WorkEdgeFact, from: TaskFact | undefined): string {
@@ -167,6 +168,7 @@ export function deriveGraphs(work: WorkResponse | null): { graphs: TaskGraph[]; 
       closed: nodes.length > 0 && counts.done === nodes.length,
       counts,
       progress: source.progress ?? null,
+      line: source.line ?? null,
     });
   }
   // 没关完的在上；同样的按最早的子任务排。

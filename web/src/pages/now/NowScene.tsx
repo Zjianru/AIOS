@@ -19,6 +19,7 @@ import { clockOf, formatCost } from '@/lib/numbers';
 import { monitorSnapshot } from '@/data/service';
 import type { MonitorTaskSummary } from '@/data/generated/MonitorTaskSummary';
 import type { TaskFact } from '@/data/generated/TaskFact';
+import type { LineFact } from '@/data/generated/LineFact';
 import { plainText } from '@/lib/plain';
 import { cn } from '@/lib/utils';
 
@@ -103,6 +104,7 @@ interface AdvancingCard {
   /** 卡里有没有出了问题的站（等待处理且没等你）。 */
   troubled: boolean;
   progress?: string;
+  line?: LineFact | null;
 }
 
 function buildAdvancing(
@@ -184,6 +186,7 @@ function buildAdvancing(
         waiting,
         troubled,
         progress: graph.progress ? progressOf(graph) : '没分步',
+        line: graph.line,
       });
     } else {
       const stuck =
@@ -212,7 +215,18 @@ function buildAdvancing(
 
 function AdvancingRow({ card }: { card: AdvancingCard }) {
   return (
-    <article data-kind="now-advancing-card" className="rounded-card border border-line bg-pane/40 p-2.5">
+    <article
+      data-kind="now-advancing-card"
+      data-zone={card.line?.zone ?? 'green'}
+      className={cn(
+        'rounded-card border bg-pane/40 p-2.5',
+        card.line?.color && card.line.zone === 'red'
+          ? 'border-fail/60'
+          : card.line?.color && card.line.zone === 'yellow'
+            ? 'border-wait/60'
+            : 'border-line',
+      )}
+    >
       <div className="flex flex-wrap items-baseline gap-1.5">
         <h3 className="min-w-0 flex-1 truncate text-2 font-medium text-ink">{card.title}</h3>
         <span className="shrink-0 text-1 text-ink-3">
@@ -260,6 +274,15 @@ function AdvancingRow({ card }: { card: AdvancingCard }) {
         <span>已用 {card.usedMs != null && card.usedMs > 0 ? fmtDur(card.usedMs) : '没采到'}</span>
         <span>·</span>
         <span data-kind="now-progress">{card.progress ?? '没分步'}</span>
+        {card.line ? (
+          <>
+            <span>·</span>
+            <span data-kind="now-line">
+              变黄 {card.line.yellowPct}% · 变红 {card.line.redPct}% · 时间线{' '}
+              {card.line.timePct != null ? card.line.timePct + '%' : '未知'} · {card.line.zone}
+            </span>
+          </>
+        ) : null}
         <span>·</span>
         <span>{card.tokens != null ? fmtTokens(card.tokens) + ' token' : 'token 没采到'}</span>
         <span>·</span>
