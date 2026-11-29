@@ -14,6 +14,7 @@ import { useWorkPolling, useWorkStore } from '@/pages/work/workStore';
 import { STAGE_LABEL, columnOf, filterWorkForProject, nextOf } from '@/pages/work/workModel';
 import { useProjectStore, projectCode, projectColor } from './projectStore';
 import { ProjectCarries } from './ProjectCarries';
+import { PageKind } from '@/components/kind/PageKind';
 
 const GROUP_ORDER = ['wait', 'doing', 'queue', 'done'] as const;
 type Group = (typeof GROUP_ORDER)[number];
@@ -163,6 +164,7 @@ function ProjectPage() {
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [kindOpen, setKindOpen] = useState(false);
 
   useEffect(() => {
     if (projects === null) void refreshProjects();
@@ -268,9 +270,9 @@ function ProjectPage() {
           <button
             type="button"
             data-kind="project-kind-say"
-            onClick={() => go('kind')}
+            onClick={() => setKindOpen(true)}
             className="flex h-7 shrink-0 items-center gap-1 rounded-btn bg-ink px-2.5 text-2 text-content transition-opacity hover:opacity-90"
-            title="项目的事在 Kind 里说；Kind 派任务时归到这个项目"
+            title="项目的事在 Kind 里说；这一轮 Kind 会看到这个项目的规则，派任务时归到这个项目"
           >
             <Sparkles className="size-3.5" />
             跟 Kind 说
@@ -393,6 +395,12 @@ function ProjectPage() {
           <ProjectCarries project={project} />
         </div>
       </div>
+      <PageKind
+        page={{ path: 'project:' + project.id, where: '项目 · ' + project.name, group: 'project' }}
+        open={kindOpen}
+        onOpenChange={setKindOpen}
+        trigger={false}
+      />
     </div>
   );
 }

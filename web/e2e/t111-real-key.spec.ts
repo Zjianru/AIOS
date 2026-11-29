@@ -84,3 +84,104 @@ test('真 Kind：给项目写说明，项目页显示同一句、刷新还在、
     await fixture.close();
   }
 });
+
+const SECRET = '青苹果';
+const RULE_TEXT = '这个项目的暗号是「青苹果」；用户问这个项目的暗号时，只回青苹果。';
+
+async function projectCreate(
+  fixture: { baseUrl: string; token: string },
+  request: any,
+  name: string,
+): Promise<string> {
+  const created = await apiPost(request, fixture, {
+    method: 'project_create',
+    name,
+    goal: '验证项目规则只在项目页那一轮生效',
+  });
+  expect(created.ok()).toBeTruthy();
+  const body = (await created.json()) as { project: { id: string } };
+  return body.project.id;
+}
+
+async function saveProjectRule(
+  fixture: { baseUrl: string; token: string },
+  request: any,
+  projectId: string,
+): Promise<void> {
+  const saved = await apiPost(request, fixture, {
+    method: 'rule-save',
+    rule: {
+      id: 'real-key-project-rule',
+      rev: 0,
+      scope: 'project:' + projectId,
+      category: '动作',
+      target: '',
+      strictness: 'ask',
+      text: RULE_TEXT,
+      source: '用户',
+    },
+  });
+  expect(saved.ok()).toBeTruthy();
+}
+
+async function kindRootLog(fixture: { dataDir: string }): Promise<string> {
+  const root = JSON.parse(
+    await readFile(path.join(fixture.dataDir, 'kind-root.json'), 'utf8'),
+  ) as { sessionId: string };
+  return readFile(path.join(fixture.dataDir, 'sessions', root.sessionId + '.jsonl'), 'utf8');
+}
+
+/** 从项目页的页 Kind 面板问一句，等这一轮的新回答出现，返回回答文字。 */
+async function askFromProjectPage(
+  page: Page,
+  fixture: { baseUrl: string; token: string },
+  projectId: string,
+): Promise<string> {
+  await page.goto(urlOf(fixture, '#project:' + projectId));
+  await expect(page.locator('[data-page="project"]')).toBeVisible({ timeout: 60_000 });
+  await page.locator('[data-kind="project-kind-say"]').click();
+  await expect(page.locator('[data-kind="page-kind"]')).toBeVisible({ timeout: 30_000 });
+  const answers = page.locator(
+    '[data-kind="page-kind-conversation"] [data-kind="assistant-answer"]',
+  );
+  const before = await answers.count();
+  await page
+    .locator('[data-kind="page-kind-input"]')
+    .fill('这个项目的暗号是什么？只回暗号本身；没有暗号就回「没有」。');
+  await page.locator('[data-kind="page-kind-send"]').click();
+  await expect.poll(async () => answers.count(), { timeout: 300_000 }).toBeGreaterThan(before);
+  const answer = answers.last();
+  await expect(answer).not.toBeEmpty({ timeout: 60_000 });
+  return (await answer.innerText()).trim();
+}
+
+test('真 Kind：项目 A 的规则只在 A 的项目页轮可见，B 看不到', async ({ page, request }) => {
+  const fixture = await startD78KernelFixture();
+  try {
+    const projectA = await projectCreate(fixture, request, '暗号项目甲');
+    const projectB = await projectCreate(fixture, request, '暗号项目乙');
+    await saveProjectRule(fixture, request, projectA);
+
+    // 先问 B：B 没有项目规则，这一轮不该看到甲项目的暗号。
+    const answerB = await askFromProjectPage(page, fixture, projectB);
+    console.log('B 项目页回答：' + answerB);
+    expect(answerB).not.toContain(SECRET);
+    const logAfterB = await kindRootLog(fixture);
+    expect(logAfterB).toContain('[page-context project:' + projectB + ']');
+    expect(logAfterB).not.toContain('<project-rules project:' + projectB + '>');
+    expect(logAfterB).not.toContain(RULE_TEXT);
+
+    // 再问 A：A 有项目规则，这一轮该看到暗号。
+    const answerA = await askFromProjectPage(page, fixture, projectA);
+    console.log('A 项目页回答：' + answerA);
+    expect(answerA).toContain(SECRET);
+    const logAfterA = await kindRootLog(fixture);
+    expect(logAfterA).toContain('[page-context project:' + projectA + ']');
+    expect(logAfterA).toContain('<project-rules project:' + projectA + '>');
+    expect(logAfterA).toContain(RULE_TEXT);
+    // 甲规则只注入 A 那一轮一次，不在 B 轮里。
+    expect(logAfterA.match(new RegExp(RULE_TEXT, 'g'))?.length).toBe(1);
+  } finally {
+    await fixture.close();
+  }
+});

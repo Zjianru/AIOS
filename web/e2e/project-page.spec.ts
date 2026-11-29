@@ -55,10 +55,14 @@ test('项目页：跟 Kind 说、目录说明/建于、项目记忆/监控入口
     await page.locator('[data-kind="project-work-link"]').click();
     await expect(page).toHaveURL(/#work\?p=/);
 
-    // 跟 Kind 说：回 Kind。
+    // 跟 Kind 说：打开这一页的 Kind 面板（不新造会话、不跳走），来源是这个项目。
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#project:' + projectId);
     await page.locator('[data-kind="project-kind-say"]').click();
-    await expect(page).toHaveURL(/#kind/);
+    const pageKind = page.locator('[data-kind="page-kind"]');
+    await expect(pageKind).toBeVisible({ timeout: 20_000 });
+    await expect(pageKind).toHaveAttribute('data-page-kind', 'project');
+    await expect(pageKind).toContainText('在看：项目 · T098 项目页对照');
+    await expect(page).toHaveURL(/#project:/);
   } finally {
     await fixture.close();
   }
