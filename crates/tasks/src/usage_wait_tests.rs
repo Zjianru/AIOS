@@ -205,6 +205,35 @@ fn clear_usage_wait_is_for_early_continue_and_changes_no_task_facts() {
 }
 
 #[test]
+fn clear_usage_wait_for_old_attempt_works_after_the_new_attempt_is_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let task = store.create_task(draft(), T0).unwrap();
+    let _ = store.claim_effect(EffectKind::Launch, T0).unwrap();
+    let old = store.begin_attempt(&task.id, T0 + 1).unwrap();
+    store
+        .begin_usage_wait(&task.id, old, T0 + 20_000, "deepseek", T0 + 2)
+        .unwrap();
+    let new = store
+        .begin_followup_with(&task.id, AttemptTrigger::UserMessage, T0 + 3)
+        .unwrap()
+        .expect("旧 Attempt 已结束，可以接着做");
+    assert_ne!(new, old);
+    assert!(store.clear_usage_wait_for(&task.id, old).unwrap());
+    let key = format!("usage-resume:{}:{}", task.id, old.0);
+    assert!(
+        store
+            .pending_effect(EffectKind::UsageResume, &key)
+            .unwrap()
+            .is_none(),
+        "新 Attempt 已经开了，仍能按旧 Attempt 的手删掉等待效果"
+    );
+    let after = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(after.latest_attempt().unwrap().id, new);
+    assert_eq!(after.latest_attempt().unwrap().end, None);
+}
+
+#[test]
 fn cancel_removes_the_usage_resume_effect_without_rewriting_the_attempt() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();

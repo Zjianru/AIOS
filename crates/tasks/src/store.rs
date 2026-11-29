@@ -1799,6 +1799,36 @@ impl Store {
     }
 
     /// 用户提前继续：只删尚未领取的 UsageResume，不写停止标记、不改 Attempt 事实。
+    ///
+    /// 删除按旧 Attempt 认键；会话/席位已经成功打开后再调，不能拿最新的 Attempt 认。
+    pub fn clear_usage_wait_for(
+        &self,
+        id: &TaskId,
+        attempt_id: AttemptId,
+    ) -> Result<bool, TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = load_task_required(&transaction, id)?;
+        let Some(attempt) = task.attempt(attempt_id) else {
+            return Err(TaskError::AttemptNotFound {
+                task: id.to_string(),
+                attempt: attempt_id.0,
+            });
+        };
+        if attempt.end != Some(AttemptEnd::Deferred) || !attempt.stops.is_empty() {
+            transaction.commit()?;
+            return Ok(false);
+        }
+        let key = format!("usage-resume:{id}:{}", attempt_id.0);
+        let removed = transaction.execute(
+            "DELETE FROM effect WHERE kind = ?1 AND key = ?2",
+            params![EffectKind::UsageResume.as_str(), key],
+        )?;
+        transaction.commit()?;
+        Ok(removed > 0)
+    }
+
+    /// 用户提前继续：只删尚未领取的 UsageResume，不写停止标记、不改 Attempt 事实。
     pub fn clear_usage_wait(&self, id: &TaskId) -> Result<bool, TaskError> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
