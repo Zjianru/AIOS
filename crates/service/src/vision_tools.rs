@@ -700,23 +700,50 @@ impl VisionTools {
         // 矢量化对超大图没好处：先缩到 1MP 内（与 DSH 同样的上限）。
         let image = vision::ops::fit_long_edge(&image, 1000);
         let color = args.get("color").and_then(Value::as_bool).unwrap_or(true);
+        let colors = args
+            .get("colors")
+            .and_then(Value::as_u64)
+            .unwrap_or(8)
+            .clamp(1, 16) as usize;
+        let steps = args
+            .get("steps")
+            .and_then(Value::as_u64)
+            .unwrap_or(4)
+            .clamp(1, 16) as usize;
+        let image = if color {
+            vision::ops::limit_palette(&image, colors)
+        } else {
+            vision::ops::posterize_gray(&image, steps)
+        };
         let svg = vision::ops::trace_svg(&image, color).map_err(|error| {
             ToolFailure::coded("TRACE_FAILED", format!("矢量图生成失败：{error}"))
         })?;
         let stored = self.store_png("trace.svg", svg.as_bytes())?;
+        let detail = if color {
+            format!("保色，主色上限 {colors}")
+        } else {
+            format!("灰度 {steps} 级")
+        };
+        let mut meta = json!({
+            "attachmentId": stored.id,
+            "imageAttachments": [],
+            "svgBytes": svg.len(),
+            "color": color,
+        });
+        if color {
+            meta["colors"] = json!(colors);
+        } else {
+            meta["steps"] = json!(steps);
+        }
         Ok(ToolResult::success_with_meta(
             &call.id,
             format!(
-                "SVG 矢量化好了：{} 字节（附件 id={}）。",
+                "SVG 矢量化好了：{} 字节（{}，附件 id={}）。",
                 svg.len(),
+                detail,
                 stored.id
             ),
-            json!({
-                "attachmentId": stored.id,
-                "imageAttachments": [],
-                "svgBytes": svg.len(),
-                "color": color,
-            }),
+            meta,
         ))
     }
 
@@ -1309,7 +1336,9 @@ fn description(name: &str) -> &'static str {
         "vision_long_screenshot_ocr" => {
             "长截图本机识别文字：按高度分片、相邻片重叠，逐片识别后按阅读顺序合并。"
         }
-        "vision_trace" => "把图片矢量化成 SVG（本机 vtracer，不调模型）；color=false 出黑白版。",
+        "vision_trace" => {
+            "把图片矢量化成 SVG（本机 vtracer 0.6.4，不调模型）；默认保色，colors=1–16 限制主色数；color=false 按 steps=1–16 做灰度分层。"
+        }
         "vision_extract_foreground" => "抠图：按边界洪泛去掉接近背景色的底，输出透明 PNG。",
         "vision_html_screenshot" => "用系统 Chrome 无头截本地 HTML；外网地址被断网策略挡住。",
         "vision_screenshot" => "截桌面；开关默认关，没录屏权限会指系统设置。",
@@ -1456,12 +1485,29 @@ mod tests {
             .into_iter()
             .find(|tool| tool.name() == "vision_trace")
             .unwrap();
-        let result = execute(trace, &context, json!({"attachment_id": stored.id})).await;
+        let result = execute(
+            trace.clone(),
+            &context,
+            json!({"attachment_id": stored.id, "colors": 3}),
+        )
+        .await;
         assert!(!result.is_error, "{}", result.content);
         let meta = result.meta.unwrap();
         let svg_bytes = meta["svgBytes"].as_u64().unwrap_or(0);
         assert!(svg_bytes > 0, "{meta}");
-        assert!(result.content.contains("SVG"), "{}", result.content);
+        assert_eq!(meta["colors"], 3);
+        assert!(result.content.contains("主色上限 3"), "{}", result.content);
+        let result = execute(
+            trace,
+            &context,
+            json!({"attachment_id": stored.id, "color": false, "steps": 2}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        let meta = result.meta.unwrap();
+        assert!(meta["svgBytes"].as_u64().unwrap_or(0) > 0, "{meta}");
+        assert_eq!(meta["steps"], 2);
+        assert!(result.content.contains("灰度 2 级"), "{}", result.content);
 
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../web/e2e/fixtures/ocr-mixed.png");

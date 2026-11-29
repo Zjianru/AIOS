@@ -91,6 +91,82 @@ pub fn dominant_colors(image: &RgbaImage, count: usize) -> Vec<(String, f64)> {
         .collect()
 }
 
+/// 把颜色压到最多 colors 种：按 32 级颜色桶取出现最多的几桶，桶内取平均色，
+/// 再把每个像素映到最近的调色板色。给矢量化的 colors 上限用。
+pub fn limit_palette(image: &RgbaImage, colors: usize) -> RgbaImage {
+    let colors = colors.clamp(1, 16);
+    let mut buckets: std::collections::HashMap<(u8, u8, u8), (u64, u64, u64, u64)> =
+        std::collections::HashMap::new();
+    for pixel in image.pixels() {
+        if pixel[3] < 16 {
+            continue;
+        }
+        let entry = buckets
+            .entry((pixel[0] & 0xe0, pixel[1] & 0xe0, pixel[2] & 0xe0))
+            .or_default();
+        entry.0 += u64::from(pixel[0]);
+        entry.1 += u64::from(pixel[1]);
+        entry.2 += u64::from(pixel[2]);
+        entry.3 += 1;
+    }
+    if buckets.is_empty() {
+        return image.clone();
+    }
+    let mut rows: Vec<((u8, u8, u8), (u64, u64, u64, u64))> = buckets.into_iter().collect();
+    rows.sort_by(|left, right| right.1.3.cmp(&left.1.3));
+    let palette: Vec<[u8; 3]> = rows
+        .into_iter()
+        .take(colors)
+        .map(|(_, (red, green, blue, hits))| {
+            [
+                (red / hits) as u8,
+                (green / hits) as u8,
+                (blue / hits) as u8,
+            ]
+        })
+        .collect();
+    let mut out = image.clone();
+    for pixel in out.pixels_mut() {
+        if pixel[3] < 16 {
+            continue;
+        }
+        let best = palette
+            .iter()
+            .min_by_key(|candidate| {
+                let red = i32::from(pixel[0]) - i32::from(candidate[0]);
+                let green = i32::from(pixel[1]) - i32::from(candidate[1]);
+                let blue = i32::from(pixel[2]) - i32::from(candidate[2]);
+                red * red + green * green + blue * blue
+            })
+            .copied()
+            .unwrap_or([0, 0, 0]);
+        pixel[0] = best[0];
+        pixel[1] = best[1];
+        pixel[2] = best[2];
+    }
+    out
+}
+
+/// 灰度分层（steps 级，1–16），给 color=false 的分层矢量化用。
+pub fn posterize_gray(image: &RgbaImage, steps: usize) -> RgbaImage {
+    let steps = steps.clamp(1, 16);
+    let mut out = image.clone();
+    for pixel in out.pixels_mut() {
+        let luma =
+            0.299 * f32::from(pixel[0]) + 0.587 * f32::from(pixel[1]) + 0.114 * f32::from(pixel[2]);
+        let level = if steps <= 1 {
+            0.0
+        } else {
+            (luma / 255.0 * (steps - 1) as f32).round()
+        };
+        let gray = (level * 255.0 / (steps - 1) as f32) as u8;
+        pixel[0] = gray;
+        pixel[1] = gray;
+        pixel[2] = gray;
+    }
+    out
+}
+
 /// 两图像素差异：同一坐标颜色差超过阈值即计一个像素；尺寸不同按重叠区算。
 pub fn pixel_diff(left: &RgbaImage, right: &RgbaImage, threshold: u8) -> (u64, f64, u32, u32) {
     let width = left.width().min(right.width());
@@ -271,7 +347,10 @@ pub fn extract_foreground(image: &RgbaImage, tolerance: u8) -> RgbaImage {
     let mut out = image.clone();
     let mut visited = vec![false; (width * height) as usize];
     let mut queue: std::collections::VecDeque<(u32, u32)> = std::collections::VecDeque::new();
-    let mut push = |x: u32, y: u32, queue: &mut std::collections::VecDeque<(u32, u32)>, visited: &mut [bool]| {
+    let mut push = |x: u32,
+                    y: u32,
+                    queue: &mut std::collections::VecDeque<(u32, u32)>,
+                    visited: &mut [bool]| {
         let index = (y * width + x) as usize;
         if !visited[index] {
             visited[index] = true;
@@ -352,7 +431,11 @@ pub fn trace_svg(image: &RgbaImage, color: bool) -> Result<String, String> {
     let config = if color {
         vtracer::Config::default()
     } else {
-        vtracer::Config::from_preset(vtracer::Preset::Bw)
+        // 灰度分层：保留 steps 级灰阶，不再退化成黑白二值。
+        let mut config = vtracer::Config::default();
+        config.color_precision = 8;
+        config.layer_difference = 1;
+        config
     };
     let svg = vtracer::convert(color_image, config)?;
     Ok(svg.to_string())
@@ -383,6 +466,46 @@ mod tests {
         let tiles = slice_vertical(&image, 1200, 120).unwrap();
         assert_eq!(tiles.len(), 1);
         assert_eq!((tiles[0].1, tiles[0].2), (0, 100));
+    }
+
+    #[test]
+    fn limit_palette_caps_the_number_of_colors() {
+        let mut image = RgbaImage::from_pixel(9, 9, Rgba([255, 0, 0, 255]));
+        for y in 0..3 {
+            for x in 0..3 {
+                image.put_pixel(x, y, Rgba([0, 255, 0, 255]));
+            }
+        }
+        for y in 3..6 {
+            for x in 0..3 {
+                image.put_pixel(x, y, Rgba([0, 0, 255, 255]));
+            }
+        }
+        let out = limit_palette(&image, 2);
+        let mut distinct = std::collections::HashSet::new();
+        for pixel in out.pixels() {
+            distinct.insert([pixel[0], pixel[1], pixel[2]]);
+        }
+        assert!(distinct.len() <= 2, "{distinct:?}");
+        assert_eq!(out.dimensions(), image.dimensions());
+    }
+
+    #[test]
+    fn posterize_gray_uses_at_most_steps_levels() {
+        let mut image = RgbaImage::from_pixel(256, 1, Rgba([0, 0, 0, 255]));
+        for (x, pixel) in image.pixels_mut().enumerate() {
+            *pixel = Rgba([x as u8, x as u8, x as u8, 255]);
+        }
+        let out = posterize_gray(&image, 3);
+        let mut levels = std::collections::HashSet::new();
+        for pixel in out.pixels() {
+            assert_eq!(
+                (pixel[0], pixel[1], pixel[2]),
+                (pixel[0], pixel[0], pixel[0])
+            );
+            levels.insert(pixel[0]);
+        }
+        assert!(levels.len() <= 3, "{levels:?}");
     }
 
     #[test]
@@ -420,7 +543,6 @@ mod tests {
         assert!(svg.contains("width=\"24\""), "{svg}");
     }
 }
-
 
 /// 内置测试图：16×16 纯红，给「测试看图」用；不读用户文件。
 pub fn test_image() -> Result<Vec<u8>, String> {
