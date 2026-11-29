@@ -268,6 +268,11 @@ function AdvancingRow({ card }: { card: AdvancingCard }) {
       <p className="mt-1.5 line-clamp-2 text-1 leading-4 text-ink-2" data-kind="now-stuck">
         卡在：{card.stuck}
       </p>
+      {card.line?.zone === 'red' && card.line.drag ? (
+        <div className="mt-1 text-1 text-fail" data-kind="now-drag">
+          拖线的是「{card.line.drag.title}」· 开了 {card.line.drag.hours} 小时
+        </div>
+      ) : null}
       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-1 text-ink-3" data-kind="now-advancing-meta">
         <span>{card.model ?? (card.hasData ? '模型未知' : '没采到')}</span>
         <span>·</span>
