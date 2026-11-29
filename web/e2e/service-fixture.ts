@@ -82,7 +82,7 @@ export async function startKernelFixture(
     await writeFile(path.join(dataDir, 'hello.txt'), 'hello from fixture\n');
   }
   if (options.t105TwoLayer) {
-    // T105.6：两层图夹具（真任务库，work/task-read 由真内核现算，不 page.route）。
+    // 两层图夹具（真任务库，work/task-read 由真内核现算，不 page.route）。
     const name = options.t105TwoLayer === 5 ? 't105-two-layer-5.sqlite' : 't105-two-layer-4.sqlite';
     await copyFile(path.join(FIXTURE_DIR, name), path.join(dataDir, 'tasks.sqlite'));
   }

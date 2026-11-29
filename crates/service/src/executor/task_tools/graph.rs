@@ -53,7 +53,7 @@ impl TaskGraphProposeTool {
     }
 }
 
-/// T105：两条红线的估算参数（单独加，避免 json! 展开超过递归上限）。
+/// 两条红线的估算参数（单独加，避免 json! 展开超过递归上限）。
 pub(crate) fn red_line_params(properties: &mut Value) {
     let Some(object) = properties.as_object_mut() else {
         return;

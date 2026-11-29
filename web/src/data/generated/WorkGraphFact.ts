@@ -16,10 +16,10 @@ id: string,
  */
 title: string, edges: Array<WorkEdgeFact>,
 /**
- * T105：最底层子任务 closed/全部；没有子任务为 None。
+ * 最底层子任务 closed/全部；没有子任务为 None。
  */
 progress?: GraphProgress | null,
 /**
- * T105：生效的两条线/颜色/拖线行；子任务图没有为 None。
+ * 生效的两条线/颜色/拖线行；子任务图没有为 None。
  */
 line?: LineFact | null, };

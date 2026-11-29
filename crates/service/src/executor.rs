@@ -302,9 +302,9 @@ pub(crate) struct TaskAcceptArgs {
     write_scope: Option<String>,
     worktree: bool,
     constraints: Vec<String>,
-    /// T105：Kind 估的同类正常花费（美元）；程序按 50% 规则 ×1.5 填花费上限。
+    /// Kind 估的同类正常花费（美元）；程序按 50% 规则 ×1.5 填花费上限。
     estimate_cost_usd: Option<f64>,
-    /// T105：Kind 估的正常时长（分钟）；程序 ×1.5 折算成硬期限（本地时刻）。
+    /// Kind 估的正常时长（分钟）；程序 ×1.5 折算成硬期限（本地时刻）。
     estimate_minutes: Option<f64>,
 }
 
@@ -336,7 +336,7 @@ struct TaskGraphArgs {
     project: Option<String>,
     subtasks: Vec<GraphSubtaskArgs>,
     constraints: Vec<String>,
-    /// T105：Kind 对整张图估的正常花费（美元）和时长（分钟）；程序按 50% 规则给总任务填线。
+    /// Kind 对整张图估的正常花费（美元）和时长（分钟）；程序按 50% 规则给总任务填线。
     estimate_cost_usd: Option<f64>,
     estimate_minutes: Option<f64>,
 }
@@ -456,7 +456,7 @@ pub struct TaskRuntime {
     trigger_turns: Mutex<std::collections::HashMap<(String, u64), AppointmentOrigin>>,
     /// 测试钩子：盯变化的 URL 抓取用这个出站环境（wiremock 代理）。
     watch_http: std::sync::Mutex<Option<model::http::HttpEnv>>,
-    /// T105：上一次检查红线（到线暂停/越线提醒）的时刻；生产里节流，测试钩子直接调。
+    /// 上一次检查红线（到线暂停/越线提醒）的时刻；生产里节流，测试钩子直接调。
     red_line_checked_at: AtomicI64,
 }
 
@@ -673,7 +673,7 @@ impl TaskRuntime {
         if task.is_graph_root() {
             return Err("总任务没有执行承载，不能接着做".to_owned());
         }
-        // T105：用户让接着做，清掉所属总任务的到线暂停；再越过线要等改线以后才重新暂停。
+        // 用户让接着做，清掉所属总任务的到线暂停；再越过线要等改线以后才重新暂停。
         {
             let mut root = task.clone();
             while let Some(parent) = root.parent.clone() {
@@ -1237,7 +1237,7 @@ impl TaskRuntime {
                     }
                 })
         };
-        // T105：线、进度、用量都由内核算；子任务只给指回总任务和它自己那份用量。
+        // 线、进度、用量都由内核算；子任务只给指回总任务和它自己那份用量。
         let all = self
             .store
             .all_tasks()
@@ -1922,7 +1922,7 @@ impl TaskRuntime {
         used < self.exec_seats.load(Ordering::SeqCst)
     }
 
-    /// T105（D160 第二条）：席位空出来时按线的紧度挑一个到期 launch，而不是按进队先后。
+    /// （D160 第二条）：席位空出来时按线的紧度挑一个到期 launch，而不是按进队先后。
     ///
     /// 红的先，同色里越过黄点多的先，再按总任务开跑早晚；新开的总任务排在已开跑的后面；
     /// 关了变色的按 rank 0 照排；已经到线暂停的总任务先压着，等用户处理。
@@ -1973,7 +1973,7 @@ impl TaskRuntime {
         Ok(Some(best.map(|(_, claim)| claim).unwrap_or(first)))
     }
 
-    /// T105：红线检查——到硬期限/花费到上限就经正常控制路径暂停，越过黄/红各发一次「只要知道」。
+    /// 红线检查——到硬期限/花费到上限就经正常控制路径暂停，越过黄/红各发一次「只要知道」。
     ///
     /// 生产里节流 5 秒一次；测试钩子直接调。等模型用量恢复的 Attempt（Deferred）不误暂停。
     async fn red_line_tick(self: &Arc<Self>, now: i64) {
@@ -2273,7 +2273,7 @@ impl TaskRuntime {
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
-                // T105：到硬期限/花费到上限就暂停，越过黄红各发一次提醒（生产里节流 5 秒）。
+                // 到硬期限/花费到上限就暂停，越过黄红各发一次提醒（生产里节流 5 秒）。
                 self.red_line_tick(Self::now()).await;
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
@@ -4193,7 +4193,7 @@ impl TaskRuntime {
         Ok((task, created))
     }
 
-    /// T105：Kind 估的正常花费/时长 → 两条线（线 = 估计 × 1.5，D160 第一条）。
+    /// Kind 估的正常花费/时长 → 两条线（线 = 估计 × 1.5，D160 第一条）。
     ///
     /// 只在建任务时填一次；之后改线走确认卡（D118），程序不重算。硬期限只到程序，不进任务包。
     fn fill_red_line(

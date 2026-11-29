@@ -497,7 +497,7 @@ export async function aboutRead(): Promise<AboutReadResponse> {
   return post({ method: 'about-read' });
 }
 
-/** T105：改设置›执行的新任务默认红线阈值/开关。 */
+/** 改设置›执行的新任务默认红线阈值/开关。 */
 export async function execLinesUpdate(input: ExecLinesUpdateRequest): Promise<ExecSettingsView> {
   return post({ method: 'exec-lines-update', ...input });
 }

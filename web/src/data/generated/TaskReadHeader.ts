@@ -10,19 +10,19 @@ import type { TaskUsageView } from "./TaskUsageView";
 
 export type TaskReadHeader = { id: string,
 /**
- * T105：总任务最底层叶子进度；子任务为空。
+ * 总任务最底层叶子进度；子任务为空。
  */
 progress?: TaskProgressView | null,
 /**
- * T105：生效线事实（总任务）；子任务为空。
+ * 生效线事实（总任务）；子任务为空。
  */
 line?: LineFact | null,
 /**
- * T105：子任务属于哪个总任务；根任务为空。
+ * 子任务属于哪个总任务；根任务为空。
  */
 parentId?: string | null, parentTitle?: string | null,
 /**
- * T105：用量（总任务各层合计；子任务自己的）；旧任务为空。
+ * 用量（总任务各层合计；子任务自己的）；旧任务为空。
  */
 usage?: TaskUsageView | null, title: string, requirement: string,
 /**

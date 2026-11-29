@@ -320,7 +320,7 @@ impl Store {
         Ok(task)
     }
 
-    /// T105：在已有父任务下追加一个子任务（不带 needs）。给两层图夹具用；
+    /// 在已有父任务下追加一个子任务（不带 needs）。给两层图夹具用；
     /// 生产里「Kind 往下再拆」的入口等拆票再接，这里先把事实形状建好。
     #[doc(hidden)]
     pub fn append_subtask(
@@ -1546,7 +1546,7 @@ impl Store {
         closed_at_in(&conn, id)
     }
 
-    /// T105：在库锁里读-改-写一个任务的线事实；Kind 改线、到线暂停、越线提醒、结束结算都走它。
+    /// 在库锁里读-改-写一个任务的线事实；Kind 改线、到线暂停、越线提醒、结束结算都走它。
     pub fn update_red_line(
         &self,
         id: &TaskId,
@@ -1816,7 +1816,7 @@ impl Store {
     }
 
     /// 按 ordered 语义领一条效果：先看这条种类里队列最前的一行，没到期就谁也不领，
-    /// T105：某一类效果里现在到期的全部行（按 seq 排），调用方自己挑一个领。
+    /// 某一类效果里现在到期的全部行（按 seq 排），调用方自己挑一个领。
     ///
     /// 只读不占：和 claim_effect 一样，真正的完成/推迟由调用方按 seq+generation 写回。
     pub fn due_effects(&self, kind: EffectKind, now: i64) -> Result<Vec<EffectClaim>, TaskError> {

@@ -380,14 +380,14 @@ test('D78 问题卡等时直接发送：当回答、同一轮继续', async ({ p
 
 
 
-test('D78 T105：派任务带两条线，说改线出确认卡并落到任务', async ({ page, request }) => {
+test('D78 派任务带两条线，说改线出确认卡并落到任务', async ({ page, request }) => {
   const fixture = await startD78KernelFixture();
   try {
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
     const readme = path.join(fixture.homeDir!, 'README.md');
     await send(page, '帮我看下 ' + readme + ' 里写了什么，用一句话告诉我');
 
-    // 派发卡头一行：花费上限 · 硬期限（T105.4/D155）。
+    // 派发卡头一行：花费上限 · 硬期限（/D155）。
     const lineRow = page.locator('[data-kind="task-dispatch-lines"]').last();
     await expect(lineRow).toBeVisible({ timeout: 180_000 });
     await expect(lineRow).toContainText('花费上限');

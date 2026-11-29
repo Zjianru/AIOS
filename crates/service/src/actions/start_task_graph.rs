@@ -136,7 +136,7 @@ impl ActionKind for StartTaskGraphAction {
             return Err("已经变了".to_owned());
         }
         let mut facts = Vec::new();
-        // T105：总任务卡头一行两条线（生效值 = 本任务覆盖 + 当前设置默认）。
+        // 总任务卡头一行两条线（生效值 = 本任务覆盖 + 当前设置默认）。
         if root.red_line.has_line() {
             let settings = crate::settings::load(&self.data_dir);
             let line = crate::red_line::effective_line(&root, &settings);

@@ -2,7 +2,7 @@
 import type { DragFact } from "./DragFact";
 
 /**
- * T105：总任务卡上的线事实（生效值 = 本任务覆盖 + 设置默认）。
+ * 总任务卡上的线事实（生效值 = 本任务覆盖 + 设置默认）。
  */
 export type LineFact = { costLimitCents: number | null, deadlineAt: number | null, yellowPct: number, redPct: number, color: boolean, notify: boolean,
 /**

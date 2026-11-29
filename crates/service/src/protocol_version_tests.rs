@@ -4,7 +4,7 @@ use super::*;
 fn protocol_version_is_48() {
     assert_eq!(
         PROTOCOL_VERSION, 48,
-        "协议 48：T105 两条红线（线事实/用量投影/到线暂停/等待排序）"
+        "协议 48： 两条红线（线事实/用量投影/到线暂停/等待排序）"
     );
 }
 

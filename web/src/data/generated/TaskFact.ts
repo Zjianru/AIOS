@@ -27,7 +27,7 @@ running: boolean,
  */
 runningSince?: number | null,
 /**
- * T105：单派任务自己的两条线（图上的总任务走 WorkGraphFact.line）；没填线为空。
+ * 单派任务自己的两条线（图上的总任务走 WorkGraphFact.line）；没填线为空。
  */
 line?: LineFact | null,
 /**

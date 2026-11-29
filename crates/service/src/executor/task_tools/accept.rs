@@ -84,7 +84,7 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
     })
 }
 
-/// T105：Kind 估的正常花费（美元）/时长（分钟）；缺省为 None，给了就必须是正数。
+/// Kind 估的正常花费（美元）/时长（分钟）；缺省为 None，给了就必须是正数。
 pub(crate) fn estimate_arg(
     args: &serde_json::Map<String, Value>,
     key: &str,

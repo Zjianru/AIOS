@@ -67,7 +67,7 @@ export function applyTaskCardStates(
         return fact;
       }
       const state = taskStateOf(task);
-      // T105：派发卡头那一行线（内核给的生效值；没填线就不出）。
+      // 派发卡头那一行线（内核给的生效值；没填线就不出）。
       const lineText = task.line ? lineHead(task.line) : undefined;
       if (
         state === fact.state &&

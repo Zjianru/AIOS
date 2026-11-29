@@ -300,7 +300,7 @@ pub struct RoundEnd {
     pub at: i64,
 }
 
-/// T105：总任务的两条红线。只存自己改过的项，None = 跟设置默认。
+/// 总任务的两条红线。只存自己改过的项，None = 跟设置默认。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RedLineSettings {
@@ -311,18 +311,18 @@ pub struct RedLineSettings {
     pub color: Option<bool>,
     pub notify: Option<bool>,
     pub settled: Option<RedLineSettlement>,
-    /// T105：到硬期限或花费到上限，程序经正常控制路径暂停了这一件。
+    /// 到硬期限或花费到上限，程序经正常控制路径暂停了这一件。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused: Option<RedLinePause>,
-    /// T105：暂停后用户又让接着做；在改线之前同一条线不再第二次暂停。
+    /// 暂停后用户又让接着做；在改线之前同一条线不再第二次暂停。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed_at: Option<i64>,
-    /// T105：已经发过「只要知道」通知的越线点（time:yellow / cost:red …）；来回抖动不再发。
+    /// 已经发过「只要知道」通知的越线点（time:yellow / cost:red …）；来回抖动不再发。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notified: Vec<String>,
 }
 
-/// T105：到线暂停的事实（原因 + 时刻）。
+/// 到线暂停的事实（原因 + 时刻）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedLinePause {

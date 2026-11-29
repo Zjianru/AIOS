@@ -46,7 +46,7 @@ export interface TaskGraph {
   /** 全部子任务都关了。 */
   closed: boolean;
   counts: { queue: number; doing: number; wait: number; done: number };
-  /** T105：最底层子任务 closed/全部；无子任务 null。 */
+  /** 最底层子任务 closed/全部；无子任务 null。 */
   progress: { done: number; total: number } | null;
   line: import('@/data/generated/LineFact').LineFact | null;
 }

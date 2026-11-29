@@ -138,7 +138,7 @@ pub enum Call {
     WebSearchCheck(WebSearchReadRequest),
     /// 写非密钥设置（只写 settings.json）。
     SettingsUpdate(SettingsUpdateRequest),
-    /// T105：设置›执行的新任务默认红线阈值/开关。
+    /// 设置›执行的新任务默认红线阈值/开关。
     ExecLinesUpdate(ExecLinesUpdateRequest),
     /// 设置页「测试看图」：只测一个指定后端，不换备用。
     VisionTest(VisionTestRequest),
@@ -255,7 +255,7 @@ pub enum Response {
     WebSearchCheck(WebSearchReadResponse),
     /// 写非密钥设置。
     SettingsUpdate(SettingsUpdateResponse),
-    /// T105：执行默认红线值。
+    /// 执行默认红线值。
     ExecLinesUpdate(ExecSettingsView),
     VisionTest(VisionTestResponse),
     ScreenPermission(ScreenPermissionResponse),
@@ -819,7 +819,7 @@ pub struct TaskProgressView {
     pub total: u32,
 }
 
-/// T105：任务对话头部的用量（总任务各层合计；子任务自己那份）。
+/// 任务对话头部的用量（总任务各层合计；子任务自己那份）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskUsageView {
@@ -844,13 +844,13 @@ pub struct TaskUsageView {
 #[serde(rename_all = "camelCase")]
 pub struct TaskReadHeader {
     pub id: String,
-    /// T105：总任务最底层叶子进度；子任务为空。
+    /// 总任务最底层叶子进度；子任务为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TaskProgressView>,
-    /// T105：生效线事实（总任务）；子任务为空。
+    /// 生效线事实（总任务）；子任务为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<crate::work::LineFact>,
-    /// T105：子任务属于哪个总任务；根任务为空。
+    /// 子任务属于哪个总任务；根任务为空。
     #[serde(default, rename = "parentId", skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(
@@ -859,7 +859,7 @@ pub struct TaskReadHeader {
         skip_serializing_if = "Option::is_none"
     )]
     pub parent_title: Option<String>,
-    /// T105：用量（总任务各层合计；子任务自己的）；旧任务为空。
+    /// 用量（总任务各层合计；子任务自己的）；旧任务为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TaskUsageView>,
     pub title: String,
@@ -3004,7 +3004,7 @@ pub struct FileReadBytesResponse {
     pub text: Option<String>,
 }
 
-/// T105：设置›执行的新任务默认红线阈值/开关；None = 不改。
+/// 设置›执行的新任务默认红线阈值/开关；None = 不改。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecLinesUpdateRequest {

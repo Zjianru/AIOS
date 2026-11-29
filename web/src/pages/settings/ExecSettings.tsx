@@ -47,7 +47,7 @@ export function ExecSettings() {
   const [savingPause, setSavingPause] = useState(false);
   const [bash, setBash] = useState(false);
   const [savingBash, setSavingBash] = useState(false);
-  // T105：新任务默认的两条线阈值和效果开关（D155/D156/D175）。
+  // 新任务默认的两条线阈值和效果开关（D155/D156/D175）。
   const [yellowDb, setYellowDb] = useState('33');
   const [redDb, setRedDb] = useState('67');
   const [savedYellow, setSavedYellow] = useState(33);

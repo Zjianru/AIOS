@@ -21,7 +21,7 @@ const KIND_JUDGE: &str = "judge";
 const KIND_ACCEPT: &str = "accept";
 const KIND_UPDATE: &str = "update";
 
-/// T105（D160 第四条、11 篇 4.2）：「等你」只有这一张种类表，内核排一次，页面照顺序平铺。
+/// （D160 第四条、11 篇 4.2）：「等你」只有这一张种类表，内核排一次，页面照顺序平铺。
 ///
 /// 顺序就是「同一个任务命中几种原因时取哪一个」和「不属于总任务时谁先」。第 1 和第 8 种
 /// 对应的功能（控制结果、技能新版）还没上事实，表里先占位，不另造原因。
@@ -112,15 +112,15 @@ pub struct WorkGraphFact {
     /// 总任务标题。
     pub title: String,
     pub edges: Vec<WorkEdgeFact>,
-    /// T105：最底层子任务 closed/全部；没有子任务为 None。
+    /// 最底层子任务 closed/全部；没有子任务为 None。
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "progress")]
     pub progress: Option<GraphProgress>,
-    /// T105：生效的两条线/颜色/拖线行；子任务图没有为 None。
+    /// 生效的两条线/颜色/拖线行；子任务图没有为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<LineFact>,
 }
 
-/// T105：总任务卡上的线事实（生效值 = 本任务覆盖 + 设置默认）。
+/// 总任务卡上的线事实（生效值 = 本任务覆盖 + 设置默认）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct LineFact {
@@ -161,7 +161,7 @@ pub struct DragFact {
     pub cost_cents: Option<i64>,
 }
 
-/// T105：总任务做到几成（最底层叶子口径）。
+/// 总任务做到几成（最底层叶子口径）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphProgress {
@@ -213,7 +213,7 @@ pub struct TaskFact {
     /// 正在跑的那个 Attempt 的开始时间；没在跑为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_since: Option<i64>,
-    /// T105：单派任务自己的两条线（图上的总任务走 WorkGraphFact.line）；没填线为空。
+    /// 单派任务自己的两条线（图上的总任务走 WorkGraphFact.line）；没填线为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<LineFact>,
     /// 这是里程碑门任务。
@@ -690,7 +690,7 @@ fn project_graphs(
                 right.kind.as_str(),
             ))
         });
-        // T105：进度和两条线都由内核算（红线模块一处定义），这里只组装图。
+        // 进度和两条线都由内核算（红线模块一处定义），这里只组装图。
         let members = members_of
             .get(root.id.as_str())
             .cloned()
@@ -805,7 +805,7 @@ fn snapshot_with(
         .iter()
         .map(|task| (task.id.as_str().to_owned(), task.clone()))
         .collect();
-    // T105：每个总任务下的各层（含它自己）；线事实和「等你」排序共用。
+    // 每个总任务下的各层（含它自己）；线事实和「等你」排序共用。
     let mut members_of: HashMap<String, Vec<&Task>> = HashMap::new();
     let mut root_keys: HashMap<String, crate::red_line::LineKey> = HashMap::new();
     for task in &all {
@@ -1059,7 +1059,7 @@ fn snapshot_with(
             });
     }
 
-    // T105：到线暂停的总任务（图的总任务不在看板上，单独挂一项；单派的已在板上但这里统一加）。
+    // 到线暂停的总任务（图的总任务不在看板上，单独挂一项；单派的已在板上但这里统一加）。
     for root in all.iter().filter(|task| task.parent.is_none()) {
         let Some(paused) = root.red_line.paused.as_ref() else {
             continue;
@@ -1134,7 +1134,7 @@ fn snapshot_with(
     })
 }
 
-/// T105：D160 第四条的「等你」排序（一处定义，work 快照和合并日历项共用）。
+/// D160 第四条的「等你」排序（一处定义，work 快照和合并日历项共用）。
 fn sort_waits(
     wait: &mut [WaitItem],
     line_key_of: &dyn Fn(&WaitItem) -> Option<crate::red_line::LineKey>,
@@ -1353,7 +1353,7 @@ impl crate::root_lifecycle::RootHost {
                 refused: outcome.refused,
             });
         }
-        // T105：接受后总任务若因此全关，记下两条线估的和实际的（只记不显示）。
+        // 接受后总任务若因此全关，记下两条线估的和实际的（只记不显示）。
         self.settle_closed_roots(&runtime, &outcomes);
         Ok(crate::protocol::TaskAcceptManyResponse {
             accepted_at,
@@ -1361,7 +1361,7 @@ impl crate::root_lifecycle::RootHost {
         })
     }
 
-    /// T105：总任务结束时记结算（估的/实际的花费和时间）；界面不显示，留给 Kind 以后填线。
+    /// 总任务结束时记结算（估的/实际的花费和时间）；界面不显示，留给 Kind 以后填线。
     fn settle_closed_roots(
         &self,
         runtime: &crate::executor::TaskRuntime,

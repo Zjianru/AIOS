@@ -516,7 +516,7 @@ fn five_kinds_and_multi_hit_are_ordered() {
         .iter()
         .map(|item| item.kind.as_str())
         .collect();
-    // T105/D160 第四条：这些都还没记线，同 rank 按等了多久（老的在前）；不属于总任务的排最后。
+    // /D160 第四条：这些都还没记线，同 rank 按等了多久（老的在前）；不属于总任务的排最后。
     assert_eq!(kinds.first(), Some(&"accept"), "等得最久的那件");
     assert_eq!(kinds.last(), Some(&"answer"), "Kind 提问不绑任务，排最后");
     assert!(kinds.contains(&"resume"));
@@ -582,7 +582,7 @@ fn five_kinds_and_multi_hit_are_ordered() {
     assert_eq!(judge_item.task_id.as_deref(), Some(gate.id.as_str()));
     assert_eq!(judge_item.turn, Some(5));
 
-    // T105/D160 第四条：同 rank 按等了多久（老的在前）；不绑任务的 Kind 提问排最后。
+    // /D160 第四条：同 rank 按等了多久（老的在前）；不绑任务的 Kind 提问排最后。
     assert_eq!(
         response.wait.last().map(|item| item.kind.as_str()),
         Some("answer")
@@ -1316,7 +1316,7 @@ fn cancelled_task_leaves_wait_and_keeps_cancelled_at_on_fact() {
 }
 
 
-// ───────────────────────── T105：两条红线（D155/D160/D175） ─────────────────────────
+// ───────────────────────── 两条红线（D155/D160/D175） ─────────────────────────
 
 fn line_graph(cwd: &Path, title: &str) -> NewGraph {
     NewGraph {

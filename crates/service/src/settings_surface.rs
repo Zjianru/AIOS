@@ -727,7 +727,7 @@ impl RootHost {
         })
     }
 
-    /// T105：设置›执行新任务默认红线阈值/开关；保存后走 T109 settings/changed(exec) 推页面。
+    /// 设置›执行新任务默认红线阈值/开关；保存后走 T109 settings/changed(exec) 推页面。
     pub async fn exec_lines_update(
         &self,
         request: crate::protocol::ExecLinesUpdateRequest,

@@ -1,4 +1,4 @@
-//! T105：总任务的两条红线（D155/D160/D175）——生效值、用量、区段和排序键。
+//! 总任务的两条红线（D155/D160/D175）——生效值、用量、区段和排序键。
 //!
 //! 本模块只读事实：任务库（Task.parent 树、red_line 覆盖项）+ 设置默认 + 各任务会话里的用量。
 //! 生效值 = 这一件单独改过的项 + 当前设置默认（D175）；页面只显示，不自己合。
@@ -29,7 +29,7 @@ impl LineKey {
     };
 }
 
-/// T105：一个任务的用量（只读；费用单位是美元分，None = 一个价格都没有）。
+/// 一个任务的用量（只读；费用单位是美元分，None = 一个价格都没有）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TaskUsage {
     pub tokens: u64,
@@ -450,7 +450,7 @@ fn drag_fact(members: &[&Task], usage: &dyn UsageSource, now: i64) -> Option<Dra
     })
 }
 
-/// T105：任务对话头部的一行用量（总任务各层合计；单任务自己的）。
+/// 任务对话头部的一行用量（总任务各层合计；单任务自己的）。
 pub(crate) fn task_usage_view(
     task: &Task,
     members: &[&Task],
@@ -576,7 +576,7 @@ pub(crate) fn own_text(owned: &[String]) -> String {
     }
 }
 
-/// T105（D160 第二条）：排队 launch 的择序键（元组越大越先）。
+/// （D160 第二条）：排队 launch 的择序键（元组越大越先）。
 ///
 /// 红的先（颜色 rank），同色里越过黄点多的先，已开跑的总任务排在没开跑的前面，
 /// 再按总任务开跑早的（早的先）排；最后用任务 id 兜稳定。
@@ -600,7 +600,7 @@ pub(crate) fn launch_order(
     )
 }
 
-/// T105：到线暂停的原因（先碰哪条照哪条停）：硬期限按时刻，花费按已知下限到 100%。
+/// 到线暂停的原因（先碰哪条照哪条停）：硬期限按时刻，花费按已知下限到 100%。
 pub(crate) fn pause_cause(line: &EffectiveLine, used: RootUsage, now: i64) -> Option<&'static str> {
     if line.deadline_at.is_some_and(|end| now >= end) {
         return Some("deadline");
@@ -611,7 +611,7 @@ pub(crate) fn pause_cause(line: &EffectiveLine, used: RootUsage, now: i64) -> Op
     }
 }
 
-/// T105：这一次检查里新越过的通知点（每条线、每个阈值各一次；已发过的不再发）。
+/// 这一次检查里新越过的通知点（每条线、每个阈值各一次；已发过的不再发）。
 ///
 /// 返回 (通知键, 当时的阈值百分比)：键是 time:yellow / time:red / cost:yellow / cost:red。
 pub(crate) fn crossed_notices(

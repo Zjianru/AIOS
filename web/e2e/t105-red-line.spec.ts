@@ -1,5 +1,5 @@
 /**
- * T105：总任务两条红线（D155/D160/D175）的端到端。
+ * 总任务两条红线（D155/D160/D175）的端到端。
  *
  * 两层图夹具直接预置任务库：work/task-read 全部由真内核现算（不 page.route 假造内核响应）。
  * 总任务 → 3 个子任务，其中一个再拆 2 个：叶子 4 个、关 1 个 → 做到 1/4；再拆一个 → 1/5。
@@ -12,7 +12,7 @@ import { apiPost, startKernelFixture } from './service-fixture';
 const urlOf = (fixture: { baseUrl: string; token: string }, hash: string) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + hash;
 
-test('T105 两层图：做到 1/4、单派没分步、线在卡上', async ({ page }) => {
+test(' 两层图：做到 1/4、单派没分步、线在卡上', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ t105TwoLayer: 4 });
   try {
@@ -43,7 +43,7 @@ test('T105 两层图：做到 1/4、单派没分步、线在卡上', async ({ pa
   }
 });
 
-test('T105 两层图：再拆一个后分母变 5', async ({ page }) => {
+test(' 两层图：再拆一个后分母变 5', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ t105TwoLayer: 5 });
   try {
@@ -59,7 +59,7 @@ test('T105 两层图：再拆一个后分母变 5', async ({ page }) => {
   }
 });
 
-test('T105 D175：改设置默认阈值，没单独改过的在跑任务当场变', async ({ page, request }) => {
+test(' D175：改设置默认阈值，没单独改过的在跑任务当场变', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ t105TwoLayer: 4 });
   try {
@@ -86,7 +86,7 @@ test('T105 D175：改设置默认阈值，没单独改过的在跑任务当场�
   }
 });
 
-test('T105 设置›执行：默认阈值和两个开关能保存并回读', async ({ page }) => {
+test(' 设置›执行：默认阈值和两个开关能保存并回读', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({});
   try {

@@ -140,7 +140,7 @@ export interface TaskResultFact {
   gateVerdict?: 'pass' | 'needs_fix';
   /** T053：上游有新可放行结果，这张结果卡待按新结果核对（D95）。 */
   upstreamChanged?: boolean;
-  /** T105：派发卡头那一行线与变色点（task-read 的生效值；没有线为空）。 */
+  /** 派发卡头那一行线与变色点（task-read 的生效值；没有线为空）。 */
   lineText?: string;
   /** 接受/判定决定（card/decision 事件派生）；还没点过是 undefined。 */
   decision?: {
@@ -209,7 +209,7 @@ export interface TaskResultSlots {
   laterQuotes?: { version: number; text: string }[];
   /** T054：按钮是否出（当前版本最新结果、未接受、有门的已判通过）。 */
   acceptable: boolean;
-  /** T105：派发卡头那一行线与变色点（task-read 的生效值；没有线为空串）。 */
+  /** 派发卡头那一行线与变色点（task-read 的生效值；没有线为空串）。 */
   lineText?: string;
 }
 
