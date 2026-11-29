@@ -657,9 +657,7 @@ async fn list_keeps_attachment_only_messages_and_skips_empty_first_lines() {
         .expect("只带附件也能发");
     wait_turns(&host, data.path(), 1).await;
 
-    host.dispatch(Call::Send(request("req-blank", "
-
-第二行有字")))
+    host.dispatch(Call::Send(request("req-blank", "\n\n第二行有字")))
         .await
         .expect("首行空也能发");
     wait_turns(&host, data.path(), 2).await;
@@ -675,8 +673,5 @@ async fn list_keeps_attachment_only_messages_and_skips_empty_first_lines() {
         vec!["", "第二行有字"],
         "只带附件的消息按 seq 进菜单；首行空时取第一行非空文字"
     );
-    assert!(
-        listed.messages[0].seq > 0,
-        "附件消息也有可回退的 seq"
-    );
+    assert!(listed.messages[0].seq > 0, "附件消息也有可回退的 seq");
 }

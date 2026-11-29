@@ -1953,7 +1953,11 @@ fn project_memory_writes_and_reads_project_id() {
         .unwrap();
     let item = outcome.item.expect("写入条目");
     assert_eq!(item.project_id.as_deref(), Some("p1"));
-    assert_eq!(item.scope, Scope::Personal, "笔记是个人范围，项目 id 只当标签");
+    assert_eq!(
+        item.scope,
+        Scope::Personal,
+        "笔记是个人范围，项目 id 只当标签"
+    );
     let read = store.item(&item.id).unwrap().unwrap();
     assert_eq!(read.project_id.as_deref(), Some("p1"));
     assert_eq!(read.scope, Scope::Personal);
