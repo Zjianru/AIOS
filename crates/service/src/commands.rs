@@ -16,6 +16,8 @@ pub struct CommandFact {
     pub program: String,
     pub failed: bool,
     pub result: String,
+    /// call→result 的时长（毫秒）：命令行「总时长」累加用。
+    pub duration_ms: u64,
     /// 结果事件时间（unix 毫秒）：监控按用户时区落天用。
     pub time: u64,
 }
@@ -30,7 +32,7 @@ pub struct RepeatedCommand {
 
 /// 一次会话里的 bash 命令事实，按工具结果顺序。
 pub fn command_facts(events: &[session::Event]) -> Vec<CommandFact> {
-    let mut calls: HashMap<String, String> = HashMap::new();
+    let mut calls: HashMap<String, (String, u64)> = HashMap::new();
     let mut facts = Vec::new();
     for event in events {
         match &event.kind {
@@ -49,13 +51,13 @@ pub fn command_facts(events: &[session::Event]) -> Vec<CommandFact> {
                             .map(str::to_owned)
                     })
                     .unwrap_or_default();
-                calls.insert(call_id.clone(), command);
+                calls.insert(call_id.clone(), (command, event.time));
             }
             EventKind::ToolResult { message, error, .. } => {
                 let Some(id) = message.tool_call_id.as_deref() else {
                     continue;
                 };
-                let Some(command) = calls.get(id).cloned() else {
+                let Some((command, started_at)) = calls.get(id).cloned() else {
                     continue;
                 };
                 let result = message
@@ -70,6 +72,7 @@ pub fn command_facts(events: &[session::Event]) -> Vec<CommandFact> {
                     command,
                     failed: command_failed(error.is_some(), &result),
                     result,
+                    duration_ms: event.time.saturating_sub(started_at),
                     time: event.time,
                 });
             }
@@ -186,6 +189,48 @@ mod tests {
         assert!(!command_failed(false, "ok\n[exit code: 0]"));
         assert!(command_failed(false, "[killed by signal: 9]"));
     }
+    #[test]
+    fn command_fact_duration_is_the_call_to_result_span() {
+        let bash = |call: &str, time: u64, command: &str| {
+            session::Event::new(
+                1,
+                time,
+                EventKind::ToolCall {
+                    turn: 1,
+                    step: 1,
+                    call_id: call.to_owned(),
+                    name: "bash".to_owned(),
+                    arguments: serde_json::json!({"command": command}).to_string(),
+                },
+            )
+        };
+        let result = |call: &str, time: u64, text: &str, error: bool| {
+            session::Event::new(
+                2,
+                time,
+                EventKind::ToolResult {
+                    turn: 1,
+                    step: 1,
+                    message: model::Message::tool_result(call, text, error),
+                    error: None,
+                    meta: None,
+                },
+            )
+        };
+        let events = vec![
+            bash("c1", 1_000, "cargo test -q"),
+            result("c1", 1_500, "ok", false),
+            bash("c2", 2_000, "cargo test -q"),
+            result("c2", 2_050, "bad\n[exit code: 1]", false),
+        ];
+        let facts = command_facts(&events);
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].duration_ms, 500, "第一条 call→result 500ms");
+        assert_eq!(facts[1].duration_ms, 50, "第二条 call→result 50ms");
+        assert!(!facts[0].failed);
+        assert!(facts[1].failed, "退出码非 0 记失败");
+    }
+
     fn bash(call: &str, command: &str) -> session::Event {
         session::Event::new(
             1,

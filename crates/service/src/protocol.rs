@@ -2453,7 +2453,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 53;
+pub const PROTOCOL_VERSION: u64 = 54;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2753,6 +2753,23 @@ pub struct MonitorUsageRow {
     #[serde(rename = "costUsd", default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     pub unpriced: bool,
+    /// 工具行「最近一次」：最后一次工具调用的 unix 毫秒；只有工具行有，没采到就不写。
+    #[serde(
+        rename = "lastUsedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_used_at: Option<i64>,
+    /// 命令行的失败次数；只有命令行有，没采到就不写。
+    #[serde(rename = "failed", default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<u64>,
+    /// 命令行的合计时长（毫秒）；只有命令行有，没采到就不写。
+    #[serde(
+        rename = "durationMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub duration_ms: Option<u64>,
 }
 
 /// 任务卡/在跑卡共用的一条任务摘要；项目归属先留 Option（None=个人）。

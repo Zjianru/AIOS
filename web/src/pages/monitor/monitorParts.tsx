@@ -157,6 +157,7 @@ export function RankRow({
   max,
   color,
   right,
+  sub,
   mono,
   onClick,
 }: {
@@ -165,6 +166,7 @@ export function RankRow({
   max: number;
   color: string;
   right?: React.ReactNode;
+  sub?: React.ReactNode;
   mono?: boolean;
   onClick?: () => void;
 }) {
@@ -176,6 +178,7 @@ export function RankRow({
         <span className="flex-1" />
         {right ? <span className="shrink-0 text-1 text-ink-3">{right}</span> : null}
       </span>
+      {sub ? <span data-kind="rank-sub" className="mt-0.5 block truncate text-1 text-ink-3">{sub}</span> : null}
       <span className="mt-1 block h-1 overflow-hidden rounded-full bg-line">
         <span
           className="block h-full rounded-full"

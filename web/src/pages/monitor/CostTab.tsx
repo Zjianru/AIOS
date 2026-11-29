@@ -17,6 +17,7 @@ import { monitorSnapshot } from '@/data/service';
 import type { MonitorDay, MonitorTaskSummary, MonitorUsageRow } from '@/data/service';
 import type { MonitorDayGroup } from '@/data/generated/MonitorDayGroup';
 import { Card, Donut, Kpi, Missing, RankRow, Segmented, fmtClock } from './monitorParts';
+import { commandRankSub, modelRankSub, toolRankSub } from './rankSub';
 
 const MODEL_COLOR = 'var(--kf-c1)';
 const TOOL_COLOR = 'var(--kf-c4)';
@@ -365,7 +366,7 @@ export function CostTab() {
         {loading ? <span className="text-1 text-ink-3">刷新中…</span> : null}
         {projectFilter ? (
           <span className="text-1 text-ink-3" data-kind="project-scope-note">
-            选了项目时，每天的花费和排行只算这个项目；在忙和时间环拆不开，还是全部任务的。
+            选了项目时，每天的花费和排行只算这个项目；在忙和时间环拆不开项目，选了项目时不显示。
           </span>
         ) : null}
       </div>
@@ -393,7 +394,7 @@ export function CostTab() {
         <Kpi
           label="在忙"
           value={busyMs == null ? <Missing what="无法按项目拆" /> : fmtClock(busyMs / 1000)}
-          sub={'模型 ' + fmtClock((rings?.requestMs ?? 0) / 1000) + ' · 工具 ' + fmtClock((rings?.toolMs ?? 0) / 1000)}
+          sub={projectFilter ? undefined : '模型 ' + fmtClock((rings?.requestMs ?? 0) / 1000) + ' · 工具 ' + fmtClock((rings?.toolMs ?? 0) / 1000)}
         />
       </div>
 
@@ -416,7 +417,9 @@ export function CostTab() {
             missing={projectFilter ? <Missing what="无法按项目拆开" /> : <Missing what="时长没采到" />}
           />
           <p className="mt-1 text-1 text-ink-3" data-kind="time-ring-missing">
-            等首字 / 没采到：内核没给分段，照实不画。
+            {projectFilter
+              ? '在忙和时间环拆不开项目，选了项目时不显示。'
+              : '等首字 / 没采到：内核没给分段，照实不画。'}
           </p>
         </div>
       </div>
@@ -432,6 +435,7 @@ export function CostTab() {
                 max={Math.max(1, ...models.map((item) => item.requests))}
                 color={MODEL_COLOR}
                 mono
+                sub={modelRankSub(row)}
                 right={formatUsd(row.costUsd, row.unpriced)}
               />
             ))
@@ -449,6 +453,7 @@ export function CostTab() {
                 max={Math.max(1, ...tools.map((item) => item.requests))}
                 color={TOOL_COLOR}
                 mono
+                sub={toolRankSub(row)}
               />
             ))
           ) : (
@@ -465,6 +470,7 @@ export function CostTab() {
                 max={Math.max(1, ...commands.map((item) => item.requests))}
                 color={CMD_COLOR}
                 mono
+                sub={commandRankSub(row)}
               />
             ))
           ) : (

@@ -545,7 +545,7 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     await expect(page.locator('[data-kind="rank-row"]').filter({ hasText: 'Kind 对话 · Kind 模型' })).toHaveCount(1);
     await page.locator('[data-kind="monitor-project-tag"][data-project="' + projectA + '"]').click();
     await expect(page.locator('[data-kind="project-scope-note"]')).toHaveText(
-      '选了项目时，每天的花费和排行只算这个项目；在忙和时间环拆不开，还是全部任务的。',
+      '选了项目时，每天的花费和排行只算这个项目；在忙和时间环拆不开项目，选了项目时不显示。',
     );
     await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '花费' })).toContainText('项目甲');
     await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '花费' })).not.toContainText('不混全量');
@@ -569,6 +569,97 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     const visibleText = await context.evaluate((element) => (element as HTMLElement).innerText);
     expect(visibleText).not.toContain('模型回复');
     await expect(context.locator('[data-kind="live-context-reply"]')).toHaveCount(1);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('监控排行副行与项目筛选：模型 tokens、工具最近一次、命令失败/总时长走真内核', async ({ page, request }) => {
+  test.setTimeout(240_000);
+  const fixture = await startKernelFixture({ t030: 'bash' });
+  try {
+    await page.goto(urlOf(fixture));
+    await sendKind(page, '用 bash 看一下 hello.txt 再改判重');
+    await expect(page.locator('[data-kind="task-result"][data-state="review"]').last()).toBeVisible({
+      timeout: 90_000,
+    });
+
+    // 真内核派出的任务先归到项目，再用真协议读同一份 monitor 事实。
+    const created = await apiPost(request, fixture, {
+      method: 'project_create',
+      name: '监控项目',
+      goal: '看排行',
+    });
+    const projectId = ((await created.json()) as { project: { id: string } }).project.id;
+    const workResponse = await apiPost(request, fixture, { method: 'work' });
+    const work = (await workResponse.json()) as { tasks: { id: string; title: string }[] };
+    const task = work.tasks.find((item) => item.title.includes('用 bash'));
+    expect(task, 'Kind 派出的任务应在工作快照里').toBeTruthy();
+    const assigned = await apiPost(request, fixture, {
+      method: 'task_set_project',
+      taskId: task!.id,
+      projectId,
+    });
+    expect(assigned.ok()).toBeTruthy();
+
+    await page.goto(urlOf(fixture, '#monitor?p=' + encodeURIComponent(projectId)));
+    await expect(page.locator('[data-page="monitor"]')).toBeVisible({ timeout: 30_000 });
+    await page.locator('[data-tab="cost"]').getByRole('button', { name: '本月', exact: true }).click();
+
+    const snapshotResponse = await apiPost(request, fixture, {
+      method: 'monitor-snapshot',
+      range: 'month',
+      timezone: 'Asia/Shanghai',
+    });
+    const snapshot = (await snapshotResponse.json()) as {
+      models: { key: string; projectId?: string | null; inputTokens: number; outputTokens: number; cacheReadTokens: number }[];
+      tools: { key: string; projectId?: string | null; lastUsedAt?: number | null }[];
+      commands: { key: string; projectId?: string | null; failed?: number | null; durationMs?: number | null }[];
+    };
+    const projectModels = snapshot.models.filter((row) => row.projectId === projectId);
+    const projectTools = snapshot.tools.filter((row) => row.projectId === projectId);
+    const projectCommands = snapshot.commands.filter((row) => row.projectId === projectId);
+    expect(projectModels.length, '项目模型行').toBe(1);
+    expect(projectModels[0].inputTokens).toBe(50);
+    expect(projectModels[0].outputTokens).toBe(15);
+    expect(projectModels[0].cacheReadTokens).toBe(0);
+    const readRow = projectTools.find((row) => row.key === 'read');
+    expect(readRow?.lastUsedAt, '工具行有最近一次').toBeGreaterThan(0);
+    const printfRow = projectCommands.find((row) => row.key === 'printf');
+    expect(printfRow?.failed, '命令行有失败数').not.toBeUndefined();
+    expect(printfRow?.durationMs, '命令行有总时长').toBeGreaterThan(0);
+
+    const rankRow = (text: string) =>
+      page.locator('[data-kind="rank-row"]').filter({ hasText: text }).first();
+    await expect(rankRow('deepseek-flash').locator('[data-kind="rank-sub"]')).toHaveText('输入 50 · 输出 15');
+    await expect(rankRow('read').locator('[data-kind="rank-sub"]')).toContainText('最近一次');
+    await expect(rankRow('printf').locator('[data-kind="rank-sub"]')).toContainText(
+      '失败 ' + printfRow!.failed + ' · 总时长',
+    );
+    await expect(rankRow('deepseek-flash').locator('[data-kind="rank-sub"]')).not.toContainText('读缓存');
+
+    // 数字跟筛选：Token/模型请求用项目行合计，不拿全站数冒充。
+    const kpis = page.locator('[data-kind="kpis"] [data-kind="kpi"]');
+    await expect(kpis.filter({ hasText: 'Token' })).toHaveText(/Token\s*65\s*输入 50 · 输出 15/);
+    await expect(kpis.filter({ hasText: '模型请求' })).toHaveText(/模型请求\s*5\s*工具调用 4 次/);
+    const busyKpi = kpis.filter({ hasText: '在忙' });
+    await expect(busyKpi).toContainText('无法按项目拆');
+    await expect(busyKpi).not.toContainText('模型 ');
+    await expect(page.locator('[data-kind="project-scope-note"]')).toHaveText(
+      '选了项目时，每天的花费和排行只算这个项目；在忙和时间环拆不开项目，选了项目时不显示。',
+    );
+    await expect(page.locator('[data-kind="time-ring-missing"]')).toHaveText(
+      '在忙和时间环拆不开项目，选了项目时不显示。',
+    );
+
+    // 全站筛选：同一项目行的 token 不随筛选变形，在忙重新显示。
+    await page.locator('[data-kind="monitor-project-tag"]').filter({ hasText: '全部项目' }).click();
+    const allProjectRow = page
+      .locator('[data-kind="rank-row"]')
+      .filter({ hasText: '监控项目 · deepseek-flash' })
+      .first();
+    await expect(allProjectRow.locator('[data-kind="rank-sub"]')).toHaveText('输入 50 · 输出 15');
+    await expect(kpis.filter({ hasText: '在忙' })).not.toContainText('无法按项目拆');
   } finally {
     await fixture.close();
   }
