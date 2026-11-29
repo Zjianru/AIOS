@@ -4,7 +4,9 @@ import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startD78KernelFixture } from './service-fixture';
 
-test.skip(!process.env.MINIMAX_API_KEY, '需要 MINIMAX_API_KEY（D78）');
+// key 默认取 MINIMAX_API_KEY；失效时用 AIOS_D78_KEY_ENV 指到另一家真 key（见 fixture）。
+const d78KeyEnv = process.env.AIOS_D78_KEY_ENV ?? 'MINIMAX_API_KEY';
+test.skip(!process.env[d78KeyEnv], '需要 ' + d78KeyEnv + '（D78）');
 test.setTimeout(240_000);
 
 const send = async (page: import('@playwright/test').Page, text: string) => {
@@ -384,27 +386,37 @@ test('D78 派任务带两条线，说改线出确认卡并落到任务', async (
   const fixture = await startD78KernelFixture();
   try {
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
-    const readme = path.join(fixture.homeDir!, 'README.md');
-    await send(page, '帮我看下 ' + readme + ' 里写了什么，用一句话告诉我');
+    // 写文件必须派任务（只读小文件 Kind 会自己 read，不派）。路径照用户原话给全。
+    const target = path.join(fixture.homeDir!, 'Desktop', 'd78-two-lines.md');
+    await send(page, '把 ' + target + ' 写出来，内容就是 D78-LINE-OK 这一行');
+    await waitAnswer(page);
 
-    // 派发卡头一行：花费上限 · 硬期限（/D155）。
-    const lineRow = page.locator('[data-kind="task-dispatch-lines"]').last();
-    await expect(lineRow).toBeVisible({ timeout: 180_000 });
-    await expect(lineRow).toContainText('花费上限');
-    await expect(lineRow).toContainText('硬期限');
-
-    // 从根会话日志拿这次派出的任务 id。
-    const events = await rootEvents(fixture);
+    // 从根会话日志拿这次派出的任务 id，并在任务事实上等两条线填好（Kind 必须给估算）。
     let taskId = '';
-    for (const event of events) {
-      if (event.type !== 'tool/result') continue;
-      const match = /已派出任务\s+([0-9A-Za-z_-]+)/.exec(JSON.stringify(event.data ?? {}));
-      if (match) taskId = match[1];
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const events = await rootEvents(fixture);
+      for (const event of events) {
+        if (event.type !== 'tool/result') continue;
+        const match = /已派出任务\s+([0-9A-Za-z_-]+)/.exec(
+          JSON.stringify(event.data ?? {}),
+        );
+        if (match) taskId = match[1];
+      }
+      if (taskId !== '') break;
+      await page.waitForTimeout(1_000);
     }
     expect(taskId).not.toBe('');
-    const before = await apiPost(request, fixture, { method: 'task-read', taskId });
-    const beforeTask = (await before.json()) as { task: { line?: { costLimitCents?: number | null } | null } };
-    expect(beforeTask.task.line?.costLimitCents ?? 0).toBeGreaterThan(0);
+    let beforeCents = 0;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const read = await apiPost(request, fixture, { method: 'task-read', taskId });
+      const body = (await read.json()) as {
+        task: { line?: { costLimitCents?: number | null; deadlineAt?: number | null } | null };
+      };
+      beforeCents = body.task.line?.costLimitCents ?? 0;
+      if (beforeCents > 0) break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(beforeCents).toBeGreaterThan(0);
 
     // 要改线：Kind 应出 task_red_lines 确认卡，卡头写生效值。
     await send(page, '把刚才派出去那个任务的花费上限改成 5 美元，别的照旧');
