@@ -663,7 +663,8 @@ mod index_tests {
             .append(&[session::EventKind::UserMessage {
                 turn: 1,
                 step: 1,
-                message: model::Message::user_text("用户说了一句要紧的话"),
+                message: model::Message::user_text("用户说了一句要紧的话")
+                    .with_origin(model::MessageOrigin::User),
             }])
             .unwrap();
         store
