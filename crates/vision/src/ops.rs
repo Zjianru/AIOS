@@ -95,7 +95,8 @@ pub fn dominant_colors(image: &RgbaImage, count: usize) -> Vec<(String, f64)> {
 /// 再把每个像素映到最近的调色板色。给矢量化的 colors 上限用。
 pub fn limit_palette(image: &RgbaImage, colors: usize) -> RgbaImage {
     let colors = colors.clamp(1, 16);
-    let mut buckets: std::collections::HashMap<(u8, u8, u8), (u64, u64, u64, u64)> =
+    type Bucket = (u64, u64, u64, u64);
+    let mut buckets: std::collections::HashMap<(u8, u8, u8), Bucket> =
         std::collections::HashMap::new();
     for pixel in image.pixels() {
         if pixel[3] < 16 {
@@ -112,8 +113,8 @@ pub fn limit_palette(image: &RgbaImage, colors: usize) -> RgbaImage {
     if buckets.is_empty() {
         return image.clone();
     }
-    let mut rows: Vec<((u8, u8, u8), (u64, u64, u64, u64))> = buckets.into_iter().collect();
-    rows.sort_by(|left, right| right.1.3.cmp(&left.1.3));
+    let mut rows: Vec<((u8, u8, u8), Bucket)> = buckets.into_iter().collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.1.3));
     let palette: Vec<[u8; 3]> = rows
         .into_iter()
         .take(colors)
@@ -432,10 +433,11 @@ pub fn trace_svg(image: &RgbaImage, color: bool) -> Result<String, String> {
         vtracer::Config::default()
     } else {
         // 灰度分层：保留 steps 级灰阶，不再退化成黑白二值。
-        let mut config = vtracer::Config::default();
-        config.color_precision = 8;
-        config.layer_difference = 1;
-        config
+        vtracer::Config {
+            color_precision: 8,
+            layer_difference: 1,
+            ..vtracer::Config::default()
+        }
     };
     let svg = vtracer::convert(color_image, config)?;
     Ok(svg.to_string())
