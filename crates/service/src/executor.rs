@@ -895,7 +895,7 @@ impl TaskRuntime {
                     lines.push(format!("Kind 的补充（不算用户要求）：{note}"));
                 }
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("用户原话：{note}"));
+                    lines.push(format!("Kind 的说明：{note}"));
                 }
                 if let Some(gate) = self
                     .store
@@ -947,7 +947,7 @@ impl TaskRuntime {
                     lines.push(format!("Kind 的补充（不算用户要求）：{note}"));
                 }
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("用户原话：{note}"));
+                    lines.push(format!("Kind 的说明：{note}"));
                 }
                 if let Some(report) = task.latest_report() {
                     lines.push(format!("上一轮报告：{}", report.summary));
@@ -973,7 +973,7 @@ impl TaskRuntime {
                     .unwrap_or_else(|| ("unknown".to_owned(), String::new()));
                 lines.push("接着做：上一次没交出可用的结果。".to_owned());
                 if let Some(note) = note.filter(|note| !note.trim().is_empty()) {
-                    lines.push(format!("用户原话：{note}"));
+                    lines.push(format!("Kind 的说明：{note}"));
                 }
                 lines.push(format!("上一次报告（{state}）：{summary}"));
                 match task.effective_write_scope() {

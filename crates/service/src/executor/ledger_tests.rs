@@ -129,6 +129,49 @@ fn continue_package_appends_the_ledger_for_every_cause() {
     assert!(package.contains("缺文件"), "{package}");
 }
 
+/// T080：接着做任务包里的判断说明是 Kind 的话，标「Kind 的说明」；第一版的用户原话
+/// 仍标「用户原话」（那是核对过的原话），两者不混。
+#[test]
+fn continue_package_labels_kind_note_as_kind_words_not_user_quote() {
+    let (directory, runtime) = open_runtime();
+    let store = Store::open(directory.path().join(TASKS_DB_FILE)).unwrap();
+    let task = new_task(directory.path(), vec!["别加新依赖".to_owned()]);
+    let attempt = store.begin_attempt(&task.id, 1).unwrap();
+    let report = store
+        .record_report(
+            &task.id,
+            attempt,
+            NewReport {
+                state: ReportState::Blocked,
+                origin: ReportOrigin::Agent,
+                summary: "缺文件".to_owned(),
+                question: None,
+            },
+            2,
+        )
+        .unwrap();
+    let task = store.task(&task.id).unwrap().unwrap();
+    let package = runtime
+        .continue_package(
+            &task,
+            &tasks::ContinueCause::AfterReport { report },
+            Some("Kind 自己的判断：先补测试"),
+        )
+        .unwrap();
+    assert!(
+        package.contains("Kind 的说明：Kind 自己的判断：先补测试"),
+        "{package}"
+    );
+    assert!(
+        !package.contains("用户原话：Kind 自己的判断"),
+        "Kind 的话不标成用户原话：{package}"
+    );
+    assert!(
+        package.contains("用户原话："),
+        "第一版核对过的原话标签保持：{package}"
+    );
+}
+
 #[test]
 fn prepare_reports_the_ledger_limit_as_a_blocking_missing_item() {
     let (directory, runtime) = open_runtime();
