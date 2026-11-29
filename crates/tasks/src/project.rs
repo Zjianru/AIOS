@@ -102,7 +102,11 @@ impl ProjectStore {
         ensure_column(&conn, "touched_at", "touched_at INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "color", "color TEXT NOT NULL DEFAULT ''")?;
         ensure_column(&conn, "note_text", "note_text TEXT NOT NULL DEFAULT ''")?;
-        ensure_column(&conn, "note_written_at", "note_written_at INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(
+            &conn,
+            "note_written_at",
+            "note_written_at INTEGER NOT NULL DEFAULT 0",
+        )?;
         conn.execute(
             "UPDATE project SET touched_at = created_at WHERE touched_at = 0",
             [],
