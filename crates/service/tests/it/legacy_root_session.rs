@@ -228,10 +228,12 @@ async fn local_file_allows_only_paths_said_in_the_root_conversation() {
     let silent = dir.path().join("silent.txt");
     let answered = dir.path().join("answered.txt");
     let tool_only = dir.path().join("tool-only.txt");
+    let program_only = dir.path().join("program-only.txt");
     std::fs::write(&said, "said").unwrap();
     std::fs::write(&silent, "silent").unwrap();
     std::fs::write(&answered, "answered").unwrap();
     std::fs::write(&tool_only, "tool").unwrap();
+    std::fs::write(&program_only, "program").unwrap();
     host.append_user_message_for_test(&format!("看下 {}", said.display()))
         .await
         .unwrap();
@@ -241,6 +243,12 @@ async fn local_file_allows_only_paths_said_in_the_root_conversation() {
     host.append_tool_result_for_test(&format!("glob 结果：{}", tool_only.display()))
         .await
         .unwrap();
+    host.append_program_message_for_test(
+        "task-report:task-1:report-1",
+        &format!("任务报回写到 {}", program_only.display()),
+    )
+    .await
+    .unwrap();
     assert!(
         host.local_file_allowed(
             said.to_str().unwrap(),
@@ -256,7 +264,7 @@ async fn local_file_allows_only_paths_said_in_the_root_conversation() {
         .await,
         "Kind 回答里出现的路径要放通"
     );
-    for denied in [&silent, &tool_only] {
+    for denied in [&silent, &tool_only, &program_only] {
         assert!(
             !host
                 .local_file_allowed(
@@ -264,7 +272,7 @@ async fn local_file_allows_only_paths_said_in_the_root_conversation() {
                     &std::fs::canonicalize(denied).unwrap()
                 )
                 .await,
-            "只出现在工具结果里的路径不能放通"
+            "只出现在程序消息/工具结果里的路径不能放通"
         );
     }
     host.shutdown().await;

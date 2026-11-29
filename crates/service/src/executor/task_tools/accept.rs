@@ -68,6 +68,8 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
     let constraints = parse_constraints(args)?;
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
+    // 两条红线都必填：只给一条也拒（D155）。
+    super::require_red_line_estimates(estimate_cost_usd, estimate_minutes)?;
     Ok(TaskAcceptArgs {
         title,
         quote,
@@ -116,10 +118,13 @@ impl TaskAcceptTool {
 
                     "constraints": {"type": "array", "items": {"type": "string"}, "description": "The user's hard requirements (must/never rules), each copied verbatim from a user message. Omit when the user stated none. Every string is checked against the originating conversation and the whole call is rejected if one is not verbatim user text."}
                 },
-                "required": ["title", "quote", "requirement", "dod"]
+                "required": ["title", "quote", "requirement", "dod", "estimate_cost_usd", "estimate_minutes"]
         });
         super::graph::red_line_params(&mut parameters["properties"]);
-        Self { runtime, parameters }
+        Self {
+            runtime,
+            parameters,
+        }
     }
 }
 
@@ -129,7 +134,7 @@ impl Tool for TaskAcceptTool {
     }
 
     fn description(&self) -> &str {
-        "When the user wants a file changed (even a single typo), a command run, or an investigation that reads more than one or two files, call task_accept to dispatch a task; then reply in the user's language with what you dispatched and the result you expect. Always pass quote: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Put Kind's understanding in requirement and any Kind-only addition in kind_note, not in quote. Omit write_scope for a read-only investigation; for a writing task follow the write_scope description. If the user wants a file written but gave no path, do not ask for content/audience/format and do not call ask_user_question: load aios-tasks, then propose confirm_write_scope with one concrete path. Use ask_user_question only when the user gave a path but not yet what to write. Pass project only when the task clearly belongs to one of the fixed block's projects; ask the user if unsure and never infer it from cwd. Pass worktree=true only when the user explicitly asked for a git worktree. The result arrives later as a task_report message; the user already sees a card. If the user later asks how a task is going, call task_status once before answering."
+        "When the user wants a file changed (even a single typo), a command run, or an investigation that reads more than one or two files, call task_accept to dispatch a task; then answer in the user's language with what you dispatched and the result you expect. If one message contains several unrelated things, dispatch them as separate tasks, one task per thing; do not split one thing into several. Always pass quote: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Put Kind's understanding in requirement and any Kind-only addition in kind_note, not in quote. Omit write_scope for a read-only investigation; for a writing task follow the write_scope description. If the user wants a file written but gave no path, do not ask for content/audience/format and do not call ask_user_question: load aios-tasks, then propose confirm_write_scope with one concrete path. Use ask_user_question only when the user gave a path but not yet what to write. A task may belong to at most one project: pass project only when the task clearly belongs to one of the fixed block's projects. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. Pass worktree=true only when the user explicitly asked for a git worktree. The result arrives later as a task_report message; the user already sees a card. If the user later asks how a task is going, call task_status once before answering."
     }
 
     fn parameters(&self) -> &Value {
@@ -177,5 +182,58 @@ impl Tool for TaskAcceptTool {
                 Err(failure) => ToolResult::error(call.id, failure),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod red_line_required_tests {
+    use super::*;
+
+    fn accept_args(extra: Value) -> Value {
+        let mut args = json!({
+            "title": "任务",
+            "quote": "原话",
+            "requirement": "要求",
+            "dod": "做好",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args
+    }
+
+    #[test]
+    fn both_red_line_estimates_are_required() {
+        let Err(missing) = parse_accept_args(&accept_args(json!({}))) else {
+            panic!("两条都没给要拒");
+        };
+        assert!(
+            missing.message.contains("两条红线都要有"),
+            "{}",
+            missing.message
+        );
+        let Err(only_cost) = parse_accept_args(&accept_args(json!({"estimate_cost_usd": 1.0})))
+        else {
+            panic!("只给花费要拒");
+        };
+        assert!(
+            only_cost.message.contains("estimate_minutes"),
+            "{}",
+            only_cost.message
+        );
+        let Err(only_time) = parse_accept_args(&accept_args(json!({"estimate_minutes": 5.0})))
+        else {
+            panic!("只给时长要拒");
+        };
+        assert!(
+            only_time.message.contains("estimate_cost_usd"),
+            "{}",
+            only_time.message
+        );
+        let both = parse_accept_args(&accept_args(
+            json!({"estimate_cost_usd": 1.0, "estimate_minutes": 5.0}),
+        ))
+        .expect("两条都给要过");
+        assert_eq!(both.estimate_minutes, Some(5.0));
     }
 }

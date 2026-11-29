@@ -3130,3 +3130,108 @@ async fn t105_exec_lines_update_round_trips_and_emits() {
     assert_eq!(event.event_type, "settings/changed");
     assert_eq!(event.data["keys"], serde_json::json!(["exec"]));
 }
+
+fn line_task(title: &str) -> tasks::NewTask {
+    tasks::NewTask {
+        title: title.to_owned(),
+        requirement: "改线".to_owned(),
+        dod: "好看".to_owned(),
+        cwd: std::path::PathBuf::from("/tmp"),
+        conversation: tasks::ConversationId::new("kind-t123"),
+        model: tasks::ModelChoice {
+            connection: "deepseek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            effort_wanted: "high".to_owned(),
+        },
+        tools: Vec::new(),
+        quote: None,
+        quote_source: None,
+        kind_note: None,
+        project_id: None,
+        cwd_source: None,
+    }
+}
+
+/// D175：改执行默认阈值/开关，只给「没单独改过」的总任务发 task-changed（五个显示面靠它重读）。
+#[tokio::test]
+async fn exec_defaults_change_pushes_task_changed_for_affected_roots() {
+    let dir = tempdir().unwrap();
+    let host = host(dir.path()).await;
+    let runtime = host.task_runtime().expect("任务执行者").clone();
+    runtime.set_pump_paused(true);
+    let store = runtime.store();
+    let plain = store
+        .create_task(line_task("跟默认的总任务"), 1_790_000_000_000)
+        .unwrap();
+    store
+        .update_red_line(&plain.id, |line| {
+            // 远未来：避免 exec 默认变更后的即时红线检查把这件暂停（那是另一个事实变化）。
+            line.deadline_at = Some(1_900_000_000_000);
+        })
+        .unwrap();
+    let owned = store
+        .create_task(line_task("单独改过的总任务"), 1_790_000_000_010)
+        .unwrap();
+    store
+        .update_red_line(&owned.id, |line| {
+            line.deadline_at = Some(1_900_000_000_000);
+            line.yellow_pct = Some(20);
+            line.red_pct = Some(70);
+            line.color = Some(false);
+            line.notify = Some(true);
+        })
+        .unwrap();
+
+    let mut changed = host.subscribe_task_changed().expect("task-changed 通道");
+    while changed.try_recv().is_ok() {}
+    let mut events = host.subscribe_events();
+    host.dispatch(Call::ExecLinesUpdate(service::ExecLinesUpdateRequest {
+        yellow_pct: Some(10),
+        red_pct: None,
+        color: None,
+        notify: None,
+    }))
+    .await
+    .expect("update lines");
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("settings event")
+        .expect("channel");
+    assert_eq!(event.event_type, "settings/changed");
+    assert_eq!(event.data["keys"], serde_json::json!(["exec"]));
+
+    let first = tokio::time::timeout(Duration::from_secs(2), changed.recv())
+        .await
+        .expect("task-changed")
+        .expect("channel");
+    assert_eq!(
+        first,
+        plain.id.as_str(),
+        "没单独改过的总任务要收到 task-changed"
+    );
+    assert!(
+        changed.try_recv().is_err(),
+        "四项都单独改过的总任务不受默认变化影响，不该被推"
+    );
+}
+
+/// 没有受影响的总任务时只发 settings/changed，不乱发 task-changed。
+#[tokio::test]
+async fn exec_defaults_change_without_affected_roots_skips_task_changed() {
+    let dir = tempdir().unwrap();
+    let host = host(dir.path()).await;
+    let runtime = host.task_runtime().expect("任务执行者").clone();
+    runtime.set_pump_paused(true);
+    let mut changed = host.subscribe_task_changed().expect("task-changed 通道");
+    while changed.try_recv().is_ok() {}
+    host.dispatch(Call::ExecLinesUpdate(service::ExecLinesUpdateRequest {
+        yellow_pct: Some(5),
+        red_pct: None,
+        color: None,
+        notify: None,
+    }))
+    .await
+    .expect("update lines");
+    // 推送在 dispatch 内同步发出：返回后立刻就能判定，不 sleep 等。
+    assert!(changed.try_recv().is_err(), "没有总任务时不发 task-changed");
+}

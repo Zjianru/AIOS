@@ -709,7 +709,8 @@ async fn cancel_then_restart_delivers_program_message_exactly_once() {
         .unwrap();
     agent
         .send(
-            UserMessage::text_with_request_id("任务报回了", "task-report:t:r"),
+            UserMessage::text_with_request_id("任务报回了", "task-report:t:r")
+                .as_program("follow-up"),
             Delivery::FollowUp,
         )
         .await

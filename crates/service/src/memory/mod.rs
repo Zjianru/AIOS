@@ -22,12 +22,10 @@ pub struct MemoryRuntime {
     data_dir: std::path::PathBuf,
 }
 
-/// 这条 user 消息是不是用户自己发的（程序送来的不算）；索引和「记住」的闸共用同一张表。
+/// 这条 user 消息是不是用户自己打的（程序送来的不算）；索引和「记住」的闸共用
+/// 同一个读口（agent::is_typed_user_message 读消息来源字段，旧日志在 helper 里回退）。
 pub(crate) fn user_message_sent(message: &model::Message) -> bool {
-    if crate::program_messages::is_program_message(message) {
-        return false;
-    }
-    matches!(message.source, model::MessageSource::User { .. })
+    agent::is_typed_user_message(message)
 }
 
 fn project_name(data_dir: &std::path::Path, id: &str) -> Option<String> {
@@ -90,7 +88,7 @@ impl MemoryRuntime {
                     item.id,
                     item.title,
                     one_line_description(item),
-                    item.scope.as_str(),
+                    item.effective_scope().as_str(),
                     item.binding.as_str(),
                     item.project_id
                         .as_deref()
@@ -665,7 +663,8 @@ mod index_tests {
             .append(&[session::EventKind::UserMessage {
                 turn: 1,
                 step: 1,
-                message: model::Message::user_text("用户说了一句要紧的话"),
+                message: model::Message::user_text("用户说了一句要紧的话")
+                    .with_origin(model::MessageOrigin::User),
             }])
             .unwrap();
         store
@@ -882,7 +881,7 @@ mod project_page_scope_tests {
     #[test]
     fn memory_page_scope_filters_by_project() {
         let dir = tempfile::tempdir().unwrap();
-        let runtime = MemoryRuntime::open(dir.path()).unwrap();
+        let runtime = Arc::new(MemoryRuntime::open(dir.path()).unwrap());
         runtime
             .store()
             .write(
@@ -916,8 +915,33 @@ mod project_page_scope_tests {
                 &WriteContext::user(),
             )
             .unwrap();
-        let response = page::read(
-            Some(&Arc::new(runtime)),
+        let note = runtime
+            .store()
+            .write_with_relation(
+                MemoryWrite {
+                    project_id: Some("p1".to_owned()),
+                    op: WriteOp::Note {
+                        title: "项目笔记".to_owned(),
+                        summary: String::new(),
+                        body: "Kind 记的项目事".to_owned(),
+                        source_kind: "kind".to_owned(),
+                        source_ref: "turn:1".to_owned(),
+                    },
+                    keys: Vec::new(),
+                    relation: None,
+                    valid_from: None,
+                    source_quote: None,
+                },
+                &WriteContext::kind(),
+            )
+            .unwrap()
+            .item
+            .unwrap();
+        assert_eq!(note.scope, Scope::Personal);
+        assert_eq!(note.project_id.as_deref(), Some("p1"));
+
+        let project = page::read(
+            Some(&runtime),
             None,
             &[],
             &crate::protocol::MemoryReadRequest {
@@ -926,9 +950,27 @@ mod project_page_scope_tests {
             },
         )
         .unwrap();
-        assert_eq!(response.about_you.len(), 1);
-        assert_eq!(response.about_you[0].title, "项目规则");
-        assert_eq!(response.entries.len(), 0);
-        assert!(response.diary.is_empty());
+        assert_eq!(project.about_you.len(), 1);
+        assert_eq!(project.about_you[0].title, "项目规则");
+        assert_eq!(project.entries.len(), 0);
+        assert_eq!(project.notes.len(), 1, "打了项目标签的个人笔记进项目读口");
+        assert_eq!(project.notes[0].scope, "personal");
+        assert_eq!(project.notes[0].project_id.as_deref(), Some("p1"));
+        assert!(project.diary.is_empty());
+
+        let personal = page::read(
+            Some(&runtime),
+            None,
+            &[],
+            &crate::protocol::MemoryReadRequest {
+                scope: Some("personal".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(personal.about_you.len(), 1);
+        assert_eq!(personal.about_you[0].title, "个人规则");
+        assert_eq!(personal.notes.len(), 1, "笔记在个人读口也在");
+        assert_eq!(personal.notes[0].id, note.id);
     }
 }

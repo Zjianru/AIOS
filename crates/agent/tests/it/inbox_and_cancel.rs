@@ -917,7 +917,8 @@ async fn cancel_clears_only_user_messages_and_keeps_program_messages() {
         .unwrap();
     agent
         .send(
-            UserMessage::text_with_request_id("任务报回了", "task-report:t:r"),
+            UserMessage::text_with_request_id("任务报回了", "task-report:t:r")
+                .as_program("follow-up"),
             Delivery::FollowUp,
         )
         .await

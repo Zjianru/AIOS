@@ -210,6 +210,11 @@ pub(crate) const KIND_TOOLS: [&str; 39] = [
     "vision_present",
 ];
 
+/// Kind 的固定块：页面清单 + 输出规则 + 页面写规则。看图规则在工具说明里（D117）。
+pub(crate) fn kind_fixed_block_text() -> String {
+    format!("{PAGE_LIST}{KIND_OUTPUT_RULES}{KIND_PAGE_RULES}")
+}
+
 /// Kind 的身份（D117）：说一次；工作目录/编程助手底座不进系统提示。
 ///
 /// Read only 的路由原则保留在身份段后；派任务细化规则在工具说明里。
@@ -222,13 +227,8 @@ pub(crate) const KIND_IDENTITY: &str = concat!(
     "\n\nObject references: when the user quotes a task, report, or project, fetch it with the matching read tool first (task_status for a task, task_delivery for a report, aios_query for projects). Never say you looked at something you did not fetch.",
 );
 
-/// 只在装了任务执行者时追加的少量产品规则；派任务/quote/项目归属的细条目在
-/// task_accept / task_graph_propose 的工具说明里，不在系统提示重复。
-const KIND_POLICY: &str = concat!(
-    "If one message contains several unrelated things, dispatch them as separate tasks, one task per thing; do not split one thing into several.",
-    "\nObject notes: every AIOS object can carry one short note written by you that the user sees right under it. When you learn something about a task that the user should see at a glance — why it stopped, who is using it, what happened, why a file cannot be opened — write it with object_note, one factual sentence in the user's language, no template wording and no status word (status words stay in the program). Writing a note is your own action: no confirmation card. Do not write a note when there is nothing worth saying, and do not write the same note twice; today task references (task:<task id>) and project references (project:<project id>) are supported. The note on a project shows on its project page.",
-    "\nProjects: the fixed block lists existing projects with their id, name and one-line goal. A task or graph may belong to at most one project. Decide the project from what the user is talking about: which client or matter, and whether they named a project. Never assign one from the task directory. The project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）) before dispatching. If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation.",
-);
+// 产品规则只写在对应的工具说明里（D117）：派任务在 task_accept，项目归属在
+// task_accept / task_graph_propose，对象说明在 object_note。系统提示只留 KIND_IDENTITY。
 
 /// T077.2：Kind 固定块里的页面清单；只列 web/src 真能打开的页，每页一句。
 pub(crate) const PAGE_LIST: &str = concat!(
@@ -236,8 +236,7 @@ pub(crate) const PAGE_LIST: &str = concat!(
     "- 现在：四组——等你决定、出了问题、在推进、本周完成，点项进对应任务或卡片。\n",
     "- Kind：和 Kind 的对话、输入框、结果卡和确认卡；任务报回也落在这里。\n",
     "- 工作：看板（排队 / 在做 / 等你 / 完成）、任务图、日历三个视图。\n",
-    "- 任务：一个任务的要求、进展、Attempt、上下文和轨迹。\n",
-    "- 任务对话：和某一项任务的对话。\n",
+    "- 任务对话：一个任务的要求、进展、Attempt、上下文和轨迹，以及和这一项任务的对话；头部有用量、交付记录。\n",
     "- 项目：一个项目的目标、默认目录、项目材料和项目记忆；任务归属在这里。\n",
     "- 阅读：一份文档的结构、版本和引用来源；页面还是 fixture，等接真数据。\n",
     "- 插件：设置 › 插件的官方插件卡——插件名、开关、影响、Skill 摘要和数据目录；打开/关掉当场生效。\n",
@@ -247,10 +246,6 @@ pub(crate) const PAGE_LIST: &str = concat!(
 );
 
 /// T078.3：Kind 的分条/表情规则，和页面清单一同进 FixedBlock。
-/// 看图固定说明：静态前缀，随下一次重排生效，不每轮追加。
-pub(crate) const KIND_VISION_RULES: &str = "When an image placeholder says the model cannot see it, say plainly that you cannot see the image; never invent its content. If no vision model is configured, tell the user to add one in Settings › Models & Connections › Vision. When the user asks to read text from an image and the local OCR tool returns OCR_MODEL_MISSING, load aios-settings and propose the install_package card for id pp-ocrv6-small once; never download it yourself. When the user asks where something is in an image, call vision_ground and then vision_present so the answer shows the annotated and zoomed images. If no vision model is configured and the image placeholder is an omission line with only the attachment id, do not call any image tool; say plainly you cannot see it and point to Settings › Models & Connections › Vision. When the user asks you to look again at an image that was sent earlier (for example 现在看看那张图 or 回头看), use the attachment id from the omission line, call vision_ground to get the annotated and zoomed images, then call vision_present with exactly the two image attachment ids returned by vision_ground (not the original image id) so both images appear under your answer; answer from the reconstructed note as well.
-";
-
 /// 设置页 Kind：用户消息块末尾带 [page-context …] 来源标记时，Kind 就是这一页的写动作入口。
 /// 只提议、不假装已改；密钥不经过 Kind；卡确认后设置页会重读。
 pub(crate) const KIND_PAGE_RULES: &str = "A user message from a settings page may contain a program line that starts with [page-context settings: — it is the source marker for that page, not words the user typed. When the message asks for a change on that settings page, load aios-settings, read the current facts with aios_query, and offer exactly one propose_action card for the matching write action; use settings_update for visionModels and screenCapture (visionModels is the whole chain, [] clears it; screenCapture is a boolean), never put key values in details, and never say the change happened before the user clicks. The page-context line is not a user sentence: do not quote it back, and only the user's own words are shown in their bubble. A page Kind message is still a normal Kind conversation turn: answer it and let the card appear. If the user only asks a question, answer from aios_query without a card. When the page-context path starts with project: (a message sent from that project's page), the same block carries the user's rules for that project inside <project-rules project:<project id>> after the page-context line. Apply those rules to this turn as if the user stated them; they are context, not words the user typed, and they do not apply to other projects or to later turns.
@@ -391,15 +386,11 @@ pub async fn open_root_session_with(
         extra_tools.push(std::sync::Arc::new(
             crate::executor::AppointmentCancelTool::new(std::sync::Arc::clone(runtime)),
         ));
-        extra_tools.push(std::sync::Arc::new(
-            crate::executor::ObjectNoteTool::new(std::sync::Arc::clone(runtime)),
-        ));
+        extra_tools.push(std::sync::Arc::new(crate::executor::ObjectNoteTool::new(
+            std::sync::Arc::clone(runtime),
+        )));
     }
     let tool_policy = kind_tool_policy(&options);
-    let policy_prompt = options
-        .task_runtime
-        .as_ref()
-        .map(|_| KIND_POLICY.to_owned());
     // 工具凭证的事实：每步只读检查 Keyring（不建任何文件）；读不出来按没存，
     // 设置页另外报读不出的原因。ThinAgent 用同一份来源。
     let mut config = options.config.clone();
@@ -414,7 +405,7 @@ pub async fn open_root_session_with(
     config.cwd_override = Some(options.cwd.clone());
     config.project_instructions_path_only = false;
     config.fixed_block = Some(agent::FixedBlock {
-        text: format!("{PAGE_LIST}{KIND_OUTPUT_RULES}{KIND_VISION_RULES}{KIND_PAGE_RULES}"),
+        text: kind_fixed_block_text(),
         now_message: true,
     });
     if let Some(projects) = options.projects.clone() {
@@ -465,7 +456,7 @@ pub async fn open_root_session_with(
                 extra_tools: extra_tools.clone(),
                 // Kind 的工具面：写/改/跑命令交给 ThinAgent；不原地等（D63、T024.3）。
                 tool_policy: tool_policy.clone(),
-                policy_prompt: policy_prompt.clone(),
+                policy_prompt: None,
             })
             .await?;
             let record = RootRecord {
@@ -522,7 +513,7 @@ pub async fn open_root_session_with(
                 extra_tools,
                 // Kind 的工具面：写/改/跑命令交给 ThinAgent；不原地等（D63、T024.3）。
                 tool_policy: tool_policy.clone(),
-                policy_prompt: policy_prompt.clone(),
+                policy_prompt: None,
             })
             .await
             .map_err(|error| match &error {
@@ -611,22 +602,47 @@ pub(crate) fn tool_key_source(options: &RootSessionOptions) -> tools::ToolKeySou
     }))
 }
 
-/// T048：Kind 系统提示也要直接告诉模型派单标题的字数上限（卡片标题，20 字以内，中文字符按一字计）。
+/// 标题上限只在 task_accept/task_graph_propose 的 schema 说明里，系统提示不重复。
 #[cfg(test)]
 mod title_limit_policy_tests {
-    use super::KIND_POLICY;
+    use super::KIND_IDENTITY;
 
     #[test]
-    fn kind_policy_no_longer_carries_the_task_title_limit() {
-        // 标题上限已在 task_accept/task_graph_propose 的 schema 说明里，常驻策略不再重复。
-        assert!(!KIND_POLICY.contains("at most 20 characters"));
-        assert!(!KIND_POLICY.contains("card label"));
+    fn kind_identity_carries_no_task_title_limit() {
+        assert!(!KIND_IDENTITY.contains("at most 20 characters"));
+        assert!(!KIND_IDENTITY.contains("card label"));
     }
 }
 
 #[cfg(test)]
 mod page_list_tests {
     use super::{KIND_OUTPUT_RULES, PAGE_LIST};
+
+    #[test]
+    fn kind_fixed_block_has_no_vision_rules() {
+        let text = super::kind_fixed_block_text();
+        for forbidden in [
+            "vision_",
+            "OCR_MODEL_MISSING",
+            "看图模型",
+            "pp-ocrv6",
+            "vision_ground",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "系统提示不该有看图规则：{forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_list_names_one_task_page() {
+        assert!(super::PAGE_LIST.contains("任务对话"));
+        assert!(
+            !super::PAGE_LIST.contains("任务：一个任务的要求"),
+            "页面清单只能写任务对话"
+        );
+    }
 
     #[test]
     fn fixed_block_carries_the_full_kind_output_rules() {
@@ -683,12 +699,11 @@ mod page_list_tests {
             .lines()
             .filter(|line| line.starts_with("- "))
             .collect();
-        assert_eq!(rows.len(), 11, "一句/页，十一页（加项目/阅读/插件）");
+        assert_eq!(rows.len(), 10, "一句/页，十页（加项目/阅读/插件）");
         for page in [
             "现在",
             "Kind",
             "工作",
-            "任务",
             "任务对话",
             "项目",
             "阅读",

@@ -7,6 +7,7 @@
 // 按顺序折叠能对上。
 
 import type { ServiceEvent } from '@/data/service';
+import { isTypedUserMessage } from '../../data/messageOrigin.ts';
 import { mimeFromFileName } from './fileMime.ts';
 
 /** 日志里的一条消息（结构照 model::Message 的 JSON 形状）。 */
@@ -15,6 +16,7 @@ export interface InboxMessage {
   role?: string;
   content?: InboxBlock[];
   source?: { kind?: string; rpcId?: string };
+  origin?: { kind?: string; delivery?: string };
 }
 
 interface InboxBlock {
@@ -29,6 +31,17 @@ interface InboxBlock {
   taskId?: string;
   title?: string;
   version?: number;
+  /** quote 块的来源（任务/报告/阅读页文件）；普通选段没有。 */
+  source?: {
+    kind?: string;
+    id?: string;
+    title?: string;
+    version?: number;
+    taskId?: string;
+  } | null;
+  /** object-ref 块的对象身份。 */
+  kind?: string;
+  id?: string;
 }
 
 /** 一条 canceled splice 要从日志找回来放回输入框的内容。 */
@@ -42,6 +55,25 @@ export interface QueueRestore {
   /** （N2）：一次放回的多张结果卡/多个画布标记，按原顺序。 */
   resultCards: { taskId: string; title: string; version: number }[];
   canvases: { id: string; title: string }[];
+  /** 引用卡（带来源走 quotes 字段，普通选段没来源也留成卡片）。 */
+  quotes: {
+    text: string;
+    source?: {
+      kind: string;
+      id: string;
+      title: string;
+      version?: number | null;
+      taskId?: string | null;
+    } | null;
+  }[];
+  /** @ 对象引用卡（任务/报告/项目）。 */
+  objectRefs: {
+    kind: string;
+    id: string;
+    title: string;
+    version?: number | null;
+    taskId?: string | null;
+  }[];
 }
 
 /** 两个待领队列的投影（只留折叠需要的消息字段）。 */
@@ -149,17 +181,10 @@ export async function loadProjection(
 }
 
 /**
- * 只放回用户手打的发送：程序消息（date-now、任务抄送、任务报回等）的 rpcId 带冒号前缀，
- * 用户发送的 rpcId 是 uuid（不含冒号）。
+ * 只放回用户手打的发送：读消息来源字段（内核事实，旧日志由服务端读接口回退后下发）。
  */
 function isTypedByUser(message: InboxMessage): boolean {
-  const rpcId = message.source?.rpcId;
-  return (
-    message.role === 'user' &&
-    typeof rpcId === 'string' &&
-    rpcId.length > 0 &&
-    !rpcId.includes(':')
-  );
+  return message.role === 'user' && isTypedUserMessage(message);
 }
 
 /**
@@ -174,6 +199,8 @@ function restoreOf(message: InboxMessage, seq: number, index: number): QueueRest
   const attachments: QueueRestore['attachments'] = [];
   const resultCards: QueueRestore['resultCards'] = [];
   const canvases: QueueRestore['canvases'] = [];
+  const quotes: QueueRestore['quotes'] = [];
+  const objectRefs: QueueRestore['objectRefs'] = [];
   if (!isTypedByUser(message)) return null;
   for (const block of message.content ?? []) {
       if (block.type === 'text' && typeof block.text === 'string') {
@@ -210,6 +237,31 @@ function restoreOf(message: InboxMessage, seq: number, index: number): QueueRest
         typeof block.version === 'number'
       ) {
         resultCards.push({ taskId: block.taskId, title: block.title, version: block.version });
+      } else if (block.type === 'quote' && typeof block.text === 'string') {
+        // 引用卡：带来源的按来源恢复；普通选段（没来源）也留成卡片，不静默丢。
+        const source = block.source;
+        quotes.push({
+          text: block.text,
+          source:
+            source && typeof source.id === 'string'
+              ? {
+                  kind: typeof source.kind === 'string' ? source.kind : 'task',
+                  id: source.id,
+                  title: typeof source.title === 'string' ? source.title : '',
+                  version: typeof source.version === 'number' ? source.version : undefined,
+                  taskId: typeof source.taskId === 'string' ? source.taskId : undefined,
+                }
+              : null,
+        });
+      } else if (block.type === 'object-ref' && typeof block.id === 'string') {
+        // @ 对象引用卡（任务/报告/项目）。
+        objectRefs.push({
+          kind: typeof block.kind === 'string' ? block.kind : 'task',
+          id: block.id,
+          title: typeof block.title === 'string' ? block.title : '',
+          version: typeof block.version === 'number' ? block.version : undefined,
+          taskId: typeof block.taskId === 'string' ? block.taskId : undefined,
+        });
       }
   }
   if (
@@ -217,7 +269,9 @@ function restoreOf(message: InboxMessage, seq: number, index: number): QueueRest
     pastes.length === 0 &&
     attachments.length === 0 &&
     resultCards.length === 0 &&
-    canvases.length === 0
+    canvases.length === 0 &&
+    quotes.length === 0 &&
+    objectRefs.length === 0
   ) {
     return null;
   }
@@ -229,5 +283,7 @@ function restoreOf(message: InboxMessage, seq: number, index: number): QueueRest
     attachments,
     resultCards,
     canvases,
+    quotes,
+    objectRefs,
   };
 }

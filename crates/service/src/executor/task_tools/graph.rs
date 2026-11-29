@@ -46,10 +46,13 @@ impl TaskGraphProposeTool {
                         }
                     }
                 },
-                "required": ["title", "quote", "requirement", "dod", "subtasks"]
+                "required": ["title", "quote", "requirement", "dod", "subtasks", "estimate_cost_usd", "estimate_minutes"]
         });
         red_line_params(&mut parameters["properties"]);
-        Self { runtime, parameters }
+        Self {
+            runtime,
+            parameters,
+        }
     }
 }
 
@@ -74,7 +77,7 @@ impl Tool for TaskGraphProposeTool {
     }
 
     fn description(&self) -> &str {
-        "Propose one ordered task graph when the user's request has steps that must run in order. Always pass quote on the root: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Child tasks inherit the root quote. Put Kind's understanding in requirement and any Kind-only addition in kind_note. Creates the graph and returns its id; then call propose_action once with action start_task_graph and that id so the user confirms on the card. Pass project only when the whole graph clearly belongs to one project; ask the user if unsure and never infer it from cwd. Independent work belongs in task_accept, not here."
+        "Propose one ordered task graph when the user's request has steps that must run in order. Always pass quote on the root: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Child tasks inherit the root quote. Put Kind's understanding in requirement and any Kind-only addition in kind_note. Creates the graph and returns its id; then call propose_action once with action start_task_graph and that id so the user confirms on the card. A graph may belong to at most one project: pass project only when the whole graph clearly belongs to one project. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. Independent work belongs in task_accept, not here."
     }
 
     fn parameters(&self) -> &Value {
@@ -271,6 +274,10 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
             program_gate,
         });
     }
+    let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
+    let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
+    // 两条红线都必填：只给一条也拒（D155）。
+    require_red_line_estimates(estimate_cost_usd, estimate_minutes)?;
     Ok(TaskGraphArgs {
         title,
         quote,
@@ -281,7 +288,82 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
         project,
         subtasks,
         constraints: parse_constraints(args)?,
-        estimate_cost_usd: estimate_arg(args, "estimate_cost_usd")?,
-        estimate_minutes: estimate_arg(args, "estimate_minutes")?,
+        estimate_cost_usd,
+        estimate_minutes,
     })
+}
+
+/// 两条红线都必填：只给一条也拒（D155）。
+pub(crate) fn require_red_line_estimates(
+    estimate_cost_usd: Option<f64>,
+    estimate_minutes: Option<f64>,
+) -> Result<(), ToolFailure> {
+    match (estimate_cost_usd.is_some(), estimate_minutes.is_some()) {
+        (true, true) => Ok(()),
+        (false, false) => Err(ToolFailure::plain(
+            "两条红线都要有：estimate_cost_usd 和 estimate_minutes 都没给。先估正常情况的花费和时长，再派任务。".to_owned(),
+        )),
+        (true, false) => Err(ToolFailure::plain(
+            "两条红线都要有：还缺 estimate_minutes（正常情况的时长，分钟）。两条都填再派任务。".to_owned(),
+        )),
+        (false, true) => Err(ToolFailure::plain(
+            "两条红线都要有：还缺 estimate_cost_usd（正常情况的花费，美元）。两条都填再派任务。".to_owned(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod red_line_required_tests {
+    use super::*;
+
+    fn graph_args(extra: Value) -> serde_json::Map<String, Value> {
+        let mut args = json!({
+            "title": "图",
+            "quote": "原话",
+            "requirement": "要求",
+            "dod": "做好",
+            "subtasks": [
+                {"title": "一", "requirement": "a", "dod": "b"},
+                {"title": "二", "requirement": "c", "dod": "d"}
+            ],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        args.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn both_red_line_estimates_are_required() {
+        let Err(missing) = parse_graph_args(&graph_args(json!({}))) else {
+            panic!("两条都没给要拒");
+        };
+        assert!(
+            missing.message.contains("两条红线都要有"),
+            "{}",
+            missing.message
+        );
+        let Err(only_cost) = parse_graph_args(&graph_args(json!({"estimate_cost_usd": 1.0})))
+        else {
+            panic!("只给花费要拒");
+        };
+        assert!(
+            only_cost.message.contains("estimate_minutes"),
+            "{}",
+            only_cost.message
+        );
+        let Err(only_time) = parse_graph_args(&graph_args(json!({"estimate_minutes": 5.0}))) else {
+            panic!("只给时长要拒");
+        };
+        assert!(
+            only_time.message.contains("estimate_cost_usd"),
+            "{}",
+            only_time.message
+        );
+        let both = parse_graph_args(&graph_args(
+            json!({"estimate_cost_usd": 1.0, "estimate_minutes": 5.0}),
+        ))
+        .expect("两条都给要过");
+        assert_eq!(both.estimate_cost_usd, Some(1.0));
+    }
 }

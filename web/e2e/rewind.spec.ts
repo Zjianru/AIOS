@@ -519,3 +519,37 @@ test('只有引用卡时：两下 Esc 清空（不开菜单），↑ 找回引�
   await expect(quoteCard).toHaveCount(1);
   await expect(menu(page)).toHaveCount(0);
 });
+
+test('只发图片不打字：回退菜单也有这一条，显示（只有附件）并能恢复', async ({ page, request }) => {
+  await openKind(page);
+  const put = await apiPost(request, fixture, {
+    method: 'attachment-put',
+    name: 'only.png',
+    data: 'aGVsbG8=',
+  });
+  const attachment = (await put.json()) as { id?: string };
+  expect(attachment.id).toBeTruthy();
+  const before = await turnEnds(request);
+  const response = await apiPost(request, fixture, {
+    method: 'send',
+    requestId: 'rewind-image-only-' + String(Date.now()),
+    content: '',
+    delivery: 'follow-up',
+    attachments: [
+      { id: attachment.id, name: 'only.png', bytes: 5, mime: 'image/png' },
+    ],
+  });
+  expect(response.ok()).toBeTruthy();
+  await waitTurns(request, before + 1);
+
+  await openMenu(page);
+  const row = menu(page)
+    .locator('[data-kind="rewind-row"]')
+    .filter({ hasText: '（只有附件）' });
+  await expect(row).toHaveCount(1);
+  await row.click();
+  await expect(menu(page)).toHaveAttribute('data-phase', 'actions');
+  await menu(page).locator('[data-kind="rewind-action"][data-action="restore"]').click();
+  await expect(menu(page)).toHaveCount(0);
+  await expect(page.locator('[data-kind="attachment-image"]')).toHaveCount(1);
+});

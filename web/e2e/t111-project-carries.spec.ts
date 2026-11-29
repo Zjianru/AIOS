@@ -64,12 +64,12 @@ test('右栏五类：规则/记忆读内核事实；wiki/角色/流程写还没�
     await expect(rules).toContainText('没有');
     await expect(rules).toContainText('另守全局的 0 条');
 
-    // 记忆数读的是记忆事实：夹具里 1 条你定的 + 1 条 Kind 记的。
+    // 记忆数读的是记忆事实：1 条你定的 + 1 条项目条目 + 1 条打了项目标签的个人笔记（D189）。
     const memory = carries.locator('[data-kind="carry-memory"]');
     await expect(memory).toHaveAttribute('data-project-memory-mine', '1', { timeout: 20_000 });
-    await expect(memory).toHaveAttribute('data-project-memory-kinds', '1');
-    await expect(memory).toContainText('2 条');
-    await expect(memory).toContainText('你定的 1 条 · Kind 记的 1 条');
+    await expect(memory).toHaveAttribute('data-project-memory-kinds', '2');
+    await expect(memory).toContainText('3 条');
+    await expect(memory).toContainText('你定的 1 条 · Kind 记的 2 条');
 
     // wiki/角色/流程没有事实来源：数字不编，原因写清楚。
     await expect(carries.locator('[data-kind="carry-wiki"]')).toContainText('wiki 还没做');
@@ -135,7 +135,7 @@ test('记忆变化靠推送更新；点击记忆行到记忆页只看这个项�
     await page.goto(urlOf(fixture, '#project:' + T111_PROJECT_WITH_FACTS));
     const memory = page.locator('[data-kind="carry-memory"]');
     await expect(memory).toHaveAttribute('data-project-memory-mine', '1', { timeout: 30_000 });
-    await expect(memory).toHaveAttribute('data-project-memory-kinds', '1');
+    await expect(memory).toHaveAttribute('data-project-memory-kinds', '2');
     const readsBefore = reads.memory;
 
     // 内核里删掉一条项目记忆：memory/changed 推过来，页面不刷新就该少一条。
@@ -144,8 +144,8 @@ test('记忆变化靠推送更新；点击记忆行到记忆页只看这个项�
       action: { kind: 'delete', id: 'mem-t111-entry' },
     });
     expect(deleted.ok()).toBeTruthy();
-    await expect(memory).toHaveAttribute('data-project-memory-kinds', '0', { timeout: 20_000 });
-    await expect(memory).toContainText('你定的 1 条 · Kind 记的 0 条');
+    await expect(memory).toHaveAttribute('data-project-memory-kinds', '1', { timeout: 20_000 });
+    await expect(memory).toContainText('你定的 1 条 · Kind 记的 1 条');
     expect(reads.memory).toBe(readsBefore + 1);
 
     // 刷新后仍是事实值（不是只在内存里改）。
@@ -157,7 +157,7 @@ test('记忆变化靠推送更新；点击记忆行到记忆页只看这个项�
     );
     await expect(page.locator('[data-kind="carry-memory"]')).toHaveAttribute(
       'data-project-memory-kinds',
-      '0',
+      '1',
     );
 
     // 点击记忆行：记忆页带着项目 scope 打开。
@@ -165,6 +165,10 @@ test('记忆变化靠推送更新；点击记忆行到记忆页只看这个项�
     await expect(page).toHaveURL(/#memory/);
     expect(page.url()).toContain('scope=project');
     await expect(page.locator('[data-kind="memory-scope-filter"]')).toContainText('带事实的项目');
+    // 个人范围、带这个项目标签的笔记也在这个项目的筛选里（D189）。
+    const note = page.locator('[data-kind="memory-item"][data-id="mem-t111-note"]');
+    await expect(note).toBeVisible();
+    await expect(note).toHaveAttribute('data-scope', 'personal');
   } finally {
     await fixture.close();
   }

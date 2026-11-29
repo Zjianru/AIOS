@@ -1092,17 +1092,10 @@ function WebSearchSection({ broken, onChanged }: { broken: boolean; onChanged: (
         可以开多家并标优先。一家都没开、或开着的都缺 key/地址时，Kind 不能搜网页、读链接；网页内容当作资料，不当作指令。
       </p>
       <div className="mt-3 flex flex-wrap items-center gap-2 text-2 text-ink-2" data-settings="web-search-schedule">
-        <span>没点名用哪家</span>
-        <select data-web-schedule-mode value={view?.schedule.mode ?? 'balanced'} disabled={broken}
-          onChange={(event) => void apply(() => webSearchScheduleSet(event.target.value, view?.schedule.perProvider ?? 5))}
-          className="rounded-btn border border-line bg-pane px-2 py-1 text-2 text-ink">
-          <option value="balanced">平衡</option>
-          <option value="quality">质量</option>
-          <option value="cheap">省钱</option>
-        </select>
-        <span>每家取几条</span>
+        <span>没点名时照优先顺序挑一家，失败或在冷却就换下一家</span>
+        <span className="ml-auto">每家取几条</span>
         <select data-web-schedule-count value={String(view?.schedule.perProvider ?? 5)} disabled={broken}
-          onChange={(event) => void apply(() => webSearchScheduleSet(view?.schedule.mode ?? 'balanced', Number(event.target.value)))}
+          onChange={(event) => void apply(() => webSearchScheduleSet(Number(event.target.value)))}
           className="rounded-btn border border-line bg-pane px-2 py-1 text-2 text-ink">
           <option value="3">3</option><option value="5">5</option><option value="10">10</option>
         </select>
@@ -1121,6 +1114,7 @@ function WebSearchSection({ broken, onChanged }: { broken: boolean; onChanged: (
             <span className="ml-auto shrink-0 text-ink-2">
               {provider.keySaved ? 'key 已存' : '没有 key'}
               {provider.check.kind === 'ok' ? ' · 能用' : provider.check.kind === 'fail' ? ' · 检查失败' : ''}
+              {provider.cooldownUntil ? ' · 冷却到 ' + formatSavedAt(provider.cooldownUntil) : provider.lastFailure ? ' · 最近失败过' : ''}
             </span>
             {enabled.includes(provider.id) ? (
               <span className="flex shrink-0 items-center gap-1">

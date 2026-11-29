@@ -48,8 +48,11 @@ fn first_line(message: &Message) -> String {
         .filter_map(model::ContentBlock::as_text)
         .collect::<Vec<_>>()
         .join(" ");
-    let line = text.lines().next().unwrap_or("").trim().to_owned();
-    line
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_owned()
 }
 
 fn is_visible_user_message(event: &Event, hidden: &[(u64, u64)]) -> bool {
@@ -90,10 +93,8 @@ pub(crate) fn candidates(events: &[Event]) -> Vec<RewindMessage> {
             let EventKind::UserMessage { message, .. } = &event.kind else {
                 return None;
             };
+            // 只带图片/附件的消息也进菜单；没有文字时页面用「（只有附件）」兜底。
             let text = first_line(message);
-            if text.is_empty() {
-                return None;
-            }
             Some(RewindMessage {
                 seq: event.seq,
                 time: event.time,

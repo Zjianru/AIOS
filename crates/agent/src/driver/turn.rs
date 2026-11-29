@@ -85,12 +85,16 @@ pub(super) fn settle_idle(inner: &Arc<Inner>) {
         return;
     }
     state.phase = Phase::Idle;
+    // 冻结与 running 同一步收掉：放到 Running 里的那一轮模型到这里才清。
+    inner.model.end_turn();
     drop(state);
     inner.idle_notify.notify_waiters();
 }
 
 pub(super) fn restart_kick(inner: &Arc<Inner>, turn: u64) {
     let mut state = inner.state.lock().expect("agent 状态锁被毒化");
+    // phase 翻真之前先冻结本轮模型：外面看到 running 时，frozen_model 已经有值。
+    inner.model.begin_turn();
     state.phase = Phase::Running {
         abort: Arc::new(AtomicBool::new(false)),
         cause: Arc::new(Mutex::new(None)),
@@ -112,9 +116,10 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
     let mut step = 0u64;
     let turn = current_turn + 1;
     inner.append(&[EventKind::TurnStart { turn }]).await?;
-    inner.model.begin_turn();
     {
+        // 同一把 state 锁里冻结模型、推进轮号；锁序和退出时一致（state → model）。
         let mut state = inner.state.lock().expect("agent 状态锁被毒化");
+        inner.model.begin_turn();
         if let Phase::Running { turn: current, .. } = &mut state.phase {
             *current = turn;
         }
@@ -162,8 +167,6 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
     )]
     let _ = inner.events.send(AgentEvent::TurnEnded { turn, outcome });
     appended?;
-    // 收尾之后不再算「本轮」：服务不会再拿刚停下的模型去判断在跑的一轮。
-    inner.model.end_turn();
     let mut result = match steps {
         Ok(()) => Ok(inner
             .inbox

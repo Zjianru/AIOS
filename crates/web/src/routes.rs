@@ -201,6 +201,34 @@ struct E2eLocalPaths {
     paths: Vec<String>,
 }
 
+/// 仅 debug 构建 + 显式 e2e 环境：模拟服务内部发一条程序消息（origin=program）。
+/// 生产 release 不含这条路由。
+#[cfg(debug_assertions)]
+async fn e2e_program_message_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<E2eProgramMessage>,
+) -> Response {
+    if std::env::var_os("AIOS_E2E_LEGACY").is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match state
+        .host
+        .send_program_message_for_test(&request.request_id, &request.text)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::CONFLICT, error).into_response(),
+    }
+}
+
+#[cfg(debug_assertions)]
+#[derive(Debug, Deserialize)]
+struct E2eProgramMessage {
+    #[serde(rename = "requestId")]
+    request_id: String,
+    text: String,
+}
+
 async fn local_file_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -572,7 +600,9 @@ pub(crate) fn router_with_state(state: Arc<AppState>) -> Router {
         .route("/local-file", get(local_file_handler));
     // e2e 专用（debug + AIOS_E2E_LEGACY）：登记测试里用户说过的本地路径。
     #[cfg(debug_assertions)]
-    let router = router.route("/__e2e/local-path", post(e2e_local_path_handler));
+    let router = router
+        .route("/__e2e/local-path", post(e2e_local_path_handler))
+        .route("/__e2e/program-message", post(e2e_program_message_handler));
     router.fallback(get(static_handler)).with_state(state)
 }
 

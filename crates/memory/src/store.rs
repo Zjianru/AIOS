@@ -1139,10 +1139,11 @@ impl MemoryStore {
         let now = write.valid_from.unwrap_or_else(|| (self.clock)());
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let scope = if write.project_id.is_some() {
-            Scope::Project
-        } else {
-            scope_of(&write.op)
+        // 笔记永远是个人范围，project_id 只当关联标签；remember 带项目仍记项目范围。
+        let scope = match &write.op {
+            WriteOp::Note { .. } => Scope::Personal,
+            _ if write.project_id.is_some() => Scope::Project,
+            _ => scope_of(&write.op),
         };
         let candidates = if write.keys.is_empty() {
             Vec::new()
@@ -1245,7 +1246,7 @@ impl MemoryStore {
                         &tx,
                         Layer::Note,
                         Binding::Fallible,
-                        scope,
+                        Scope::Personal,
                         &title,
                         &summary,
                         &body,
@@ -1318,7 +1319,6 @@ impl MemoryStore {
                 params![project_id, item.id],
             )?;
             item.project_id = Some(project_id.to_owned());
-            item.scope = Scope::Project;
         }
         bump_version(&tx)?;
         tx.commit()?;

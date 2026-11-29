@@ -1,6 +1,7 @@
 //! 屏蔽的模型：整表替换、出站拦截、失败原因、解除（service 公开边界）。
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use model::{DEFAULT_CONTEXT_WINDOW, DeepSeekConfig, Effort};
@@ -14,7 +15,7 @@ use service::{
 use crate::scripted_sse::{ScriptedSseServer, SseScript};
 use tempfile::tempdir;
 use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// 一轮成功的 SSE（会和会话日志、统计一起被投影）。
 const TEXT_SSE: &str = r#"event: message_start
@@ -965,14 +966,22 @@ async fn 跨连接切换后屏蔽判断用根会话冻结的连接不用当前�
 /// running 和实际状态一致。
 #[tokio::test]
 async fn 查询规则返回命中的模型和使用者() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(
+    /// 请求真的到 mock 时通知测试；响应故意慢，让这一轮保持 running。
+    struct NotifyOnRequest(Arc<tokio::sync::Notify>);
+    impl Respond for NotifyOnRequest {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            self.0.notify_one();
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(TEXT_SSE)
-                .set_delay(Duration::from_secs(10)),
-        )
+                .set_delay(Duration::from_secs(10))
+        }
+    }
+
+    let server = MockServer::start().await;
+    let request_seen = Arc::new(tokio::sync::Notify::new());
+    Mock::given(method("POST"))
+        .respond_with(NotifyOnRequest(Arc::clone(&request_seen)))
         .expect(1)
         .mount(&server)
         .await;
@@ -1021,18 +1030,10 @@ async fn 查询规则返回命中的模型和使用者() {
         "B 是当前选择和上一次选的"
     );
 
-    // 开跑 B：Kind 对话的 running 跟着实际状态。
-    // 等到模型请求真的出站再查：isRunning 翻真和本轮冻结模型记下来之间有一个极短窗口，
-    // 只等 status.running 会撞进去（禁用查询按冻结模型判 running，会读到 false）。
-    let before = request_count(&server).await;
+    // 开跑 B：Kind 对话的 running 跟着实际状态。running 翻真时模型已冻结，
+    // 只等 status.running 就能读到本轮模型，不再轮询请求是否出站。
     send(&root, "r1", "跑 B").await;
     wait_host_running(&root).await;
-    for _ in 0..600 {
-        if request_count(&server).await > before {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     let running = check_rule(&root, "deepseek/deepseek-v4-flash").await;
     assert_eq!(
         running.users,
@@ -1044,6 +1045,8 @@ async fn 查询规则返回命中的模型和使用者() {
     );
     let not_used = check_rule(&root, "deepseek/deepseek-flash").await;
     assert!(not_used.users.is_empty(), "跑的是 B，A 没有使用者");
+    // 等 mock 真收到请求这个事件再收尾，保证这一轮确实出站；不靠定时轮询。
+    request_seen.notified().await;
     root.dispatch(Call::Cancel(CancelRequest {}))
         .await
         .expect("cancel");

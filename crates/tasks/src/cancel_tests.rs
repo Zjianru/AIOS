@@ -290,6 +290,45 @@ fn cascade_cancels_downstream_recursively_and_their_gates_but_not_the_root_fact(
 }
 
 #[test]
+fn cancelled_program_gate_rejects_command_updates_and_keeps_the_version() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let cwd = PathBuf::from("/tmp/gate-cancel-cwd");
+    let mut gate = subtask(&cwd, "程序门", vec![0], true);
+    gate.program_gate = vec![GateCommand {
+        command: "true".to_owned(),
+        timeout_ms: None,
+    }];
+    let graph = NewGraph {
+        root: graph_draft(&cwd, "总任务"),
+        subtasks: vec![subtask(&cwd, "被把关", vec![], false), gate],
+    };
+    let root = store.create_graph(graph, T0).unwrap();
+    let gate = store.children(&root.id).unwrap()[1].clone();
+    assert!(gate.is_program_gate());
+    let before = gate.clone();
+    store
+        .cancel(&gate.id, CancellationSource::User, None, T0 + 10)
+        .unwrap();
+    let error = store
+        .update_gate_commands(
+            &gate.id,
+            vec![GateCommand {
+                command: "false".to_owned(),
+                timeout_ms: None,
+            }],
+            T0 + 20,
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), CANCELLED_MESSAGE);
+    let after = store.task(&gate.id).unwrap().unwrap();
+    assert_eq!(after.commands_version(), before.commands_version());
+    assert_eq!(after.gate_commands(), before.gate_commands());
+    assert_eq!(after.reports.len(), before.reports.len());
+    assert_eq!(after.verdicts.len(), before.verdicts.len());
+}
+
+#[test]
 fn closed_task_cannot_be_cancelled_and_writes_nothing() {
     let (_directory, store) = open();
     let task = task(&store);

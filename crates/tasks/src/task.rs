@@ -1331,6 +1331,15 @@ impl Task {
         })
     }
 
+    /// 「真在等用量」的任务侧判断（D119/D155）：最新 Attempt 以 Deferred 结束、没有被用户
+    /// 停掉（stops）。到点续跑的 UsageResume 效果还在不在是任务库效果表的事实，调用方用
+    /// store.pending_effect 一起判；红线和 usageWait 都只认这一个判断（审查意图差 2）。
+    pub fn is_usage_waiting(&self) -> bool {
+        self.latest_attempt().is_some_and(|attempt| {
+            attempt.end == Some(AttemptEnd::Deferred) && attempt.stops.is_empty()
+        })
+    }
+
     /// 最近的 Attempt 以 interrupted 结束、之后没有新的 Attempt：任务「被打断了」。
     pub fn is_interrupted(&self) -> bool {
         self.latest_attempt()

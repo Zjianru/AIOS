@@ -124,7 +124,7 @@ pub enum Call {
     WebSearchClose(WebSearchOpenRequest),
     /// 改优先顺序。
     WebSearchPrioritySet(WebSearchPrioritySetRequest),
-    /// 改调度（没点名用哪家、每家取几条）。
+    /// 改调度（没点名时每家取几条）。
     WebSearchScheduleSet(WebSearchScheduleSetRequest),
     /// 存/换一家的 key。
     WebSearchKeySave(WebSearchKeySaveRequest),
@@ -1752,11 +1752,10 @@ pub struct WebSearchPrioritySetRequest {
     pub ids: Vec<String>,
 }
 
-/// 没点名时的调度：mode=balanced|quality|cheap，perProvider=3|5|10。
+/// 没点名时每家取几条：perProvider=3|5|10（用哪家照 priority）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSearchScheduleSetRequest {
-    pub mode: String,
     pub per_provider: u8,
 }
 
@@ -1817,6 +1816,12 @@ pub struct WebSearchProviderView {
     #[serde(default)]
     pub domain_filter: bool,
     pub check: credentials::CheckState,
+    /// 冷却到几点（Unix 秒）；没有冷却就不写。来源清单和搜索调度用同一份 health。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<u64>,
+    /// 最近一次失败的原因；成功也不清，页面照实写「最近失败过」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<String>,
 }
 
 /// 联网搜索设置页的状态。
@@ -1829,18 +1834,16 @@ pub struct WebSearchReadResponse {
     pub providers: Vec<WebSearchProviderView>,
 }
 
-/// 没点名时的调度视图。
+/// 没点名时每家取几条的视图。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct WebSearchScheduleView {
-    pub mode: String,
     pub per_provider: u8,
 }
 
 impl From<&crate::settings::WebSearchSchedule> for WebSearchScheduleView {
     fn from(value: &crate::settings::WebSearchSchedule) -> Self {
         Self {
-            mode: value.mode.clone(),
             per_provider: value.per_provider,
         }
     }
@@ -2496,12 +2499,16 @@ pub struct ActionActResponse {
 ///   推送 memory/changed { version }（seq=0 的合成事件，页面收到重读）。只增，旧页忽略。
 ///
 /// - 52：项目视图带 note {text, writtenAt}（D182 项目说明；只增字段，旧页忽略）。
-/// - 53：里程碑门检查事实（D183/D184）——TaskReadGate.checks 版本链、检查项；
+/// - 55：删联网搜索调度的 mode（平衡/质量/省钱）；WebSearchScheduleSetRequest 与
+///   WebSearchScheduleView 只留 perProvider。旧页再发 mode 由 serde 当未知字段忽略，
+///   旧设置文件里的 mode 也在读取时忽略。WebSearchProviderView 补 cooldownUntil 与
+///   lastFailure（只增字段，旧页忽略）。
+/// - 56：里程碑门检查事实（D183/D184）——TaskReadGate.checks 版本链、检查项；
 ///   TaskReadGateCheck 加 kind/text/passed（只增可选字段，旧页忽略）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 53;
+pub const PROTOCOL_VERSION: u64 = 56;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2801,6 +2808,23 @@ pub struct MonitorUsageRow {
     #[serde(rename = "costUsd", default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     pub unpriced: bool,
+    /// 工具行「最近一次」：最后一次工具调用的 unix 毫秒；只有工具行有，没采到就不写。
+    #[serde(
+        rename = "lastUsedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_used_at: Option<i64>,
+    /// 命令行的失败次数；只有命令行有，没采到就不写。
+    #[serde(rename = "failed", default, skip_serializing_if = "Option::is_none")]
+    pub failed: Option<u64>,
+    /// 命令行的合计时长（毫秒）；只有命令行有，没采到就不写。
+    #[serde(
+        rename = "durationMs",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub duration_ms: Option<u64>,
 }
 
 /// 任务卡/在跑卡共用的一条任务摘要；项目归属先留 Option（None=个人）。

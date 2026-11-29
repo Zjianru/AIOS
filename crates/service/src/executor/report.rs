@@ -123,7 +123,7 @@ impl TaskRuntime {
             self.later(&claim);
             return;
         }
-        let message = UserMessage::text(body.to_string());
+        let message = UserMessage::text(body.to_string()).as_program("steer");
         let sent = host
             .send_message(&request_id, message, DeliveryMode::Steer)
             .await;
@@ -718,7 +718,7 @@ impl TaskRuntime {
             .host
             .send_message(
                 &request_id,
-                UserMessage::text(note.clone()),
+                UserMessage::text(note.clone()).as_program("inject"),
                 DeliveryMode::Inject,
             )
             .await

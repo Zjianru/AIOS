@@ -350,7 +350,7 @@ async fn waiting_survives_one_restart_and_resumes_once() {
     assert_eq!(stored.reports.len(), 1, "重启不重复写报告");
 }
 #[tokio::test]
-async fn task_chat_while_waiting_deletes_the_usage_effect_before_a_new_attempt() {
+async fn task_chat_while_waiting_deletes_the_usage_effect_when_the_new_attempt_opens() {
     let (fixture, task, store) = waiting_fixture().await;
     let before = store.task(&task.id).unwrap().unwrap();
     let key = format!(
@@ -395,6 +395,6 @@ async fn task_chat_while_waiting_deletes_the_usage_effect_before_a_new_attempt()
             .pending_effect(EffectKind::UsageResume, &key)
             .unwrap()
             .is_none(),
-        "任务对话说话前要删掉旧到点效果"
+        "任务对话打开新 Attempt 后要删掉旧到点效果"
     );
 }

@@ -121,6 +121,13 @@ impl RootHost {
                     .get(spec.id)
                     .map(|auth| auth.user.clone())
                     .unwrap_or_default();
+                let health = settings
+                    .web_search
+                    .health
+                    .get(spec.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let now = now_seconds();
                 WebSearchProviderView {
                     id: spec.id.to_owned(),
                     name: spec.name.to_owned(),
@@ -147,6 +154,8 @@ impl RootHost {
                         .collect(),
                     price_per_search: providers::price_per_search(spec.id).to_owned(),
                     domain_filter: providers::domain_filter(spec.id).is_some(),
+                    cooldown_until: (health.cooldown_until > now).then_some(health.cooldown_until),
+                    last_failure: health.last_failure,
                 }
             })
             .collect();
@@ -223,18 +232,12 @@ impl RootHost {
         &self,
         request: WebSearchScheduleSetRequest,
     ) -> Result<WebSearchReadResponse, ServiceError> {
-        if !matches!(request.mode.as_str(), "balanced" | "quality" | "cheap") {
-            return Err(ServiceError::SettingsInvalid(
-                "调度只能是 balanced、quality 或 cheap".to_owned(),
-            ));
-        }
         if !matches!(request.per_provider, 3 | 5 | 10) {
             return Err(ServiceError::SettingsInvalid(
                 "每家取几条只能是 3、5 或 10".to_owned(),
             ));
         }
         self.write_web_settings(|settings| {
-            settings.schedule.mode = request.mode.clone();
             settings.schedule.per_provider = request.per_provider;
         })?;
         self.after_web_change().await?;

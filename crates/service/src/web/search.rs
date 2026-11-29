@@ -1,5 +1,6 @@
 //! `web_search` 的模型面：参数、执行、开出条件，以及搜索结果的合并排版。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -8,8 +9,9 @@ use tools::{
     Tool, ToolCall, ToolCondition, ToolContext, ToolFailure, ToolFuture, ToolKey, ToolResult,
 };
 
-use super::providers::{self, SearchError, SearchSource, WEB_SEARCH_MAX_RESULTS};
+use super::providers::{self, SearchError, SearchSource};
 use super::{EXTERNAL_WEB_CONTENT_NOTICE, WEB_TOOL_TIMEOUT_MS};
+use crate::backend_chain::FailureKind;
 
 /// 一次搜索最多接受的查询数。
 const WEB_SEARCH_MAX_QUERIES: usize = 4;
@@ -48,7 +50,7 @@ impl WebSearchTool {
                     "providers": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Provider ids to use. Omit to let priority/schedule pick."
+                        "description": "Provider ids to use. Omit to let priority pick one; a failure moves to the next."
                     },
                     "sites": {
                         "type": "array",
@@ -72,140 +74,35 @@ impl WebSearchTool {
         }
     }
 
-    async fn search(&self, request: &SearchRequest) -> Result<String, ToolFailure> {
-        let mut rows =
-            crate::web_search::enabled_for(&self.config.data_dir, self.config.identity.as_deref())
-                .map_err(|error| ToolFailure::plain(error.to_string()))?;
+    async fn search(&self, call_id: String, request: &SearchRequest) -> ToolResult {
+        let rows = match crate::web_search::enabled_for(
+            &self.config.data_dir,
+            self.config.identity.as_deref(),
+        ) {
+            Ok(rows) => rows,
+            Err(error) => {
+                return ToolResult::error(call_id, ToolFailure::plain(error.to_string()));
+            }
+        };
         if rows.is_empty() {
-            return Err(ToolFailure::plain(
-                "没有开着的联网搜索服务商；去设置页 › 模型与连接 › 联网搜索 打开一家",
-            ));
+            return ToolResult::error(
+                call_id,
+                ToolFailure::plain(
+                    "没有开着的联网搜索服务商；去设置页 › 模型与连接 › 联网搜索 打开一家",
+                ),
+            );
         }
-        let mut skipped = Vec::new();
-        let mut chosen = Vec::new();
-        if request.providers.is_empty() {
-            let row = rows
-                .drain(..)
-                .find(|row| row.missing.is_none() && supports_topic(row, &request.topic))
-                .ok_or_else(|| {
-                    ToolFailure::plain(
-                        "开着的服务商都还不能用；去设置 › 模型与连接 › 联网搜索 补 key/地址",
-                    )
-                })?;
-            chosen.push(row);
-        } else {
-            for id in &request.providers {
-                let Some(row) = rows.iter().find(|row| row.spec.id == id).cloned() else {
-                    skipped.push(format!("{id}: 没开"));
-                    continue;
-                };
-                if let Some(missing) = &row.missing {
-                    skipped.push(format!("{}: {missing}", row.spec.name));
-                    continue;
-                }
-                if !supports_topic(&row, &request.topic) {
-                    skipped.push(format!("{}: 不支持 {}", row.spec.name, request.topic));
-                    continue;
-                }
-                chosen.push(row);
-            }
-            if chosen.is_empty() {
-                return Err(ToolFailure::plain(format!(
-                    "点名的服务商都不能用：{}",
-                    skipped.join("；")
-                )));
-            }
-        }
-
         let per_provider = crate::settings::load(&self.config.data_dir)
             .web_search
             .schedule
             .per_provider as usize;
-        let mut pending = JoinSet::new();
-        for (provider_index, row) in chosen.iter().enumerate() {
-            for (query_index, query) in request.queries.iter().enumerate() {
-                let row = row.clone();
-                let query = query.clone();
-                let filters = providers::SearchFilters {
-                    sites: request.sites.clone(),
-                    include: request.include,
-                    topic: request.topic.clone(),
-                    category: request.category.clone(),
-                };
-                pending.spawn(async move {
-                    let basic = row
-                        .basic
-                        .as_ref()
-                        .map(|(user, password)| (user.as_str(), password.as_str()));
-                    let result = providers::search_one_filtered(
-                        row.spec,
-                        &row.host,
-                        row.key.as_deref(),
-                        basic,
-                        &query,
-                        &filters,
-                        std::time::Duration::from_secs(30),
-                    )
-                    .await;
-                    (provider_index, query_index, row.spec.id, result)
-                });
-            }
+        let mut run = SearchRun::new(&self.config.data_dir, request, per_provider);
+        if request.providers.is_empty() {
+            run.unnamed(&rows).await;
+        } else {
+            run.named(&rows).await;
         }
-        let mut hits: std::collections::BTreeMap<String, Hit> = std::collections::BTreeMap::new();
-        let mut failures = Vec::new();
-        let mut succeeded_providers = std::collections::BTreeSet::new();
-        while let Some(joined) = pending.join_next().await {
-            match joined {
-                Ok((provider_index, _, provider_id, Ok(sources))) => {
-                    succeeded_providers.insert(provider_id.to_owned());
-                    for source in sources.into_iter().take(per_provider) {
-                        if !site_allowed(&request.sites, request.include, &source.url) {
-                            continue;
-                        }
-                        let entry = hits.entry(source.url.clone()).or_insert_with(|| Hit {
-                            source: source.clone(),
-                            providers: Default::default(),
-                            rank: provider_index,
-                        });
-                        entry.providers.insert(provider_id.to_owned());
-                    }
-                }
-                Ok((_, _, provider_id, Err(error))) => {
-                    crate::web::search::record_failure(&self.config.data_dir, provider_id, &error);
-                    failures.push(format!("{}: {:?}", provider_id, error));
-                }
-                Err(join_error) => {
-                    if !join_error.is_cancelled() {
-                        failures.push("搜索任务没有正常结束".to_owned());
-                    }
-                }
-            }
-        }
-        if succeeded_providers.is_empty() {
-            return Err(ToolFailure::plain(format!(
-                "联网搜索失败：{}",
-                failures.join("；")
-            )));
-        }
-        let mut merged: Vec<Hit> = hits.into_values().collect();
-        merged.sort_by(|left, right| {
-            right
-                .providers
-                .len()
-                .cmp(&left.providers.len())
-                .then(left.rank.cmp(&right.rank))
-                .then(left.source.url.cmp(&right.source.url))
-        });
-        let truncated = merged.len() > 20;
-        merged.truncate(20);
-        let duplicate_count = duplicate_count(&merged);
-        Ok(format_search_output(
-            &merged,
-            truncated,
-            &skipped,
-            &failures,
-            duplicate_count,
-        ))
+        run.finish(call_id)
     }
 }
 
@@ -215,7 +112,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web for current information. Returns up to 8 sources with summaries and URLs; cite the URLs you use."
+        "Search the web for current information. Returns up to 20 sources with summaries and URLs; cite the URLs you use."
     }
 
     fn parameters(&self) -> &Value {
@@ -243,11 +140,306 @@ impl Tool for WebSearchTool {
                 Ok(request) => request,
                 Err(failure) => return ToolResult::error(call.id, failure),
             };
-            match self.search(&request).await {
-                Ok(content) => ToolResult::success(call.id, content),
-                Err(failure) => ToolResult::error(call.id, failure),
-            }
+            self.search(call.id, &request).await
         })
+    }
+}
+
+/// 一次搜索的可变状态：命中、去重计数、试过/跳过/失败的 provider。
+struct SearchRun<'a> {
+    data_dir: &'a std::path::Path,
+    request: &'a SearchRequest,
+    per_provider: usize,
+    hits: BTreeMap<String, Hit>,
+    duplicates: usize,
+    used: Vec<String>,
+    attempted: BTreeSet<String>,
+    skipped: Vec<String>,
+    failures: Vec<String>,
+    succeeded: bool,
+}
+
+impl<'a> SearchRun<'a> {
+    fn new(data_dir: &'a std::path::Path, request: &'a SearchRequest, per_provider: usize) -> Self {
+        Self {
+            data_dir,
+            request,
+            per_provider,
+            hits: BTreeMap::new(),
+            duplicates: 0,
+            used: Vec::new(),
+            attempted: BTreeSet::new(),
+            skipped: Vec::new(),
+            failures: Vec::new(),
+            succeeded: false,
+        }
+    }
+
+    fn skip_reason(&self, row: &crate::web_search::SelectedSearch) -> Option<String> {
+        if let Some(missing) = &row.missing {
+            return Some(format!("{}: {missing}", row.spec.name));
+        }
+        if !supports_topic(row, &self.request.topic) {
+            return Some(format!("{}: 不支持 {}", row.spec.name, self.request.topic));
+        }
+        cooldown_until(self.data_dir, row.spec.id)
+            .map(|until| format!("{}: 冷却中（到 {until}）", row.spec.name))
+    }
+
+    fn mark_attempt(&mut self, id: &str) {
+        if self.attempted.insert(id.to_owned()) {
+            self.used.push(id.to_owned());
+        }
+    }
+
+    fn merge(&mut self, sources: Vec<SearchSource>, provider_id: &str, rank: usize) {
+        for source in sources.into_iter().take(self.per_provider) {
+            if !site_allowed(&self.request.sites, self.request.include, &source.url) {
+                continue;
+            }
+            let url = source.url.clone();
+            if let Some(entry) = self.hits.get_mut(&url) {
+                self.duplicates += 1;
+                entry.providers.insert(provider_id.to_owned());
+            } else {
+                self.hits.insert(
+                    url,
+                    Hit {
+                        source,
+                        providers: BTreeSet::from([provider_id.to_owned()]),
+                        rank,
+                    },
+                );
+            }
+        }
+    }
+
+    /// 对一家跑一批查询；返回成功的查询下标。任一条失败就记一次该家的失败。
+    async fn run_provider(
+        &mut self,
+        row: &crate::web_search::SelectedSearch,
+        rank: usize,
+        queries: &[usize],
+    ) -> Vec<usize> {
+        let mut pending = JoinSet::new();
+        for &query_index in queries {
+            let spec = row.spec;
+            let host = row.host.clone();
+            let key = row.key.clone();
+            let basic = row.basic.clone();
+            let query = self.request.queries[query_index].clone();
+            let filters = providers::SearchFilters {
+                sites: self.request.sites.clone(),
+                include: self.request.include,
+                topic: self.request.topic.clone(),
+                category: self.request.category.clone(),
+            };
+            pending.spawn(async move {
+                let basic = basic
+                    .as_ref()
+                    .map(|(user, password)| (user.as_str(), password.as_str()));
+                let result = providers::search_one_filtered(
+                    spec,
+                    &host,
+                    key.as_deref(),
+                    basic,
+                    &query,
+                    &filters,
+                    std::time::Duration::from_secs(30),
+                )
+                .await;
+                (query_index, result)
+            });
+        }
+        let mut succeeded = Vec::new();
+        let mut first_error = None;
+        while let Some(joined) = pending.join_next().await {
+            match joined {
+                Ok((query_index, Ok(sources))) => {
+                    self.merge(sources, row.spec.id, rank);
+                    succeeded.push(query_index);
+                }
+                Ok((_, Err(error))) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(join_error) => {
+                    if !join_error.is_cancelled() {
+                        self.failures.push("搜索任务没有正常结束".to_owned());
+                    }
+                    first_error.get_or_insert(SearchError::Task);
+                }
+            }
+        }
+        if let Some(error) = first_error.as_ref() {
+            self.failures.push(format!("{}: {error:?}", row.spec.id));
+            record_failure(self.data_dir, row.spec.id, error);
+        } else {
+            record_success(self.data_dir, row.spec.id);
+        }
+        succeeded
+    }
+
+    async fn unnamed(&mut self, rows: &[crate::web_search::SelectedSearch]) {
+        let mut pending: Vec<usize> = (0..self.request.queries.len()).collect();
+        for (rank, row) in rows.iter().enumerate() {
+            if pending.is_empty() {
+                break;
+            }
+            if let Some(reason) = self.skip_reason(row) {
+                self.skipped.push(reason);
+                continue;
+            }
+            if self.attempted.contains(row.spec.id) {
+                continue;
+            }
+            self.mark_attempt(row.spec.id);
+            let batch = pending.clone();
+            let succeeded = self.run_provider(row, rank, &batch).await;
+            if !succeeded.is_empty() {
+                self.succeeded = true;
+            }
+            let done: BTreeSet<usize> = succeeded.into_iter().collect();
+            pending.retain(|index| !done.contains(index));
+        }
+    }
+
+    async fn named(&mut self, rows: &[crate::web_search::SelectedSearch]) {
+        let mut chosen = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in &self.request.providers {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(row) = rows.iter().find(|row| row.spec.id == id) else {
+                self.skipped.push(format!("{id}: 没开"));
+                continue;
+            };
+            if let Some(reason) = self.skip_reason(row) {
+                self.skipped.push(reason);
+                continue;
+            }
+            self.mark_attempt(row.spec.id);
+            let rank = chosen.len();
+            chosen.push((rank, row));
+        }
+        if chosen.is_empty() {
+            return;
+        }
+        let mut pending = JoinSet::new();
+        for (rank, row) in &chosen {
+            for query_index in 0..self.request.queries.len() {
+                let spec = row.spec;
+                let host = row.host.clone();
+                let key = row.key.clone();
+                let basic = row.basic.clone();
+                let query = self.request.queries[query_index].clone();
+                let filters = providers::SearchFilters {
+                    sites: self.request.sites.clone(),
+                    include: self.request.include,
+                    topic: self.request.topic.clone(),
+                    category: self.request.category.clone(),
+                };
+                let rank = *rank;
+                let provider_id = row.spec.id;
+                pending.spawn(async move {
+                    let basic = basic
+                        .as_ref()
+                        .map(|(user, password)| (user.as_str(), password.as_str()));
+                    let result = providers::search_one_filtered(
+                        spec,
+                        &host,
+                        key.as_deref(),
+                        basic,
+                        &query,
+                        &filters,
+                        std::time::Duration::from_secs(30),
+                    )
+                    .await;
+                    (rank, provider_id, result)
+                });
+            }
+        }
+        let mut failed: BTreeMap<&'static str, SearchError> = BTreeMap::new();
+        while let Some(joined) = pending.join_next().await {
+            match joined {
+                Ok((rank, provider_id, Ok(sources))) => {
+                    self.succeeded = true;
+                    self.merge(sources, provider_id, rank);
+                }
+                Ok((_, provider_id, Err(error))) => {
+                    failed.entry(provider_id).or_insert(error);
+                }
+                Err(join_error) => {
+                    if !join_error.is_cancelled() {
+                        self.failures.push("搜索任务没有正常结束".to_owned());
+                    }
+                }
+            }
+        }
+        for (_, row) in &chosen {
+            match failed.remove(row.spec.id) {
+                Some(error) => {
+                    self.failures.push(format!("{}: {error:?}", row.spec.id));
+                    record_failure(self.data_dir, row.spec.id, &error);
+                }
+                None => record_success(self.data_dir, row.spec.id),
+            }
+        }
+    }
+
+    fn finish(self, call_id: String) -> ToolResult {
+        let mut merged: Vec<Hit> = self.hits.into_values().collect();
+        merged.sort_by(|left, right| {
+            right
+                .providers
+                .len()
+                .cmp(&left.providers.len())
+                .then(left.rank.cmp(&right.rank))
+                .then(left.source.url.cmp(&right.source.url))
+        });
+        let truncated = merged.len() > 20;
+        merged.truncate(20);
+        let contributors: BTreeSet<&str> = merged
+            .iter()
+            .flat_map(|hit| hit.providers.iter().map(String::as_str))
+            .collect();
+        let (known_cost, unknown) = usage_cost(&self.used);
+        let usage = usage_meta(&self.used, known_cost, unknown);
+        if !self.succeeded && self.failures.is_empty() {
+            let mut result = ToolResult::error(
+                call_id,
+                ToolFailure::plain(format!(
+                    "没有能用的联网搜索服务商：{}；去设置 › 模型与连接 › 联网搜索 补 key/地址",
+                    self.skipped.join("；")
+                )),
+            );
+            result.meta = usage;
+            return result;
+        }
+        if !self.succeeded {
+            let mut message = format!("联网搜索失败：{}", self.failures.join("；"));
+            if !self.skipped.is_empty() {
+                message.push_str(&format!("；跳过：{}", self.skipped.join("；")));
+            }
+            let mut result = ToolResult::error(call_id, ToolFailure::plain(message));
+            result.meta = usage;
+            return result;
+        }
+        let price = price_text(known_cost, unknown);
+        let usage_line = (!self.used.is_empty())
+            .then(|| format!("Providers used: {}; {price}.", self.used.join(", ")));
+        let content = format_search_output(
+            &merged,
+            truncated,
+            &self.skipped,
+            &self.failures,
+            self.duplicates,
+            contributors.len(),
+            usage_line,
+        );
+        let mut result = ToolResult::success(call_id, content);
+        result.meta = usage;
+        result
     }
 }
 
@@ -350,37 +542,8 @@ fn site_allowed(sites: &[String], include: bool, url: &str) -> bool {
 #[derive(Debug, Clone)]
 struct Hit {
     source: SearchSource,
-    providers: std::collections::BTreeSet<String>,
+    providers: BTreeSet<String>,
     rank: usize,
-}
-
-fn duplicate_count(hits: &[Hit]) -> usize {
-    let mut seen = std::collections::BTreeSet::new();
-    hits.iter()
-        .filter(|hit| !seen.insert(hit.source.url.clone()))
-        .count()
-}
-
-/// 每条查询的结果按名次轮流取，URL 去重，总量不超过 8 条；返回是否还有被截掉的。
-fn merge_sources(per_query: Vec<Vec<SearchSource>>) -> (Vec<SearchSource>, bool) {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut merged = Vec::new();
-    let mut dropped = false;
-    let deepest = per_query.iter().map(Vec::len).max().unwrap_or(0);
-    'merge: for rank in 0..deepest {
-        for sources in &per_query {
-            if let Some(source) = sources.get(rank)
-                && seen.insert(source.url.clone())
-            {
-                if merged.len() == WEB_SEARCH_MAX_RESULTS {
-                    dropped = true;
-                    break 'merge;
-                }
-                merged.push(source.clone());
-            }
-        }
-    }
-    (merged, dropped)
 }
 
 fn format_source_line(source: &SearchSource) -> String {
@@ -406,13 +569,15 @@ fn format_source_line(source: &SearchSource) -> String {
     }
 }
 
-/// 模型看到的文本：不可信提示、来源、选择/去重说明、引用说明。
+/// 模型看到的文本：不可信提示、来源、选择/去重/用量说明、引用说明。
 fn format_search_output(
     hits: &[Hit],
     truncated: bool,
     skipped: &[String],
     failures: &[String],
     duplicate_count: usize,
+    contributor_count: usize,
+    usage: Option<String>,
 ) -> String {
     let mut parts = vec![EXTERNAL_WEB_CONTENT_NOTICE.to_owned()];
     if hits.is_empty() {
@@ -424,27 +589,20 @@ fn format_search_output(
                 let mut line = format_source_line(&hit.source);
                 if hit.providers.len() > 1 {
                     line.push_str(&format!(
-                        "
-  also found by: {}",
+                        "\n  also found by: {}",
                         hit.providers.iter().cloned().collect::<Vec<_>>().join(", ")
                     ));
                 }
                 line
             })
             .collect::<Vec<_>>();
+        parts.push(format!("Sources:\n{}", lines.join("\n")));
         parts.push(format!(
-            "Sources:
-{}",
-            lines.join(
-                "
-"
-            )
+            "Search decisions: {duplicate_count} duplicate result(s) removed; {contributor_count} provider(s) contributed."
         ));
-        parts.push(format!(
-            "Search decisions: {} duplicate result(s) removed; {} provider(s) contributed.",
-            duplicate_count,
-            hits.iter().map(|hit| hit.providers.len()).sum::<usize>()
-        ));
+    }
+    if let Some(usage) = usage {
+        parts.push(usage);
     }
     if !skipped.is_empty() {
         parts.push(format!("Skipped providers: {}", skipped.join("; ")));
@@ -456,11 +614,46 @@ fn format_search_output(
         parts.push("(Showing the first 20 sources. Refine the query for more.)".to_owned());
     }
     parts.push(CITE_INSTRUCTION.to_owned());
-    parts.join(
-        "
+    parts.join("\n\n")
+}
 
-",
-    )
+fn usage_cost(used: &[String]) -> (Option<f64>, u32) {
+    let mut known = None;
+    let mut unknown = 0;
+    for id in used {
+        match providers::price_per_search(id).parse::<f64>() {
+            Ok(price) => known = Some(known.unwrap_or(0.0) + price),
+            Err(_) => unknown += 1,
+        }
+    }
+    (known, unknown)
+}
+
+fn usage_meta(used: &[String], known: Option<f64>, unknown: u32) -> Option<Value> {
+    if used.is_empty() {
+        return None;
+    }
+    let mut usage = json!({ "providers": used });
+    if let Some(known) = known {
+        usage["knownCostUsd"] = json!(known);
+    }
+    if unknown > 0 {
+        usage["unknownProviders"] = json!(unknown);
+    }
+    Some(json!({ "webSearchUsage": usage }))
+}
+
+fn price_text(known: Option<f64>, unknown: u32) -> String {
+    match (known, unknown) {
+        (Some(known), 0) => format!("price {}{known:.2}", "$"),
+        (Some(known), unknown) => {
+            format!(
+                "price at least {}{known:.2} ({unknown} provider(s) unknown)",
+                "$"
+            )
+        }
+        (None, unknown) => format!("price unknown ({unknown} provider(s))"),
+    }
 }
 
 fn now_seconds() -> u64 {
@@ -499,28 +692,119 @@ pub(crate) fn provider_status(
     "ready".to_owned()
 }
 
+fn failure_kind(error: &SearchError) -> FailureKind {
+    match error {
+        SearchError::Http(401 | 403) => FailureKind::Auth,
+        SearchError::Http(429) => FailureKind::RateLimited,
+        SearchError::Timeout => FailureKind::Timeout,
+        _ => FailureKind::Other,
+    }
+}
+
+pub(crate) fn cooldown_until(data_dir: &std::path::Path, id: &str) -> Option<u64> {
+    let until = crate::settings::load(data_dir)
+        .web_search
+        .health
+        .get(id)
+        .map(|health| health.cooldown_until)
+        .unwrap_or(0);
+    (until > now_seconds()).then_some(until)
+}
+
+/// 记一次失败：连续 3 次进 10 分钟冷却；key 被拒只标最近失败，不进冷却。
 pub(crate) fn record_failure(data_dir: &std::path::Path, id: &str, error: &SearchError) {
     let mut settings = match crate::settings::load_for_write(data_dir) {
         Ok(settings) => settings,
         Err(_) => return,
     };
+    let now = now_seconds();
     let entry = settings.web_search.health.entry(id.to_owned()).or_default();
-    let reason = format!("{error:?}");
-    if !matches!(error, SearchError::Http(401)) {
+    if entry.cooldown_until != 0 && entry.cooldown_until <= now {
+        entry.cooldown_until = 0;
+        entry.failures = 0;
+    }
+    if !matches!(failure_kind(error), FailureKind::Auth) {
         entry.failures += 1;
         if entry.failures >= 3 {
-            entry.cooldown_until = now_seconds() + 600;
+            entry.cooldown_until = now + 600;
             entry.failures = 0;
         }
     }
-    entry.last_failure = Some(reason);
-    let _ = crate::settings::save(data_dir, &settings);
+    entry.last_failure = Some(format!("{error:?}"));
+    crate::settings::save(data_dir, &settings).ok();
+}
+
+/// 成功一次就把连败清零；保留最近一次失败原因供来源清单显示。
+pub(crate) fn record_success(data_dir: &std::path::Path, id: &str) {
+    let mut settings = match crate::settings::load_for_write(data_dir) {
+        Ok(settings) => settings,
+        Err(_) => return,
+    };
+    let now = now_seconds();
+    let Some(entry) = settings.web_search.health.get_mut(id) else {
+        return;
+    };
+    if entry.cooldown_until <= now {
+        entry.cooldown_until = 0;
+    }
+    entry.failures = 0;
+    crate::settings::save(data_dir, &settings).ok();
 }
 
 #[cfg(test)]
 pub(crate) fn reset_health(data_dir: &std::path::Path) {
     if let Ok(mut settings) = crate::settings::load_for_write(data_dir) {
         settings.web_search.health.clear();
-        let _ = crate::settings::save(data_dir, &settings);
+        crate::settings::save(data_dir, &settings).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn health(dir: &std::path::Path, id: &str) -> crate::settings::WebSearchHealth {
+        crate::settings::load(dir)
+            .web_search
+            .health
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn rejected_key_marks_last_failure_without_a_strike() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        record_failure(dir.path(), "exa", &SearchError::Http(401));
+        let entry = health(dir.path(), "exa");
+        assert_eq!(entry.failures, 0, "key 被拒不计连败");
+        assert_eq!(entry.cooldown_until, 0, "key 被拒不冷却");
+        assert!(entry.last_failure.is_some(), "要标最近失败过");
+    }
+
+    #[test]
+    fn three_failures_open_a_ten_minute_cooldown() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        for _ in 0..3 {
+            record_failure(dir.path(), "exa", &SearchError::Http(429));
+        }
+        let until = cooldown_until(dir.path(), "exa").expect("第三次后进冷却");
+        let now = now_seconds();
+        assert!(
+            until >= now + 590 && until <= now + 610,
+            "冷却 10 分钟：{until} vs {now}"
+        );
+        assert_eq!(health(dir.path(), "exa").failures, 0, "进冷却后连败清零");
+    }
+
+    #[test]
+    fn a_success_resets_the_failure_streak() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        record_failure(dir.path(), "exa", &SearchError::Http(500));
+        record_failure(dir.path(), "exa", &SearchError::Http(500));
+        assert_eq!(health(dir.path(), "exa").failures, 2);
+        record_success(dir.path(), "exa");
+        assert_eq!(health(dir.path(), "exa").failures, 0);
+        assert_eq!(cooldown_until(dir.path(), "exa"), None);
     }
 }

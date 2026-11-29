@@ -292,7 +292,8 @@ impl LoopAccess for Inner {
                     Phase::Running { .. } => InboxTarget::NextStep,
                 }
             };
-            let message = UserMessage::text(text).into_message();
+            // 程序注入的上下文：来源=程序，不当成用户气泡/用户原话。
+            let message = UserMessage::text(text).as_program("inject").into_message();
             self.inbox_mutation(target, i64::MAX, 0, vec![message], false)
                 .await?;
             Ok(())
@@ -583,7 +584,13 @@ impl Inner {
         message: UserMessage,
         delivery: Delivery,
     ) -> Result<(), AgentError> {
-        self.send_message(message.into_message(), delivery).await
+        // Agent::send 是「用户发一句」的入口（CLI 等）：没标来源的按用户话记。
+        // 程序注入走 send_with_request_id，调用方给 origin=program。
+        let mut message = message.into_message();
+        if message.origin.is_unknown() {
+            message.origin = model::MessageOrigin::User;
+        }
+        self.send_message(message, delivery).await
     }
 
     /// 带 requestId 的发送；durable rpcId 幂等（inbox 或日志里已有同 id 就不再进）。
@@ -885,8 +892,13 @@ impl Inner {
     }
 
     /// 问题卡等待时用户直接发送 = 回答整批；返回是否确有等待中的批。
-    pub(crate) fn reply_questions_direct(&self, text: String) -> bool {
-        self.capabilities.reply_questions_direct(text)
+    /// message 是那条原消息（记成 user/message；旧入口传 None）。
+    pub(crate) fn reply_questions_direct(
+        &self,
+        text: String,
+        message: Option<model::Message>,
+    ) -> bool {
+        self.capabilities.reply_questions_direct(text, message)
     }
 
     /// jobs_capability 安装结算回调用（任务注册表在 tools 层）。
@@ -968,6 +980,8 @@ impl Inner {
         match &state.phase {
             Phase::Idle => {
                 let turn = state.last_turn;
+                // 和 running 同一步冻结本轮模型（见 restart_kick 的同款顺序）。
+                self.model.begin_turn();
                 state.phase = Phase::Running {
                     abort: Arc::new(AtomicBool::new(false)),
                     cause: Arc::new(Mutex::new(None)),

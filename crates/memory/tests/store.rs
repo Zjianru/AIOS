@@ -1931,7 +1931,7 @@ fn flashback_requires_an_entity_key_and_a_relation_bridge() {
 
 #[test]
 fn project_memory_writes_and_reads_project_id() {
-    let (store, _dir, _) = open();
+    let (store, dir, _) = open();
     let outcome = store
         .write_with_relation(
             MemoryWrite {
@@ -1953,10 +1953,14 @@ fn project_memory_writes_and_reads_project_id() {
         .unwrap();
     let item = outcome.item.expect("写入条目");
     assert_eq!(item.project_id.as_deref(), Some("p1"));
-    assert_eq!(item.scope, Scope::Project);
+    assert_eq!(
+        item.scope,
+        Scope::Personal,
+        "笔记是个人范围，项目 id 只当标签"
+    );
     let read = store.item(&item.id).unwrap().unwrap();
     assert_eq!(read.project_id.as_deref(), Some("p1"));
-    assert_eq!(read.scope, Scope::Project);
+    assert_eq!(read.scope, Scope::Personal);
     let view = store.view().unwrap();
     assert_eq!(
         view.notes
@@ -1967,4 +1971,41 @@ fn project_memory_writes_and_reads_project_id() {
             .as_deref(),
         Some("p1")
     );
+
+    // 用户说「记住」并点了项目：remember 仍是项目范围，行为不变。
+    let remembered = store
+        .write_with_relation(
+            MemoryWrite {
+                project_id: Some("p1".to_owned()),
+                op: WriteOp::Remember {
+                    title: "项目的硬约束".to_owned(),
+                    summary: String::new(),
+                    body: "这个项目只读".to_owned(),
+                    source_kind: "user".to_owned(),
+                    source_ref: "u-project".to_owned(),
+                },
+                keys: Vec::new(),
+                relation: None,
+                valid_from: None,
+                source_quote: None,
+            },
+            &WriteContext::user(),
+        )
+        .unwrap()
+        .item
+        .unwrap();
+    assert_eq!(remembered.scope, Scope::Project);
+
+    // 旧数据把笔记存成 project 范围：读时按「个人 + 项目标签」解释，不改库。
+    let conn = rusqlite::Connection::open(dir.path().join("memory.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE memory SET scope = 'project' WHERE id = ?1",
+        [&item.id],
+    )
+    .unwrap();
+    drop(conn);
+    let legacy = store.item(&item.id).unwrap().unwrap();
+    assert_eq!(legacy.scope, Scope::Project, "库里的旧事实原样保留");
+    assert_eq!(legacy.effective_scope(), Scope::Personal);
+    assert_eq!(legacy.project_id.as_deref(), Some("p1"));
 }

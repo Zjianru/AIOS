@@ -796,30 +796,38 @@ async fn graph_propose_card_confirm_launches_first_subtask_only() {
     let options = card["options"].as_array().expect("options");
     assert_eq!(options.len(), 1);
     let facts = options[0]["facts"].as_array().expect("facts");
-    assert_eq!(facts.len(), 2, "每项一行事实：{facts:?}");
+    // 第一行是总任务的两条红线（估算已必填，线一定在），之后每个子任务一行事实。
+    assert_eq!(facts.len(), 3, "两条红线 + 每项一行事实：{facts:?}");
     assert!(
-        facts[1]["name"]
+        facts[0]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("两条红线"),
+        "第一行是总任务的线：{facts:?}"
+    );
+    assert!(
+        facts[2]["name"]
             .as_str()
             .unwrap_or_default()
             .contains("写结果"),
-        "第二行是下游子任务：{facts:?}"
+        "最后一行是下游子任务：{facts:?}"
     );
     assert!(
-        facts[0]["value"]
+        facts[1]["value"]
             .as_str()
             .unwrap_or_default()
             .contains("等：无"),
         "第一项不等人：{facts:?}"
     );
     assert!(
-        facts[1]["value"]
+        facts[2]["value"]
             .as_str()
             .unwrap_or_default()
             .contains("等：先查行数"),
         "第二项写明等谁：{facts:?}"
     );
     assert!(
-        facts[1]["value"]
+        facts[2]["value"]
             .as_str()
             .unwrap_or_default()
             .contains("写入范围：只读"),

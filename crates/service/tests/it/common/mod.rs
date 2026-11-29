@@ -77,8 +77,29 @@ pub async fn open(options: RootSessionOptions) -> RootHost {
     RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await
 }
 
+/// 派任务/建图都要求两条红线估算（D155）：旧的测试脚本没写时由这里补上，
+/// 参数仍走同一个工具调用路径；要测缺估算被拒的用例直接用 parse_* 的单元测试。
+fn with_red_line_estimates(name: &str, arguments: &str) -> String {
+    if name != "task_accept" && name != "task_graph_propose" {
+        return arguments.to_owned();
+    }
+    let Ok(serde_json::Value::Object(mut object)) =
+        serde_json::from_str::<serde_json::Value>(arguments)
+    else {
+        return arguments.to_owned();
+    };
+    object
+        .entry("estimate_cost_usd".to_owned())
+        .or_insert_with(|| serde_json::json!(0.05));
+    object
+        .entry("estimate_minutes".to_owned())
+        .or_insert_with(|| serde_json::json!(30));
+    serde_json::Value::Object(object).to_string()
+}
+
 /// 一次工具调用的 SSE（参数走 input_json_delta，和真模型一样）。
 pub fn tool_use_sse(index: usize, call_id: &str, name: &str, arguments: &str) -> String {
+    let arguments = with_red_line_estimates(name, arguments);
     let arguments = serde_json::json!(arguments).to_string();
     format!(
         "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_{index}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-flash\",\"content\":[],\"usage\":{{\"input_tokens\":10,\"output_tokens\":1}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{call_id}\",\"name\":\"{name}\",\"input\":{{}}}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{arguments}}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":2}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
