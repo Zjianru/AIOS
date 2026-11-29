@@ -885,8 +885,13 @@ impl Inner {
     }
 
     /// 问题卡等待时用户直接发送 = 回答整批；返回是否确有等待中的批。
-    pub(crate) fn reply_questions_direct(&self, text: String) -> bool {
-        self.capabilities.reply_questions_direct(text)
+    /// message 是那条原消息（记成 user/message；旧入口传 None）。
+    pub(crate) fn reply_questions_direct(
+        &self,
+        text: String,
+        message: Option<model::Message>,
+    ) -> bool {
+        self.capabilities.reply_questions_direct(text, message)
     }
 
     /// jobs_capability 安装结算回调用（任务注册表在 tools 层）。

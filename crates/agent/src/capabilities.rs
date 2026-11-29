@@ -336,7 +336,12 @@ pub(crate) trait Capability: Send + Sync {
     }
     fn cancel_questions(&self) {}
     /// 问题卡等待时用户直接发送 = 回答整批；返回是否确有等待中的批。
-    fn reply_questions_with_text(&self, _text: String) -> bool {
+    /// message 是用户发的那条原消息（记成 user/message 用；图片/引用/对象引用块随它留）。
+    fn reply_questions_with_message(
+        &self,
+        _text: String,
+        _message: Option<model::Message>,
+    ) -> bool {
         false
     }
     fn reset_repeat_chain(&self) {}
@@ -503,9 +508,13 @@ impl CapabilityRegistry {
         }
     }
 
-    pub(crate) fn reply_questions_direct(&self, text: String) -> bool {
+    pub(crate) fn reply_questions_direct(
+        &self,
+        text: String,
+        message: Option<model::Message>,
+    ) -> bool {
         for capability in &self.capabilities {
-            if capability.reply_questions_with_text(text.clone()) {
+            if capability.reply_questions_with_message(text.clone(), message.clone()) {
                 return true;
             }
         }

@@ -507,13 +507,28 @@ async fn typing_while_a_question_waits_answers_the_batch_and_continues_the_turn(
             .any(|event| matches!(event.kind, session::EventKind::QuestionAnswered { .. })),
         "直接回复不写 question/answered"
     );
-    assert!(
-        !store.events().iter().any(|event| matches!(
-            &event.kind,
+    // T090 b：直接回答记成 user/message（来源=用户），原话核对找得到这句。
+    let recorded = store
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
             session::EventKind::UserMessage { message, .. }
-                if message.content.iter().any(|block| block.as_text() == Some("我直接说一句"))
-        )),
-        "直接回复不进 user/message"
+                if message
+                    .content
+                    .iter()
+                    .any(|block| block.as_text() == Some("我直接说一句")) =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("直接回答要记成 user/message");
+    assert_eq!(recorded.origin, model::MessageOrigin::User, "来源=用户");
+    assert_eq!(
+        recorded.source,
+        model::MessageSource::User {
+            rpc_id: Some("req-typed-reply".to_owned())
+        }
     );
     assert_eq!(
         turn_ends(data_dir.path(), &id),
@@ -552,7 +567,8 @@ async fn typing_with_pastes_and_attachments_while_a_question_waits_answers_with_
             path: Some("/tmp/legacy/attachments/att-legacy-1.txt".to_owned()),
         },
         ContentBlock::from_result_card("task-legacy", "结果卡标题", 2),
-    ]);
+    ])
+    .with_origin(model::MessageOrigin::User);
     let typed = service
         .send_message("req-attach-reply", message, DeliveryMode::FollowUp)
         .await;
@@ -585,17 +601,35 @@ async fn typing_with_pastes_and_attachments_while_a_question_waits_answers_with_
     );
 
     let store = SessionStore::open_read_only(data_dir.path(), &id).unwrap();
-    // 不进 user/message。
-    assert!(
-        !store.events().iter().any(|event| matches!(
-            &event.kind,
+    // T090 b/c：直接回答记成 user/message，粘贴/附件/结果卡块随消息一起留。
+    let recorded = store
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
             session::EventKind::UserMessage { message, .. }
-                if message.content.iter().any(|block| matches!(
-                    block.as_text(),
-                    Some("我直接说一句") | Some("粘贴第一段")
-                ))
-        )),
-        "直接回复不进 user/message"
+                if message
+                    .content
+                    .iter()
+                    .any(|block| block.as_text() == Some("粘贴第一段")) =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("直接回答要记成 user/message");
+    assert_eq!(recorded.origin, model::MessageOrigin::User, "来源=用户");
+    assert!(
+        recorded.content.iter().any(
+            |block| matches!(block, ContentBlock::File { name, .. } if name == "排队附件.txt")
+        ),
+        "附件块随消息保留：{recorded:?}"
+    );
+    assert!(
+        recorded
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ResultCard { task_id, .. } if task_id == "task-legacy")),
+        "结果卡块随消息保留：{recorded:?}"
     );
     // 不进 inbox：没有任何 spliced 把这条塞进队列。
     assert!(
@@ -616,6 +650,191 @@ async fn typing_with_pastes_and_attachments_while_a_question_waits_answers_with_
     );
     let quiet = service.status(StatusRequest {}).await.unwrap();
     assert_eq!(quiet.pending_questions, 0, "回答后没有待答问题");
+}
+
+/// T090 a：卡片等待时程序注入的 Steer（任务报回/唤醒）不是「用户直接回答」：
+/// 卡还等、按原路投递，用户用答案路径答完后本轮继续。
+#[tokio::test]
+async fn program_steer_while_a_question_waits_is_not_an_answer() {
+    let server = MockServer::start().await;
+    mount(&server, vec![sse(ASK_TWO_SSE), sse(FINAL_TEXT_SSE)], 2).await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+    assert!(
+        service
+            .send(send_request("req-ask", "要问两个问题"))
+            .await
+            .is_ok()
+    );
+    wait_for(&mut events, "question/asked", 2).await;
+
+    let steer = service
+        .send_message(
+            "task-report:task-1:report-1",
+            UserMessage::text("任务报回了").as_program("steer"),
+            DeliveryMode::Steer,
+        )
+        .await;
+    assert!(steer.is_ok(), "程序消息照原路投递：{steer:?}");
+    assert!(steer.unwrap().accepted);
+    let still = service.status(StatusRequest {}).await.unwrap();
+    assert_eq!(
+        still.pending_questions, 2,
+        "程序 Steer 不回答卡片（问题还等着）"
+    );
+
+    let answered = service
+        .answer(AnswerRequest {
+            answers: vec![
+                ServiceAnswer {
+                    question_id: "q1".to_owned(),
+                    selected: vec!["Yes".to_owned()],
+                    custom: None,
+                },
+                ServiceAnswer {
+                    question_id: "q2".to_owned(),
+                    selected: Vec::new(),
+                    custom: Some("我自己的答案".to_owned()),
+                },
+            ],
+        })
+        .await;
+    assert!(answered.is_ok(), "答案路径照常：{answered:?}");
+    agent.idle().await;
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2, "答完后同一轮继续");
+    let second = String::from_utf8(requests[1].body.clone()).unwrap();
+    assert!(
+        second.contains("任务报回了"),
+        "程序消息照原路进了下一次请求：{second}"
+    );
+    assert!(
+        !second.contains("用户没有选，直接说了"),
+        "程序 Steer 不能当成直接回答：{second}"
+    );
+
+    let store = SessionStore::open_read_only(data_dir.path(), &id).unwrap();
+    let program_message = store
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::UserMessage { message, .. }
+                if matches!(
+                    &message.source,
+                    model::MessageSource::User { rpc_id: Some(rpc) }
+                        if rpc == "task-report:task-1:report-1"
+                ) =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("程序消息要落日志");
+    assert!(
+        matches!(program_message.origin, model::MessageOrigin::Program { .. }),
+        "程序消息来源=程序：{:?}",
+        program_message.origin
+    );
+}
+
+/// T090 b/c：卡片等待时只发图片/引用/@对象也当回答——工具结果不空，原消息（含这些块）
+/// 记成 user/message，原话核对能拿到。
+#[tokio::test]
+async fn typing_only_media_quotes_and_objects_while_a_question_waits_keeps_them() {
+    let server = MockServer::start().await;
+    mount(&server, vec![sse(ASK_TWO_SSE), sse(FINAL_TEXT_SSE)], 2).await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+    assert!(
+        service
+            .send(send_request("req-media", "要问两个问题"))
+            .await
+            .is_ok()
+    );
+    wait_for(&mut events, "question/asked", 2).await;
+
+    let message = UserMessage::new(vec![
+        ContentBlock::Image {
+            attachment_id: "att-img-1".to_owned(),
+            name: "图.png".to_owned(),
+            bytes: 123,
+            mime: Some("image/png".to_owned()),
+            path: Some("/tmp/attachments/att-img-1.png".to_owned()),
+            sent_as: None,
+        },
+        ContentBlock::Quote {
+            text: "引用原文".to_owned(),
+            source: None,
+        },
+        ContentBlock::ObjectRef {
+            kind: "task".to_owned(),
+            id: "task-1".to_owned(),
+            title: "查一下".to_owned(),
+            version: Some(2),
+            task_id: None,
+        },
+    ])
+    .with_origin(model::MessageOrigin::User);
+    let typed = service
+        .send_message("req-media-reply", message, DeliveryMode::FollowUp)
+        .await;
+    assert!(typed.is_ok(), "非文字块直接回复应受理：{typed:?}");
+    assert!(typed.unwrap().accepted);
+    agent.idle().await;
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    let second = String::from_utf8(requests[1].body.clone()).unwrap();
+    for expected in [
+        "用户没有选，直接说了：",
+        "图片：图.png（123 字节，附件 att-img-1）",
+        "引用：引用原文",
+        "对象：查一下（task task-1 第 2 版）",
+    ] {
+        assert!(
+            second.contains(expected),
+            "工具结果缺「{expected}」：{second}"
+        );
+    }
+
+    let store = SessionStore::open_read_only(data_dir.path(), &id).unwrap();
+    let recorded = store
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::UserMessage { message, .. }
+                if message.content.iter().any(
+                    |block| matches!(block, ContentBlock::Image { name, .. } if name == "图.png"),
+                ) =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("直接回答要记成 user/message");
+    assert_eq!(recorded.origin, model::MessageOrigin::User, "来源=用户");
+    assert!(
+        recorded
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Quote { text, .. } if text == "引用原文")),
+        "引用块随消息保留：{recorded:?}"
+    );
+    assert!(
+        recorded
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ObjectRef { id, .. } if id == "task-1")),
+        "对象引用块随消息保留：{recorded:?}"
+    );
+    assert_eq!(
+        turn_ends(data_dir.path(), &id),
+        vec![session::TurnEndReason::Completed],
+        "本轮 completed"
+    );
 }
 
 /// 没有待答问题时关掉不答：方法成功、dismissed=false（可辨结果，不报错）。
