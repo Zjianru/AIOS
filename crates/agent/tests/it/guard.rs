@@ -95,6 +95,52 @@ async fn repeated_identical_calls_trigger_gentle_reminder() {
     );
 }
 
+/// D181：重复调用提醒是程序注入的消息，来源必须标 program；页面据此不画用户气泡，
+/// 「用户原话」核对也不会把它当用户说的话。
+#[tokio::test]
+async fn repeated_call_reminder_is_a_program_message() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![
+            glob_call("*.rs"),
+            glob_call("*.rs"),
+            glob_call("*.rs"),
+            FINAL_TEXT_SSE.to_owned(),
+        ],
+    )
+    .await;
+    let (agent, data, id) = setup(&server, None).await;
+    agent
+        .send(UserMessage::text("go"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    wait_idle(&agent, 20).await;
+    let store = session::SessionStore::open_read_only(data.path(), &id).unwrap();
+    let reminder = store
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::UserMessage { message, .. }
+                if message
+                    .content
+                    .iter()
+                    .filter_map(model::ContentBlock::as_text)
+                    .collect::<String>()
+                    .contains(GENTLE) =>
+            {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .expect("第三次重复后日志里应有提醒消息");
+    assert_eq!(
+        reminder.origin,
+        model::MessageOrigin::program("inject"),
+        "提醒是程序注入，来源要标 program"
+    );
+}
+
 #[tokio::test]
 async fn different_arguments_do_not_trigger_reminder() {
     let server = MockServer::start().await;

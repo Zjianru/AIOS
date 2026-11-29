@@ -292,7 +292,8 @@ impl LoopAccess for Inner {
                     Phase::Running { .. } => InboxTarget::NextStep,
                 }
             };
-            let message = UserMessage::text(text).into_message();
+            // 程序注入的上下文：来源=程序，不当成用户气泡/用户原话。
+            let message = UserMessage::text(text).as_program("inject").into_message();
             self.inbox_mutation(target, i64::MAX, 0, vec![message], false)
                 .await?;
             Ok(())
