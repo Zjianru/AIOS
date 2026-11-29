@@ -20,6 +20,10 @@ impl GateChecksWriteTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Only when rewriting an existing version: the rewrite_reason given in the assignment, one sentence. Omit when writing the first version."
+                    },
                     "items": {
                         "type": "array",
                         "description": "The checks for this milestone gate, in judging order. Write them from the guarded task's requirement and DoD exactly: do not weaken them and do not add requirements the user did not ask for.",
@@ -102,10 +106,17 @@ impl Tool for GateChecksWriteTool {
                     command,
                 });
             }
-            match self
-                .runtime
-                .write_checks_from_tool(&self.task_id, self.attempt_id, checks)
-            {
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            match self.runtime.write_checks_from_tool(
+                &self.task_id,
+                self.attempt_id,
+                checks,
+                reason,
+            ) {
                 Ok((readback, version)) => {
                     ToolResult::success(call.id, format!("{readback}（检查第 {version} 版）"))
                 }

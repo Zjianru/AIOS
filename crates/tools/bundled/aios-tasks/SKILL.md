@@ -58,6 +58,10 @@ When one step needs an earlier step's result (「先查 A，再按查到的改 B
 
 Independent things in one message are still separate `task_accept` calls, not a graph. If the user dismisses the card the graph stays without running; to change it, propose a new graph after they agree.
 
+### Suggesting a check milestone (D184)
+
+You may suggest one, but only you judge when: the work has several steps, the result is something the user will use as-is, or getting it wrong is costly. Then add one read-only milestone (as in the next section) right before the step that delivers the result, even when the user did not ask for one, and on the graph card add a second option: `action: "start_task_graph_without_gates"`, same `details: { "task_id": "<graph id>" }`, labeled like 不要检查里程碑，直接开跑. The user drops your suggestion by choosing that option instead; then the graph starts with no milestone. If the graph will start immediately without a card (D15), only say the suggestion in one sentence — do not add the milestone yourself. Simple tasks stay with the user accepting the result (D92).
+
 ## Look before continuing: milestones
 
 When the user wants to check something before the next step (「改完找个独立的核查看一眼，我来拍板，过了再…」), add one read-only milestone to the graph:
@@ -65,6 +69,10 @@ When the user wants to check something before the next step (「改完找个独�
 - one subtask with `milestone: true`, no `write_scope`, and `after` exactly one index: the step it checks;
 - the checked step's other downstream steps wait until the user passes the milestone;
 - only the user decides on the milestone result card (通过 / 需修正); when they tell you their decision, propose `gate_judge` with their conclusion and words. Never choose the verdict yourself.
+
+Every user-judged milestone first writes its own checks (D183): the read-only check-writer writes them from the checked task's requirement and DoD without seeing the candidate, they are frozen and bound to the requirement version, executable checks are run by the program, and a separate read-only reviewer judges the text criteria. The result card lists one result per check item (exit code, evidence); the user still decides pass / needs fix. Do not ask the user to confirm checks one by one and do not write checks yourself for a fresh milestone.
+
+When the user says the checks themselves are wrong or incomplete (not the candidate), call `gate_checks_rewrite` once with the gate task id, the full new check list, and the user's reason. It bumps the version and keeps every old version; it shows no card. Never weaken a check so a candidate can pass. When the checked task's requirement changes, the next milestone run rewrites the checks from the new requirement automatically.
 
 When the user sends a milestone back needing fixes, call `task_continue` once with the checked task's id and the user's words as `note`. Do not dispatch the checked task again and do not change its requirement or write scope: it continues in the original requirement as a new Attempt, and the milestone reruns automatically when the new result arrives. The user still decides the new result.
 

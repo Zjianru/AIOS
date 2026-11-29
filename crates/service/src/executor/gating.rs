@@ -292,11 +292,12 @@ pub(crate) async fn run_gate_commands(
 }
 
 impl TaskRuntime {
-    /// T120：里程碑第一次开跑——单独开写检查 Attempt（候选不载入，D183）。
+    /// T120：里程碑第一次开跑（或要求改了要重写一版）——单独开写检查 Attempt（候选不载入，D183）。
     pub(crate) async fn start_write_check(
         self: &Arc<Self>,
         claim: &EffectClaim,
         gate: &Task,
+        rewrite_reason: Option<String>,
     ) -> bool {
         let Some(need) = gate.needs.first() else {
             self.finish_or_fail(claim, Ok(()));
@@ -392,7 +393,8 @@ impl TaskRuntime {
         );
         self.monitor(gate.id.clone(), attempt_id, conversation.clone(), events);
         self.notify_changed(&gate.id);
-        let assignment = self.check_writer_assignment_text(gate, &guarded);
+        let assignment =
+            self.check_writer_assignment_text(gate, &guarded, rewrite_reason.as_deref());
         let sent = host
             .send_message(
                 &format!("assignment:{}", gate.id),
@@ -429,7 +431,32 @@ impl TaskRuntime {
     }
 
     /// T120：写检查 Attempt 的任务书：只放被把关任务的要求、DoD 与要求版本（不放候选）。
-    pub(crate) fn check_writer_assignment_text(&self, gate: &Task, guarded: &Task) -> String {
+    ///
+    /// 要求改了要重写一版时带上一版检查与重写原因，ThinAgent 在新要求上重写全量列表。
+    pub(crate) fn check_writer_assignment_text(
+        &self,
+        gate: &Task,
+        guarded: &Task,
+        rewrite_reason: Option<&str>,
+    ) -> String {
+        let previous = gate.gate_checks().map(|checks| {
+            serde_json::json!({
+                "version": checks.version,
+                "requirement_version": checks.requirement_version,
+                "items": checks
+                    .current()
+                    .items
+                    .iter()
+                    .map(|item| {
+                        serde_json::json!({
+                            "kind": gate_check_kind_key(item.kind),
+                            "text": item.text,
+                            "command": item.command,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            })
+        });
         let value = serde_json::json!({
             "task_id": gate.id.as_str(),
             "title": gate.title,
@@ -438,7 +465,13 @@ impl TaskRuntime {
             "requirement_version": guarded.requirement_version(),
             "requirement": guarded.requirement,
             "dod": guarded.dod,
-            "instruction": CHECK_WRITER_INSTRUCTION,
+            "previous_checks": previous,
+            "rewrite_reason": rewrite_reason,
+            "instruction": if rewrite_reason.is_some() {
+                CHECK_REWRITE_INSTRUCTION
+            } else {
+                CHECK_WRITER_INSTRUCTION
+            },
         });
         value.to_string()
     }
@@ -449,6 +482,7 @@ impl TaskRuntime {
         task_id: &TaskId,
         attempt_id: AttemptId,
         items: Vec<tasks::GateCheckItem>,
+        reason: &str,
     ) -> Result<(String, u32), ToolFailure> {
         let task = self
             .store
@@ -474,7 +508,7 @@ impl TaskRuntime {
         let version = guarded.requirement_version();
         let written = self
             .store
-            .write_gate_checks(task_id, version, items, "", Self::now())
+            .write_gate_checks(task_id, version, items, reason, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
         let checks = written
             .gate_checks()
@@ -504,6 +538,46 @@ impl TaskRuntime {
                 total - executable
             ),
             check_version,
+        ))
+    }
+
+    /// T120：Kind 按用户要求改一版里程碑检查（记理由、版本加一、旧版留着，不出确认卡）。
+    pub(crate) fn rewrite_gate_checks_from_tool(
+        &self,
+        task_id: &TaskId,
+        items: Vec<tasks::GateCheckItem>,
+        reason: &str,
+    ) -> Result<String, ToolFailure> {
+        let task = self
+            .store
+            .task(task_id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?
+            .ok_or_else(|| ToolFailure::plain("任务不存在"))?;
+        if let Some(reason) = task.cancelled_message() {
+            return Err(ToolFailure::plain(reason.to_owned()));
+        }
+        if !task.is_gate() || task.is_program_gate() {
+            return Err(ToolFailure::plain("这不是用户判的里程碑门"));
+        }
+        let guarded = task
+            .needs
+            .first()
+            .and_then(|need| self.store.task(&need.from).ok().flatten())
+            .ok_or_else(|| ToolFailure::plain("没有找到被把关任务"))?;
+        let version = guarded.requirement_version();
+        let written = self
+            .store
+            .rewrite_gate_checks(task_id, version, items, reason, Self::now())
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        self.notify_changed(task_id);
+        let checks = written
+            .gate_checks()
+            .ok_or_else(|| ToolFailure::plain("检查没写进去"))?;
+        Ok(format!(
+            "检查已改成第 {} 版（要求第 {} 版），旧版还留着：共 {} 条。",
+            checks.version,
+            checks.requirement_version,
+            checks.current().items.len()
         ))
     }
 

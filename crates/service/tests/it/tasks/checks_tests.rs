@@ -130,6 +130,173 @@ async fn milestone_write_check_attempt_is_isolated_then_freezes_checks() {
     assert!(!verify_body.contains("gate_checks_write"), "核验 Attempt 没有写检查工具");
 }
 
+/// T120：被把关任务的要求改了 → 下一次门开跑先按新要求重写检查（版本加一、理由留着），
+/// 再用新一版核候选；旧版还在版本链里。
+#[tokio::test]
+async fn requirement_change_rewrites_checks_with_reason_before_verifying() {
+    let server = MockServer::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let router = Router::new();
+    mount(&server, &router).await;
+    let host = open_graph_host(&server, data.path(), cwd.path()).await;
+    router.enable_gate_kind();
+    host.dispatch(Call::Send(send(&host, "kind-1", "先查再核再写")))
+        .await
+        .expect("发送");
+    crate::common::wait_turns(&host, data.path(), 1).await;
+    wait_until("建门图", || {
+        tasks_store(data.path())
+            .task_ids()
+            .map(|ids| ids.len() == 4)
+            .unwrap_or(false)
+    })
+    .await;
+    let store = tasks_store(data.path());
+    let root = graph_root(&store);
+    let (guarded, gate, _downstream) = gate_children(&store, &root);
+    router.push_thin_for(
+        guarded.id.as_str(),
+        crate::common::tool_use_sse(
+            2,
+            "call-b-report",
+            "task_report",
+            r#"{"state":"ready","summary":"第一次结果：3 行"}"#,
+        ),
+    );
+    router.push_thin_for(guarded.id.as_str(), crate::common::text_sse("好"));
+    push_gate_checks_write_items(
+        &router,
+        gate.id.as_str(),
+        r#"[{"kind":"executable","text":"输出 ok","command":"true"}]"#,
+    );
+    router.push_thin_for(
+        gate.id.as_str(),
+        crate::common::tool_use_sse(
+            2,
+            "call-gate-report",
+            "task_report",
+            r#"{"state":"ready","summary":"第一版检查核完"}"#,
+        ),
+    );
+    router.push_thin_for(gate.id.as_str(), crate::common::text_sse("好"));
+    for _ in 0..10 {
+        router.push_kind(crate::common::text_sse("收到"));
+    }
+    host.dispatch(Call::CardAct(CardActRequest {
+        call_id: "call-gate-card".to_owned(),
+        verb: CardVerb::Confirm,
+        option: Some("confirm".to_owned()),
+        note: None,
+        report_id: None,
+    }))
+    .await
+    .expect("确认");
+    wait_until("第一版核完", || {
+        tasks_store(data.path())
+            .task(&gate.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_report().map(|report| report.summary.clone()))
+            == Some("第一版检查核完".to_owned())
+    })
+    .await;
+
+    // 被把关任务的要求改成第 2 版。
+    store
+        .update_requirement_with_quote(
+            &guarded.id,
+            "查 notes.md 有多少行（第二版）",
+            Some("给出行数"),
+            None,
+            None,
+            None,
+            None,
+            1_700_000_000_000,
+        )
+        .unwrap();
+    // 下一次门开跑：先按新要求重写检查（记理由），再用新一版核候选。
+    router.push_thin_for(
+        gate.id.as_str(),
+        crate::common::tool_use_sse(
+            2,
+            "call-gate-rewrite",
+            "gate_checks_write",
+            r#"{"reason":"被把关任务的要求改成第 2 版，检查按新要求重写","items":[{"kind":"executable","text":"输出 ok","command":"true"},{"kind":"criteria","text":"覆盖第二版要求里的每一句"}]}"#,
+        ),
+    );
+    router.push_thin_for(gate.id.as_str(), crate::common::text_sse("好"));
+    router.push_thin_for(
+        gate.id.as_str(),
+        crate::common::tool_use_sse(
+            2,
+            "call-gate-report-2",
+            "task_report",
+            r#"{"state":"ready","summary":"第二版检查核完","check_results":[{"index":1,"passed":true,"evidence":"候选写清了行数"}]}"#,
+        ),
+    );
+    router.push_thin_for(gate.id.as_str(), crate::common::text_sse("好"));
+    let runtime = host.task_runtime().expect("runtime");
+    runtime.set_pump_paused(true);
+    store
+        .enqueue_effect(
+            tasks::EffectPayload::Launch {
+                task_id: gate.id.clone(),
+            },
+            2,
+        )
+        .unwrap();
+    runtime.set_pump_paused(false);
+    wait_until("第二版检查核完", || {
+        tasks_store(data.path())
+            .task(&gate.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_report().map(|report| report.summary.clone()))
+            == Some("第二版检查核完".to_owned())
+    })
+    .await;
+
+    let gate_now = store.task(&gate.id).unwrap().unwrap();
+    let frozen = gate_now.gate_checks().expect("检查");
+    assert_eq!(frozen.version, 2);
+    assert_eq!(frozen.versions.len(), 2);
+    assert_eq!(frozen.requirement_version, 2);
+    assert_eq!(
+        frozen.current().reason,
+        "被把关任务的要求改成第 2 版，检查按新要求重写"
+    );
+    assert_eq!(frozen.versions[0].items.len(), 1, "旧版留着");
+    assert_eq!(frozen.current().items.len(), 2);
+    let report = gate_now.latest_report().expect("报告");
+    assert_eq!(report.checks.len(), 2);
+    assert_eq!(
+        report.checks[1].text.as_deref(),
+        Some("覆盖第二版要求里的每一句")
+    );
+    assert_eq!(report.checks[1].passed, Some(true));
+    // 那次核验的任务书用的是第 2 版检查（里面有新判据、程序跑的可执行结果）。
+    let verify_body = router
+        .bodies(true)
+        .into_iter()
+        .rev()
+        .find(|body| {
+            assignment_with(body, "check_results").is_some()
+                && request_strings(body)
+                    .iter()
+                    .any(|text| text.contains("覆盖第二版要求里的每一句"))
+        })
+        .expect("第二版核验请求");
+    let assignment = assignment_with(&verify_body, "check_results").expect("核验任务书");
+    assert_eq!(assignment["checks"]["version"], 2);
+    assert!(
+        assignment["instruction"]
+            .as_str()
+            .is_some_and(|text| text.contains("already run by the program")),
+        "旧的写检查说明不用于核验"
+    );
+}
+
 /// 假模型请求体里所有字符串（tool 定义、任务书都可能在）；任务书本身是一段 JSON 文本。
 fn request_strings(body: &str) -> Vec<String> {
     fn walk(value: &Value, out: &mut Vec<String>) {

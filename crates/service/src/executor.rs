@@ -64,6 +64,8 @@ mod ledger_tests;
 #[cfg(test)]
 mod missing_tool_policy_tests;
 #[cfg(test)]
+mod checks_rewrite_tests;
+#[cfg(test)]
 mod program_gate_tests;
 #[cfg(test)]
 mod title_limit_tests;
@@ -257,6 +259,9 @@ const CHECK_WRITER_POLICY: &str = "You are AIOS's check-writer for one milestone
 
 /// T120：写检查 Attempt 任务书里的那句要求（只放要求和 DoD，不放候选）。
 const CHECK_WRITER_INSTRUCTION: &str = "Write the milestone checks from the guarded task's requirement and DoD below, then call gate_checks_write once. The candidate and its output are not loaded here.";
+
+/// T120：要求改了重写检查 Attempt 的固定说明：在新要求上重写全量检查，理由照抄。
+const CHECK_REWRITE_INSTRUCTION: &str = "The guarded task's requirement is now a new version. Rewrite the milestone checks for the current requirement and DoD: keep the checks that still apply, drop what the requirement no longer asks, add what it now asks, and call gate_checks_write once with the full new list. Set reason to the given rewrite_reason. The candidate and its output are not loaded here.";
 
 /// T120：核验 Attempt 的固定说明：可执行结果已由程序跑完定死，只核文字判据。
 const CHECK_VERIFIER_INSTRUCTION: &str = "This milestone gate's executable checks were already run by the program; the check_results below are final and you must not change or re-run them. Read the candidate in cwd and judge every criteria item in checks.items against the guarded task's requirement and DoD. Report once with task_report. For every criteria item put a check_results entry with its checks.items index, passed, and the evidence you read in the candidate (evidence cannot be empty). Do not include executable items: the program already ran them. If any check did not pass, say in the summary that this candidate needs fixes and name exactly which items failed; if all checks passed, say the candidate passed every check. Do not run commands and do not write files; the user decides pass or needs fix on the result card.";
@@ -3327,52 +3332,75 @@ impl TaskRuntime {
         // T120：里程碑第一次开跑先写检查（D183）：这次 Attempt 不载入候选，也不需要 handoff。
         let mut gate_candidate = None;
         let mut write_checks = false;
+        let mut rewrite_reason: Option<String> = None;
         if task.is_gate() {
             if !task.is_program_gate() && !task.has_gate_checks() {
                 write_checks = true;
-            } else {
-            let Some(need) = task.needs.first() else {
-                self.finish_or_fail(&claim, Ok(()));
-                return false;
-            };
-            let Some(handoff) = need.handoff.clone() else {
-                self.finish_or_fail(&claim, Ok(()));
-                return false;
-            };
-            if let Some(latest) = task.latest_attempt() {
-                if latest.ended_at.is_none() {
+            } else if !task.is_program_gate()
+                && let Some(guarded) = task
+                    .needs
+                    .first()
+                    .and_then(|need| self.store.task(&need.from).ok().flatten())
+                && task.gate_checks().is_some_and(|checks| {
+                    checks.requirement_version != guarded.requirement_version()
+                })
+            {
+                // 被把关任务的要求改了：检查绑的版本旧了，先按新要求重写一版（D183）。
+                if task
+                    .latest_attempt()
+                    .is_some_and(|attempt| attempt.ended_at.is_none())
+                {
                     self.later(&claim);
                     return false;
                 }
-                let rerun_after_undetermined = task.is_program_gate()
-                    && (latest.end == Some(AttemptEnd::Interrupted)
-                        || task.latest_report().is_none()
-                        || task
-                            .latest_report()
-                            .and_then(|report| task.verdict_for_gate_report(&report.id))
-                            .is_some_and(|verdict| {
-                                verdict.conclusion == GateConclusion::Undetermined
-                                    || verdict.commands_version != task.commands_version()
-                            }));
-                if latest
-                    .handoffs
-                    .first()
-                    .is_some_and(|checked| checked.report_id == handoff.report_id)
-                    && !rerun_after_undetermined
-                {
+                write_checks = true;
+                rewrite_reason = Some(format!(
+                    "被把关任务的要求改成第 {} 版，检查按新要求重写",
+                    guarded.requirement_version()
+                ));
+            } else {
+                let Some(need) = task.needs.first() else {
                     self.finish_or_fail(&claim, Ok(()));
                     return false;
+                };
+                let Some(handoff) = need.handoff.clone() else {
+                    self.finish_or_fail(&claim, Ok(()));
+                    return false;
+                };
+                if let Some(latest) = task.latest_attempt() {
+                    if latest.ended_at.is_none() {
+                        self.later(&claim);
+                        return false;
+                    }
+                    let rerun_after_undetermined = task.is_program_gate()
+                        && (latest.end == Some(AttemptEnd::Interrupted)
+                            || task.latest_report().is_none()
+                            || task
+                                .latest_report()
+                                .and_then(|report| task.verdict_for_gate_report(&report.id))
+                                .is_some_and(|verdict| {
+                                    verdict.conclusion == GateConclusion::Undetermined
+                                        || verdict.commands_version != task.commands_version()
+                                }));
+                    if latest
+                        .handoffs
+                        .first()
+                        .is_some_and(|checked| checked.report_id == handoff.report_id)
+                        && !rerun_after_undetermined
+                    {
+                        self.finish_or_fail(&claim, Ok(()));
+                        return false;
+                    }
                 }
-            }
-            gate_candidate = Some(GateCandidate {
-                report_id: handoff.report_id.clone(),
-                requirement_version: handoff.requirement_version,
-            });
+                gate_candidate = Some(GateCandidate {
+                    report_id: handoff.report_id.clone(),
+                    requirement_version: handoff.requirement_version,
+                });
             }
         }
-        // T120：第一次开跑先单独开写检查 Attempt；候选与候选产物不载入。
+        // T120：第一次开跑（或要求改了重写）先单独开写检查 Attempt；候选与候选产物不载入。
         if write_checks {
-            return self.start_write_check(&claim, &task).await;
+            return self.start_write_check(&claim, &task, rewrite_reason).await;
         }
         // 崩溃留下的、没有会话 id 的 Attempt 先收尾，再开新的。
         if let Err(error) = self.store.close_unopened_attempts(&task.id, Self::now()) {

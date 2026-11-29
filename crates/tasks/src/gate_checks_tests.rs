@@ -204,3 +204,66 @@ fn checks_bind_the_guarded_requirement_version_and_freeze_before_verification() 
         Err(TaskError::GateChecksInVerification)
     ));
 }
+
+#[test]
+fn kind_rewrite_keeps_old_versions_and_refuses_while_verifying() {
+    let (_directory, store, gate_id) = store_with_gate();
+    // 还没有第一版：Kind 不能直接改版。
+    assert!(matches!(
+        store.rewrite_gate_checks(
+            &gate_id,
+            1,
+            items(&[("跑测试", Some("cargo test"))]),
+            "用户说要改",
+            T0 + 10
+        ),
+        Err(TaskError::GateChecksMissing)
+    ));
+    store
+        .write_gate_checks(
+            &gate_id,
+            1,
+            items(&[("跑测试", Some("cargo test"))]),
+            "",
+            T0 + 10,
+        )
+        .unwrap();
+    // 改版必须写理由。
+    assert!(matches!(
+        store.rewrite_gate_checks(&gate_id, 1, items(&[("换一条", None)]), " ", T0 + 20),
+        Err(TaskError::EmptyGateCheckReason)
+    ));
+    let v2 = items(&[("跑测试", Some("cargo test")), ("交付里有 README", None)]);
+    let gate = store
+        .rewrite_gate_checks(&gate_id, 1, v2.clone(), "用户说漏了 README", T0 + 20)
+        .unwrap();
+    let checks = gate.gate_checks().expect("有检查");
+    assert_eq!(checks.version, 2);
+    assert_eq!(checks.versions.len(), 2);
+    assert_eq!(checks.versions[0].items, items(&[("跑测试", Some("cargo test"))]));
+    assert_eq!(checks.versions[1].items, v2);
+    assert_eq!(checks.versions[1].reason, "用户说漏了 README");
+
+    // 核验 Attempt（带候选）在跑时，Kind 改版也拒。
+    store
+        .begin_attempt_with(
+            &gate_id,
+            T0 + 30,
+            crate::AttemptTrigger::GateRecheck {
+                candidate: crate::GateCandidate {
+                    report_id: ReportId::from("report-2"),
+                    requirement_version: 1,
+                },
+            },
+            vec![Handoff {
+                report_id: ReportId::from("report-2"),
+                requirement_version: 1,
+                summary: "候选".to_owned(),
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.rewrite_gate_checks(&gate_id, 1, items(&[("换一条", None)]), "再改", T0 + 40),
+        Err(TaskError::GateWhileRunning)
+    ));
+}

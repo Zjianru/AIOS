@@ -96,6 +96,13 @@ pub struct BootScan {
 }
 
 /// 任务库。一个 SQLite 连接放在锁后；所有方法同步。
+/// 谁在写里程碑检查：开着的写检查 Attempt，还是 Kind 按用户要求直接改一版。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateCheckWriter {
+    Attempt,
+    Kind,
+}
+
 pub struct Store {
     pub(crate) conn: Mutex<Connection>,
     /// 任务事实写入的唯一出口回调（服务挂 changed 广播）。
@@ -1134,6 +1141,46 @@ impl Store {
         reason: &str,
         now: i64,
     ) -> Result<Task, TaskError> {
+        self.write_gate_checks_in(
+            gate_id,
+            requirement_version,
+            items,
+            reason,
+            GateCheckWriter::Attempt,
+            now,
+        )
+    }
+
+    /// T120：Kind 按用户要求改一版检查：记理由、版本加一、旧版留着。
+    ///
+    /// 不走写检查 Attempt（用户已经说了要改哪），但核验 Attempt 在跑时同样拒，理由必填。
+    pub fn rewrite_gate_checks(
+        &self,
+        gate_id: &TaskId,
+        requirement_version: u32,
+        items: Vec<GateCheckItem>,
+        reason: &str,
+        now: i64,
+    ) -> Result<Task, TaskError> {
+        self.write_gate_checks_in(
+            gate_id,
+            requirement_version,
+            items,
+            reason,
+            GateCheckWriter::Kind,
+            now,
+        )
+    }
+
+    fn write_gate_checks_in(
+        &self,
+        gate_id: &TaskId,
+        requirement_version: u32,
+        items: Vec<GateCheckItem>,
+        reason: &str,
+        writer: GateCheckWriter,
+        now: i64,
+    ) -> Result<Task, TaskError> {
         let mut items = items;
         for item in &mut items {
             item.text = item.text.trim().to_owned();
@@ -1152,20 +1199,36 @@ impl Store {
         if gate.is_program_gate() {
             return Err(TaskError::ProgramGateHasNoChecks);
         }
-        // 只有开着的写检查 Attempt 能写；核验 Attempt（带候选 handoff）开始后、或写检查
-        // Attempt 已经结束，检查就冻住了。
-        if let Some(latest) = gate.latest_attempt() {
-            let write_check_open = latest.trigger == AttemptTrigger::GateCheckWrite
-                && latest.ended_at.is_none();
-            if !write_check_open {
-                if latest
-                    .handoffs
-                    .first()
-                    .is_some_and(|handoff| !handoff.report_id.as_str().is_empty())
-                {
-                    return Err(TaskError::GateChecksInVerification);
+        match writer {
+            // 写检查 Attempt：只有开着的那个能写；核验 Attempt（带候选 handoff）开始后、
+            // 或写检查 Attempt 已经结束，检查就冻住了。
+            GateCheckWriter::Attempt => {
+                if let Some(latest) = gate.latest_attempt() {
+                    let write_check_open = latest.trigger == AttemptTrigger::GateCheckWrite
+                        && latest.ended_at.is_none();
+                    if !write_check_open {
+                        if latest
+                            .handoffs
+                            .first()
+                            .is_some_and(|handoff| !handoff.report_id.as_str().is_empty())
+                        {
+                            return Err(TaskError::GateChecksInVerification);
+                        }
+                        return Err(TaskError::GateChecksFrozen);
+                    }
                 }
-                return Err(TaskError::GateChecksFrozen);
+            }
+            // Kind 直接改版：必须先有一版冻住的检查；门在跑就先停或用 gate_check_again 那类路径。
+            GateCheckWriter::Kind => {
+                if gate.gate.as_ref().and_then(|data| data.checks.as_ref()).is_none() {
+                    return Err(TaskError::GateChecksMissing);
+                }
+                if gate
+                    .latest_attempt()
+                    .is_some_and(|attempt| attempt.ended_at.is_none())
+                {
+                    return Err(TaskError::GateWhileRunning);
+                }
             }
         }
         let need = gate

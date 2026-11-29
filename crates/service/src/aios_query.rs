@@ -668,6 +668,7 @@ fn tool_can(tool: &str) -> &'static str {
         "task_graph_propose" => "提议一张任务图，用户确认后才派。",
         "task_continue" => "让被卡住/被停的任务在原会话接着做。",
         "gate_check_again" => "重跑程序门检查。",
+        "gate_checks_rewrite" => "按用户要求改一版里程碑检查（记理由、旧版留着）。",
         "appointment_cancel" => "取消一条日历约定。",
         _ => "做这件事。",
     }
