@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::task::ReportState;
+use crate::task::{ReportState, Task};
 
 /// tasks crate 的错误；一个失败只有一个 owner。
 #[derive(Debug, Error)]
@@ -192,4 +192,17 @@ pub enum TaskError {
     RequirementUnchanged,
     #[error("门的最近报告不是这份，或者候选已经变了")]
     GateReportChanged,
+    /// D182：对象说明不能为空。
+    #[error("说明不能为空")]
+    EmptyNote,
+    /// D182：写说明的 request id 不能为空。
+    #[error("写说明的 request id 不能为空")]
+    EmptyNoteRequestId,
+}
+
+/// 写对象说明的结果：写没写（同一个 request id 重复发时 false）和写后的任务。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteWritten {
+    pub task: Task,
+    pub created: bool,
 }
