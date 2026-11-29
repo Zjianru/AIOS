@@ -601,6 +601,38 @@ impl TaskRuntime {
         drop(self.changed.send(String::new()));
     }
 
+    /// 执行默认（变黄/变红阈值、变色、提醒开关）改了：给受影响的总任务发 task-changed，
+    /// 现在页/工作页右栏/图页头部/任务对话头部/Kind 任务卡一起跟着变（D175）。
+    /// 受影响 = 总任务有线、没取消/没关闭，且至少一项没被这一件单独改过。
+    pub(crate) fn notify_exec_defaults_changed(&self, keys: &[&str]) {
+        let Ok(all) = self.store.all_tasks() else {
+            return;
+        };
+        for root in all.iter().filter(|task| {
+            task.parent.is_none() && task.red_line.has_line() && task.cancelled.is_none()
+        }) {
+            let line = &root.red_line;
+            let affected = keys.iter().any(|key| match *key {
+                "yellowPct" => line.yellow_pct.is_none(),
+                "redPct" => line.red_pct.is_none(),
+                "color" => line.color.is_none(),
+                "notify" => line.notify.is_none(),
+                _ => false,
+            });
+            if !affected {
+                continue;
+            }
+            if self
+                .store
+                .stage(&root.id)
+                .is_ok_and(|stage| stage == tasks::Stage::Closed)
+            {
+                continue;
+            }
+            self.notify_changed(&root.id);
+        }
+    }
+
     /// 任务库（测试和诊断读同一份事实）。
     pub fn store(&self) -> &Arc<Store> {
         &self.store
@@ -2062,6 +2094,12 @@ impl TaskRuntime {
         self.check_red_lines(now).await;
     }
 
+    /// 改执行默认后立刻按新阈值检查一遍（不等 5 秒节流）：越过阈值该发的提醒当场发。
+    pub(crate) async fn check_red_lines_now(self: &Arc<Self>, now: i64) {
+        self.red_line_checked_at.store(now, Ordering::SeqCst);
+        self.check_red_lines(now).await;
+    }
+
     async fn check_red_lines(self: &Arc<Self>, now: i64) {
         let Ok(all) = self.store.all_tasks() else {
             return;
@@ -2112,7 +2150,10 @@ impl TaskRuntime {
                         line.notified.push(key.clone());
                     }
                 });
-                self.emit_red_line_notice(root, &name, &threshold, at);
+                let text = Self::red_line_notice_text(root, &name, &threshold, at);
+                self.emit_red_line_notice(root, &name, &threshold, &text);
+                // D156：提醒进「只要知道」并记进根会话历史（不唤醒 Kind、不发系统通知）。
+                self.record_red_line_notice(root, &key, &text).await;
             }
             // 到线暂停：硬期限按时刻、花费按上限；已经暂停/用户让接着做过的（没改线）不重复。
             if root.red_line.paused.is_some() || root.red_line.resumed_at.is_some() {
@@ -2140,16 +2181,26 @@ impl TaskRuntime {
         }
     }
 
-    fn emit_red_line_notice(&self, root: &tasks::Task, name: &str, threshold: &str, at: f64) {
-        let Some(sender) = self.calendar_events.as_ref() else {
-            return;
-        };
+    fn red_line_notice_text(root: &tasks::Task, name: &str, threshold: &str, at: f64) -> String {
         let which = if name == "time" {
             "时间线"
         } else {
             "花费"
         };
         let word = if threshold == "red" { "红" } else { "黄" };
+        format!(
+            "「{}」{}越过{}点（{}%）",
+            root.title,
+            which,
+            word,
+            at.round() as i64
+        )
+    }
+
+    fn emit_red_line_notice(&self, root: &tasks::Task, name: &str, threshold: &str, text: &str) {
+        let Some(sender) = self.calendar_events.as_ref() else {
+            return;
+        };
         let event = ServiceEvent {
             seq: 0,
             time: Self::now() as u64,
@@ -2159,11 +2210,41 @@ impl TaskRuntime {
                 "title": root.title,
                 "line": name,
                 "threshold": threshold,
-                "text": format!("「{}」{}越过{}点（{}%）", root.title, which, word, at.round() as i64),
+                "text": text,
             }),
             cause: None,
         };
         let _delivered = sender.send(event).unwrap_or(0);
+    }
+
+    /// D156：把提醒记进发起这个总任务的根 Kind 会话（「只要知道」，Inject 不唤醒）。
+    /// 根会话不是当前根宿主时记不上（例如用户在别的根会话），只留页面事件；这是本进程的限制。
+    async fn record_red_line_notice(&self, root: &tasks::Task, key: &str, text: &str) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let guard = inner.lock().await;
+        let Some(host) = guard.as_ref() else {
+            return;
+        };
+        if host.agent().id().as_str() != root.conversation.as_str() {
+            return;
+        }
+        let body = serde_json::json!({
+            "kind": "red_line_notice",
+            "taskId": root.id.as_str(),
+            "title": root.title,
+            "key": key,
+            "text": text,
+        });
+        let request_id = format!("red-line-notice:{}:{}", root.id, key);
+        let _sent = host
+            .send_message(
+                &request_id,
+                UserMessage::text(body.to_string()).as_program("inject"),
+                DeliveryMode::Inject,
+            )
+            .await;
     }
 
     /// 最近一个还没处理的总任务硬期限（效果泵的定时器到点也看它）。
@@ -2269,11 +2350,11 @@ impl TaskRuntime {
         &self.store
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         self.notify.notify_one();
     }
 
-    fn now() -> i64 {
+    pub(crate) fn now() -> i64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))

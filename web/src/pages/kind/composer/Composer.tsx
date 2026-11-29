@@ -21,6 +21,7 @@ import type { QueueRestore } from '../inbox';
 import { mimeFromFileName } from '../fileMime.ts';
 import { canRecallCleared } from '../rewind.ts';
 import { takePendingDraft, takePendingQuote } from '@/lib/pendingDraft';
+import { useSettingsChanged } from '@/data/settingsEvents';
 import type { RewindSource } from '../rewind.ts';
 import { attachmentGet, attachmentPut, fileReferences, peekAvailableModels } from '@/data/service';
 import { getModelSettings } from '@/data/keyring';
@@ -193,25 +194,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   // 查不到/读不到都按看不了图（不猜）；加载完成前也不显示缩略图。
   const [modelSeesImages, setModelSeesImages] = useState(false);
   const [visionChain, setVisionChain] = useState<VisionModelRefView[]>([]);
-  useEffect(() => {
-    let alive = true;
-    const read = () => {
-      void getModelSettings()
-        .then((settings) => {
-          if (alive) setVisionChain(settings.visionModels);
-        })
-        .catch(() => {
-          if (alive) setVisionChain([]);
-        });
-    };
-    read();
-    const onChanged = () => read();
-    window.addEventListener('aios:vision-settings', onChanged);
-    return () => {
-      alive = false;
-      window.removeEventListener('aios:vision-settings', onChanged);
-    };
+  // 看图链读内核设置；之后只听 settings/changed（vision 键）——设置页或 Kind 卡保存后
+  // 开着的输入框当场换链，不再靠页面自己派发的 aios:vision-settings。
+  const readVisionChain = useCallback(() => {
+    void getModelSettings()
+      .then((settings) => setVisionChain(settings.visionModels))
+      .catch(() => setVisionChain([]));
   }, []);
+  useEffect(() => {
+    readVisionChain();
+  }, [readVisionChain]);
+  useSettingsChanged(['vision'], readVisionChain);
   // 图片一放进输入框就记下「发出去会是什么」，历史展示不随后来的设置变；
   // 发送时仍会按那一刻的设置再写一次。
   useEffect(() => {

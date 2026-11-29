@@ -96,6 +96,10 @@ export interface FixtureOptions {
   t014Confirm?: boolean;
   /// 单轮回放 propose_action rule_update，验证 Kind 规则确认卡。
   t103RuleCard?: boolean;
+  /// T123：单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
+  t123SettingsCard?: boolean;
+  /// T123：单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。
+  t123PluginCard?: boolean;
  /// ：一张只有一个选项的屏蔽卡，回放只给模型流。
   t014Mask?: boolean;
  /// ：先加载 skill web，再收尾一句回答（联网搜索的目录/工具表用）。
@@ -183,6 +187,8 @@ export interface FixtureOptions {
   t118TaskNote?: boolean;
   /// 等你顺序夹具：红线已过的接受项 + 没线的接受项（右栏平铺顺序用例）。
   t118WaitOrder?: boolean;
+  /// T123.4 等你排序夹具：两个没线的接受项，用例用 task_red_lines 直接给值设线后验排序变化。
+  t123WaitLinePush?: boolean;
   /// 项目页右栏夹具：两个项目（一个预置项目范围记忆、一个空），规则由用例现写。
   t111Carries?: boolean;
   /// T064.6：预置 calendar.sqlite 与三条 appointment-wake 的根会话日志，驱动日历页/小条/等你。

@@ -501,6 +501,9 @@ export function TaskChatScene() {
               accepted: response.task.accepted,
               usageWait: response.task.usageWait,
               cancelledAt: response.task.cancelledAt,
+              // D175：改执行默认后两条线/做到几成也以任务库为准重拉，不只在打开时取一次。
+              line: response.task.line,
+              progress: response.task.progress,
             }
           : response.task,
       );

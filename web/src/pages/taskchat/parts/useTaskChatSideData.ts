@@ -1,9 +1,10 @@
 //! 任务对话页的旁路数据：轮次视图、上游结果、排队可见输入、暂停横幅与 Esc 停一轮。
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { SendAttachmentRef, ServiceEvent } from '@/data/service';
 import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
 import { loadExecSettings } from '@/data/service';
+import { useSettingsChanged } from '@/data/settingsEvents';
 import { turnLabels } from '@/pages/kind/kindStore';
 import { deriveTurnViews } from '@/pages/kind/turnViews';
 import { withReportedCompletion } from '../taskLive';
@@ -74,19 +75,19 @@ export function useTaskChatSideData(options: {
     return [];
   }, [events]);
 
-  useEffect(() => {
-    let live = true;
+  // 全局暂停（settings.exec）读一次，之后只听 settings/changed（exec 键）：
+  // 设置页或 Kind 卡改了暂停，开着的任务对话当场换横幅。
+  const reloadPaused = useCallback(() => {
     void loadExecSettings()
-      .then((view) => {
-        if (live) setPaused(view.paused);
-      })
+      .then((view) => setPaused(view.paused))
       .catch(() => {
- // 读不到就不显示横幅；发送照旧由服务端闸门决定。
+        // 读不到就不显示横幅；发送照旧由服务端闸门决定。
       });
-    return () => {
-      live = false;
-    };
-  }, [taskId, saying]);
+  }, []);
+  useEffect(() => {
+    reloadPaused();
+  }, [reloadPaused, taskId, saying]);
+  useSettingsChanged(['exec'], reloadPaused);
 
   const queuedVisible = useMemo(() => {
     const seen = new Set<string>();

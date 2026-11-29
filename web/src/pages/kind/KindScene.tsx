@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { FirstUsePane } from './FirstUsePane';
 import { KernelGate } from './KernelGate';
 import { ConversationPane } from './ConversationPane';
+import { JustKnowNotices } from './JustKnowNotices';
 import { RightRail } from './RightRail';
 import { TaskCardStateSync } from './TaskCardStateSync';
 import { useKindStore } from './kindStore';
@@ -61,7 +62,10 @@ export function KindScene({ pane }: { pane: string }) {
     return (
       <>
         <TaskCardStateSync />
-        <ConversationPane />
+        <div className="flex min-h-0 flex-1 flex-col">
+          <JustKnowNotices />
+          <ConversationPane />
+        </div>
       </>
     );
   }

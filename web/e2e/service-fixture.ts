@@ -98,6 +98,10 @@ export async function startKernelFixture(
     // 等你顺序夹具：红线已过的接受项 + 没线的接受项。
     await copyFile(path.join(FIXTURE_DIR, 'wait-order-red-line.sqlite'), path.join(dataDir, 'tasks.sqlite'));
   }
+  if (options.t123WaitLinePush) {
+    // T123.4 等你排序夹具：两个没线的接受项，test 里再给它们设线。
+    await copyFile(path.join(FIXTURE_DIR, 'wait-order-line-push.sqlite'), path.join(dataDir, 'tasks.sqlite'));
+  }
   // 路径夹具里的绝对路径要在起回放之前换成真实目录：工作目录内的那一份用规范化路径，
   // 和会话 header 的 cwd（serve 会 canonicalize）一致；之外的一份单独建一个临时目录。
   let paths: KernelFixture['paths'];

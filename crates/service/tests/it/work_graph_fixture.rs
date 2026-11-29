@@ -221,7 +221,6 @@ fn write_task_graphs_fixture() {
     println!("wrote {}", fixtures.display());
 }
 
-
 /// 两层图夹具（总任务 → 3 个子任务，其中一个再拆 2 个）。
 ///
 /// 叶子 4 个、关 1 个 → 做到 1/4；再拆一个 → 分母 5 → 1/5。另加一个单派在跑任务（没分步）。
@@ -311,7 +310,6 @@ fn write_two_layer_fixture() {
     println!("wrote t105-two-layer-4.sqlite / t105-two-layer-5.sqlite");
 }
 
-
 /// 对象说明的页面夹具：两个任务，一个有 Kind 写的说明、一个没有（正文槽用例）。
 #[test]
 #[ignore = "写 web/e2e/fixtures/object-note-task.sqlite；重生成说明夹具时手动跑"]
@@ -319,9 +317,7 @@ fn write_note_fixture() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = Path::new("/tmp");
     let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
-    let with_note = store
-        .create_task(draft(cwd, "有说明的任务"), T0)
-        .unwrap();
+    let with_note = store.create_task(draft(cwd, "有说明的任务"), T0).unwrap();
     drain_launches(&store, T0 + 1);
     store.begin_attempt(&with_note.id, T0 + 2).unwrap();
     store
@@ -355,7 +351,6 @@ fn write_note_fixture() {
     println!("wrote object-note-task.sqlite");
 }
 
-
 /// 等你顺序的页面夹具：一个红线已过的任务和一个没线的任务，都交了结果等你接受。
 /// 内核把红线那件排最前；工作页右栏照内核顺序平铺，不按原因分组。
 #[test]
@@ -364,9 +359,7 @@ fn write_wait_order_fixture() {
     let directory = tempfile::tempdir().unwrap();
     let cwd = Path::new("/tmp");
     let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
-    let red = store
-        .create_task(draft(cwd, "红线紧的任务"), T0)
-        .unwrap();
+    let red = store.create_task(draft(cwd, "红线紧的任务"), T0).unwrap();
     // 硬期限已过（T0 是固定旧时刻，跑 e2e 时一定已过）。
     drain_launches(&store, T0 + 1);
     store
@@ -386,4 +379,30 @@ fn write_wait_order_fixture() {
     )
     .unwrap();
     println!("wrote wait-order-red-line.sqlite");
+}
+
+/// T123.4 等你排序夹具：两个已交结果等你接受的任务（都没线；用例里用 task_red_lines
+/// 直接给值改线），用来验「改执行默认阈值 → 工作页右栏等你排序按新线当场变」。
+#[test]
+#[ignore = "写 web/e2e/fixtures/wait-order-line-push.sqlite；重生成等你排序夹具时手动跑"]
+fn write_wait_order_line_push_fixture() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = Path::new("/tmp");
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let plain = store.create_task(draft(cwd, "跟默认的任务"), T0).unwrap();
+    drain_launches(&store, T0 + 1);
+    finish_ready(&store, &plain, "已经做完，等你看结果", T0 + 5);
+    let owned = store
+        .create_task(draft(cwd, "单独改过阈值的任务"), T0 + 10)
+        .unwrap();
+    drain_launches(&store, T0 + 11);
+    finish_ready(&store, &owned, "已经做完，等你看结果", T0 + 20);
+    drop(store);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures");
+    std::fs::copy(
+        directory.path().join("tasks.sqlite"),
+        fixtures.join("wait-order-line-push.sqlite"),
+    )
+    .unwrap();
+    println!("wrote wait-order-line-push.sqlite");
 }

@@ -10,6 +10,18 @@ use model::{DEFAULT_CONTEXT_WINDOW, Effort};
 const T0: i64 = 1_800_000_000_000;
 
 fn runtime() -> (tempfile::TempDir, Arc<TaskRuntime>) {
+    let (directory, runtime, _events) = runtime_with_events(None);
+    (directory, runtime)
+}
+
+/// 带「红线提醒事件」发送端的运行时（测试里订阅合成事件用）。
+fn runtime_with_events(
+    events: Option<tokio::sync::broadcast::Sender<ServiceEvent>>,
+) -> (
+    tempfile::TempDir,
+    Arc<TaskRuntime>,
+    Option<tokio::sync::broadcast::Receiver<ServiceEvent>>,
+) {
     let directory = tempfile::tempdir().unwrap();
     let options = RootSessionOptions {
         projects: None,
@@ -36,9 +48,12 @@ fn runtime() -> (tempfile::TempDir, Arc<TaskRuntime>) {
         web_listen: None,
         task_runtime: None,
     };
+    let receiver = events
+        .as_ref()
+        .map(tokio::sync::broadcast::Sender::subscribe);
     let runtime =
-        TaskRuntime::new(&options, Arc::new(Mutex::new(None)), Weak::new(), None).unwrap();
-    (directory, Arc::new(runtime))
+        TaskRuntime::new(&options, Arc::new(Mutex::new(None)), Weak::new(), events).unwrap();
+    (directory, Arc::new(runtime), receiver)
 }
 
 fn draft(cwd: PathBuf) -> NewTask {
@@ -423,4 +438,55 @@ async fn stopped_or_cleared_usage_wait_no_longer_blocks_the_line() {
         root2.red_line.paused.is_some(),
         "效果已删的等待不再挡住总任务的线"
     );
+}
+
+/// D156：越过阈值只发一次「只要知道」，且只有总任务开了提醒才发。
+#[tokio::test]
+async fn red_line_notice_fires_once_only_when_notify_is_on() {
+    let (directory, runtime, mut events) =
+        runtime_with_events(Some(tokio::sync::broadcast::channel(16).0));
+    let mut events = events.take().expect("订阅红线提醒事件");
+
+    // 没开提醒：越过阈值什么都不发。
+    let quiet = runtime
+        .store
+        .create_task(draft(directory.path().to_path_buf()), T0)
+        .unwrap();
+    runtime
+        .store
+        .update_red_line(&quiet.id, |line| line.deadline_at = Some(T0 + 20_000))
+        .unwrap();
+    runtime.check_red_lines_for_test(T0 + 5_000).await;
+    assert!(
+        events.try_recv().is_err(),
+        "总任务没开提醒时越过阈值不发提醒"
+    );
+
+    // 开了提醒：越过黄点发一条；同一次越过再检查也不重复发。
+    let notify = runtime
+        .store
+        .create_task(draft(directory.path().to_path_buf()), T0)
+        .unwrap();
+    runtime
+        .store
+        .update_red_line(&notify.id, |line| {
+            line.deadline_at = Some(T0 + 20_000);
+            line.yellow_pct = Some(1);
+            line.red_pct = Some(99);
+            line.notify = Some(true);
+        })
+        .unwrap();
+    runtime.check_red_lines_for_test(T0 + 5_000).await;
+    let event = events.try_recv().expect("开提醒后要有提醒事件");
+    assert_eq!(event.event_type, "task/red-line-notice");
+    assert_eq!(event.data["taskId"], notify.id.as_str());
+    assert!(
+        event.data["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("越过黄点")),
+        "{:?}",
+        event.data
+    );
+    runtime.check_red_lines_for_test(T0 + 6_000).await;
+    assert!(events.try_recv().is_err(), "同一次越过只发一条，不重复");
 }
