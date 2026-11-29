@@ -455,6 +455,86 @@ async fn oversized_instruction_source_is_skipped() {
     assert!(!first.contains("Instructions from:"), "超大文件不进请求");
 }
 
+/// 多个 instruction root（全局规则 + 按项目追加的规则）：
+/// 都进第一次请求、全局在前；只改后面的那份时只补它的更新，不把前面的顶掉。
+#[tokio::test]
+async fn extra_instruction_roots_are_injected_in_order_and_tracked_separately() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(SequenceResponder::new(vec![
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(FINAL_TEXT_SSE.to_owned()),
+        ]))
+        .mount(&server)
+        .await;
+
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join(".git")).unwrap();
+    let global_root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        global_root.path().join("AGENTS.md"),
+        "GLOBAL-RULES
+",
+    )
+    .unwrap();
+    let project_root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project_root.path().join("AGENTS.md"),
+        "PROJECT-A-RULES
+",
+    )
+    .unwrap();
+    let (agent, _data_dir, _id) = setup_agent_custom(
+        &server.uri(),
+        ToolSet::builtin(),
+        project.path(),
+        vec![
+            global_root.path().to_path_buf(),
+            project_root.path().to_path_buf(),
+        ],
+    )
+    .await;
+
+    agent
+        .send(UserMessage::text("一"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    let requests = server.received_requests().await.unwrap();
+    let first = String::from_utf8(requests[0].body.clone()).unwrap();
+    let global_at = first.find("GLOBAL-RULES").expect("全局规则进第一次请求");
+    let project_at = first.find("PROJECT-A-RULES").expect("项目规则进第一次请求");
+    assert!(
+        global_at < project_at,
+        "全局规则在前、项目规则在后：{first}"
+    );
+
+    // 只改第二份 root：下一次请求只补这一份的 Updated，不把第一份再顶掉/重复。
+    std::fs::write(
+        project_root.path().join("AGENTS.md"),
+        "PROJECT-A-RULES-V2
+",
+    )
+    .unwrap();
+    agent
+        .send(UserMessage::text("二"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    let requests = server.received_requests().await.unwrap();
+    let second = String::from_utf8(requests[1].body.clone()).unwrap();
+    assert!(
+        second.contains("PROJECT-A-RULES-V2"),
+        "第二次请求要带更新后的项目规则：{second}"
+    );
+    assert_eq!(
+        second.matches("Updated instructions from:").count(),
+        1,
+        "只该补改过的那一份指令：{second}"
+    );
+}
+
 const NO_HOME_CHILD_ENV: &str = "AIOS_TEST_NO_HOME_CHILD";
 
 #[tokio::test]

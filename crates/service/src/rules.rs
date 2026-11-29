@@ -106,37 +106,133 @@ pub fn load(data_dir: &Path) -> RulesFile {
         .unwrap_or_default()
 }
 
-/// 把当前规则写成 instructions_capability 能发现的 user-global AGENTS.md。
+/// 一条规则投给模型时的一行（生成文件与 Kind 项目轮共用同一格式）。
+fn rule_line(rule: &Rule) -> String {
+    format!(
+        "- [{}] {} ({}@{}; {}, {}): {} (source: {})\n",
+        rule.strictness,
+        rule.text,
+        rule.id,
+        rule.rev,
+        rule.scope,
+        rule.category,
+        rule.target,
+        rule.source
+    )
+}
+
+/// 某个作用域的规则正文（带版本头）；该作用域没有规则时返回 None。
+fn scoped_body(version: u64, rules: &[Rule], scope: &str) -> Option<String> {
+    let scoped: Vec<&Rule> = rules.iter().filter(|rule| rule.scope == scope).collect();
+    if scoped.is_empty() {
+        return None;
+    }
+    let mut text = format!(
+        "# AIOS rules\n\nThese are the user's rules. More specific scopes may only be stricter.\n\nRules version: {version}\n\n"
+    );
+    for rule in scoped {
+        text.push_str(&rule_line(rule));
+    }
+    Some(text)
+}
+
+/// 一个项目规则生成目录：data-dir/rules/projects/p-<id 的 hex>。
+///
+/// 名字按字节转 hex，id 里带 ../ 之类的字符也不会跳出 rules 目录。
+pub fn project_rules_root(data_dir: &Path, project_id: &str) -> std::path::PathBuf {
+    let mut name = String::from("p-");
+    for byte in project_id.as_bytes() {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    data_dir.join("rules").join("projects").join(name)
+}
+
+/// 一个项目作用域的规则块（Kind 从项目页说话的那一轮用；只给这一轮，别的轮不注入）。
+///
+/// 返回的是规则行，不带文件头：调用方把它包进自己的项目上下文块。
+pub fn project_rules_block(data_dir: &Path, project_id: &str) -> Option<String> {
+    let file = load(data_dir);
+    let scope = format!("project:{project_id}");
+    let scoped: Vec<&Rule> = file
+        .rules
+        .iter()
+        .filter(|rule| rule.scope == scope)
+        .collect();
+    if scoped.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    for rule in scoped {
+        text.push_str(&rule_line(rule));
+    }
+    Some(text)
+}
+
+/// 把当前规则写成 instructions_capability 能发现的两个地方：
+///
+/// - rules/AGENTS.md：只写 global 规则（user-global）。项目规则不再全局注入。
+/// - rules/projects/p-<id>/AGENTS.md：每个项目一份；任务 Attempt 按 task.project_id 把它
+///   当自己的 instruction root 追加（全局在前、项目在后）。
+///
+/// 迁移就是重写：rules.json 一直是唯一来源、本来就带 scope；服务启动和每次规则改动都会跑
+/// 这里，旧的全局文件里混进去的项目规则会被这次重写清掉。已经没有规则的项目目录也清掉，
+/// 免得任务读到过期规则。
 pub fn sync_instructions(data_dir: &Path) -> Result<(), String> {
     let file = load(data_dir);
     let dir = data_dir.join("rules");
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    let path = dir.join("AGENTS.md");
-    if file.rules.is_empty() {
-        // 没有规则时删掉文件：指令能力靠文件消失发 Instructions removed，而不是留空文件。
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+    // user-global：只写 global；没有 global 规则就删文件（指令能力靠文件消失发 removed）。
+    let global_path = dir.join("AGENTS.md");
+    match scoped_body(file.version, &file.rules, "global") {
+        Some(text) => std::fs::write(&global_path, text).map_err(|error| error.to_string())?,
+        None => {
+            if global_path.exists() {
+                std::fs::remove_file(&global_path).map_err(|error| error.to_string())?;
+            }
         }
-        return Ok(());
     }
-    let mut text = format!(
-        "# AIOS rules\n\nThese are the user's rules. More specific scopes may only be stricter.\n\nRules version: {}\n\n",
-        file.version
-    );
+    // 每个项目一份：给这个项目的任务 Attempt 当 instruction root；别的项目读不到。
+    let projects_dir = dir.join("projects");
+    std::fs::create_dir_all(&projects_dir).map_err(|error| error.to_string())?;
+    let mut wanted: std::collections::BTreeSet<std::ffi::OsString> =
+        std::collections::BTreeSet::new();
     for rule in &file.rules {
-        text.push_str(&format!(
-            "- [{}] {} ({}@{}; {}, {}): {} (source: {})\n",
-            rule.strictness,
-            rule.text,
-            rule.id,
-            rule.rev,
-            rule.scope,
-            rule.category,
-            rule.target,
-            rule.source
-        ));
+        let Some(project_id) = rule.scope.strip_prefix("project:") else {
+            continue;
+        };
+        let root = project_rules_root(data_dir, project_id);
+        let Some(name) = root.file_name().map(std::ffi::OsStr::to_os_string) else {
+            continue;
+        };
+        if !wanted.insert(name) {
+            continue;
+        }
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        let path = root.join("AGENTS.md");
+        match scoped_body(file.version, &file.rules, &format!("project:{project_id}")) {
+            Some(text) => std::fs::write(&path, text).map_err(|error| error.to_string())?,
+            None => {
+                if path.exists() {
+                    std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+                }
+            }
+        }
     }
-    std::fs::write(&path, text).map_err(|error| error.to_string())?;
+    for entry in std::fs::read_dir(&projects_dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry
+            .file_type()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        {
+            continue;
+        }
+        let name = entry.file_name();
+        let generated = name.to_string_lossy().starts_with("p-");
+        if generated && !wanted.contains(&name) {
+            std::fs::remove_dir_all(entry.path()).map_err(|error| error.to_string())?;
+        }
+    }
     Ok(())
 }
 
@@ -193,17 +289,74 @@ mod tests {
     }
 
     #[test]
-    fn sync_writes_agents_md_for_instruction_capability() {
+    fn sync_writes_global_rules_to_the_user_global_file_only() {
         let dir = tempfile::tempdir().unwrap();
         let file = RulesFile {
-            version: 1,
-            rules: vec![rule("g", "global", "ask")],
+            version: 2,
+            rules: vec![
+                rule("GLOBAL-RULE", "global", "ask"),
+                rule("PROJECT-A-RULE", "project:pa", "deny"),
+            ],
         };
         save(dir.path(), &file).unwrap();
         sync_instructions(dir.path()).unwrap();
-        let text = std::fs::read_to_string(dir.path().join("rules/AGENTS.md")).unwrap();
-        assert!(text.contains("删除文件"), "{text}");
-        assert!(text.contains("[ask]"), "{text}");
+        // user-global 文件只有全局规则：项目规则不再全局注入。
+        let global = std::fs::read_to_string(dir.path().join("rules/AGENTS.md")).unwrap();
+        assert!(global.contains("GLOBAL-RULE"), "{global}");
+        assert!(!global.contains("PROJECT-A-RULE"), "{global}");
+        assert!(global.contains("[ask]"), "{global}");
+        // 项目规则单独一份，放在这个项目的 root 下。
+        let project =
+            std::fs::read_to_string(project_rules_root(dir.path(), "pa").join("AGENTS.md"))
+                .unwrap();
+        assert!(project.contains("PROJECT-A-RULE"), "{project}");
+        assert!(!project.contains("GLOBAL-RULE"), "{project}");
+        // 给 Kind 项目轮用的块只含这个项目的规则行。
+        let block = project_rules_block(dir.path(), "pa").expect("项目 A 有规则");
+        assert!(block.contains("PROJECT-A-RULE"), "{block}");
+        assert!(!block.contains("GLOBAL-RULE"), "{block}");
+        assert!(project_rules_block(dir.path(), "pb").is_none());
+    }
+
+    #[test]
+    fn sync_removes_stale_project_files_and_the_global_file_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_project = RulesFile {
+            version: 1,
+            rules: vec![rule("OLD-PROJECT-RULE", "project:p1", "ask")],
+        };
+        save(dir.path(), &with_project).unwrap();
+        sync_instructions(dir.path()).unwrap();
+        let project_root = project_rules_root(dir.path(), "p1");
+        assert!(project_root.join("AGENTS.md").exists());
+        assert!(
+            !dir.path().join("rules/AGENTS.md").exists(),
+            "没有全局规则就不写全局文件"
+        );
+
+        // 规则删掉后：旧项目文件不能留着让任务读到过期规则。
+        save(
+            dir.path(),
+            &RulesFile {
+                version: 2,
+                rules: Vec::new(),
+            },
+        )
+        .unwrap();
+        sync_instructions(dir.path()).unwrap();
+        assert!(!project_root.exists(), "旧项目规则目录要清掉");
+    }
+
+    #[test]
+    fn project_rule_root_stays_under_the_rules_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project_rules_root(dir.path(), "../../etc");
+        assert!(
+            root.starts_with(dir.path().join("rules/projects")),
+            "{}",
+            root.display()
+        );
+        assert!(!root.to_string_lossy().contains(".."), "{}", root.display());
     }
 
     #[test]

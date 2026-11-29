@@ -3809,6 +3809,14 @@ impl TaskRuntime {
                 .to_owned(),
         );
         agent_config.project_instructions_path_only = false;
+        // 任务挂在项目上：把该项目作用域的规则文件追加成这个 Attempt 的又一个
+        // instruction root。全局规则（data-dir/rules/AGENTS.md）在前、项目规则在后；
+        // 没挂项目的任务只读全局那份。
+        if let Some(project_id) = task.project_id.as_deref() {
+            agent_config
+                .instruction_roots
+                .push(crate::rules::project_rules_root(&self.data_dir, project_id));
+        }
         if let Ok(memory) = crate::memory::MemoryRuntime::open(&self.data_dir) {
             let memory = std::sync::Arc::new(memory);
             agent_config.memory_context = Some(memory.thin_provider(task.project_id.clone()));

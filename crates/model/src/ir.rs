@@ -192,6 +192,9 @@ pub struct PageContextSource {
     pub title: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    /// 从项目页来的那一轮附带的项目规则（只进这一轮；别的轮和别的页面没有）。只增可选字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
 }
 
 /// 消息内容块。
@@ -314,8 +317,17 @@ impl ContentBlock {
     }
 
     /// 页面 Kind 的来源行；模型看到一行文字，页面按 pageContext 跳过。
+    ///
+    /// 从项目页来的那一轮后面再跟一段这个项目的规则（只这一轮；普通轮没有）。
     pub fn page_context(source: PageContextSource) -> Self {
-        let line = format!("[page-context {}] {}", source.path, source.title);
+        let mut line = format!("[page-context {}] {}", source.path, source.title);
+        if let Some(rules) = source.rules.as_deref().filter(|rules| !rules.is_empty()) {
+            line.push_str("\n\n<project-rules ");
+            line.push_str(&source.path);
+            line.push_str(">\n");
+            line.push_str(rules);
+            line.push_str("</project-rules>");
+        }
         Self::Text {
             text: line,
             paste: false,
