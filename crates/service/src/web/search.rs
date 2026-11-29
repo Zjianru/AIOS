@@ -758,3 +758,53 @@ pub(crate) fn reset_health(data_dir: &std::path::Path) {
         crate::settings::save(data_dir, &settings).ok();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn health(dir: &std::path::Path, id: &str) -> crate::settings::WebSearchHealth {
+        crate::settings::load(dir)
+            .web_search
+            .health
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn rejected_key_marks_last_failure_without_a_strike() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        record_failure(dir.path(), "exa", &SearchError::Http(401));
+        let entry = health(dir.path(), "exa");
+        assert_eq!(entry.failures, 0, "key 被拒不计连败");
+        assert_eq!(entry.cooldown_until, 0, "key 被拒不冷却");
+        assert!(entry.last_failure.is_some(), "要标最近失败过");
+    }
+
+    #[test]
+    fn three_failures_open_a_ten_minute_cooldown() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        for _ in 0..3 {
+            record_failure(dir.path(), "exa", &SearchError::Http(429));
+        }
+        let until = cooldown_until(dir.path(), "exa").expect("第三次后进冷却");
+        let now = now_seconds();
+        assert!(
+            until >= now + 590 && until <= now + 610,
+            "冷却 10 分钟：{until} vs {now}"
+        );
+        assert_eq!(health(dir.path(), "exa").failures, 0, "进冷却后连败清零");
+    }
+
+    #[test]
+    fn a_success_resets_the_failure_streak() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        record_failure(dir.path(), "exa", &SearchError::Http(500));
+        record_failure(dir.path(), "exa", &SearchError::Http(500));
+        assert_eq!(health(dir.path(), "exa").failures, 2);
+        record_success(dir.path(), "exa");
+        assert_eq!(health(dir.path(), "exa").failures, 0);
+        assert_eq!(cooldown_until(dir.path(), "exa"), None);
+    }
+}
