@@ -117,6 +117,34 @@ pub fn pixel_diff(left: &RgbaImage, right: &RgbaImage, threshold: u8) -> (u64, f
     (changed, ratio, width, height)
 }
 
+/// 长截图分片：按高度切，相邻片重叠 overlap 像素；返回 (PNG 字节, top, bottom)。
+/// 覆盖整张图：最后一片贴到底边，所有片都是原图宽度。
+pub fn slice_vertical(
+    image: &RgbaImage,
+    chunk_height: u32,
+    overlap: u32,
+) -> Result<Vec<(Vec<u8>, u32, u32)>, String> {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return Err("图片宽或高为 0".to_owned());
+    }
+    let chunk_height = chunk_height.max(1).min(height.max(1));
+    let overlap = overlap.min(chunk_height.saturating_sub(1));
+    let step = (chunk_height - overlap).max(1);
+    let mut tiles = Vec::new();
+    let mut top = 0_u32;
+    loop {
+        let bottom = (top + chunk_height).min(height);
+        let tile = image::imageops::crop_imm(image, 0, top, width, bottom - top).to_image();
+        tiles.push((encode_png(&tile)?, top, bottom));
+        if bottom >= height {
+            break;
+        }
+        top += step;
+    }
+    Ok(tiles)
+}
+
 /// 等比缩到最长边 limit 像素（不放大）。
 pub fn fit_long_edge(image: &RgbaImage, limit: u32) -> RgbaImage {
     let (width, height) = image.dimensions();
@@ -132,6 +160,34 @@ pub fn fit_long_edge(image: &RgbaImage, limit: u32) -> RgbaImage {
         new_height,
         image::imageops::FilterType::Lanczos3,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vertical_slices_cover_the_image_with_overlap() {
+        let image = RgbaImage::from_pixel(20, 2000, Rgba([10, 20, 30, 255]));
+        let tiles = slice_vertical(&image, 800, 100).unwrap();
+        assert_eq!(tiles.len(), 3);
+        assert_eq!((tiles[0].1, tiles[0].2), (0, 800));
+        assert_eq!((tiles[1].1, tiles[1].2), (700, 1500));
+        assert_eq!((tiles[2].1, tiles[2].2), (1400, 2000));
+        for (bytes, top, bottom) in &tiles {
+            let tile = decode(bytes).unwrap();
+            assert_eq!(tile.width(), 20);
+            assert_eq!(tile.height(), *bottom - *top);
+        }
+    }
+
+    #[test]
+    fn vertical_slices_short_image_is_one_tile() {
+        let image = RgbaImage::from_pixel(8, 100, Rgba([1, 2, 3, 255]));
+        let tiles = slice_vertical(&image, 1200, 120).unwrap();
+        assert_eq!(tiles.len(), 1);
+        assert_eq!((tiles[0].1, tiles[0].2), (0, 100));
+    }
 }
 
 /// 内置测试图：16×16 纯红，给「测试看图」用；不读用户文件。
