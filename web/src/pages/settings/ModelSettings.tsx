@@ -1114,6 +1114,7 @@ function WebSearchSection({ broken, onChanged }: { broken: boolean; onChanged: (
             <span className="ml-auto shrink-0 text-ink-2">
               {provider.keySaved ? 'key 已存' : '没有 key'}
               {provider.check.kind === 'ok' ? ' · 能用' : provider.check.kind === 'fail' ? ' · 检查失败' : ''}
+              {provider.cooldownUntil ? ' · 冷却到 ' + formatSavedAt(provider.cooldownUntil) : provider.lastFailure ? ' · 最近失败过' : ''}
             </span>
             {enabled.includes(provider.id) ? (
               <span className="flex shrink-0 items-center gap-1">

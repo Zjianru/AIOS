@@ -320,6 +320,48 @@ async fn web_search_open_close_priority_and_schedule_round_trip() {
 }
 
 #[tokio::test]
+async fn web_search_read_reports_cooldown_and_last_failure_from_the_same_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        data.join("settings.json"),
+        format!(
+            r#"{{"web_search":{{"health":{{"exa":{{"failures":0,"cooldown_until":{},"last_failure":"Http(429)"}}}}}}}}"#,
+            now + 600
+        ),
+    )
+    .unwrap();
+    let host = open(crate::common::options(&data)).await;
+    let view = read_view(&host).await;
+    let exa = view
+        .providers
+        .iter()
+        .find(|provider| provider.id == "exa")
+        .unwrap();
+    assert_eq!(exa.cooldown_until, Some(now + 600), "读接口带冷却到几点");
+    assert_eq!(exa.last_failure.as_deref(), Some("Http(429)"));
+
+    std::fs::write(
+        data.join("settings.json"),
+        r#"{"web_search":{"health":{"exa":{"failures":0,"cooldown_until":0,"last_failure":"Http(429)"}}}}"#,
+    )
+    .unwrap();
+    let view = read_view(&host).await;
+    let exa = view
+        .providers
+        .iter()
+        .find(|provider| provider.id == "exa")
+        .unwrap();
+    assert_eq!(exa.cooldown_until, None, "冷却过期就不写");
+    assert_eq!(exa.last_failure.as_deref(), Some("Http(429)"));
+}
+
+#[tokio::test]
 async fn old_settings_file_with_a_schedule_mode_still_loads_and_drops_it() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");

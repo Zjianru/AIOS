@@ -4,7 +4,7 @@ use super::*;
 fn protocol_version_is_55() {
     assert_eq!(
         PROTOCOL_VERSION, 55,
-        "协议 55：删联网搜索调度的 mode，只留 perProvider；54 是监控排行行带 lastUsedAt / failed / durationMs"
+        "协议 55：删联网搜索调度的 mode，只留 perProvider，并补 cooldownUntil/lastFailure；54 是监控排行行带 lastUsedAt / failed / durationMs"
     );
 }
 

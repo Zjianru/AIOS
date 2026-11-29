@@ -121,6 +121,13 @@ impl RootHost {
                     .get(spec.id)
                     .map(|auth| auth.user.clone())
                     .unwrap_or_default();
+                let health = settings
+                    .web_search
+                    .health
+                    .get(spec.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let now = now_seconds();
                 WebSearchProviderView {
                     id: spec.id.to_owned(),
                     name: spec.name.to_owned(),
@@ -147,6 +154,8 @@ impl RootHost {
                         .collect(),
                     price_per_search: providers::price_per_search(spec.id).to_owned(),
                     domain_filter: providers::domain_filter(spec.id).is_some(),
+                    cooldown_until: (health.cooldown_until > now).then_some(health.cooldown_until),
+                    last_failure: health.last_failure,
                 }
             })
             .collect();
