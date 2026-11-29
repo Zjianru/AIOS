@@ -229,7 +229,7 @@ impl ServiceHost {
     /// 发消息：requestId 幂等（DSH prompt 的 requestId；判定在 Agent 的 durable rpcId 上：
     /// 同一 id 已进 inbox 或已落日志就不再插入，重启后仍然有效）。
     pub async fn send(&self, request: SendRequest) -> Result<SendResponse, ServiceError> {
-        let message = UserMessage::text(request.content);
+        let message = UserMessage::text(request.content).with_origin(model::MessageOrigin::User);
         self.send_message(&request.request_id, message, request.delivery)
             .await
     }

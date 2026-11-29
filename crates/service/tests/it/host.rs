@@ -746,6 +746,97 @@ async fn events_carry_contiguous_seq_type_and_data() {
     assert_eq!(seen, logged, "服务事件必须与日志事件一致");
 }
 
+/// T122.1：消息带来源事实——用户手打=user、程序注入=program（含投递方式），
+/// 事件面把同一个字段带给页面；内核程序消息判定读它（旧日志回退见 agent 单测）。
+#[tokio::test]
+async fn message_origin_is_carried_for_user_and_program_messages() {
+    use model::{MessageOrigin, MessageSource};
+
+    let server = MockServer::start().await;
+    mount(&server, vec![sse(FINAL_TEXT_SSE), sse(FINAL_TEXT_SSE)], 2).await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+
+    // 用户手打。
+    assert!(
+        service
+            .send(send_request("req-origin-user", "用户的话"))
+            .await
+            .is_ok()
+    );
+    agent.idle().await;
+    let _ = collect_turn_events(&mut events).await;
+
+    // 程序注入（事实与 service 里真实程序注入同一条：origin=program+投递方式）。
+    assert!(
+        service
+            .send_message(
+                "task-report:task-1:report-1",
+                UserMessage::text(r#"{"kind":"task_report"}"#).as_program("follow-up"),
+                DeliveryMode::FollowUp,
+            )
+            .await
+            .is_ok()
+    );
+    agent.idle().await;
+    let observed = collect_turn_events(&mut events).await;
+
+    let store = SessionStore::open_read_only(data_dir.path(), &id).unwrap();
+    let mut user_message = None;
+    let mut program_message = None;
+    for event in store.events() {
+        let session::EventKind::UserMessage { message, .. } = &event.kind else {
+            continue;
+        };
+        let rpc = match &message.source {
+            MessageSource::User { rpc_id } => rpc_id.clone().unwrap_or_default(),
+            _ => continue,
+        };
+        match rpc.as_str() {
+            "req-origin-user" => user_message = Some(message.clone()),
+            "task-report:task-1:report-1" => {
+                program_message = Some((
+                    message.clone(),
+                    message.origin.delivery().map(str::to_owned),
+                ))
+            }
+            _ => {}
+        }
+    }
+    let user_message = user_message.expect("用户消息落日志");
+    let (program_message, delivery) = program_message.expect("程序消息落日志");
+    assert_eq!(user_message.origin, MessageOrigin::User);
+    assert_eq!(
+        program_message.origin,
+        MessageOrigin::program("follow-up"),
+        "投递方式细节在：{delivery:?}"
+    );
+    assert!(
+        !agent::is_typed_user_message(&program_message)
+            && agent::is_program_message(&program_message),
+        "程序注入消息不被当用户话"
+    );
+    assert!(
+        agent::is_typed_user_message(&user_message) && !agent::is_program_message(&user_message),
+        "用户消息按用户话判"
+    );
+
+    // 事件面把 origin 原样带给页面（页面读这一份，不再按 rpc 前缀猜）。
+    let program_event = observed
+        .iter()
+        .find(|event| {
+            event.event_type == "user/message"
+                && event.data["message"]["source"]["rpcId"] == "task-report:task-1:report-1"
+        })
+        .expect("事件面有程序消息");
+    assert_eq!(
+        program_event.data["message"]["origin"],
+        json!({"kind": "program", "delivery": "follow-up"}),
+        "事件面 data 带 origin：{program_event:?}"
+    );
+}
+
 #[tokio::test]
 async fn follow_fills_from_last_seq_contiguously() {
     let server = MockServer::start().await;
@@ -971,7 +1062,7 @@ async fn cancel_keeps_queued_program_messages() {
     service
         .send_message(
             "task-report:task-1:report-1",
-            UserMessage::text("任务报回了"),
+            UserMessage::text("任务报回了").as_program("follow-up"),
             DeliveryMode::FollowUp,
         )
         .await

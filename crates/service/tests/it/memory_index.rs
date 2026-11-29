@@ -25,6 +25,20 @@ fn user_event(seq: u64, turn: u64, text: &str, rpc: &str) -> session::Event {
     )
 }
 
+/// 程序送来的消息（新事实：origin=program，不再靠 rpc 前缀形状）。
+fn program_event(seq: u64, turn: u64, text: &str, rpc: &str) -> session::Event {
+    session::Event::new(
+        seq,
+        seq,
+        session::EventKind::UserMessage {
+            turn,
+            step: 1,
+            message: model::Message::user_text_with_request_id(text, rpc)
+                .with_origin(model::MessageOrigin::program("steer")),
+        },
+    )
+}
+
 fn assistant_event(seq: u64, turn: u64, text: &str) -> session::Event {
     session::Event::new(
         seq,
@@ -74,7 +88,7 @@ fn conversation_index_skips_program_messages_and_keeps_turn() {
     let mut events = vec![user_event(1, 1, "用户自己的话先给结论", "u-1")];
     let mut seq = 2;
     for (text, rpc) in PROGRAM_MESSAGES {
-        events.push(user_event(seq, seq, text, rpc));
+        events.push(program_event(seq, seq, text, rpc));
         seq += 1;
     }
     events.push(assistant_event(seq, 9, "Kind 的回答正文"));
@@ -122,7 +136,8 @@ fn backfill_uses_the_same_filter_and_turn() {
                 message: model::Message::user_text_with_request_id(
                     "中继卡里的查完了摘要",
                     "task-report:task-1:report-1",
-                ),
+                )
+                .with_origin(model::MessageOrigin::program("steer")),
             },
             session::EventKind::AssistantMessage {
                 turn: 3,
@@ -227,13 +242,13 @@ async fn search_skips_relay_messages_and_reports_turn() {
     let root = open_root(data.path(), cwd.path(), &server).await;
     // 用户自己说的一轮（会被索引进对话）。
     send(&root, "index-user", "周报格式是先列风险再列进展").await;
-    // 中继卡：程序送来的消息，不该被索引成用户的话。
-    send(
-        &root,
+    // 中继卡：程序送来的消息（origin=program），不该被索引成用户的话。
+    root.append_program_message_for_test(
         "task-report:task-1:report-1",
         r#"{"kind":"task_report","task":{"id":"task-1","title":"查一下归档"},"state":"ready","summary":"中继卡里的查完了摘要"}"#,
     )
-    .await;
+    .await
+    .expect("程序消息要能追加");
     let mut store = None;
     for _ in 0..300 {
         let opened = MemoryStore::open(data.path().join("memory.sqlite")).unwrap();

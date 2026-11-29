@@ -111,7 +111,8 @@ impl Capability for DynamicBlockCapability {
                     block.title, block.text
                 )),
                 RPC_PREFIX.to_owned() + &identity,
-            );
+            )
+            .with_origin(model::MessageOrigin::program("direct"));
             host.append(&[EventKind::UserMessage {
                 turn: *turn,
                 step: *step,

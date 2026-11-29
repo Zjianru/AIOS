@@ -785,7 +785,7 @@ impl TaskRuntime {
             .host
             .send_message(
                 &request_id,
-                UserMessage::text(package),
+                UserMessage::text(package).as_program("follow-up"),
                 DeliveryMode::FollowUp,
             )
             .await;
@@ -2565,7 +2565,7 @@ impl TaskRuntime {
             .host
             .send_message(
                 &request_id,
-                UserMessage::text(USAGE_RESUME_NOTE),
+                UserMessage::text(USAGE_RESUME_NOTE).as_program("steer"),
                 DeliveryMode::Steer,
             )
             .await;
@@ -2624,7 +2624,7 @@ impl TaskRuntime {
         let sent = host
             .send_message(
                 &format!("restart:{boot_id}"),
-                UserMessage::text(body.to_string()),
+                UserMessage::text(body.to_string()).as_program("steer"),
                 DeliveryMode::Steer,
             )
             .await;
@@ -2728,7 +2728,7 @@ impl TaskRuntime {
                 mime: None,
             });
         }
-        Ok(UserMessage::new(blocks))
+        Ok(UserMessage::new(blocks).with_origin(model::MessageOrigin::User))
     }
 
     /// 停/结束之后有人说话：按 mode 占席位，在原会话里接着开一次 Attempt，把输入送进去。
@@ -2845,7 +2845,7 @@ impl TaskRuntime {
             .host
             .send_message(
                 &request_id,
-                UserMessage::text(self.resume_note(&task)),
+                UserMessage::text(self.resume_note(&task)).as_program("steer"),
                 DeliveryMode::Steer,
             )
             .await;
@@ -3166,7 +3166,7 @@ impl TaskRuntime {
         let sent = host
             .send_message(
                 &request_id,
-                UserMessage::text(body.to_string()),
+                UserMessage::text(body.to_string()).as_program("inject"),
                 DeliveryMode::Inject,
             )
             .await;
@@ -3509,7 +3509,7 @@ impl TaskRuntime {
         let sent = host
             .send_message(
                 &format!("assignment:{}", task.id),
-                UserMessage::text(assignment),
+                UserMessage::text(assignment).as_program("follow-up"),
                 DeliveryMode::FollowUp,
             )
             .await;
@@ -3636,7 +3636,7 @@ impl TaskRuntime {
         }
         host.send_message(
             &format!("upstream:{}:{}", task.id, attempt_id.0),
-            UserMessage::text(lines.join("\n")),
+            UserMessage::text(lines.join("\n")).as_program("steer"),
             DeliveryMode::Steer,
         )
         .await
@@ -4619,7 +4619,11 @@ impl TaskRuntime {
         let request_id = format!("task-update:{id}:{}", opened.attempt_id);
         let sent = opened
             .host
-            .send_message(&request_id, UserMessage::text(note), DeliveryMode::Steer)
+            .send_message(
+                &request_id,
+                UserMessage::text(note).as_program("steer"),
+                DeliveryMode::Steer,
+            )
             .await;
         if let Err(error) = sent {
             // 说明没送出去：别留一个没人做的空 Attempt。
@@ -4740,7 +4744,11 @@ Kind 的补充（不算用户要求）：{note_text}"
         let request_id = format!("task-requirement:{id}:{}", opened.attempt_id);
         if let Err(error) = opened
             .host
-            .send_message(&request_id, UserMessage::text(note), DeliveryMode::Steer)
+            .send_message(
+                &request_id,
+                UserMessage::text(note).as_program("steer"),
+                DeliveryMode::Steer,
+            )
             .await
         {
             opened.host.shutdown().await;
@@ -4847,7 +4855,7 @@ Kind 的补充（不算用户要求）：{note_text}"
                     .host
                     .send_message(
                         &request_id,
-                        UserMessage::text(STATUS_REQUEST),
+                        UserMessage::text(STATUS_REQUEST).as_program("steer"),
                         DeliveryMode::Steer,
                     )
                     .await
@@ -5062,7 +5070,7 @@ Kind 的补充（不算用户要求）：{note_text}"
                 .host
                 .send_message(
                     &request_id,
-                    UserMessage::text(AFTER_REPORT_STOP),
+                    UserMessage::text(AFTER_REPORT_STOP).as_program("inject"),
                     DeliveryMode::Inject,
                 )
                 .await

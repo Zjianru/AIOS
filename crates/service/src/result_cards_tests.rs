@@ -26,15 +26,19 @@ fn result(seq: u64, call_id: &str, diffs: &[(&str, &str)], failed: bool) -> Even
         .iter()
         .map(|(path, text)| json!({"path": path, "oldText": null, "newText": text}))
         .collect();
-    let message = model::Message {
-        id: model::MessageId::generate(),
-        role: model::Role::Tool,
-        content: Vec::new(),
-        source: model::MessageSource::Tool {
+    let message = model::Message::with_source(
+        model::MessageId::generate(),
+        model::Role::Tool,
+        Vec::new(),
+        model::MessageSource::Tool {
             call_id: call_id.to_owned(),
         },
+    )
+    .with_origin(model::MessageOrigin::program("direct"));
+    let message = model::Message {
         tool_call_id: Some(call_id.to_owned()),
         is_error: failed.then_some(true),
+        ..message
     };
     Event::new(
         seq,

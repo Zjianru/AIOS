@@ -170,7 +170,8 @@ impl Capability for FixedBlockCapability {
                     let message = Message::user_text_with_request_id(
                         now_line(),
                         format!("{NOW_PREFIX}{turn}:{at}"),
-                    );
+                    )
+                    .with_origin(model::MessageOrigin::program("direct"));
                     host.append(&[EventKind::UserMessage {
                         turn: *turn,
                         step: *step,
@@ -209,7 +210,8 @@ impl FixedBlockCapability {
                 self.state.text
             )),
             RPC_PREFIX.to_owned() + &self.state.identity,
-        );
+        )
+        .with_origin(model::MessageOrigin::program("direct"));
         host.append(&[EventKind::UserMessage {
             turn,
             step,

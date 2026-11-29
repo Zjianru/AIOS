@@ -274,7 +274,8 @@ async fn remember_tool_rejects_program_message_turn() {
         "task-report:task-1:report-1",
         model::UserMessage::text(
             r#"{"kind":"task_report","task":{"id":"task-1","title":"查一下归档"},"state":"ready","summary":"查完了"}"#,
-        ),
+        )
+        .as_program("follow-up"),
         service::DeliveryMode::FollowUp,
     )
     .await

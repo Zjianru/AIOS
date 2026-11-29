@@ -617,6 +617,25 @@ impl RootHost {
         false
     }
 
+    /// 测试钩子：往根会话追加一条程序消息（origin=program，事实与 service 程序注入同一份）。
+    #[doc(hidden)]
+    pub async fn append_program_message_for_test(
+        &self,
+        rpc_id: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let guard = self.inner.lock().await;
+        let host = guard.as_ref().ok_or_else(|| "根会话没开".to_owned())?;
+        host.send_message(
+            rpc_id,
+            model::UserMessage::text(text).as_program("follow-up"),
+            crate::protocol::DeliveryMode::FollowUp,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("追加程序消息失败：{error}"))
+    }
+
     /// 测试钩子：往根会话追加一条用户打字的消息（日历条件校验等用例用）。
     #[doc(hidden)]
     pub async fn append_user_message_for_test(&self, text: &str) -> Result<(), String> {
@@ -631,6 +650,7 @@ impl RootHost {
                     text,
                     "33333333-3333-4333-8333-333333333333",
                 )
+                .with_origin(model::MessageOrigin::User)
                 .into_message(),
             })
             .await
