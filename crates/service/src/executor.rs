@@ -302,6 +302,10 @@ pub(crate) struct TaskAcceptArgs {
     write_scope: Option<String>,
     worktree: bool,
     constraints: Vec<String>,
+    /// Kind 估的同类正常花费（美元）；程序按 50% 规则 ×1.5 填花费上限。
+    estimate_cost_usd: Option<f64>,
+    /// Kind 估的正常时长（分钟）；程序 ×1.5 折算成硬期限（本地时刻）。
+    estimate_minutes: Option<f64>,
 }
 
 /// T052：task_graph_propose 的一个子任务参数。
@@ -332,6 +336,9 @@ struct TaskGraphArgs {
     project: Option<String>,
     subtasks: Vec<GraphSubtaskArgs>,
     constraints: Vec<String>,
+    /// Kind 对整张图估的正常花费（美元）和时长（分钟）；程序按 50% 规则给总任务填线。
+    estimate_cost_usd: Option<f64>,
+    estimate_minutes: Option<f64>,
 }
 
 /// 任务没在跑时接着开一次的方式：普通说话，或重启打断后的接续。
@@ -449,6 +456,8 @@ pub struct TaskRuntime {
     trigger_turns: Mutex<std::collections::HashMap<(String, u64), AppointmentOrigin>>,
     /// 测试钩子：盯变化的 URL 抓取用这个出站环境（wiremock 代理）。
     watch_http: std::sync::Mutex<Option<model::http::HttpEnv>>,
+    /// 上一次检查红线（到线暂停/越线提醒）的时刻；生产里节流，测试钩子直接调。
+    red_line_checked_at: AtomicI64,
 }
 
 fn quote_source_text(source: &tasks::QuoteSource) -> String {
@@ -538,6 +547,7 @@ impl TaskRuntime {
             watch_http: std::sync::Mutex::new(None),
             global_pause_since: AtomicI64::new(0),
             trigger_turns: Mutex::new(std::collections::HashMap::new()),
+            red_line_checked_at: AtomicI64::new(0),
         })
     }
 
@@ -662,6 +672,25 @@ impl TaskRuntime {
         }
         if task.is_graph_root() {
             return Err("总任务没有执行承载，不能接着做".to_owned());
+        }
+        // 用户让接着做，清掉所属总任务的到线暂停；再越过线要等改线以后才重新暂停。
+        {
+            let mut root = task.clone();
+            while let Some(parent) = root.parent.clone() {
+                match self.store.task(&parent) {
+                    Ok(Some(next)) => root = next,
+                    _ => break,
+                }
+            }
+            if root.red_line.paused.is_some() {
+                if let Err(error) = self.store.update_red_line(&root.id, |line| {
+                    line.paused = None;
+                    line.resumed_at = Some(Self::now());
+                }) {
+                    eprintln!("清到线暂停没写进任务库：{error}");
+                }
+                self.notify_changed(&root.id);
+            }
         }
         if task
             .latest_attempt()
@@ -1208,8 +1237,46 @@ impl TaskRuntime {
                     }
                 })
         };
+        // 线、进度、用量都由内核算；子任务只给指回总任务和它自己那份用量。
+        let all = self
+            .store
+            .all_tasks()
+            .map_err(|error| ServiceError::TaskUnavailable(error.to_string()))?;
+        let settings = crate::settings::load(&self.data_dir);
+        let usage_source = crate::red_line::DiskUsage::new(&self.data_dir);
+        let root = crate::red_line::root_of(&task, &all);
+        let member_refs: Vec<&tasks::Task> = all
+            .iter()
+            .filter(|candidate| crate::red_line::is_under(candidate, &all, root.id.as_str()))
+            .collect();
+        let is_line_root = crate::red_line::is_line_root(&task, &all);
+        let now = Self::now();
+        let progress = if is_line_root {
+            crate::red_line::graph_progress(&all, task.id.as_str()).map(|value| {
+                crate::protocol::TaskProgressView {
+                    done: value.done,
+                    total: value.total,
+                }
+            })
+        } else {
+            None
+        };
+        let line = (is_line_root && task.red_line.has_line()).then(|| {
+            crate::red_line::line_fact(&task, &member_refs, &all, &settings, &usage_source, now)
+        });
+        let usage_view =
+            crate::red_line::task_usage_view(&task, &member_refs, &all, &usage_source);
         Ok(TaskReadResponse {
             task: TaskReadHeader {
+                progress,
+                line,
+                parent_id: task.parent.as_ref().map(|id| id.as_str().to_owned()),
+                parent_title: task
+                    .parent
+                    .as_ref()
+                    .and_then(|id| self.store.task(id).ok().flatten())
+                    .map(|parent| parent.title),
+                usage: Some(usage_view),
                 id: task.id.as_str().to_owned(),
                 title: task.title.clone(),
                 requirement: task.requirement.clone(),
@@ -1855,6 +1922,198 @@ impl TaskRuntime {
         used < self.exec_seats.load(Ordering::SeqCst)
     }
 
+    /// （D160 第二条）：席位空出来时按线的紧度挑一个到期 launch，而不是按进队先后。
+    ///
+    /// 红的先，同色里越过黄点多的先，再按总任务开跑早晚；新开的总任务排在已开跑的后面；
+    /// 关了变色的按 rank 0 照排；已经到线暂停的总任务先压着，等用户处理。
+    fn pick_launch(&self, now: i64) -> Result<Option<tasks::EffectClaim>, tasks::TaskError> {
+        let claims = self.store.due_effects(EffectKind::Launch, now)?;
+        let Some(first) = claims.first().cloned() else {
+            return Ok(None);
+        };
+        if claims.len() == 1 {
+            return Ok(Some(first));
+        }
+        let all = self.store.all_tasks()?;
+        let settings = crate::settings::load(&self.data_dir);
+        let usage = crate::red_line::DiskUsage::new(&self.data_dir);
+        let mut best: Option<((u8, i64, u8, i64, String), tasks::EffectClaim)> = None;
+        for claim in claims {
+            let tasks::EffectPayload::Launch { task_id } = &claim.payload else {
+                continue;
+            };
+            let Some(task) = all.iter().find(|task| task.id == *task_id) else {
+                continue;
+            };
+            let root = crate::red_line::root_of(task, &all);
+            // 到线暂停的总任务：先压着，等用户改线/接着做/取消；5 秒后再看（不空转）。
+            if root.red_line.paused.is_some() {
+                best_effort(
+                    "暂停的 launch 推迟没写进任务库",
+                    self.store.defer_effect(&claim, now),
+                );
+                continue;
+            }
+            let members: Vec<&tasks::Task> = all
+                .iter()
+                .filter(|candidate| {
+                    crate::red_line::is_under(candidate, &all, root.id.as_str())
+                })
+                .collect();
+            let order =
+                crate::red_line::launch_order(root, &members, &all, &settings, &usage, now);
+            let order = (order.0, order.1, order.2, order.3, claim.key.clone());
+            if best
+                .as_ref()
+                .is_none_or(|(current, _)| order > *current)
+            {
+                best = Some((order, claim));
+            }
+        }
+        Ok(Some(best.map(|(_, claim)| claim).unwrap_or(first)))
+    }
+
+    /// 红线检查——到硬期限/花费到上限就经正常控制路径暂停，越过黄/红各发一次「只要知道」。
+    ///
+    /// 生产里节流 5 秒一次；测试钩子直接调。等模型用量恢复的 Attempt（Deferred）不误暂停。
+    async fn red_line_tick(self: &Arc<Self>, now: i64) {
+        let last = self.red_line_checked_at.load(Ordering::SeqCst);
+        if last != 0 && now.saturating_sub(last) < 5_000 {
+            return;
+        }
+        self.red_line_checked_at.store(now, Ordering::SeqCst);
+        self.check_red_lines(now).await;
+    }
+
+    /// 测试钩子：不等节流，立刻检查一遍红线。
+    #[doc(hidden)]
+    pub async fn check_red_lines_for_test(self: &Arc<Self>, now: i64) {
+        self.check_red_lines(now).await;
+    }
+
+    async fn check_red_lines(self: &Arc<Self>, now: i64) {
+        let Ok(all) = self.store.all_tasks() else {
+            return;
+        };
+        let settings = crate::settings::load(&self.data_dir);
+        let usage = crate::red_line::DiskUsage::new(&self.data_dir);
+        for root in all.iter().filter(|task| {
+            task.parent.is_none() && task.red_line.has_line() && task.cancelled.is_none()
+        }) {
+            if self
+                .store
+                .stage(&root.id)
+                .is_ok_and(|stage| stage == tasks::Stage::Closed)
+            {
+                continue;
+            }
+            let members: Vec<&tasks::Task> = all
+                .iter()
+                .filter(|candidate| {
+                    crate::red_line::is_under(candidate, &all, root.id.as_str())
+                })
+                .collect();
+            let line = crate::red_line::effective_line(root, &settings);
+            let progress = crate::red_line::graph_progress(&all, root.id.as_str());
+            let done = progress
+                .map(|value| {
+                    if value.total == 0 {
+                        0.0
+                    } else {
+                        f64::from(value.done) / f64::from(value.total)
+                    }
+                })
+                .unwrap_or(0.0);
+            let used = crate::red_line::root_usage(&members, &usage);
+            let time_pct = crate::red_line::time_used_pct(root, line.deadline_at, now);
+            let cost_pct = crate::red_line::cost_used_pct(line.cost_limit_cents, used);
+            // 越过阈值：每条线、每个阈值只发一次「只要知道」（之后来回抖动不再发）。
+            for (key, at) in crate::red_line::crossed_notices(
+                &root.red_line.notified,
+                &line,
+                time_pct,
+                cost_pct,
+                done,
+            ) {
+                let (name, threshold) = key.split_once(':').unwrap_or((key.as_str(), "yellow"));
+                let name = name.to_owned();
+                let threshold = threshold.to_owned();
+                let _ = self.store.update_red_line(&root.id, |line| {
+                    if !line.notified.contains(&key) {
+                        line.notified.push(key.clone());
+                    }
+                });
+                self.emit_red_line_notice(root, &name, &threshold, at);
+            }
+            // 到线暂停：硬期限按时刻、花费按上限；已经暂停/用户让接着做过的（没改线）不重复。
+            if root.red_line.paused.is_some() || root.red_line.resumed_at.is_some() {
+                continue;
+            }
+            // 等模型用量恢复的例外不误伤（D119）。
+            if members.iter().any(|member| {
+                member
+                    .latest_attempt()
+                    .is_some_and(|attempt| attempt.end == Some(tasks::AttemptEnd::Deferred))
+            }) {
+                continue;
+            }
+            let Some(cause) = crate::red_line::pause_cause(&line, used, now) else {
+                continue;
+            };
+            let _ = self.store.update_red_line(&root.id, |line| {
+                line.paused = Some(tasks::RedLinePause {
+                    cause: cause.to_owned(),
+                    at: now,
+                });
+            });
+            // 经正常控制路径暂停：在跑的成员 Attempt 全部立即停（留接续点，转「等你决定」）。
+            for member in &members {
+                if member
+                    .latest_attempt()
+                    .is_some_and(|attempt| attempt.ended_at.is_none())
+                {
+                    let _ = self.stop_task(member.id.as_str(), StopMode::Now).await;
+                }
+            }
+        }
+    }
+
+    fn emit_red_line_notice(&self, root: &tasks::Task, name: &str, threshold: &str, at: f64) {
+        let Some(sender) = self.calendar_events.as_ref() else {
+            return;
+        };
+        let which = if name == "time" { "时间线" } else { "花费" };
+        let word = if threshold == "red" { "红" } else { "黄" };
+        let event = ServiceEvent {
+            seq: 0,
+            time: Self::now() as u64,
+            event_type: "task/red-line-notice".to_owned(),
+            data: serde_json::json!({
+                "taskId": root.id.as_str(),
+                "title": root.title,
+                "line": name,
+                "threshold": threshold,
+                "text": format!("「{}」{}越过{}点（{}%）", root.title, which, word, at.round() as i64),
+            }),
+            cause: None,
+        };
+        let _delivered = sender.send(event).unwrap_or(0);
+    }
+
+    /// 最近一个还没处理的总任务硬期限（效果泵的定时器到点也看它）。
+    fn next_red_line_deadline(&self) -> Option<i64> {
+        let all = self.store.all_tasks().ok()?;
+        all.iter()
+            .filter(|task| {
+                task.parent.is_none()
+                    && task.cancelled.is_none()
+                    && task.red_line.paused.is_none()
+                    && task.red_line.resumed_at.is_none()
+            })
+            .filter_map(|task| task.red_line.deadline_at)
+            .min()
+    }
+
     /// 占一个起跑席位；同键重试幂等。占不到返回 false，调用方按 Later 处理，不计失败。
     fn reserve_launch(&self, task_id: &str) -> bool {
         let running = self.running_tasks();
@@ -1984,7 +2243,13 @@ impl TaskRuntime {
             (Some(at), None) | (None, Some(at)) => Some(at),
             (None, None) => None,
         };
-        match (calendar_due, effect_due) {
+        let red_line_due = self.next_red_line_deadline();
+        let due = match (calendar_due, effect_due) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (Some(at), None) | (None, Some(at)) => Some(at),
+            (None, None) => None,
+        };
+        match (due, red_line_due) {
             (Some(left), Some(right)) => Some(left.min(right)),
             (Some(at), None) | (None, Some(at)) => Some(at),
             (None, None) => None,
@@ -2005,6 +2270,11 @@ impl TaskRuntime {
             if !self.pump_paused.load(Ordering::SeqCst) {
                 // 日历计时器与效果泵同一条循环：醒来先补到期的约定，再处理效果。
                 self.calendar_tick(Self::now()).await;
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                // 到硬期限/花费到上限就暂停，越过黄红各发一次提醒（生产里节流 5 秒）。
+                self.red_line_tick(Self::now()).await;
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
@@ -2139,7 +2409,8 @@ impl TaskRuntime {
                 // 全局暂停只关 launch 这一道闸门：relay 已经送完了，队里的 launch 不领。
                 // 席位满时也不领：效果原样留在库里（Later，不算失败），释放后按 seq 再领。
                 if !self.exec_paused.load(Ordering::SeqCst) && self.has_launch_room() {
-                    match self.store.claim_effect(EffectKind::Launch, Self::now()) {
+                    let now = Self::now();
+                    match self.pick_launch(now) {
                         Ok(Some(claim)) => {
                             let task_id = claim.key.clone();
                             if self.reserve_launch(&task_id) {
@@ -3840,6 +4111,8 @@ impl TaskRuntime {
             write_scope,
             worktree,
             constraints,
+            estimate_cost_usd,
+            estimate_minutes,
         } = args;
         let conversation = context
             .session_id()
@@ -3915,8 +4188,45 @@ impl TaskRuntime {
             .create_task_once_with_constraints(draft, policy, constraints, &key, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
         self.mark_dispatched(&conversation, &task);
+        self.fill_red_line(&task, estimate_cost_usd, estimate_minutes);
         self.wake();
         Ok((task, created))
+    }
+
+    /// Kind 估的正常花费/时长 → 两条线（线 = 估计 × 1.5，D160 第一条）。
+    ///
+    /// 只在建任务时填一次；之后改线走确认卡（D118），程序不重算。硬期限只到程序，不进任务包。
+    fn fill_red_line(
+        &self,
+        task: &Task,
+        estimate_cost_usd: Option<f64>,
+        estimate_minutes: Option<f64>,
+    ) {
+        if estimate_cost_usd.is_none() && estimate_minutes.is_none() {
+            return;
+        }
+        let applied = std::cell::Cell::new(false);
+        if let Err(error) = self.store.update_red_line(&task.id, |line| {
+            if let Some(usd) = estimate_cost_usd {
+                let cents = (usd * 1.5 * 100.0).round() as i64;
+                if cents > 0 {
+                    line.cost_limit_cents = Some(cents);
+                    applied.set(true);
+                }
+            }
+            if let Some(minutes) = estimate_minutes {
+                let ms = (minutes * 1.5 * 60_000.0).round() as i64;
+                if ms > 0 {
+                    line.deadline_at = Some(task.created_at.saturating_add(ms));
+                    applied.set(true);
+                }
+            }
+        }) {
+            eprintln!("两条红线没写进任务库：{error}");
+        }
+        if applied.get() {
+            self.notify_changed(&task.id);
+        }
     }
 
     /// 确认卡确认「扩大/改写到哪」后改已有任务的写入范围。
@@ -3956,6 +4266,8 @@ impl TaskRuntime {
             project,
             subtasks,
             constraints,
+            estimate_cost_usd,
+            estimate_minutes,
         } = args;
         let conversation = context
             .session_id()
@@ -4096,6 +4408,7 @@ impl TaskRuntime {
             .create_graph_once_with_constraints(graph, constraints, call_id, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
         self.mark_dispatched(&conversation, &root);
+        self.fill_red_line(&root, estimate_cost_usd, estimate_minutes);
         self.wake();
         Ok((root, count))
     }

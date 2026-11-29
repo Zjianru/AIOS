@@ -220,6 +220,24 @@ pub struct ExecSettings {
     /// 任务创建时读这里的值冻结进任务行；之后改开关不影响已派的任务。
     #[serde(default)]
     pub bash: bool,
+    #[serde(default = "default_yellow_pct")]
+    pub yellow_pct: u8,
+    #[serde(default = "default_red_pct")]
+    pub red_pct: u8,
+    #[serde(default = "default_color")]
+    pub color: bool,
+    #[serde(default)]
+    pub notify: bool,
+}
+
+fn default_yellow_pct() -> u8 {
+    33
+}
+fn default_red_pct() -> u8 {
+    67
+}
+fn default_color() -> bool {
+    true
 }
 
 impl Default for ExecSettings {
@@ -228,6 +246,10 @@ impl Default for ExecSettings {
             paused: false,
             seats: DEFAULT_SEATS,
             bash: false,
+            yellow_pct: 33,
+            red_pct: 67,
+            color: true,
+            notify: false,
         }
     }
 }

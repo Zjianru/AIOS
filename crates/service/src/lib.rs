@@ -86,6 +86,7 @@ mod plugins;
 mod projects;
 mod propose;
 mod protocol;
+pub(crate) mod red_line;
 mod result_cards;
 mod rewind;
 mod root_lifecycle;

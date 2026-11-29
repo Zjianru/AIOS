@@ -300,6 +300,53 @@ pub struct RoundEnd {
     pub at: i64,
 }
 
+/// 总任务的两条红线。只存自己改过的项，None = 跟设置默认。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RedLineSettings {
+    pub cost_limit_cents: Option<i64>,
+    pub deadline_at: Option<i64>,
+    pub yellow_pct: Option<u8>,
+    pub red_pct: Option<u8>,
+    pub color: Option<bool>,
+    pub notify: Option<bool>,
+    pub settled: Option<RedLineSettlement>,
+    /// 到硬期限或花费到上限，程序经正常控制路径暂停了这一件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<RedLinePause>,
+    /// 暂停后用户又让接着做；在改线之前同一条线不再第二次暂停。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed_at: Option<i64>,
+    /// 已经发过「只要知道」通知的越线点（time:yellow / cost:red …）；来回抖动不再发。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notified: Vec<String>,
+}
+
+/// 到线暂停的事实（原因 + 时刻）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedLinePause {
+    /// deadline（硬期限到点）/ cost（花费到上限）。
+    pub cause: String,
+    pub at: i64,
+}
+
+impl RedLineSettings {
+    /// 两条线里至少填了一条才算这个总任务有线。
+    pub fn has_line(&self) -> bool {
+        self.cost_limit_cents.is_some() || self.deadline_at.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedLineSettlement {
+    pub estimated_cost_cents: Option<i64>,
+    pub actual_cost_cents: Option<i64>,
+    pub estimated_seconds: Option<i64>,
+    pub actual_seconds: Option<i64>,
+}
+
 /// 一个 Task 的完整聚合，整行存在 task 表。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -379,6 +426,8 @@ pub struct Task {
     /// 约定到点那一轮结束的事实（只对 origin.role=trigger 有意义）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_end: Option<RoundEnd>,
+    #[serde(default)]
+    pub red_line: RedLineSettings,
 }
 
 /// 一次任务开出来的 git 工作树：第一次 Attempt 前落下，之后沿用，不自动合并/清理（D86）。

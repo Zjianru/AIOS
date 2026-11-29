@@ -19,8 +19,10 @@ import { clockOf, formatCost } from '@/lib/numbers';
 import { monitorSnapshot } from '@/data/service';
 import type { MonitorTaskSummary } from '@/data/generated/MonitorTaskSummary';
 import type { TaskFact } from '@/data/generated/TaskFact';
+import type { LineFact } from '@/data/generated/LineFact';
 import { plainText } from '@/lib/plain';
 import { cn } from '@/lib/utils';
+import { lineUsedText, money } from '@/data/redLines';
 
 const MAX_PER_GROUP = 3;
 
@@ -103,6 +105,7 @@ interface AdvancingCard {
   /** 卡里有没有出了问题的站（等待处理且没等你）。 */
   troubled: boolean;
   progress?: string;
+  line?: LineFact | null;
 }
 
 function buildAdvancing(
@@ -183,7 +186,8 @@ function buildAdvancing(
         ...facts(members.map((member) => member.id)),
         waiting,
         troubled,
-        progress: progressOf(graph),
+        progress: graph.progress ? progressOf(graph) : '没分步',
+        line: graph.line,
       });
     } else {
       const stuck =
@@ -204,6 +208,7 @@ function buildAdvancing(
         waiting: waitCount.get(task.id) ?? 0,
         troubled: task.stage === 'needs_conditions',
         progress: '没分步',
+        line: task.line ?? null,
       });
     }
   }
@@ -212,7 +217,18 @@ function buildAdvancing(
 
 function AdvancingRow({ card }: { card: AdvancingCard }) {
   return (
-    <article data-kind="now-advancing-card" className="rounded-card border border-line bg-pane/40 p-2.5">
+    <article
+      data-kind="now-advancing-card"
+      data-zone={card.line?.zone ?? 'green'}
+      className={cn(
+        'rounded-card border bg-pane/40 p-2.5',
+        card.line?.color && card.line.zone === 'red'
+          ? 'border-fail/60'
+          : card.line?.color && card.line.zone === 'yellow'
+            ? 'border-wait/60'
+            : 'border-line',
+      )}
+    >
       <div className="flex flex-wrap items-baseline gap-1.5">
         <h3 className="min-w-0 flex-1 truncate text-2 font-medium text-ink">{card.title}</h3>
         <span className="shrink-0 text-1 text-ink-3">
@@ -254,12 +270,24 @@ function AdvancingRow({ card }: { card: AdvancingCard }) {
       <p className="mt-1.5 line-clamp-2 text-1 leading-4 text-ink-2" data-kind="now-stuck">
         卡在：{card.stuck}
       </p>
+      {card.line?.zone === 'red' && card.line.drag ? (
+        <div className="mt-1 text-1 text-fail" data-kind="now-drag">
+          拖线的是「{card.line.drag.title}」· 开了 {card.line.drag.hours} 小时 · 花了{' '}
+          {card.line.drag.costCents != null ? money(card.line.drag.costCents) : '未知'}
+        </div>
+      ) : null}
       <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-1 text-ink-3" data-kind="now-advancing-meta">
         <span>{card.model ?? (card.hasData ? '模型未知' : '没采到')}</span>
         <span>·</span>
         <span>已用 {card.usedMs != null && card.usedMs > 0 ? fmtDur(card.usedMs) : '没采到'}</span>
         <span>·</span>
         <span data-kind="now-progress">{card.progress ?? '没分步'}</span>
+        {card.line ? (
+          <>
+            <span>·</span>
+            <span data-kind="now-line">{lineUsedText(card.line)}</span>
+          </>
+        ) : null}
         <span>·</span>
         <span>{card.tokens != null ? fmtTokens(card.tokens) + ' token' : 'token 没采到'}</span>
         <span>·</span>

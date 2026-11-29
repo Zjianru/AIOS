@@ -285,6 +285,11 @@ export function TaskResultCardView({ envelope, slots, host }: CardViewProps<Task
           <span className="truncate">{slots.status}</span>
         </span>
       </div>
+      {slots.lineText ? (
+        <div className="mt-1 text-1 leading-4 text-ink-3" data-kind="task-dispatch-lines">
+          {slots.lineText}
+        </div>
+      ) : null}
       {slots.usageResumeAt === undefined ? null : (
         <div className="mt-1 text-1 text-wait" data-kind="task-usage-wait">
           {usageResumeLine(slots.usageResumeAt)}

@@ -3101,3 +3101,32 @@ fn 协议里没有connection_verify了() {
         "connection-verify 要按未知方法拒绝：{parsed:?}"
     );
 }
+
+#[tokio::test]
+async fn t105_exec_lines_update_round_trips_and_emits() {
+    let dir = tempdir().unwrap();
+    let host = host(dir.path()).await;
+    let mut events = host.subscribe_events();
+    let response = host
+        .dispatch(Call::ExecLinesUpdate(service::ExecLinesUpdateRequest {
+            yellow_pct: Some(40),
+            red_pct: Some(80),
+            color: Some(false),
+            notify: Some(true),
+        }))
+        .await
+        .expect("update lines");
+    let service::Response::ExecLinesUpdate(view) = response else {
+        panic!("expect exec lines");
+    };
+    assert_eq!(view.yellow_pct, 40);
+    assert_eq!(view.red_pct, 80);
+    assert!(!view.color);
+    assert!(view.notify);
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .expect("event")
+        .expect("channel");
+    assert_eq!(event.event_type, "settings/changed");
+    assert_eq!(event.data["keys"], serde_json::json!(["exec"]));
+}

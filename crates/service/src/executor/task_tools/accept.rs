@@ -66,6 +66,8 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
         }
     };
     let constraints = parse_constraints(args)?;
+    let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
+    let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
     Ok(TaskAcceptArgs {
         title,
         quote,
@@ -77,14 +79,29 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
         write_scope,
         worktree,
         constraints,
+        estimate_cost_usd,
+        estimate_minutes,
     })
+}
+
+/// Kind 估的正常花费（美元）/时长（分钟）；缺省为 None，给了就必须是正数。
+pub(crate) fn estimate_arg(
+    args: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<f64>, ToolFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite() && *number > 0.0)
+            .map(Some)
+            .ok_or_else(|| ToolFailure::plain(format!("{key} 必须是正数（美元/分钟）"))),
+    }
 }
 
 impl TaskAcceptTool {
     pub(crate) fn new(runtime: Arc<TaskRuntime>) -> Self {
-        Self {
-            runtime,
-            parameters: json!({
+        let mut parameters = json!({
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": TASK_ACCEPT_TITLE_DESCRIPTION},
@@ -96,11 +113,13 @@ impl TaskAcceptTool {
                     "project": {"type": "string", "description": "Project id from the fixed block's project list that this task belongs to. Decide it from what the user is talking about: which client or matter, and whether they named a project. If the user did not mention a project in this conversation, do not fill project at all; never infer it from cwd, and a sole project is not a reason. Never invent a project. If it is genuinely unclear, ask one short question (including the personal choice) before dispatching. If the project's default directory does not exist, tell the user and ask what to do. Any directory you pass must be one the user pointed at."},
                     "write_scope": {"type": "string", "description": "One path this task may write: a file, or a directory and everything under it. Write it in full, starting with / or ~/; copy it exactly from the user's message, including a leading ~/. If the user named a path, pass that exact raw path. If the user wants a file written but did not name a path, do not dispatch and do not call ask_user_question: first load skill aios-tasks, then propose_action once with action confirm_write_scope, write_scope set to one concrete / or ~/ path you propose, and task set to the full task_accept arguments; let the user confirm where to write. If the user named a path but did not say what to write, ask what to write instead of dispatching. Omit for a read-only investigation."},
                     "worktree": {"type": "boolean", "description": "Run the task in a new git worktree under the data directory. Only when the user explicitly asks for a worktree. Defaults to false."},
+
                     "constraints": {"type": "array", "items": {"type": "string"}, "description": "The user's hard requirements (must/never rules), each copied verbatim from a user message. Omit when the user stated none. Every string is checked against the originating conversation and the whole call is rejected if one is not verbatim user text."}
                 },
                 "required": ["title", "quote", "requirement", "dod"]
-            }),
-        }
+        });
+        super::graph::red_line_params(&mut parameters["properties"]);
+        Self { runtime, parameters }
     }
 }
 

@@ -11,7 +11,13 @@
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
-import { loadExecSettings, saveExecSettings, ServiceHttpError } from '@/data/service';
+import {
+  execLinesUpdate,
+  loadExecSettings,
+  saveExecSettings,
+  ServiceHttpError,
+} from '@/data/service';
+import { useSettingsEvents } from '@/data/settingsEvents';
 
 const MIN_SEATS = 1;
 const MAX_SEATS = 16;
@@ -41,6 +47,15 @@ export function ExecSettings() {
   const [savingPause, setSavingPause] = useState(false);
   const [bash, setBash] = useState(false);
   const [savingBash, setSavingBash] = useState(false);
+  // 新任务默认的两条线阈值和效果开关（D155/D156/D175）。
+  const [yellowDb, setYellowDb] = useState('33');
+  const [redDb, setRedDb] = useState('67');
+  const [savedYellow, setSavedYellow] = useState(33);
+  const [savedRed, setSavedRed] = useState(67);
+  const [lineColor, setLineColor] = useState(true);
+  const [lineNotify, setLineNotify] = useState(false);
+  const [savingLines, setSavingLines] = useState(false);
+  useSettingsEvents();
 
   useEffect(() => {
     let live = true;
@@ -51,6 +66,12 @@ export function ExecSettings() {
         setDraft(String(view.seats));
         setPaused(view.paused);
         setBash(view.bash);
+        setYellowDb(String(view.yellowPct));
+        setRedDb(String(view.redPct));
+        setSavedYellow(view.yellowPct);
+        setSavedRed(view.redPct);
+        setLineColor(view.color);
+        setLineNotify(view.notify);
       })
       .catch((error: unknown) => {
         if (live) toast('执行设置没读出来', { description: reasonOf(error) });
@@ -104,6 +125,49 @@ export function ExecSettings() {
     }
   }
 
+  async function saveLines(patch: {
+    yellowPct?: number;
+    redPct?: number;
+    color?: boolean;
+    notify?: boolean;
+  }) {
+    setSavingLines(true);
+    try {
+      const saved = await execLinesUpdate(patch);
+      setYellowDb(String(saved.yellowPct));
+      setRedDb(String(saved.redPct));
+      setSavedYellow(saved.yellowPct);
+      setSavedRed(saved.redPct);
+      setLineColor(saved.color);
+      setLineNotify(saved.notify);
+    } catch (error) {
+      toast('新任务默认的两条线没保存', { description: reasonOf(error) });
+    } finally {
+      setSavingLines(false);
+    }
+  }
+
+  function commitThreshold(which: 'yellow' | 'red') {
+    const raw = which === 'yellow' ? yellowDb : redDb;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 1 || value > 99) {
+      toast('变色点要在 1–99 之间', { description: '填 1 到 99 之间的整数；黄点要早于红点' });
+      setYellowDb(String(savedYellow));
+      setRedDb(String(savedRed));
+      return;
+    }
+    if (
+      (which === 'yellow' && value >= savedRed) ||
+      (which === 'red' && value <= savedYellow)
+    ) {
+      toast('变黄要早于变红', { description: '把黄点改小或红点改大再试' });
+      setYellowDb(String(savedYellow));
+      setRedDb(String(savedRed));
+      return;
+    }
+    void saveLines(which === 'yellow' ? { yellowPct: value } : { redPct: value });
+  }
+
   return (
     <div className="mt-4" data-kind="exec-settings">
       <Row
@@ -149,6 +213,80 @@ export function ExecSettings() {
           disabled={savingBash}
           onCheckedChange={(next) => void toggleBash(next)}
           data-kind="bash-toggle"
+        />
+      </Row>
+      <Row
+        title="新任务默认：变黄点"
+        hint="一件都还没做完时，两条线用掉几成变黄。默认 33%。没单独改过的总任务（包括在跑的）当场照这个算；单独改过的照它自己的。"
+      >
+        <div className="flex items-center gap-1">
+          <input
+            type="number"
+            min={1}
+            max={99}
+            inputMode="numeric"
+            value={yellowDb}
+            disabled={savingLines}
+            onChange={(event) => setYellowDb(event.target.value)}
+            onBlur={() => commitThreshold('yellow')}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                commitThreshold('yellow');
+              }
+            }}
+            className="w-16 rounded-btn border border-line-2 bg-raised px-2 py-1 text-right text-3 text-ink outline-none focus:border-ink-3/50"
+            data-kind="yellow-pct"
+          />
+          <span className="text-2 text-ink-2">%</span>
+        </div>
+      </Row>
+      <Row
+        title="新任务默认：变红点"
+        hint="默认 67%。变黄要早于变红。改默认只动没单独改过的总任务。"
+      >
+        <div className="flex items-center gap-1">
+          <input
+            type="number"
+            min={2}
+            max={100}
+            inputMode="numeric"
+            value={redDb}
+            disabled={savingLines}
+            onChange={(event) => setRedDb(event.target.value)}
+            onBlur={() => commitThreshold('red')}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                commitThreshold('red');
+              }
+            }}
+            className="w-16 rounded-btn border border-line-2 bg-raised px-2 py-1 text-right text-3 text-ink outline-none focus:border-ink-3/50"
+            data-kind="red-pct"
+          />
+          <span className="text-2 text-ink-2">%</span>
+        </div>
+      </Row>
+      <Row
+        title="越过变色点时卡变色、往前排"
+        hint="默认开。只影响显示和排序，不停工、不减席位、不换模型。"
+      >
+        <Switch
+          checked={lineColor}
+          disabled={savingLines}
+          onCheckedChange={(next) => void saveLines({ color: next })}
+          data-kind="line-color"
+        />
+      </Row>
+      <Row
+        title="越过变色点时提醒我"
+        hint="默认关。每条线、每个阈值越过时发一条「只要知道」的通知；来回抖动不再发。"
+      >
+        <Switch
+          checked={lineNotify}
+          disabled={savingLines}
+          onCheckedChange={(next) => void saveLines({ notify: next })}
+          data-kind="line-notify"
         />
       </Row>
     </div>

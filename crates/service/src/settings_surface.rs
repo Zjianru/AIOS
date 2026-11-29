@@ -681,6 +681,10 @@ impl RootHost {
                     .seats
                     .clamp(settings::MIN_SEATS, settings::MAX_SEATS),
                 bash: settings.exec.bash,
+                yellow_pct: settings.exec.yellow_pct,
+                red_pct: settings.exec.red_pct,
+                color: settings.exec.color,
+                notify: settings.exec.notify,
             },
             vision_models: settings
                 .vision
@@ -723,6 +727,40 @@ impl RootHost {
         })
     }
 
+    /// 设置›执行新任务默认红线阈值/开关；保存后走 T109 settings/changed(exec) 推页面。
+    pub async fn exec_lines_update(
+        &self,
+        request: crate::protocol::ExecLinesUpdateRequest,
+    ) -> Result<crate::protocol::ExecSettingsView, ServiceError> {
+        let mut settings = settings::load_for_write(&self.options.data_dir)
+            .map_err(ServiceError::SettingsUnreadable)?;
+        if let Some(value) = request.yellow_pct {
+            settings.exec.yellow_pct = value.min(100);
+        }
+        if let Some(value) = request.red_pct {
+            settings.exec.red_pct = value.min(100);
+        }
+        if let Some(value) = request.color {
+            settings.exec.color = value;
+        }
+        if let Some(value) = request.notify {
+            settings.exec.notify = value;
+        }
+        settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
+        self.emit_settings_changed(&["exec"]);
+        Ok(crate::protocol::ExecSettingsView {
+            paused: settings.exec.paused,
+            seats: settings
+                .exec
+                .seats
+                .clamp(settings::MIN_SEATS, settings::MAX_SEATS),
+            bash: settings.exec.bash,
+            yellow_pct: settings.exec.yellow_pct,
+            red_pct: settings.exec.red_pct,
+            color: settings.exec.color,
+            notify: settings.exec.notify,
+        })
+    }
     /// 设置变化通知（seq=0 的合成事件；页面收到后重新拉设置）。
     pub(crate) fn emit_settings_changed(&self, keys: &[&str]) {
         let event = ServiceEvent {

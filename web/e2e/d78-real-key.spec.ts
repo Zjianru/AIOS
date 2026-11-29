@@ -4,7 +4,9 @@ import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startD78KernelFixture } from './service-fixture';
 
-test.skip(!process.env.MINIMAX_API_KEY, '需要 MINIMAX_API_KEY（D78）');
+// key 默认取 MINIMAX_API_KEY；失效时用 AIOS_D78_KEY_ENV 指到另一家真 key（见 fixture）。
+const d78KeyEnv = process.env.AIOS_D78_KEY_ENV ?? 'MINIMAX_API_KEY';
+test.skip(!process.env[d78KeyEnv], '需要 ' + d78KeyEnv + '（D78）');
 test.setTimeout(240_000);
 
 const send = async (page: import('@playwright/test').Page, text: string) => {
@@ -378,3 +380,63 @@ test('D78 问题卡等时直接发送：当回答、同一轮继续', async ({ p
   }
 });
 
+
+
+test('D78 派任务带两条线，说改线出确认卡并落到任务', async ({ page, request }) => {
+  const fixture = await startD78KernelFixture();
+  try {
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
+    // 写文件必须派任务（只读小文件 Kind 会自己 read，不派）。路径照用户原话给全。
+    const target = path.join(fixture.homeDir!, 'Desktop', 'd78-two-lines.md');
+    await send(page, '把 ' + target + ' 写出来，内容就是 D78-LINE-OK 这一行');
+    await waitAnswer(page);
+
+    // 从根会话日志拿这次派出的任务 id，并在任务事实上等两条线填好（Kind 必须给估算）。
+    let taskId = '';
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const events = await rootEvents(fixture);
+      for (const event of events) {
+        if (event.type !== 'tool/result') continue;
+        const match = /已派出任务\s+([0-9A-Za-z_-]+)/.exec(
+          JSON.stringify(event.data ?? {}),
+        );
+        if (match) taskId = match[1];
+      }
+      if (taskId !== '') break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(taskId).not.toBe('');
+    let beforeCents = 0;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const read = await apiPost(request, fixture, { method: 'task-read', taskId });
+      const body = (await read.json()) as {
+        task: { line?: { costLimitCents?: number | null; deadlineAt?: number | null } | null };
+      };
+      beforeCents = body.task.line?.costLimitCents ?? 0;
+      if (beforeCents > 0) break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(beforeCents).toBeGreaterThan(0);
+
+    // 要改线：Kind 应出 task_red_lines 确认卡，卡头写生效值。
+    await send(page, '把刚才派出去那个任务的花费上限改成 5 美元，别的照旧');
+    const card = page.locator('[data-kind="confirm-card"]').filter({ hasText: '花费上限' }).last();
+    await expect(card).toBeVisible({ timeout: 180_000 });
+    await expect(card).toContainText('硬期限');
+    await confirmCard(card);
+    await waitAnswer(page);
+
+    // 落到任务事实：task-read 的生效线变了（$5 允许模型把估计换个整数，容差 1 分）。
+    let cents = 0;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const read = await apiPost(request, fixture, { method: 'task-read', taskId });
+      const body = (await read.json()) as { task: { line?: { costLimitCents?: number | null } | null } };
+      cents = body.task.line?.costLimitCents ?? 0;
+      if (Math.abs(cents - 500) <= 1) break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(Math.abs(cents - 500)).toBeLessThanOrEqual(1);
+  } finally {
+    await fixture.close();
+  }
+});

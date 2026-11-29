@@ -46,6 +46,9 @@ export interface TaskGraph {
   /** 全部子任务都关了。 */
   closed: boolean;
   counts: { queue: number; doing: number; wait: number; done: number };
+  /** 最底层子任务 closed/全部；无子任务 null。 */
+  progress: { done: number; total: number } | null;
+  line: import('@/data/generated/LineFact').LineFact | null;
 }
 
 function labelOf(edge: WorkEdgeFact, from: TaskFact | undefined): string {
@@ -164,6 +167,8 @@ export function deriveGraphs(work: WorkResponse | null): { graphs: TaskGraph[]; 
       edges,
       closed: nodes.length > 0 && counts.done === nodes.length,
       counts,
+      progress: source.progress ?? null,
+      line: source.line ?? null,
     });
   }
   // 没关完的在上；同样的按最早的子任务排。
@@ -329,6 +334,9 @@ export const shapeOf = (graph: TaskGraph) => graph.id + '|' + graph.nodes.map((n
 
 /** 做到几成：最底层叶子子任务里 closed 的个数 / 全部叶子；没有子任务「没分步」。 */
 export function progressOf(graph: TaskGraph): string {
+  if (graph.progress) {
+    return '做到 ' + String(graph.progress.done) + '/' + String(graph.progress.total);
+  }
   const parents = new Set(
     graph.nodes
       .map((node) => node.task.parent)

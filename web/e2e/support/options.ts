@@ -177,6 +177,8 @@ export interface FixtureOptions {
   t055?: 'board' | 'history' | 'confirm' | 'f3';
   /// 任务图夹具：预置三张已确认图（有门等你判 / 两上游汇一下游 / 全部关了）+ 一个单派任务。
   t062TaskGraphs?: boolean;
+  /// 两层图夹具（4 个叶子关 1 个 / 再拆一个后 5 个叶子）+ 一个单派在跑任务。
+  t105TwoLayer?: 4 | 5;
   /// T064.6：预置 calendar.sqlite 与三条 appointment-wake 的根会话日志，驱动日历页/小条/等你。
   t064Calendar?: boolean;
  /// ：账本夹具。Kind 带约束派出调查任务；ThinAgent 记两条叙述（同 topic 换一条）、

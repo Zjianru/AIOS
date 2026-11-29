@@ -47,6 +47,7 @@ import type { ServiceAnswer } from './generated/ServiceAnswer';
 import type { SessionModelSelectRequest } from './generated/SessionModelSelectRequest';
 import type { SessionModelSelectResponse } from './generated/SessionModelSelectResponse';
 import type { ExecSettingsView } from './generated/ExecSettingsView';
+import type { ExecLinesUpdateRequest } from './generated/ExecLinesUpdateRequest';
 import type { SettingsUpdateRequest } from './generated/SettingsUpdateRequest';
 import type { SettingsUpdateResponse } from './generated/SettingsUpdateResponse';
 import type { PluginListResponse } from './generated/PluginListResponse';
@@ -496,6 +497,11 @@ export async function aboutRead(): Promise<AboutReadResponse> {
   return post({ method: 'about-read' });
 }
 
+/** 改设置›执行的新任务默认红线阈值/开关。 */
+export async function execLinesUpdate(input: ExecLinesUpdateRequest): Promise<ExecSettingsView> {
+  return post({ method: 'exec-lines-update', ...input });
+}
+
 /** 读通知设置/权限。 */
 export async function notificationSettingsRead(): Promise<NotificationSettingsResponse> {
   return post({ method: 'notification-settings-read' });
@@ -503,11 +509,17 @@ export async function notificationSettingsRead(): Promise<NotificationSettingsRe
 
 /** 改通知开关。 */
 export async function notificationSettingsUpdate(input: {
-  system?: boolean;
-  decide?: boolean;
-  know?: boolean;
+  system?: boolean | null;
+  decide?: boolean | null;
+  know?: boolean | null;
 }): Promise<NotificationSettingsResponse> {
-  return post({ method: 'notification-settings-update', ...input });
+  // 生成的请求类型三个字段都可为 null；null 等于「不改」。
+  return post({
+    method: 'notification-settings-update',
+    system: input.system ?? null,
+    decide: input.decide ?? null,
+    know: input.know ?? null,
+  });
 }
 
 /** 再查一次权限（不弹系统框）。 */

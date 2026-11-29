@@ -140,6 +140,8 @@ export interface TaskResultFact {
   gateVerdict?: 'pass' | 'needs_fix';
   /** T053：上游有新可放行结果，这张结果卡待按新结果核对（D95）。 */
   upstreamChanged?: boolean;
+  /** 派发卡头那一行线与变色点（task-read 的生效值；没有线为空）。 */
+  lineText?: string;
   /** 接受/判定决定（card/decision 事件派生）；还没点过是 undefined。 */
   decision?: {
     phase: 'confirmed' | 'dismissed' | 'refused' | 'failed';
@@ -207,6 +209,8 @@ export interface TaskResultSlots {
   laterQuotes?: { version: number; text: string }[];
   /** T054：按钮是否出（当前版本最新结果、未接受、有门的已判通过）。 */
   acceptable: boolean;
+  /** 派发卡头那一行线与变色点（task-read 的生效值；没有线为空串）。 */
+  lineText?: string;
 }
 
 const gateCardSchema = z.object({
@@ -239,6 +243,7 @@ export const taskResultSlotsSchema = z.object({
   bashNote: textSlot,
   worktreePath: textSlot,
   autoStarted: z.array(z.string()).catch([]),
+  lineText: textSlot.optional(),
   gate: gateCardSchema.optional(),
   programGate: z
     .object({
@@ -461,6 +466,7 @@ export function taskResultCardOf(
     bashNote: fact.bashNote ?? '',
     worktreePath: fact.worktreePath ?? '',
     autoStarted: fact.autoStarted ?? [],
+    ...(fact.lineText === undefined ? {} : { lineText: fact.lineText }),
     ...(gate === undefined ? {} : { gate }),
     ...(fact.programGate === undefined ? {} : { programGate: fact.programGate }),
     ...(verdict === undefined ? {} : { verdict }),

@@ -64,6 +64,18 @@ impl Keyring {
         {
             secrets.push(exa.api_key);
         }
+        // 基线修复：搜索服务商的 key 现在存在 tool_keys 里（T103.2 通用 Keyring），
+        // 监控脱敏也要拿到，否则写日志前漏脱敏。SearXNG Basic 密码同理。
+        for stored in store.tool_keys.values() {
+            if !stored.api_key.trim().is_empty() {
+                secrets.push(stored.api_key.clone());
+            }
+        }
+        if let Some(basic) = store.search_basic.as_ref()
+            && !basic.api_key.trim().is_empty()
+        {
+            secrets.push(basic.api_key.clone());
+        }
         Ok(secrets)
     }
 

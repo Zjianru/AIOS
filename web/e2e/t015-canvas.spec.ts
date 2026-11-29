@@ -715,12 +715,12 @@ async function readReady(page: Page): Promise<Record<string, unknown>> {
 }
 
 /** 验收：ready 帧协议版本 34（输入多模态/附件只增字段），旧的 root/context 字段照旧。 */
-test('ready 帧：协议版本 46，旧的 root/context 字段不变', async ({ page }) => {
+test('ready 帧：协议版本 48，旧的 root/context 字段不变', async ({ page }) => {
   const fixture = await startKernelFixture({ canvas: 'interactive' });
   try {
     await page.goto(urlOf(fixture));
     const ready = await readReady(page);
-    expect(ready.protocolVersion).toBe(46);
+    expect(ready.protocolVersion).toBe(48);
     expect(ready.root).toEqual({ state: 'ok' });
     expect(ready.context).toEqual(expect.objectContaining({ window: expect.any(Number) }));
   } finally {

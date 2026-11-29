@@ -727,3 +727,188 @@ impl ActionKind for GateJudgeAction {
         })
     }
 }
+
+
+/// （D118/D155/D175）：Kind 改一个总任务的两条线——估花费、估时长、阈值/效果覆盖项。
+///
+/// 用户跟 Kind 说改线，Kind 重新估一遍（正常情况的花费和时长），程序按 50% 规则 ×1.5 算线；
+/// 页面不直接编辑。卡上写生效值和「跟设置里的默认 / 哪几项这一件改过」。
+pub(crate) struct TaskRedLinesAction {
+    data_dir: PathBuf,
+}
+
+impl TaskRedLinesAction {
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+
+    fn positive(details: &Value, key: &str) -> Result<Option<f64>, String> {
+        match details.as_object().and_then(|object| object.get(key)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_f64()
+                .filter(|number| number.is_finite() && *number > 0.0)
+                .map(Some)
+                .ok_or_else(|| format!("details.{key} 必须是正数")),
+        }
+    }
+
+    fn bool_opt(details: &Value, key: &str) -> Result<Option<bool>, String> {
+        match details.as_object().and_then(|object| object.get(key)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(format!("details.{key} 必须是布尔值")),
+        }
+    }
+
+    fn pct_opt(details: &Value, key: &str) -> Result<Option<u8>, String> {
+        match details.as_object().and_then(|object| object.get(key)) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => value
+                .as_u64()
+                .and_then(|number| u8::try_from(number).ok())
+                .filter(|number| (1..=100).contains(number))
+                .map(Some)
+                .ok_or_else(|| format!("details.{key} 必须是 1–100 的整数")),
+        }
+    }
+
+    /// 把 details 落成任务上的覆盖项；返回改过哪些项（给事实行和结果用）。
+    fn apply(task: &tasks::Task, details: &Value) -> Result<tasks::RedLineSettings, String> {
+        let mut line = task.red_line.clone();
+        let mut changed = Vec::new();
+        if let Some(usd) = Self::positive(details, "estimate_cost_usd")? {
+            let cents = (usd * 1.5 * 100.0).round() as i64;
+            if cents <= 0 {
+                return Err("estimate_cost_usd 太小，算不出花费上限".to_owned());
+            }
+            line.cost_limit_cents = Some(cents);
+            changed.push("花费上限".to_owned());
+        }
+        if let Some(minutes) = Self::positive(details, "estimate_minutes")? {
+            let ms = (minutes * 1.5 * 60_000.0).round() as i64;
+            if ms <= 0 {
+                return Err("estimate_minutes 太小，算不出硬期限".to_owned());
+            }
+            line.deadline_at = Some(task.created_at.saturating_add(ms));
+            changed.push("硬期限".to_owned());
+        }
+        if let Some(pct) = Self::pct_opt(details, "yellow_pct")? {
+            line.yellow_pct = Some(pct.min(99));
+            changed.push("变黄".to_owned());
+        }
+        if let Some(pct) = Self::pct_opt(details, "red_pct")? {
+            line.red_pct = Some(pct);
+            changed.push("变红".to_owned());
+        }
+        if let Some(value) = Self::bool_opt(details, "color")? {
+            line.color = Some(value);
+            changed.push("变色".to_owned());
+        }
+        if let Some(value) = Self::bool_opt(details, "notify")? {
+            line.notify = Some(value);
+            changed.push("提醒".to_owned());
+        }
+        if changed.is_empty() {
+            return Err("没说改哪一项：给 estimate_cost_usd / estimate_minutes / yellow_pct / red_pct / color / notify 里的至少一项".to_owned());
+        }
+        let yellow = line.yellow_pct.unwrap_or(0);
+        let red = line.red_pct.unwrap_or(0);
+        if yellow != 0 && red != 0 && yellow >= red {
+            return Err("变黄要早于变红".to_owned());
+        }
+        Ok(line)
+    }
+
+}
+
+impl ActionKind for TaskRedLinesAction {
+    fn name(&self) -> &str {
+        "task_red_lines"
+    }
+
+    fn skill(&self) -> &str {
+        "aios-tasks"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let store = task_store(&self.data_dir)?;
+        let task = task(&store, &task_id(raw)?)?;
+        if task.parent.is_some() {
+            return Err("只有总任务有两条线；子任务不带线".to_owned());
+        }
+        let _ = Self::apply(&task, raw)?;
+        Ok(json!({
+            "task_id": task.id.as_str(),
+            "estimate_cost_usd": Self::positive(raw, "estimate_cost_usd")?,
+            "estimate_minutes": Self::positive(raw, "estimate_minutes")?,
+            "yellow_pct": Self::pct_opt(raw, "yellow_pct")?,
+            "red_pct": Self::pct_opt(raw, "red_pct")?,
+            "color": Self::bool_opt(raw, "color")?,
+            "notify": Self::bool_opt(raw, "notify")?,
+        }))
+    }
+
+    fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let store = task_store(&self.data_dir)?;
+        let task = task(&store, &task_id(details)?)?;
+        let settings = crate::settings::load(&self.data_dir);
+        let next = Self::apply(&task, details)?;
+        let mut root = task.clone();
+        root.red_line = next.clone();
+        let line = crate::red_line::effective_line(&root, &settings);
+        let mut facts = vec![
+            CardFact {
+                name: "任务".to_owned(),
+                value: task.title.clone(),
+            },
+            CardFact {
+                name: "线".to_owned(),
+                value: crate::red_line::line_head_text(&line),
+            },
+        ];
+        if let Some(pct) = next.yellow_pct {
+            facts.push(CardFact {
+                name: "变黄".to_owned(),
+                value: format!("{pct}%"),
+            });
+        }
+        if let Some(pct) = next.red_pct {
+            facts.push(CardFact {
+                name: "变红".to_owned(),
+                value: format!("{pct}%"),
+            });
+        }
+        Ok(facts)
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        _host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let store = task_store(&self.data_dir)?;
+            let task = task(&store, &task_id(details)?)?;
+            let mut next = Self::apply(&task, details)?;
+            // 改线 = 重新武装：清掉到线暂停/提醒去重，让新线从当下算。
+            next.paused = None;
+            next.resumed_at = None;
+            next.notified.clear();
+            let summary = {
+                let mut root = task.clone();
+                root.red_line = next.clone();
+                let settings = crate::settings::load(&self.data_dir);
+                let line = crate::red_line::effective_line(&root, &settings);
+                crate::red_line::line_head_text(&line)
+            };
+            store
+                .update_red_line(&task.id, |line| *line = next.clone())
+                .map_err(|error| format!("改线没写进任务库：{error}"))?;
+            Ok(ActionOutcome {
+                data: json!({ "task_id": task.id.as_str(), "line": summary }),
+                summary,
+            })
+        })
+    }
+}

@@ -135,7 +135,18 @@ impl ActionKind for StartTaskGraphAction {
         if confirmed {
             return Err("已经变了".to_owned());
         }
-        self.facts(&root)
+        let mut facts = Vec::new();
+        // 总任务卡头一行两条线（生效值 = 本任务覆盖 + 当前设置默认）。
+        if root.red_line.has_line() {
+            let settings = crate::settings::load(&self.data_dir);
+            let line = crate::red_line::effective_line(&root, &settings);
+            facts.push(CardFact {
+                name: "两条红线".to_owned(),
+                value: crate::red_line::line_head_text(&line),
+            });
+        }
+        facts.extend(self.facts(&root)?);
+        Ok(facts)
     }
 
     fn act<'a>(

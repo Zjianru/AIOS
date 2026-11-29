@@ -9,6 +9,7 @@
 import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
 import type { TaskResultFact } from '../../data/taskResult.ts';
 import type { TurnViewData } from './turnViews.ts';
+import { lineHead } from '@/data/redLines';
 
 /** 派发卡里还需要任务库事实的那几种状态（relay 已给报告状态的卡不补）。 */
 const NON_TERMINAL_STATES: ReadonlySet<string> = new Set(['dispatching', 'dispatched', 'pending']);
@@ -66,9 +67,17 @@ export function applyTaskCardStates(
         return fact;
       }
       const state = taskStateOf(task);
-      if (state === fact.state && usageResumeAt === fact.usageResumeAt) return fact;
+      // 派发卡头那一行线（内核给的生效值；没填线就不出）。
+      const lineText = task.line ? lineHead(task.line) : undefined;
+      if (
+        state === fact.state &&
+        usageResumeAt === fact.usageResumeAt &&
+        lineText === fact.lineText
+      ) {
+        return fact;
+      }
       changed = true;
-      return { ...fact, state, usageResumeAt };
+      return { ...fact, state, usageResumeAt, ...(lineText === undefined ? {} : { lineText }) };
     });
     if (!changed) return view;
     changedAny = true;

@@ -516,7 +516,10 @@ fn five_kinds_and_multi_hit_are_ordered() {
         .iter()
         .map(|item| item.kind.as_str())
         .collect();
-    assert_eq!(kinds.first(), Some(&"resume"));
+    // /D160 第四条：这些都还没记线，同 rank 按等了多久（老的在前）；不属于总任务的排最后。
+    assert_eq!(kinds.first(), Some(&"accept"), "等得最久的那件");
+    assert_eq!(kinds.last(), Some(&"answer"), "Kind 提问不绑任务，排最后");
+    assert!(kinds.contains(&"resume"));
     assert!(kinds.contains(&"confirm"));
     assert!(kinds.contains(&"answer"));
     assert!(kinds.contains(&"judge"));
@@ -579,15 +582,15 @@ fn five_kinds_and_multi_hit_are_ordered() {
     assert_eq!(judge_item.task_id.as_deref(), Some(gate.id.as_str()));
     assert_eq!(judge_item.turn, Some(5));
 
-    // 「等你」排序：五种顺序，同种新的在上。
-    let priorities: Vec<u8> = response
-        .wait
-        .iter()
-        .map(|item| kind_priority(&item.kind))
-        .collect();
-    let mut sorted = priorities.clone();
-    sorted.sort();
-    assert_eq!(priorities, sorted);
+    // /D160 第四条：同 rank 按等了多久（老的在前）；不绑任务的 Kind 提问排最后。
+    assert_eq!(
+        response.wait.last().map(|item| item.kind.as_str()),
+        Some("answer")
+    );
+    assert_eq!(
+        response.wait.last().map(|item| item.task_id.clone()),
+        Some(None)
+    );
 }
 
 #[test]
@@ -1310,4 +1313,486 @@ fn cancelled_task_leaves_wait_and_keeps_cancelled_at_on_fact() {
             .any(|item| item.task_id.as_deref() == Some(task.id.as_str())),
         "取消后等你项要离开"
     );
+}
+
+
+// ───────────────────────── 两条红线（D155/D160/D175） ─────────────────────────
+
+fn line_graph(cwd: &Path, title: &str) -> NewGraph {
+    NewGraph {
+        root: draft(cwd, title),
+        subtasks: vec![
+            NewSubtask {
+                task: draft(cwd, &format!("{title} 甲")),
+                policy: policy(None),
+                after: Vec::new(),
+                milestone: false,
+                program_gate: Vec::new(),
+            },
+            NewSubtask {
+                task: draft(cwd, &format!("{title} 乙")),
+                policy: policy(None),
+                after: Vec::new(),
+                milestone: false,
+                program_gate: Vec::new(),
+            },
+        ],
+    }
+}
+
+fn confirmed_line_graph(store: &Store, cwd: &Path, title: &str, at: i64) -> (Task, Vec<Task>) {
+    let root = store.create_graph(line_graph(cwd, title), at).unwrap();
+    store.confirm_graph(&root.id, at + 1).unwrap();
+    while let Some(claim) = store.claim_effect(EffectKind::Launch, at + 2).unwrap() {
+        store.complete_effect(&claim).unwrap();
+    }
+    let root = store.task(&root.id).unwrap().unwrap();
+    let children = store.children(&root.id).unwrap();
+    (root, children)
+}
+
+fn block(store: &Store, task: &Task, at: i64, question: &str) {
+    let attempt = store.begin_attempt(&task.id, at).unwrap();
+    store
+        .record_report(
+            &task.id,
+            attempt,
+            report(ReportState::Blocked, "卡住了", Some(question)),
+            at + 1,
+        )
+        .unwrap();
+    store
+        .end_attempt(&task.id, attempt, at + 2, AttemptEnd::Reported)
+        .unwrap();
+}
+
+fn close_ready(store: &Store, task: &Task, at: i64) {
+    let attempt = store.begin_attempt(&task.id, at).unwrap();
+    store
+        .record_report(
+            &task.id,
+            attempt,
+            report(ReportState::Ready, "做完了", None),
+            at + 1,
+        )
+        .unwrap();
+    store
+        .end_attempt(&task.id, attempt, at + 2, AttemptEnd::Reported)
+        .unwrap();
+    let task = store.task(&task.id).unwrap().unwrap();
+    let report = task.latest_report().cloned().unwrap();
+    store.accept(&task.id, &report.id, at + 3).unwrap();
+}
+
+#[test]
+fn wait_orders_by_root_line_then_waited() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-order");
+    // 红线紧的图：期限早到，现在已经红了。
+    let (red_root, red_children) = confirmed_line_graph(&store, cwd, "红线紧的图", T0);
+    store
+        .update_red_line(&red_root.id, |line| {
+            line.deadline_at = Some(T0 + 1_000);
+        })
+        .unwrap();
+    block(&store, &red_children[0], T0 + 10, "要紧的那个问你");
+    // 线宽的图：同一时刻还是绿。
+    let (green_root, green_children) = confirmed_line_graph(&store, cwd, "线宽的图", T0 + 1);
+    store
+        .update_red_line(&green_root.id, |line| {
+            line.deadline_at = Some(T0 + 10_000_000);
+        })
+        .unwrap();
+    block(&store, &green_children[0], T0 + 20, "不急的那个问你");
+    let response = snapshot_with_settings(
+        &store,
+        &[],
+        &[],
+        T0 + 2_000,
+        &settings::Settings::default(),
+    )
+    .unwrap();
+    let titles: Vec<&str> = response.wait.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        titles.first().copied(),
+        Some("红线紧的图 甲"),
+        "红线紧的图先：{titles:?}"
+    );
+    assert_eq!(titles.get(1).copied(), Some("线宽的图 甲"));
+
+    // 关了变色：排到有色的后面（rank 0、越过量最小）。
+    store
+        .update_red_line(&red_root.id, |line| {
+            line.color = Some(false);
+        })
+        .unwrap();
+    let response = snapshot_with_settings(
+        &store,
+        &[],
+        &[],
+        T0 + 2_000,
+        &settings::Settings::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        response.wait.first().map(|item| item.title.as_str()),
+        Some("线宽的图 甲"),
+        "关变色的按 rank 0 排在有线色之后"
+    );
+}
+
+#[test]
+fn wait_without_root_line_goes_last() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-last");
+    let (green_root, green_children) = confirmed_line_graph(&store, cwd, "有线色的图", T0);
+    store
+        .update_red_line(&green_root.id, |line| {
+            line.deadline_at = Some(T0 + 10_000_000);
+        })
+        .unwrap();
+    block(&store, &green_children[0], T0 + 10, "有线的问你");
+    // 单派任务没有线：排最后。
+    let single = blocked_task(&store, cwd, "没记线的任务", T0 + 20, "没线的问你");
+    let response = snapshot_with_settings(
+        &store,
+        &[],
+        &[],
+        T0 + 100,
+        &settings::Settings::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        response.wait.first().map(|item| item.title.as_str()),
+        Some("有线色的图 甲")
+    );
+    assert_eq!(
+        response.wait.last().map(|item| item.title.as_str()),
+        Some("没记线的任务")
+    );
+    assert!(single.id.as_str() != green_root.id.as_str());
+}
+
+#[test]
+fn eight_wait_kinds_have_one_fixed_order() {
+    let order: Vec<u8> = [
+        "control", "resume", "confirm", "answer", "paused", "judge", "accept", "update",
+    ]
+    .iter()
+    .map(|kind| kind_priority(kind))
+    .collect();
+    assert_eq!(order, (0..8).collect::<Vec<u8>>(), "11 篇 4.2 的八种原因一条表");
+    assert_eq!(kind_priority("没登记的原因"), u8::MAX);
+}
+
+#[test]
+fn paused_root_gets_reason_four_wait_item() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-paused");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "到线暂停的图", T0);
+    store
+        .update_red_line(&root.id, |line| {
+            line.deadline_at = Some(T0 + 1_000);
+            line.paused = Some(tasks::RedLinePause {
+                cause: "deadline".to_owned(),
+                at: T0 + 2_000,
+            });
+        })
+        .unwrap();
+    let response = snapshot_with_settings(
+        &store,
+        &[],
+        &[],
+        T0 + 2_100,
+        &settings::Settings::default(),
+    )
+    .unwrap();
+    let item = response
+        .wait
+        .iter()
+        .find(|item| item.kind == "paused")
+        .expect("到线暂停要进「等你」原因第 4 条");
+    assert_eq!(item.task_id.as_deref(), Some(root.id.as_str()));
+    assert_eq!(item.need, "花费到了上限或到了硬期限，已暂停");
+    assert_eq!(item.at, T0 + 2_000);
+}
+
+#[test]
+fn effective_line_follows_defaults_unless_overridden() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-defaults");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "跟默认的图", T0);
+    store
+        .update_red_line(&root.id, |line| {
+            line.deadline_at = Some(T0 + 60_000);
+            line.yellow_pct = Some(10);
+        })
+        .unwrap();
+    let mut defaults = settings::Settings::default();
+    defaults.exec.yellow_pct = 55;
+    defaults.exec.red_pct = 88;
+    defaults.exec.color = false;
+    let root = store.task(&root.id).unwrap().unwrap();
+    let line = crate::red_line::effective_line(&root, &defaults);
+    assert_eq!(line.yellow_pct, 10, "单独改过的阈值不动");
+    assert_eq!(line.red_pct, 88, "没改过的跟设置默认");
+    assert!(!line.color, "没改过的提醒/变色跟设置默认");
+    assert_eq!(line.owned, vec!["deadline".to_owned(), "yellowPct".to_owned()]);
+
+    store
+        .update_red_line(&root.id, |line| {
+            line.color = Some(true);
+        })
+        .unwrap();
+    let root = store.task(&root.id).unwrap().unwrap();
+    let line = crate::red_line::effective_line(&root, &defaults);
+    assert!(line.color, "单独改过的盖过设置默认");
+}
+
+#[test]
+fn graph_progress_counts_closed_leaves() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-progress");
+    let (root, children) = confirmed_line_graph(&store, cwd, "进度图", T0);
+    close_ready(&store, &children[0], T0 + 10);
+    let all = store.all_tasks().unwrap();
+    let progress =
+        crate::red_line::graph_progress(&all, root.id.as_str()).expect("有叶子就有进度");
+    assert_eq!(progress.done, 1);
+    assert_eq!(progress.total, 2);
+}
+
+#[test]
+fn launch_order_prefers_tight_line_then_started() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-seat");
+    // A：红线紧、没开跑；B：线宽、已经开跑。
+    let (tight, tight_children) = confirmed_line_graph(&store, cwd, "紧的图", T0);
+    store
+        .update_red_line(&tight.id, |line| {
+            line.deadline_at = Some(T0 + 1_000);
+        })
+        .unwrap();
+    block(&store, &tight_children[0], T0 + 10, "紧的问你");
+    let (loose, loose_children) = confirmed_line_graph(&store, cwd, "宽的图", T0 + 1);
+    store
+        .update_red_line(&loose.id, |line| {
+            line.deadline_at = Some(T0 + 10_000_000);
+        })
+        .unwrap();
+    block(&store, &loose_children[0], T0 + 20, "宽的问你");
+    let all = store.all_tasks().unwrap();
+    let settings = settings::Settings::default();
+    let order_of = |root: &Task| {
+        let members: Vec<&Task> = all
+            .iter()
+            .filter(|task| crate::red_line::is_under(task, &all, root.id.as_str()))
+            .collect();
+        crate::red_line::launch_order(
+            root,
+            &members,
+            &all,
+            &settings,
+            &crate::red_line::NoUsage,
+            T0 + 2_000,
+        )
+    };
+    let tight = store.task(&tight.id).unwrap().unwrap();
+    let loose = store.task(&loose.id).unwrap().unwrap();
+    assert!(
+        order_of(&tight) > order_of(&loose),
+        "红的先：{:?} vs {:?}",
+        order_of(&tight),
+        order_of(&loose)
+    );
+
+    // 同色时新开的排在已开跑的后面：C 没有 Attempt，D 有。
+    let (new_root, _) = confirmed_line_graph(&store, cwd, "新图", T0 + 30);
+    store
+        .update_red_line(&new_root.id, |line| {
+            line.deadline_at = Some(T0 + 10_000_000);
+        })
+        .unwrap();
+    let new_root = store.task(&new_root.id).unwrap().unwrap();
+    let d = store.create_task(draft(cwd, "已开跑的单派"), T0 + 40).unwrap();
+    store
+        .update_red_line(&d.id, |line| {
+            line.deadline_at = Some(T0 + 10_000_000);
+        })
+        .unwrap();
+    while let Some(claim) = store.claim_effect(EffectKind::Launch, T0 + 41).unwrap() {
+        store.complete_effect(&claim).unwrap();
+    }
+    store.begin_attempt(&d.id, T0 + 42).unwrap();
+    let d = store.task(&d.id).unwrap().unwrap();
+    let all = store.all_tasks().unwrap();
+    let order_of = |root: &Task| {
+        let members: Vec<&Task> = all
+            .iter()
+            .filter(|task| crate::red_line::is_under(task, &all, root.id.as_str()))
+            .collect();
+        crate::red_line::launch_order(
+            root,
+            &members,
+            &all,
+            &settings,
+            &crate::red_line::NoUsage,
+            T0 + 100,
+        )
+    };
+    assert!(
+        order_of(&d) > order_of(&new_root),
+        "已开跑的排在没开跑的前面"
+    );
+}
+
+
+/// 固定用量源：按任务 id 给用量，没配的当没用量。
+struct FixedUsage(Vec<(String, crate::red_line::TaskUsage)>);
+
+impl crate::red_line::UsageSource for FixedUsage {
+    fn usage_of(&self, task: &Task) -> crate::red_line::TaskUsage {
+        self.0
+            .iter()
+            .find(|(id, _)| id == task.id.as_str())
+            .map(|(_, usage)| *usage)
+            .unwrap_or_default()
+    }
+}
+
+fn cents(known: i64, unpriced: bool) -> crate::red_line::TaskUsage {
+    crate::red_line::TaskUsage {
+        tokens: 100,
+        cost_cents: Some(known),
+        unpriced,
+    }
+}
+
+#[test]
+fn cost_line_participates_when_known_and_stays_unknown_when_not() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-cost");
+    let (root, children) = confirmed_line_graph(&store, cwd, "花费线图", T0);
+    store
+        .update_red_line(&root.id, |line| {
+            line.cost_limit_cents = Some(100);
+            line.deadline_at = Some(T0 + 100 * 86_400_000);
+        })
+        .unwrap();
+    let root = store.task(&root.id).unwrap().unwrap();
+    let all = store.all_tasks().unwrap();
+    let members: Vec<&Task> = all
+        .iter()
+        .filter(|task| crate::red_line::is_under(task, &all, root.id.as_str()))
+        .collect();
+    let settings = settings::Settings::default();
+
+    // 部分未知：已知 80 分（下限）照常参与变色；1 层缺价格。
+    let usage = FixedUsage(vec![
+        (root.id.as_str().to_owned(), cents(80, false)),
+        (children[0].id.as_str().to_owned(), cents(0, true)),
+    ]);
+    let line = crate::red_line::line_fact(&root, &members, &all, &settings, &usage, T0 + 1_000);
+    assert_eq!(line.cost_pct, Some(80));
+    assert_eq!(line.cost_cents, Some(80));
+    assert_eq!(line.cost_unknown, 1);
+    assert_eq!(line.zone, "red", "花费线 80% 过红点");
+    let cost = crate::red_line::cost_used_pct(line.cost_limit_cents, crate::red_line::root_usage(&members, &usage));
+
+    // 全部未知：花费线写「未知」、不参与变色；时间线还远，所以还是绿。
+    let empty = FixedUsage(Vec::new());
+    let line = crate::red_line::line_fact(&root, &members, &all, &settings, &empty, T0 + 1_000);
+    assert_eq!(line.cost_pct, None);
+    assert_eq!(line.cost_cents, None);
+    assert_eq!(line.zone, "green");
+    assert!(cost.is_some());
+}
+
+#[test]
+fn pause_cause_takes_whichever_line_is_hit_first() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-pause-cause");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "暂停判定图", T0);
+    store
+        .update_red_line(&root.id, |line| {
+            line.cost_limit_cents = Some(100);
+            line.deadline_at = Some(T0 + 10_000);
+        })
+        .unwrap();
+    let root = store.task(&root.id).unwrap().unwrap();
+    let line = crate::red_line::effective_line(&root, &settings::Settings::default());
+    let none = crate::red_line::RootUsage::default();
+    assert_eq!(crate::red_line::pause_cause(&line, none, T0 + 1), None);
+    // 硬期限先到。
+    assert_eq!(
+        crate::red_line::pause_cause(&line, none, T0 + 20_000),
+        Some("deadline")
+    );
+    // 花费到上限（已知下限 100 = 上限）；期限还没到。
+    let spent = crate::red_line::RootUsage {
+        cost_cents: Some(100),
+        unpriced: 0,
+        tokens: 100,
+    };
+    assert_eq!(
+        crate::red_line::pause_cause(&line, spent, T0 + 1),
+        Some("cost")
+    );
+    // 花费未知不误暂停。
+    assert_eq!(crate::red_line::pause_cause(&line, none, T0 + 1), None);
+}
+
+#[test]
+fn crossing_notices_send_once_per_line_threshold() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-notice");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "提醒图", T0);
+    store
+        .update_red_line(&root.id, |line| {
+            line.notify = Some(true);
+        })
+        .unwrap();
+    let root = store.task(&root.id).unwrap().unwrap();
+    let line = crate::red_line::effective_line(&root, &settings::Settings::default());
+    // 两条线都到红点：第一次发 yellow/red 各一条（共 4 条）。
+    let crossed = crate::red_line::crossed_notices(&[], &line, Some(80.0), Some(80.0), 0.0);
+    assert_eq!(crossed.len(), 4, "时间线和花费线各越过黄红：{crossed:?}");
+    // 已发过的键不再发。
+    let notified: Vec<String> = crossed.iter().map(|(key, _)| key.clone()).collect();
+    let again = crate::red_line::crossed_notices(&notified, &line, Some(85.0), Some(85.0), 0.0);
+    assert!(again.is_empty(), "来回抖动不再发：{again:?}");
+    // 关了提醒就一条都不发。
+    store
+        .update_red_line(&root.id, |line| {
+            line.notify = Some(false);
+        })
+        .unwrap();
+    let root = store.task(&root.id).unwrap().unwrap();
+    let line = crate::red_line::effective_line(&root, &settings::Settings::default());
+    assert!(
+        crate::red_line::crossed_notices(&[], &line, Some(80.0), Some(80.0), 0.0).is_empty(),
+        "提醒开关关了不发"
+    );
+}
+
+#[test]
+fn task_chat_usage_splits_done_and_busy_time() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-usage-view");
+    let (root, children) = confirmed_line_graph(&store, cwd, "用量头部图", T0);
+    close_ready(&store, &children[0], T0 + 10);
+    let all = store.all_tasks().unwrap();
+    let usage = FixedUsage(vec![
+        (root.id.as_str().to_owned(), cents(120, false)),
+        (children[0].id.as_str().to_owned(), cents(30, false)),
+    ]);
+    let root = store.task(&root.id).unwrap().unwrap();
+    let members: Vec<&Task> = all
+        .iter()
+        .filter(|task| crate::red_line::is_under(task, &all, root.id.as_str()))
+        .collect();
+    let view = crate::red_line::task_usage_view(&root, &members, &all, &usage);
+    assert_eq!(view.cost_cents, Some(150), "总任务各层合计");
+    assert_eq!(view.done, Some(1));
+    assert_eq!(view.total, Some(2));
 }

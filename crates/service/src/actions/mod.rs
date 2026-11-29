@@ -166,6 +166,9 @@ impl ActionRegistry {
         registry.register(Arc::new(task_actions::GateJudgeAction::new(
             data_dir.clone(),
         )));
+        registry.register(Arc::new(task_actions::TaskRedLinesAction::new(
+            data_dir.clone(),
+        )));
         registry.register(Arc::new(project_actions::ProjectUpdateAction::new(
             data_dir.clone(),
         )));

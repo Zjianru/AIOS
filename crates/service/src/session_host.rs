@@ -101,6 +101,7 @@ impl ServiceHost {
         match call {
             Call::Send(request) => self.send(request).await.map(Response::Send),
             Call::AboutRead(_)
+            | Call::ExecLinesUpdate(_)
             | Call::NotificationSettingsRead(_)
             | Call::NotificationSettingsUpdate(_)
             | Call::NotificationPermissionCheck(_)

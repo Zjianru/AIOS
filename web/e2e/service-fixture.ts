@@ -81,6 +81,11 @@ export async function startKernelFixture(
     await copyFile(path.join(FIXTURE_DIR, 't062-task-graphs.sqlite'), path.join(dataDir, 'tasks.sqlite'));
     await writeFile(path.join(dataDir, 'hello.txt'), 'hello from fixture\n');
   }
+  if (options.t105TwoLayer) {
+    // 两层图夹具（真任务库，work/task-read 由真内核现算，不 page.route）。
+    const name = options.t105TwoLayer === 5 ? 't105-two-layer-5.sqlite' : 't105-two-layer-4.sqlite';
+    await copyFile(path.join(FIXTURE_DIR, name), path.join(dataDir, 'tasks.sqlite'));
+  }
   // 路径夹具里的绝对路径要在起回放之前换成真实目录：工作目录内的那一份用规范化路径，
   // 和会话 header 的 cwd（serve 会 canonicalize）一致；之外的一份单独建一个临时目录。
   let paths: KernelFixture['paths'];
@@ -1038,10 +1043,22 @@ export async function startT017DodFixture(): Promise<KernelFixture> {
   return startDodConnectFixture(process.env.AIOS_T017_DOD_ROOT ?? '/tmp/aios-t017-dod');
 }
 
-/** D78：MiniMax 真 key，HOME 指到独立工作目录；从 git 仓库启动（根会话 cwd 仍是 $HOME）。 */
+/**
+ * D78：真 key，HOME 指到独立工作目录；从 git 仓库启动（根会话 cwd 仍是 $HOME）。
+ *
+ * 默认 MiniMax（D78 原本的 env）。key 失效时可用环境变量换成另一家真连接再跑，
+ * 不改测试断言：AIOS_D78_KEY_ENV（key 所在环境变量名）、AIOS_D78_PROVIDER（预设 id）、
+ * AIOS_D78_CONNECTION_NAME、AIOS_D78_MODEL、AIOS_D78_ENDPOINT、AIOS_D78_EFFORT。
+ */
 export async function startD78KernelFixture(): Promise<KernelFixture> {
-  const apiKey = process.env.MINIMAX_API_KEY;
-  if (!apiKey) throw new Error('缺少 MINIMAX_API_KEY（D78）');
+  const keyEnv = process.env.AIOS_D78_KEY_ENV ?? 'MINIMAX_API_KEY';
+  const apiKey = process.env[keyEnv];
+  if (!apiKey) throw new Error('缺少 ' + keyEnv + '（D78）');
+  const provider = process.env.AIOS_D78_PROVIDER ?? 'minimax-cn';
+  const connectionName = process.env.AIOS_D78_CONNECTION_NAME ?? 'MiniMax（国内站）';
+  const model = process.env.AIOS_D78_MODEL ?? 'MiniMax-M3.1-Flash';
+  const endpoint = process.env.AIOS_D78_ENDPOINT ?? 'https://api.minimaxi.com/anthropic';
+  const effort = process.env.AIOS_D78_EFFORT ?? 'max';
   const root =
     process.env.AIOS_D78_DOD_ROOT ?? (await mkdtemp(path.join(tmpdir(), 'aios-d78-')));
   if (process.env.AIOS_D78_DOD_ROOT) await rm(root, { recursive: true, force: true });
@@ -1055,7 +1072,7 @@ export async function startD78KernelFixture(): Promise<KernelFixture> {
   const identityPath = path.join(dataDir, 'identity.txt');
   const seed = spawnSync(
     bin,
-    ['keyring', '--data-dir', dataDir, '--identity', identityPath, 'set', '--id', 'minimax-cn', '--name', 'MiniMax（国内站）', '--model', 'MiniMax-M3.1-Flash', '--endpoint', 'https://api.minimaxi.com/anthropic'],
+    ['keyring', '--data-dir', dataDir, '--identity', identityPath, 'set', '--id', provider, '--name', connectionName, '--model', model, '--endpoint', endpoint],
     { input: apiKey + String.fromCharCode(10), encoding: 'utf8' },
   );
   if (seed.status !== 0) throw new Error('seed keyring failed: ' + String(seed.stderr));
@@ -1065,9 +1082,9 @@ export async function startD78KernelFixture(): Promise<KernelFixture> {
     path.join(dataDir, 'settings.json'),
     JSON.stringify({
       lastSelection: {
-        connection: 'minimax-cn',
-        model: 'MiniMax-M3.1-Flash',
-        effortWanted: 'max',
+        connection: provider,
+        model,
+        effortWanted: effort,
       },
     }) + String.fromCharCode(10),
   );
