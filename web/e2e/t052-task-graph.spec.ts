@@ -56,17 +56,18 @@ test('任务图：先查再写 → 确认卡两行事实 → 确认 → 第一�
     await page.getByPlaceholder('和 Kind 说…').fill('先查 notes.md 有几行，再把行数写进 other.txt');
     await page.getByRole('button', { name: '发送', exact: true }).click();
 
-    // 确认卡：两个子任务各一行事实（标题 + 等谁 + 写入范围）。
+    // 确认卡：第一行是总任务的两条红线（估算必填，线一定有），之后每个子任务一行事实。
     const confirm = card(page);
     await expect(confirm).toBeVisible({ timeout: 40_000 });
     const facts = confirm.locator('[data-kind="confirm-fact"]');
-    await expect(facts).toHaveCount(2);
-    await expect(facts.nth(0)).toContainText('先查行数');
-    await expect(facts.nth(0)).toContainText('等：无');
-    await expect(facts.nth(0)).toContainText('写入范围：只读');
-    await expect(facts.nth(1)).toContainText('再写结果');
-    await expect(facts.nth(1)).toContainText('等：先查行数');
-    await expect(facts.nth(1)).toContainText('写入范围：other.txt');
+    await expect(facts).toHaveCount(3);
+    await expect(facts.nth(0)).toContainText('两条红线');
+    await expect(facts.nth(1)).toContainText('先查行数');
+    await expect(facts.nth(1)).toContainText('等：无');
+    await expect(facts.nth(1)).toContainText('写入范围：只读');
+    await expect(facts.nth(2)).toContainText('再写结果');
+    await expect(facts.nth(2)).toContainText('等：先查行数');
+    await expect(facts.nth(2)).toContainText('写入范围：other.txt');
 
     // 确认：卡片收成回执。
     await confirm.locator('[data-action="card-option"]').first().click();
