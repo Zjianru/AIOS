@@ -393,11 +393,12 @@ impl Agg {
                 }
                 EventKind::ToolCall { call_id, name, .. } => {
                     calls.insert(call_id.clone(), (event.time, name == "bash"));
-                    add_count(
+                    add_tool(
                         &mut self.tools,
                         name,
                         project_id.clone(),
                         matches!(group, CostGroup::Kind),
+                        event.time,
                     );
                     self.add_day_count(tz, event.time, true);
                 }
@@ -417,11 +418,13 @@ impl Agg {
             }
         }
         for fact in crate::commands::command_facts(events) {
-            add_count(
+            add_command(
                 &mut self.commands,
                 &fact.program,
                 project_id.clone(),
                 matches!(group, CostGroup::Kind),
+                fact.failed,
+                fact.duration_ms,
             );
             self.add_day_count(tz, fact.time, false);
         }
@@ -544,21 +547,27 @@ impl Agg {
             cache_write_tokens: usage.cache_creation_input_tokens.unwrap_or(0),
             cost_usd: cost,
             unpriced: cost.is_none() && has_usage(usage),
+            last_used_at: None,
+            failed: None,
+            duration_ms: None,
         });
     }
 }
 
-fn add_count(
+fn add_tool(
     rows: &mut Vec<MonitorUsageRow>,
     key: &str,
     project_id: Option<String>,
     is_kind: bool,
+    at: u64,
 ) {
+    let at = i64::try_from(at).unwrap_or(i64::MAX);
     if let Some(row) = rows
         .iter_mut()
         .find(|row| row.key == key && row.project_id == project_id && row.is_kind == is_kind)
     {
         row.requests += 1;
+        row.last_used_at = Some(row.last_used_at.map_or(at, |old| old.max(at)));
         return;
     }
     rows.push(MonitorUsageRow {
@@ -573,6 +582,44 @@ fn add_count(
         cache_write_tokens: 0,
         cost_usd: None,
         unpriced: false,
+        last_used_at: Some(at),
+        failed: None,
+        duration_ms: None,
+    });
+}
+
+fn add_command(
+    rows: &mut Vec<MonitorUsageRow>,
+    key: &str,
+    project_id: Option<String>,
+    is_kind: bool,
+    failed: bool,
+    duration_ms: u64,
+) {
+    if let Some(row) = rows
+        .iter_mut()
+        .find(|row| row.key == key && row.project_id == project_id && row.is_kind == is_kind)
+    {
+        row.requests += 1;
+        row.failed = Some(row.failed.unwrap_or(0).saturating_add(u64::from(failed)));
+        row.duration_ms = Some(row.duration_ms.unwrap_or(0).saturating_add(duration_ms));
+        return;
+    }
+    rows.push(MonitorUsageRow {
+        key: key.to_owned(),
+        label: key.to_owned(),
+        project_id,
+        is_kind,
+        requests: 1,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cost_usd: None,
+        unpriced: false,
+        last_used_at: None,
+        failed: Some(u64::from(failed)),
+        duration_ms: Some(duration_ms),
     });
 }
 
@@ -1361,6 +1408,122 @@ mod bucket_tests {
         );
         assert_eq!(rings.tool_ms, 30, "失败 result 也配对，未配对的 call 不计");
         assert_eq!(rings.command_ms, 0, "没有 bash result 就不计命令");
+    }
+
+    #[test]
+    fn tool_last_used_and_command_failure_duration_are_separate_row_facts() {
+        let now = 1_700_000_000_000_u64;
+        let tool_call =
+            |seq: u64, time: u64, id: &str, name: &str, arguments: serde_json::Value| {
+                session::Event::new(
+                    seq,
+                    time,
+                    EventKind::ToolCall {
+                        turn: 1,
+                        step: 1,
+                        call_id: id.to_owned(),
+                        name: name.to_owned(),
+                        arguments: arguments.to_string(),
+                    },
+                )
+            };
+        let tool_result = |seq: u64, time: u64, id: &str, text: &str, error: bool| {
+            session::Event::new(
+                seq,
+                time,
+                EventKind::ToolResult {
+                    turn: 1,
+                    step: 1,
+                    message: Message::tool_result(id, text, error),
+                    error: error.then(|| session::ToolError {
+                        name: "bash".to_owned(),
+                        code: "EXIT".to_owned(),
+                    }),
+                    meta: None,
+                },
+            )
+        };
+        let events = vec![
+            tool_call(1, now, "r1", "read", serde_json::json!({"path": "foo"})),
+            tool_result(2, now + 25, "r1", "ok", false),
+            // 没等到 result 也记「最近一次」：调用发生过就是事实。
+            tool_call(
+                3,
+                now + 90,
+                "r2",
+                "read",
+                serde_json::json!({"path": "bar"}),
+            ),
+            tool_call(
+                4,
+                now + 10,
+                "b1",
+                "bash",
+                serde_json::json!({"command": "cargo test -q"}),
+            ),
+            tool_result(5, now + 70, "b1", "bad\n[exit code: 1]", false),
+            tool_call(
+                6,
+                now + 100,
+                "b2",
+                "bash",
+                serde_json::json!({"command": "cargo test -q"}),
+            ),
+            tool_result(7, now + 180, "b2", "ok", false),
+        ];
+        let mut agg = Agg {
+            connections: Vec::new(),
+            catalog: model::catalog::snapshot(),
+            models: Vec::new(),
+            tools: Vec::new(),
+            commands: Vec::new(),
+            tasks: Vec::new(),
+            anomalies: Vec::new(),
+            days: BTreeMap::new(),
+            project_labels: HashMap::new(),
+        };
+        let selection = session::ModelSelection {
+            connection: "deepseek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            effort_wanted: "high".to_owned(),
+        };
+        agg.add_events(
+            &events,
+            Some("task-1"),
+            &CostGroup::Personal,
+            &selection,
+            chrono_tz::UTC,
+            &mut MonitorRings::default(),
+        );
+        assert!(agg.models.is_empty(), "没有模型用量就没有模型行");
+
+        let read = agg.tools.iter().find(|row| row.key == "read").unwrap();
+        assert_eq!(read.requests, 2);
+        assert_eq!(
+            read.last_used_at,
+            Some((now + 90) as i64),
+            "最近一次取最大调用时间"
+        );
+        assert_eq!(read.failed, None, "工具行不编失败数");
+        assert_eq!(read.duration_ms, None, "工具行不编时长");
+
+        let bash = agg.tools.iter().find(|row| row.key == "bash").unwrap();
+        assert_eq!(bash.requests, 2);
+        assert_eq!(bash.last_used_at, Some((now + 100) as i64));
+
+        let command = agg.commands.iter().find(|row| row.key == "cargo").unwrap();
+        assert_eq!(command.requests, 2);
+        assert_eq!(command.failed, Some(1), "两次里失败一次");
+        assert_eq!(command.duration_ms, Some(140), "60 + 80 毫秒");
+        assert_eq!(command.last_used_at, None, "命令行不编最近一次");
+
+        let read_json = serde_json::to_value(read).unwrap();
+        assert!(read_json.get("failed").is_none());
+        assert!(read_json.get("durationMs").is_none());
+        let command_json = serde_json::to_value(command).unwrap();
+        assert_eq!(command_json["failed"], 1);
+        assert_eq!(command_json["durationMs"], 140);
+        assert!(command_json.get("lastUsedAt").is_none());
     }
 
     #[test]

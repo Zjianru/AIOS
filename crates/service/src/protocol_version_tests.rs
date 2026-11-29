@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_53() {
+fn protocol_version_is_54() {
     assert_eq!(
-        PROTOCOL_VERSION, 53,
-        "协议 53：消息事件带 origin 字段（user/kind/program，D181 修复组 A）；52 带项目视图 note"
+        PROTOCOL_VERSION, 54,
+        "协议 54：监控排行行带 lastUsedAt / failed / durationMs（只增，旧页面忽略）；53 带消息 origin"
     );
 }
 

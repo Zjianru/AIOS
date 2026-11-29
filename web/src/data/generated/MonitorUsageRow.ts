@@ -11,4 +11,16 @@ projectId?: string | null,
 /**
  * 这一行是 Kind 对话（项目筛选要把它排除）。只增字段。
  */
-isKind: boolean, requests: number, inputTokens: number, outputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, costUsd?: number | null, unpriced: boolean, };
+isKind: boolean, requests: number, inputTokens: number, outputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, costUsd?: number | null, unpriced: boolean,
+/**
+ * 工具行「最近一次」：最后一次工具调用的 unix 毫秒；只有工具行有，没采到就不写。
+ */
+lastUsedAt?: number | null,
+/**
+ * 命令行的失败次数；只有命令行有，没采到就不写。
+ */
+failed?: number | null,
+/**
+ * 命令行的合计时长（毫秒）；只有命令行有，没采到就不写。
+ */
+durationMs?: number | null, };
