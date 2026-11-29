@@ -240,23 +240,48 @@ async fn the_kind_system_prompt_is_neutral_with_only_routing() {
             "Kind 系统提示不该有 {absent}：{system}"
         );
     }
-    for kept in [
-        "If one message contains several unrelated things",
-        "Projects: the fixed block lists existing projects",
-        "On a greeting or simple opener, do not enumerate your capabilities",
-        "do not proactively mention projects, the project list, ThinAgent, or file paths",
+    // 系统提示白名单（D117）：只放身份与路由。每段首句在这里列明；多一段就失败。
+    let allowed = [
+        "You are Kind, the user's connector in AIOS.",
+        "Read only until you can answer the user or state the task clearly",
         "Secrets: never repeat, quote, paraphrase, or copy a key/token/password",
-        "only one project is not a reason",
-    ] {
+        "On a greeting or simple opener, do not enumerate your capabilities",
+        "Attachments: when a message contains an image or file block",
+        "Object references: when the user quotes a task, report, or project",
+        "Tokens prefixed with @ are paths the user explicitly referenced.",
+    ];
+    let paragraphs: Vec<&str> = system.split("\n\n").collect();
+    assert_eq!(
+        paragraphs.len(),
+        allowed.len(),
+        "系统提示有白名单外的段：{system}"
+    );
+    for (paragraph, prefix) in paragraphs.iter().zip(allowed) {
         assert!(
-            !system.contains("You have no tool to change a task's project"),
-            "项目改归属由 task_set_project 承担，提示不能再声称没有工具"
-        );
-        assert!(
-            system.contains(kept),
-            "非重复产品规则不能丢 {kept}：{system}"
+            paragraph.starts_with(prefix),
+            "系统提示段不在白名单里：{paragraph}"
         );
     }
+    for absent in [
+        "one task per thing",
+        "If one message contains several unrelated things",
+        "Projects: the fixed block",
+        "Object notes:",
+        "vision_",
+        "OCR_MODEL_MISSING",
+        "pp-ocrv6",
+        "看图模型",
+        "本轮不可用",
+    ] {
+        assert!(
+            !system.contains(absent),
+            "系统提示不该有 {absent}：{system}"
+        );
+    }
+    assert!(
+        !system.contains("You have no tool to change a task's project"),
+        "项目改归属由 task_set_project 承担，提示不能再声称没有工具"
+    );
     // 从 KIND_POLICY 删掉的调用时机必须在工具说明里有落点，不能只靠系统提示断言缺席。
     let request: serde_json::Value = serde_json::from_str(&bodies[0]).expect("请求体 JSON");
     let descriptions: Vec<&str> = request["tools"]
@@ -294,6 +319,39 @@ async fn the_kind_system_prompt_is_neutral_with_only_routing() {
             && !accept.contains("do not ask what to write")
             && !accept.contains("do not wait for the body text"),
         "写文件规则不能塞回 task_accept 描述：{accept}"
+    );
+    assert!(
+        accept.contains(
+            "If one message contains several unrelated things, dispatch them as separate tasks, one task per thing"
+        ),
+        "派任务规则要从系统提示搬进 task_accept 说明：{accept}"
+    );
+    assert!(
+        accept.contains("A task may belong to at most one project")
+            && accept.contains("不归项目（个人）")
+            && accept.contains("call project_create")
+            && accept.contains("propose create_project through propose_action"),
+        "项目归属规则要从系统提示搬进 task_accept 说明：{accept}"
+    );
+    let graph = descriptions
+        .iter()
+        .find(|text| text.contains("Propose one ordered task graph"))
+        .expect("task_graph_propose 说明");
+    assert!(
+        graph.contains("A graph may belong to at most one project")
+            && graph.contains("不归项目（个人）")
+            && graph.contains("call project_create"),
+        "项目归属规则也要进 task_graph_propose 说明：{graph}"
+    );
+    let cont = descriptions
+        .iter()
+        .find(|text| text.contains("Let a task continue in its original requirement"))
+        .expect("task_continue 说明");
+    assert!(
+        cont.contains("model-usage reset")
+            && cont.contains("try again later")
+            && cont.contains("do not claim it started"),
+        "task_continue 说明要写清提前接着做和失败后的说法：{cont}"
     );
     assert!(
         system.contains(
