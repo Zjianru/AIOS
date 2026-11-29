@@ -440,3 +440,56 @@ test('D78 派任务带两条线，说改线出确认卡并落到任务', async (
     await fixture.close();
   }
 });
+
+
+test('D78 对象说明：Kind 给任务写一行说明，任务页显示且刷新还在', async ({ page, request }) => {
+  const fixture = await startD78KernelFixture();
+  try {
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
+    const target = path.join(fixture.homeDir!, 'Desktop', 'd78-note.md');
+    await send(page, '把 ' + target + ' 写出来，内容就是 D78-NOTE-OK 这一行');
+    await waitAnswer(page);
+
+    let taskId = '';
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const events = await rootEvents(fixture);
+      for (const event of events) {
+        if (event.type !== 'tool/result') continue;
+        const match = /已派出任务\s+([0-9A-Za-z_-]+)/.exec(JSON.stringify(event.data ?? {}));
+        if (match) taskId = match[1];
+      }
+      if (taskId !== '') break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(taskId).not.toBe('');
+
+    // 让真实 Kind 用 object_note 给这个任务写说明（不出确认卡）。
+    await send(page, '给刚才那个任务写一条说明：在等你确认文件名');
+    await waitAnswer(page);
+
+    let noteText = '';
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const read = await apiPost(request, fixture, { method: 'task-read', taskId });
+      const body = (await read.json()) as { task: { note?: { text?: string } | null } };
+      noteText = body.task.note?.text ?? '';
+      if (noteText !== '') break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(noteText).not.toBe('');
+
+    // 任务页正文槽显示同一份事实；刷新后还在。
+    await page.goto(
+      fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#taskchat:' + taskId,
+    );
+    const slot = page.locator('[data-kind="task-note"]');
+    await expect(slot).toContainText(noteText.slice(0, 8), { timeout: 30_000 });
+    await page.reload();
+    await expect(page.locator('[data-kind="task-note"]')).toContainText(noteText.slice(0, 8), {
+      timeout: 30_000,
+    });
+    // 写说明不出确认卡。
+    await expect(page.locator('[data-kind="confirm-card"]')).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});

@@ -49,6 +49,29 @@ import { useTaskChatSideData } from './parts/useTaskChatSideData';
 import { releaseTaskSocketRefs } from './parts/taskStream';
 
 
+/** 对象说明的正文槽：没有就不画；长了折起，纯文本不渲染 Markdown。 */
+function NoteSlot({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const long = text.length > 80;
+  return (
+    <div className="mt-1 text-2 leading-5 text-ink-2" data-kind="task-note">
+      <span className={cn('whitespace-pre-wrap break-words', !open && long ? 'line-clamp-2' : '')}>
+        {text}
+      </span>
+      {long ? (
+        <button
+          type="button"
+          data-action="note-expand"
+          onClick={() => setOpen((current) => !current)}
+          className="ml-1 text-1 text-ink-3 transition-colors hover:text-ink"
+        >
+          {open ? '收起' : '展开'}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
   const setTaskTitle = useTaskChromeStore((state) => state.setTaskTitle);
@@ -769,6 +792,7 @@ export function TaskChatScene() {
               <span data-kind="task-attempt">第 {task.attempts} 次 Attempt</span>
             ) : null}
           </div>
+          {task.note ? <NoteSlot text={task.note.text} /> : null}
           <Said task={task} />
           {program ? (
             <ProgramSection

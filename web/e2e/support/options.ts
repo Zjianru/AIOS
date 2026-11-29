@@ -179,6 +179,8 @@ export interface FixtureOptions {
   t062TaskGraphs?: boolean;
   /// 两层图夹具（4 个叶子关 1 个 / 再拆一个后 5 个叶子）+ 一个单派在跑任务。
   t105TwoLayer?: 4 | 5;
+  /// 对象说明夹具：一个有 Kind 写的说明、一个没有（任务页正文槽用例）。
+  t118TaskNote?: boolean;
   /// T064.6：预置 calendar.sqlite 与三条 appointment-wake 的根会话日志，驱动日历页/小条/等你。
   t064Calendar?: boolean;
  /// ：账本夹具。Kind 带约束派出调查任务；ThinAgent 记两条叙述（同 topic 换一条）、
