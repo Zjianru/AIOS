@@ -220,7 +220,25 @@ impl RootHost {
                 .map(Response::FileReadBytes),
             // task-read：任务对话的只读快照（任务库在任务执行者手里）。
             Call::TaskRead(request) => match self.task_runtime() {
-                Some(runtime) => runtime.task_read(request).await.map(Response::TaskRead),
+                Some(runtime) => {
+                    let mut response = runtime.task_read(request).await?;
+                    if let Ok(work) = self.work_snapshot().await
+                        && let Some(graph) = work
+                            .graphs
+                            .into_iter()
+                            .find(|graph| graph.id == response.task.id)
+                    {
+                        response.task.progress =
+                            graph
+                                .progress
+                                .map(|progress| crate::protocol::TaskProgressView {
+                                    done: progress.done,
+                                    total: progress.total,
+                                });
+                        response.task.line = graph.line;
+                    }
+                    Ok(Response::TaskRead(response))
+                }
                 None => Err(ServiceError::TaskUnavailable(
                     "任务库没开，任务对话看不了".to_owned(),
                 )),

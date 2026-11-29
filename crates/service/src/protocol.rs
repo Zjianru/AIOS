@@ -812,9 +812,32 @@ pub struct TaskReadLedgerHistory {
     pub closed_why: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskProgressView {
+    pub done: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskReadHeader {
     pub id: String,
+    /// T105：总任务最底层叶子进度；子任务为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TaskProgressView>,
+    /// T105：生效线事实（总任务）；子任务为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<crate::work::LineFact>,
+    /// T105：子任务属于哪个总任务；根任务为空。
+    #[serde(default, rename = "parentId", skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(
+        default,
+        rename = "parentTitle",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_title: Option<String>,
     pub title: String,
     pub requirement: String,
     /// 每一版要求的用户原话、版本号、Kind 补充和继承来源；旧任务为空，页面不出「你说的」。

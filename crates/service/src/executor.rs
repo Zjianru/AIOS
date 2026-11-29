@@ -1210,6 +1210,14 @@ impl TaskRuntime {
         };
         Ok(TaskReadResponse {
             task: TaskReadHeader {
+                progress: None,
+                line: None,
+                parent_id: task.parent.as_ref().map(|id| id.as_str().to_owned()),
+                parent_title: task
+                    .parent
+                    .as_ref()
+                    .and_then(|id| self.store.task(id).ok().flatten())
+                    .map(|parent| parent.title),
                 id: task.id.as_str().to_owned(),
                 title: task.title.clone(),
                 requirement: task.requirement.clone(),

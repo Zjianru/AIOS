@@ -6,6 +6,7 @@ import type { TaskReadReport } from "./TaskReadReport";
 import type { TaskReadUsageWait } from "./TaskReadUsageWait";
 import type { RedLineSettingsView } from "./RedLineSettingsView";
 import type { TaskProgressView } from "./TaskProgressView";
+import type { LineFact } from "./LineFact";
 
 export type TaskReadHeader = { id: string, title: string, requirement: string,
 /**
@@ -19,7 +20,7 @@ writeScope?: string | null,
 /**
  * 创建任务时冻结的 bash 开关；旧任务行按 false 读。
  */
-bash: boolean, rulesVersion?: number | null, redLine?: RedLineSettingsView | null, progress?: TaskProgressView | null, parentId?: string | null, parentTitle?: string | null,
+bash: boolean, rulesVersion?: number | null, redLine?: RedLineSettingsView | null, progress?: TaskProgressView | null, line?: LineFact | null, parentId?: string | null, parentTitle?: string | null,
 /**
  * 任务取消时间；None = 没取消。
  */

@@ -743,6 +743,12 @@ export function TaskChatScene() {
                 <span data-kind="task-cwd-source">项目默认目录</span>
               ) : null}
             </span>
+            {task.line ? (
+              <span data-kind="task-line">
+                变黄 {task.line.yellowPct}% · 变红 {task.line.redPct}% · 时间线{' '}
+                {task.line.timePct != null ? task.line.timePct + '%' : '未知'} · {task.line.zone}
+              </span>
+            ) : null}
             {task.parentId ? (
               <button
                 type="button"
