@@ -339,7 +339,7 @@ fn write_note_fixture() {
     drain_launches(&store, T0 + 21);
     store.begin_attempt(&long_note.id, T0 + 22).unwrap();
     let long_text = format!(
-        "{}结尾标记：颜色已经确认。",
+        "{}结尾 **加粗标记**：颜色已经确认。",
         "这是一条很长的说明，".repeat(60)
     );
     store

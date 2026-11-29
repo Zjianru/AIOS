@@ -120,13 +120,15 @@ test('长说明：看板卡里折起，点展开不跳转、刷新后可再点�
     const expand = card.locator('[data-action="body-expand"]');
     // 超过 600 字先折起：有展开入口，结尾标记还看不到。
     await expect(expand).toHaveText('展开全文', { timeout: 30_000 });
-    await expect(note).not.toContainText('结尾标记');
+    await expect(note).not.toContainText('结尾');
 
     // 点展开是正文自己的操作：不冒泡成卡片跳转，展开后能看到全文。
     await expand.click();
     expect(page.url()).toContain('#work');
     expect(page.url()).not.toContain('#taskchat');
-    await expect(note).toContainText('结尾标记');
+    await expect(note).toContainText('结尾');
+    // RichBody 用 Markdown 渲染（不是纯文本）：加粗标记出真 strong。
+    await expect(note.locator('strong')).toHaveText('加粗标记');
     await expect(card.locator('[data-action="body-expand"]')).toHaveCount(0);
 
     // 刷新又折起，还能再点开。
@@ -140,7 +142,7 @@ test('长说明：看板卡里折起，点展开不跳转、刷新后可再点�
     });
     await cardAfterReload.locator('[data-action="body-expand"]').click();
     expect(page.url()).toContain('#work');
-    await expect(cardAfterReload.locator('[data-kind="work-card-note"]')).toContainText('结尾标记');
+    await expect(cardAfterReload.locator('[data-kind="work-card-note"]')).toContainText('结尾');
     const cardText = await cardAfterReload.locator('[data-kind="work-card-note"]').textContent();
 
     // 任务对话头部同一句；展开不跳转，全文一致。
@@ -150,7 +152,8 @@ test('长说明：看板卡里折起，点展开不跳转、刷新后可再点�
       timeout: 30_000,
     });
     await headerNote.locator('[data-action="body-expand"]').click();
-    await expect(headerNote).toContainText('结尾标记');
+    await expect(headerNote).toContainText('结尾');
+    await expect(headerNote.locator('strong')).toHaveText('加粗标记');
     const headerText = await headerNote.textContent();
     expect(headerText).toBe(cardText);
   } finally {
