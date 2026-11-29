@@ -296,11 +296,19 @@ fn sorted(names: impl IntoIterator<Item = impl Into<String>>) -> Vec<String> {
 }
 
 /// 存一个假的 Exa key：加载 web skill 后两件联网工具才开得出来，工具表才数得准（不联网）。
-fn save_exa_key(data: &Path) {
-    credentials::Keyring::open(data, Some(&data.join("identity.txt")))
-        .expect("keyring")
-        .save_exa_key("test-exa-key")
-        .expect("存 Exa key");
+/// 让联网工具面在测试里可用：多服务商搜索（D152）起 web skill 要「选中的搜索服务商已就绪」，
+/// 只存旧 Exa key 不够；把 exa 设为启用/优先并存搜索 key（不联网）。
+fn save_search_key(data: &Path) {
+    let keyring = credentials::Keyring::open(data, Some(&data.join("identity.txt")))
+        .expect("keyring");
+    keyring.save_exa_key("test-exa-key").expect("存 Exa key");
+    keyring
+        .save_search_key("exa", "test-exa-key")
+        .expect("存 exa 搜索 key");
+    let mut settings = service::settings::load(data);
+    settings.web_search.enabled = vec!["exa".to_owned()];
+    settings.web_search.priority = vec!["exa".to_owned()];
+    service::settings::save(data, &settings).expect("写 web 搜索设置");
 }
 
 async fn set_bash(host: &RootHost, bash: bool) {

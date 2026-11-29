@@ -185,7 +185,7 @@ async fn an_out_of_scope_write_is_refused_unchanged_and_hands_back() {
 #[tokio::test]
 async fn a_write_task_without_bash_gets_eleven_tools_and_no_bash_note() {
     let fixture = Fixture::new().await;
-    save_exa_key(fixture.data());
+    save_search_key(fixture.data());
     fixture.router.push_thin_for_title(
         "改一下判重",
         crate::common::tool_use_sse(
@@ -263,7 +263,7 @@ async fn a_write_task_without_bash_gets_eleven_tools_and_no_bash_note() {
 #[tokio::test]
 async fn the_bash_switch_on_freezes_fifteen_tools_into_the_write_task() {
     let fixture = Fixture::new().await;
-    save_exa_key(fixture.data());
+    save_search_key(fixture.data());
     set_bash(&fixture.host, true).await;
     assert!(
         service::settings::load(fixture.data()).exec.bash,
@@ -382,7 +382,7 @@ async fn a_bash_task_card_carries_the_fixed_note() {
 #[tokio::test]
 async fn a_read_only_task_never_gets_bash_even_when_the_switch_is_on() {
     let fixture = Fixture::new().await;
-    save_exa_key(fixture.data());
+    save_search_key(fixture.data());
     set_bash(&fixture.host, true).await;
     assert!(service::settings::load(fixture.data()).exec.bash);
 
