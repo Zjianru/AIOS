@@ -56,7 +56,7 @@ test('任务对话顶栏显示任务标题、可点回 Kind，不出现 task id'
   }
 });
 
-test('任务菜单取消任务：看事实确认，取消后输入框灰、菜单已关闭项灰', async ({ page }) => {
+test('任务菜单取消任务：产品确认框（无原生 confirm），取消后输入框灰、菜单已关闭项灰', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ t030: 'write' });
   try {
@@ -66,14 +66,75 @@ test('任务菜单取消任务：看事实确认，取消后输入框灰、菜�
     const taskId = await taskIdOf(fixture);
     await page.goto(urlOf(fixture, '#taskchat:' + taskId));
     await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
+    let nativeDialog = false;
+    page.on('dialog', async (dialog) => {
+      nativeDialog = true;
+      await dialog.dismiss();
+    });
     await page.locator('[data-kind="task-menu"]').click();
-    page.once('dialog', (dialog) => void dialog.accept());
     await page.locator('[data-kind="task-cancel"]').click();
+    // 产品确认框（照原型 CancelTaskDialog）：标题/说明原文，不用浏览器原生 confirm。
+    const dialog = page.locator('[data-kind="cancel-task-dialog"]');
+    await expect(dialog).toBeVisible({ timeout: 30_000 });
+    await expect(dialog).toContainText('取消「' + TITLE + '」？');
+    await expect(dialog).toContainText('放弃后续推进');
+    expect(nativeDialog).toBe(false);
+    await dialog.locator('[data-kind="cancel-task-confirm"]').click();
     await page.waitForTimeout(2000);
     const footer = page.locator('[data-kind="task-cancelled-input"]');
     await expect(footer).toBeVisible({ timeout: 30_000 });
     await expect(footer).toContainText('这个任务已经取消了；要再做，让 Kind 新派一个。');
     await expect(page.locator('[data-pane="task-conversation"]')).not.toContainText('和 ThinAgent 说');
+  } finally {
+    await fixture.close();
+  }
+});
+
+
+/** 取消任务的产品确认框要列出会一起取消的下游（照任务图事实）。 */
+async function taskIdByTitle(dataDir: string, title: string): Promise<string> {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(dataDir, 'tasks.sqlite'), { readOnly: true });
+  try {
+    const rows = db.prepare('SELECT value FROM task').all() as { value: string }[];
+    for (const row of rows) {
+      const task = JSON.parse(row.value) as { id: string; title: string };
+      if (task.title === title) return task.id;
+    }
+  } finally {
+    db.close();
+  }
+  throw new Error('夹具里没有任务：' + title);
+}
+
+test('取消任务确认框列出一起取消的下游，确认后下游也取消', async ({ page }) => {
+  test.setTimeout(180_000);
+  const fixture = await startKernelFixture({ t062TaskGraphs: true });
+  try {
+    const upstream = await taskIdByTitle(fixture.dataDir, '查 A');
+    const downstream = await taskIdByTitle(fixture.dataDir, '写 C');
+    await page.goto(urlOf(fixture, '#taskchat:' + upstream));
+    await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
+    let nativeDialog = false;
+    page.on('dialog', async (dialog) => {
+      nativeDialog = true;
+      await dialog.dismiss();
+    });
+    await page.locator('[data-kind="task-menu"]').click();
+    await page.locator('[data-kind="task-cancel"]').click();
+    const dialog = page.locator('[data-kind="cancel-task-dialog"]');
+    await expect(dialog).toBeVisible({ timeout: 30_000 });
+    const list = dialog.locator('[data-kind="cancel-downstream"]');
+    await expect(list).toBeVisible();
+    await expect(list).toContainText('写 C');
+    await expect(list).toContainText('一起取消');
+    expect(nativeDialog).toBe(false);
+    await dialog.locator('[data-kind="cancel-task-confirm"]').click();
+    // 本任务与列出的下游都取消：两页都显示取消后的固定说明。
+    await expect(page.locator('[data-kind="task-cancelled-input"]')).toBeVisible({ timeout: 30_000 });
+    await page.goto(urlOf(fixture, '#taskchat:' + downstream));
+    await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('[data-kind="task-cancelled-input"]')).toBeVisible({ timeout: 30_000 });
   } finally {
     await fixture.close();
   }
