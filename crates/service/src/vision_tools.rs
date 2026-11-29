@@ -288,7 +288,8 @@ impl VisionTools {
         let result = match name {
             "vision_bootstrap" => self.bootstrap(&call.id),
             "vision_describe" => self.describe(&call, &args).await,
-            "vision_ground" | "vision_detect" => self.ground(&call, &args).await,
+            "vision_ground" => self.ground(&call, &args).await,
+            "vision_detect" => self.detect(&call, &args).await,
             "vision_crop" => self.crop(&call, &args),
             "vision_pixel_diff" => self.pixel_diff(&call, &args),
             "vision_colors" => self.colors(&call, &args),
@@ -305,6 +306,42 @@ impl VisionTools {
         match result {
             Ok(result) => result,
             Err(failure) => ToolResult::error(call.id, failure),
+        }
+    }
+
+    fn ensure_vision_chain(&self) -> Result<(), ToolFailure> {
+        if self.settings().models.is_empty() {
+            return Err(ToolFailure::coded(
+                "VISION_CHAIN_NOT_CONFIGURED",
+                "没有填看图模型；先去设置 › 模型与连接 › 看图添加一个能看图的模型。",
+            ));
+        }
+        Ok(())
+    }
+
+    fn describe_failure(failure: DescribeFailure) -> ToolFailure {
+        match failure {
+            DescribeFailure::RateLimited { retry_after_ms } => ToolFailure::coded(
+                "VISION_RATE_LIMITED",
+                format!(
+                    "看图后端限流，{} 秒后再试。",
+                    retry_after_ms.unwrap_or(60_000) / 1000
+                ),
+            ),
+            DescribeFailure::Auth => ToolFailure::coded(
+                "VISION_AUTH_FAILED",
+                "看图后端鉴权失败；去设置 › 模型与连接检查这个连接。",
+            ),
+            DescribeFailure::Timeout => {
+                ToolFailure::coded("VISION_TIMEOUT", "看图后端超时，没有返回描述。")
+            }
+            DescribeFailure::UnsupportedContent(_) => ToolFailure::coded(
+                "VISION_UNSUPPORTED_CONTENT",
+                "这个后端只认文字，不接受图片内容。",
+            ),
+            DescribeFailure::Other(message) => {
+                ToolFailure::coded("VISION_BACKEND_ERROR", format!("看图失败：{message}"))
+            }
         }
     }
 
@@ -454,6 +491,7 @@ impl VisionTools {
 
     async fn describe(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
         let id = Self::arg_string(args, "attachment_id")?;
+        self.ensure_vision_chain()?;
         let (bytes, stored) = self.read_image(&id)?;
         let image = DescribeImage {
             attachment_id: id.clone(),
@@ -463,35 +501,16 @@ impl VisionTools {
             bytes,
             prompt: None,
         };
-        match self.runtime.describe_now(&image).await {
-            Ok(text) => Ok(ToolResult::success_with_meta(
-                &call.id,
-                text,
-                json!({ "attachmentId": id, "imageAttachments": [id] }),
-            )),
-            Err(DescribeFailure::RateLimited { retry_after_ms }) => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                format!(
-                    "本轮看图不可用（限流，{} 秒后重试）。",
-                    retry_after_ms.unwrap_or(60_000) / 1000
-                ),
-            )),
-            Err(DescribeFailure::Auth) => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                "本轮看图不可用（后端鉴权失败）。",
-            )),
-            Err(DescribeFailure::Timeout) => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                "本轮看图不可用（后端超时）。",
-            )),
-            Err(DescribeFailure::UnsupportedContent(_)) => Err(ToolFailure::coded(
-                "VISION_BACKEND_UNAVAILABLE_THIS_TURN",
-                "这个看图后端只认文字，不接受图片内容。",
-            )),
-            Err(DescribeFailure::Other(message)) => {
-                Err(ToolFailure::plain(format!("本轮看图不可用：{message}")))
-            }
-        }
+        let text = self
+            .runtime
+            .describe_now(&image)
+            .await
+            .map_err(Self::describe_failure)?;
+        Ok(ToolResult::success_with_meta(
+            &call.id,
+            text,
+            json!({ "attachmentId": id, "imageAttachments": [id] }),
+        ))
     }
 
     async fn ground(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
@@ -504,9 +523,11 @@ impl VisionTools {
         let (bytes, stored) = self.read_image(&id)?;
         let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
         let (width, height) = image.dimensions();
-        // 有看图链时让模型给归一化 bbox；没有链/回答不合格式才退回调用方给的框。
-        let mut bbox = Self::bbox_normalized(args)?;
-        if !self.settings().models.is_empty() {
+        // bbox 是调用方已经知道位置时的本机标注路径；没说位置就必须有看图链。
+        let bbox = if args.get("bbox").is_some() {
+            Self::bbox_normalized(args)?
+        } else {
+            self.ensure_vision_chain()?;
             let prompt = format!(
                 "在图片里找「{query}」的位置。只输出 JSON：键 bbox 的值是 [x,y,w,h]，坐标按图片宽高归一化到 0–1000；找不到就让 bbox 为 null。不要输出别的字。"
             );
@@ -518,12 +539,21 @@ impl VisionTools {
                 bytes: bytes.clone(),
                 prompt: Some(prompt),
             };
-            if let Ok(text) = self.runtime.describe_now(&ask).await
-                && let Some(parsed) = parse_bbox(&text)
-            {
-                bbox = parsed;
-            }
-        }
+            let text = self
+                .runtime
+                .describe_now(&ask)
+                .await
+                .map_err(Self::describe_failure)?;
+            parse_bbox(&text).ok_or_else(|| {
+                ToolFailure::coded(
+                    "VISION_GROUND_INVALID",
+                    format!(
+                        "看图模型没有给出可用方框。原始输出：{}",
+                        truncate_chars(&text, 500)
+                    ),
+                )
+            })?
+        };
         let x = bbox[0] * i64::from(width) / 1000;
         let y = bbox[1] * i64::from(height) / 1000;
         let w = bbox[2] * i64::from(width) / 1000;
@@ -547,6 +577,122 @@ impl VisionTools {
         Ok(ToolResult::success_with_meta(&call.id, text, meta))
     }
 
+    /// DSH vision_detect：让看图模型盘点一类元素，返回编号清单；解析失败只严一次。
+    async fn detect(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
+        let id = Self::arg_string(args, "attachment_id")?;
+        let target = args
+            .get("target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+            .unwrap_or("interactive elements")
+            .to_owned();
+        let annotate = args
+            .get("annotate")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        self.ensure_vision_chain()?;
+        let (bytes, stored) = self.read_image(&id)?;
+        let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 {
+            return Err(ToolFailure::coded(
+                "VISION_DETECT_INVALID",
+                "图片宽或高是 0，读不出元素。",
+            ));
+        }
+        let prompt = detect_prompt(&target, width, height);
+        let ask = |prompt: String, bytes: Vec<u8>| DescribeImage {
+            attachment_id: id.clone(),
+            name: stored.name.clone(),
+            mime: stored.mime.clone(),
+            path: Some(stored.path.to_string_lossy().into_owned()),
+            bytes,
+            prompt: Some(prompt),
+        };
+        let mut raw = self
+            .runtime
+            .describe_now(&ask(prompt.clone(), bytes.clone()))
+            .await
+            .map_err(Self::describe_failure)?;
+        let mut elements =
+            extract_json(&raw).and_then(|parsed| normalize_detect(&parsed, width, height));
+        if elements.is_none() {
+            let retry_prompt = format!(
+                "{prompt}\nYour previous answer was invalid or did not satisfy the exact elements/label/box schema. Respond with ONLY the complete JSON object, no prose, no fences."
+            );
+            raw = self
+                .runtime
+                .describe_now(&ask(retry_prompt, bytes))
+                .await
+                .map_err(Self::describe_failure)?;
+            elements =
+                extract_json(&raw).and_then(|parsed| normalize_detect(&parsed, width, height));
+        }
+        let Some(elements) = elements else {
+            return Err(ToolFailure::coded(
+                "VISION_DETECT_INVALID",
+                format!(
+                    "看图模型没有给出可用的元素清单。原始输出：{}",
+                    truncate_chars(&raw, 500)
+                ),
+            ));
+        };
+        let mut text = if elements.is_empty() {
+            format!("「{target}」：没有找到可列的元素。")
+        } else {
+            let mut text = format!("找到 {} 个「{target}」：", elements.len());
+            for element in &elements {
+                text.push_str(&format!(
+                    "\n{}. {} — 框 {},{},{},{}",
+                    element.number,
+                    element.label,
+                    element.box_.x1,
+                    element.box_.y1,
+                    element.box_.x2,
+                    element.box_.y2
+                ));
+            }
+            text
+        };
+        let mut meta = json!({
+            "attachmentId": id,
+            "attachmentName": stored.name,
+            "width": width,
+            "height": height,
+            "target": target,
+            "elements": elements.clone(),
+        });
+        if annotate && !elements.is_empty() {
+            let boxes: Vec<[i64; 4]> = elements
+                .iter()
+                .map(|element| {
+                    [
+                        element.box_.x1,
+                        element.box_.y1,
+                        element.box_.x2 - element.box_.x1,
+                        element.box_.y2 - element.box_.y1,
+                    ]
+                })
+                .collect();
+            let annotated = vision::ops::annotate_numbered(&image, &boxes);
+            let saved = self.store_png(
+                "detect-annotated.png",
+                &vision::ops::encode_png(&annotated).map_err(ToolFailure::plain)?,
+            )?;
+            text.push_str(&format!(
+                "\n标注图附件 id={}；说「第 3 个」时可用 vision_crop 或 vision_describe。",
+                saved.id
+            ));
+            let images = Self::image_meta(&[&saved]);
+            meta["images"] = images["images"].clone();
+            meta["imageAttachments"] = images["imageAttachments"].clone();
+            meta["attachments"] = images["attachments"].clone();
+            meta["annotatedAttachmentId"] = json!(saved.id);
+        }
+        Ok(ToolResult::success_with_meta(&call.id, text, meta))
+    }
+
     fn trace(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
         let id = Self::arg_string(args, "attachment_id")?;
         let (bytes, _stored) = self.read_image(&id)?;
@@ -554,8 +700,9 @@ impl VisionTools {
         // 矢量化对超大图没好处：先缩到 1MP 内（与 DSH 同样的上限）。
         let image = vision::ops::fit_long_edge(&image, 1000);
         let color = args.get("color").and_then(Value::as_bool).unwrap_or(true);
-        let svg = vision::ops::trace_svg(&image, color)
-            .map_err(|error| ToolFailure::coded("TRACE_FAILED", format!("矢量图生成失败：{error}")))?;
+        let svg = vision::ops::trace_svg(&image, color).map_err(|error| {
+            ToolFailure::coded("TRACE_FAILED", format!("矢量图生成失败：{error}"))
+        })?;
         let stored = self.store_png("trace.svg", svg.as_bytes())?;
         Ok(ToolResult::success_with_meta(
             &call.id,
@@ -573,11 +720,7 @@ impl VisionTools {
         ))
     }
 
-    fn extract_foreground(
-        &self,
-        call: &ToolCall,
-        args: &Value,
-    ) -> Result<ToolResult, ToolFailure> {
+    fn extract_foreground(&self, call: &ToolCall, args: &Value) -> Result<ToolResult, ToolFailure> {
         let id = Self::arg_string(args, "attachment_id")?;
         let (bytes, stored) = self.read_image(&id)?;
         let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
@@ -972,14 +1115,147 @@ fn parse_bbox(text: &str) -> Option<[i64; 4]> {
     (values.len() == 4).then(|| [values[0], values[1], values[2], values[3]])
 }
 
+fn truncate_chars(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
+/// DSH visionDetectInstruction：固定 JSON 合同，换算用原始像素。
+fn detect_prompt(target: &str, width: u32, height: u32) -> String {
+    let target: String = target.chars().take(300).collect();
+    format!(
+        "The image is {width}x{height} pixels. Find every \"{target}\" in it. Return ONE JSON object and nothing else, shaped EXACTLY as:\n\
+{{\"elements\":[{{\"label\":\"<short element name>\",\"box\":{{\"x1\":0,\"y1\":0,\"x2\":0,\"y2\":0}}}},...]}}\n\
+- \"elements\" is a numbered list (array order = element number) of every match, from top-left to bottom-right in reading order;\n\
+- every box is the tight bounding box in ORIGINAL image pixels, integers, 0 <= x1 < x2 <= {width}, 0 <= y1 < y2 <= {height};\n\
+- if nothing matches, return {{\"elements\":[]}}."
+    )
+}
+
+const JSON_FENCE: &str = "\u{0060}\u{0060}\u{0060}";
+
+/// 从模型输出里取第一个完整的 JSON 对象/数组；先认三反引号围栏。
+fn extract_json(text: &str) -> Option<Value> {
+    let bounded: String = text.chars().take(1024 * 1024).collect();
+    let mut candidate: &str = &bounded;
+    if let Some(fence_start) = bounded.find(JSON_FENCE) {
+        let after = &bounded[fence_start + JSON_FENCE.len()..];
+        let after = if after
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("json"))
+        {
+            &after[4..]
+        } else {
+            after
+        };
+        let after = after.trim_start();
+        if let Some(fence_end) = after.find(JSON_FENCE) {
+            candidate = &after[..fence_end];
+        }
+    }
+    let start = candidate.find(['{', '['])?;
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, character) in candidate[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => in_string = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return serde_json::from_str(&candidate[start..start + offset + 1]).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct DetectedElement {
+    number: usize,
+    label: String,
+    #[serde(rename = "box")]
+    box_: DetectedBox,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct DetectedBox {
+    x1: i64,
+    y1: i64,
+    x2: i64,
+    y2: i64,
+}
+
+/// DSH normalizeDetectResult：结构缺一项就整体无效；只有空数组是「零命中」。
+fn normalize_detect(parsed: &Value, width: u32, height: u32) -> Option<Vec<DetectedElement>> {
+    let items = parsed.get("elements")?.as_array()?;
+    let mut elements = Vec::with_capacity(items.len());
+    for item in items {
+        let label = item.get("label")?.as_str()?.trim();
+        if label.is_empty() {
+            return None;
+        }
+        let box_value = item.get("box")?;
+        if !box_value.is_object() {
+            return None;
+        }
+        let raw = [
+            box_value.get("x1")?.as_f64()?,
+            box_value.get("y1")?.as_f64()?,
+            box_value.get("x2")?.as_f64()?,
+            box_value.get("y2")?.as_f64()?,
+        ];
+        let [x1, y1, x2, y2] = raw.map(|value| value.round() as i64);
+        if x2 <= x1 || y2 <= y1 {
+            return None;
+        }
+        if x2 <= 0 || y2 <= 0 || x1 >= i64::from(width) || y1 >= i64::from(height) {
+            return None;
+        }
+        let box_ = DetectedBox {
+            x1: x1.clamp(0, i64::from(width) - 1),
+            y1: y1.clamp(0, i64::from(height) - 1),
+            x2: x2.clamp(1, i64::from(width)),
+            y2: y2.clamp(1, i64::from(height)),
+        };
+        if box_.x2 <= box_.x1 || box_.y2 <= box_.y1 {
+            return None;
+        }
+        elements.push(DetectedElement {
+            number: elements.len() + 1,
+            label: label.to_owned(),
+            box_,
+        });
+    }
+    Some(elements)
+}
+
 fn schema(name: &str) -> Value {
     match name {
         "vision_bootstrap" => json!({"type":"object","properties":{}}),
         "vision_describe" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"}},"required":["attachment_id"]})
         }
-        "vision_ground" | "vision_detect" => {
+        "vision_ground" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"},"query":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"}}},"required":["attachment_id"]})
+        }
+        "vision_detect" => {
+            json!({"type":"object","properties":{"attachment_id":{"type":"string"},"target":{"type":"string"},"annotate":{"type":"boolean"}},"required":["attachment_id"]})
         }
         "vision_crop" => {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"},"bbox":{"type":"array","items":{"type":"number"}}},"required":["attachment_id"]})
@@ -1020,12 +1296,19 @@ fn description(name: &str) -> &'static str {
     match name {
         "vision_bootstrap" => "看当前看图能力：后端个数和截桌面开关。",
         "vision_describe" => "用看图模型描述一个图片附件（明确调用，不走自动转述）。",
-        "vision_ground" | "vision_detect" => "在图片里找位置：给标注图和局部放大图。",
+        "vision_ground" => {
+            "在图片里找位置：给标注图和局部放大图；问「在哪」用它，之后用 vision_present 把两张图发给用户。"
+        }
+        "vision_detect" => {
+            "盘点图片里一类元素（按钮、输入框、链接…）：给编号清单和标注图，可用「第 3 个」再调 vision_crop 或 vision_describe。"
+        }
         "vision_crop" => "按 0–1000 的方框裁一块图。",
         "vision_pixel_diff" => "比较两张图的像素差异。",
         "vision_colors" => "取图片的主要颜色和占比。",
         "vision_ocr" => "本机识别图片文字：只读文字，不冒充整图描述；读截图里的报错、单据也用它。",
-        "vision_long_screenshot_ocr" => "长截图本机识别文字：按高度分片、相邻片重叠，逐片识别后按阅读顺序合并。",
+        "vision_long_screenshot_ocr" => {
+            "长截图本机识别文字：按高度分片、相邻片重叠，逐片识别后按阅读顺序合并。"
+        }
         "vision_trace" => "把图片矢量化成 SVG（本机 vtracer，不调模型）；color=false 出黑白版。",
         "vision_extract_foreground" => "抠图：按边界洪泛去掉接近背景色的底，输出透明 PNG。",
         "vision_html_screenshot" => "用系统 Chrome 无头截本地 HTML；外网地址被断网策略挡住。",
@@ -1152,7 +1435,7 @@ mod tests {
         let result = execute(
             ground,
             &context,
-            json!({"attachment_id": stored.id, "query": "按钮"}),
+            json!({"attachment_id": stored.id, "query": "按钮", "bbox": [0, 0, 500, 500]}),
         )
         .await;
         assert!(!result.is_error, "{}", result.content);
@@ -1410,7 +1693,7 @@ mod tests {
         let ground_result = execute(
             ground,
             &context,
-            json!({"attachment_id": stored.id, "query": "红色"}),
+            json!({"attachment_id": stored.id, "query": "红色", "bbox": [0, 0, 500, 500]}),
         )
         .await;
         assert!(!ground_result.is_error, "{}", ground_result.content);
@@ -1460,6 +1743,250 @@ mod tests {
             assert_eq!(
                 result.error_code.as_deref(),
                 Some("VISION_CHROME_UNAVAILABLE")
+            );
+        }
+    }
+
+    struct QueueDescriber {
+        results: std::sync::Mutex<Vec<Result<String, DescribeFailure>>>,
+        prompts: std::sync::Mutex<Vec<String>>,
+        calls: AtomicUsize,
+    }
+
+    impl QueueDescriber {
+        fn new(results: Vec<Result<String, DescribeFailure>>) -> Arc<Self> {
+            Arc::new(Self {
+                results: std::sync::Mutex::new(results),
+                prompts: std::sync::Mutex::new(Vec::new()),
+                calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl crate::vision_runtime::Describer for QueueDescriber {
+        fn describe<'a>(
+            &'a self,
+            _row: &'a vision::VisionModelRef,
+            image: &'a crate::vision_runtime::DescribeImage,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(prompt) = &image.prompt {
+                self.prompts
+                    .lock()
+                    .expect("prompts 锁被毒化")
+                    .push(prompt.clone());
+            }
+            let result = {
+                let mut results = self.results.lock().expect("results 锁被毒化");
+                if results.is_empty() {
+                    Err(DescribeFailure::Other("测试队列空了".to_owned()))
+                } else {
+                    results.remove(0)
+                }
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    fn save_chain(dir: &std::path::Path) {
+        let mut settings = crate::settings::Settings::default();
+        settings.vision.models = vec![vision::VisionModelRef {
+            connection: "v".to_owned(),
+            model: "m".to_owned(),
+        }];
+        crate::settings::save(dir, &settings).unwrap();
+    }
+
+    fn setup_with_describer(
+        describer: Arc<QueueDescriber>,
+    ) -> (tempfile::TempDir, Arc<VisionTools>, Arc<ToolSessionState>) {
+        let dir = tempfile::tempdir().unwrap();
+        save_chain(dir.path());
+        let runtime = Arc::new(VisionRuntime::with_describer(
+            dir.path().to_path_buf(),
+            None,
+            describer,
+        ));
+        let tools = Arc::new(VisionTools::new(
+            dir.path().to_path_buf(),
+            runtime,
+            Arc::new(FakePermission(ScreenPermissionState::Denied)),
+        ));
+        let session = Arc::new(ToolSessionState::new(dir.path(), "vision-detect-test"));
+        (dir, tools, session)
+    }
+
+    fn find_tool(tools: &Arc<VisionTools>, name: &str) -> Arc<dyn Tool> {
+        tools
+            .readonly()
+            .into_iter()
+            .find(|tool| tool.name() == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn detect_json_parser_accepts_fences_and_rejects_partial_inventories() {
+        let fenced = "\u{0060}\u{0060}\u{0060}json\n{\"elements\":[{\"label\":\"按钮\",\"box\":{\"x1\":1,\"y1\":2,\"x2\":8,\"y2\":9}}]}\n\u{0060}\u{0060}\u{0060}";
+        let parsed = extract_json(fenced).expect("围栏 JSON 要能解析");
+        let elements = normalize_detect(&parsed, 10, 10).expect("合法清单");
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].number, 1);
+        assert_eq!(elements[0].label, "按钮");
+        assert_eq!((elements[0].box_.x1, elements[0].box_.y2), (1, 9));
+
+        let empty = extract_json("{\"elements\":[]}").unwrap();
+        assert!(normalize_detect(&empty, 10, 10).unwrap().is_empty());
+
+        let missing_box = extract_json("{\"elements\":[{\"label\":\"按钮\"}]}").unwrap();
+        assert!(normalize_detect(&missing_box, 10, 10).is_none());
+
+        let outside = extract_json(
+            "{\"elements\":[{\"label\":\"按钮\",\"box\":{\"x1\":20,\"y1\":2,\"x2\":30,\"y2\":9}}]}",
+        )
+        .unwrap();
+        assert!(normalize_detect(&outside, 10, 10).is_none());
+
+        let clamped = extract_json(
+            "{\"elements\":[{\"label\":\"按钮\",\"box\":{\"x1\":-2,\"y1\":-2,\"x2\":12,\"y2\":12}}]}",
+        )
+        .unwrap();
+        let elements = normalize_detect(&clamped, 10, 10).unwrap();
+        assert_eq!(
+            (
+                elements[0].box_.x1,
+                elements[0].box_.y1,
+                elements[0].box_.x2,
+                elements[0].box_.y2
+            ),
+            (0, 0, 10, 10)
+        );
+    }
+
+    #[tokio::test]
+    async fn detect_retries_once_when_the_inventory_is_invalid() {
+        let describer = QueueDescriber::new(vec![
+            Ok("这不是 JSON".to_owned()),
+            Ok("{\"elements\":[{\"label\":\"按钮\",\"box\":{\"x1\":1,\"y1\":2,\"x2\":8,\"y2\":9}}]}"
+                .to_owned()),
+        ]);
+        let (dir, tools, session) = setup_with_describer(Arc::clone(&describer));
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let result = execute(
+            find_tool(&tools, "vision_detect"),
+            &tool_context(&dir, session),
+            json!({"attachment_id": stored.id, "target": "按钮"}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(describer.calls.load(Ordering::SeqCst), 2);
+        assert!(result.content.contains("1. 按钮"), "{}", result.content);
+        assert!(
+            result.content.contains("标注图附件 id="),
+            "{}",
+            result.content
+        );
+        let meta = result.meta.unwrap();
+        assert_eq!(meta["elements"].as_array().unwrap().len(), 1);
+        assert_eq!(meta["images"].as_array().unwrap().len(), 1);
+        assert_eq!(meta["width"], 16);
+        assert_eq!(meta["height"], 16);
+        let prompts = describer.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[0].contains("EXACTLY as"));
+        assert!(prompts[0].contains("ORIGINAL image pixels"));
+        assert!(prompts[1].contains("previous answer was invalid"));
+        assert!(prompts[1].contains("ONLY the complete JSON object"));
+    }
+
+    #[tokio::test]
+    async fn detect_fails_after_one_strict_retry_and_keeps_the_raw_output() {
+        let describer = QueueDescriber::new(vec![
+            Ok("\u{0060}\u{0060}\u{0060}json\n{\"elements\":[{\"label\":\"按钮\"}]}\n\u{0060}\u{0060}\u{0060}".to_owned()),
+            Ok("\u{0060}\u{0060}\u{0060}json\n{\"elements\":[{\"label\":\"\",\"box\":{\"x1\":1,\"y1\":2,\"x2\":8,\"y2\":9}}]}\n\u{0060}\u{0060}\u{0060}"
+                .to_owned()),
+        ]);
+        let (dir, tools, session) = setup_with_describer(Arc::clone(&describer));
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let result = execute(
+            find_tool(&tools, "vision_detect"),
+            &tool_context(&dir, session),
+            json!({"attachment_id": stored.id}),
+        )
+        .await;
+        assert_eq!(result.error_code.as_deref(), Some("VISION_DETECT_INVALID"));
+        assert_eq!(describer.calls.load(Ordering::SeqCst), 2);
+        assert!(result.content.contains("原始输出"), "{}", result.content);
+        assert!(result.content.contains("elements"), "{}", result.content);
+    }
+
+    #[tokio::test]
+    async fn detect_does_not_reword_a_real_backend_failure() {
+        let describer =
+            QueueDescriber::new(vec![Ok("不是 JSON".to_owned()), Err(DescribeFailure::Auth)]);
+        let (dir, tools, session) = setup_with_describer(Arc::clone(&describer));
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let result = execute(
+            find_tool(&tools, "vision_detect"),
+            &tool_context(&dir, session),
+            json!({"attachment_id": stored.id}),
+        )
+        .await;
+        assert_eq!(result.error_code.as_deref(), Some("VISION_AUTH_FAILED"));
+        assert_eq!(describer.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn detect_can_skip_the_annotation_and_handles_empty_inventories() {
+        let describer = QueueDescriber::new(vec![Ok("{\"elements\":[]}".to_owned())]);
+        let (dir, tools, session) = setup_with_describer(Arc::clone(&describer));
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let result = execute(
+            find_tool(&tools, "vision_detect"),
+            &tool_context(&dir, session),
+            json!({"attachment_id": stored.id, "annotate": false}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("没有找到"), "{}", result.content);
+        let meta = result.meta.unwrap();
+        assert!(meta.get("images").is_none());
+        assert_eq!(meta["elements"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn vision_model_tools_report_the_missing_chain_instead_of_a_fake_success() {
+        let (dir, tools, session) = setup(ScreenPermissionState::Denied);
+        let stored =
+            tools::attachments::store(dir.path(), "red.png", &vision::ops::test_image().unwrap())
+                .unwrap();
+        let context = tool_context(&dir, session);
+        for (name, args) in [
+            (
+                "vision_describe",
+                json!({"attachment_id": stored.id.clone()}),
+            ),
+            (
+                "vision_ground",
+                json!({"attachment_id": stored.id.clone(), "query": "按钮"}),
+            ),
+            ("vision_detect", json!({"attachment_id": stored.id.clone()})),
+        ] {
+            let result = execute(find_tool(&tools, name), &context, args).await;
+            assert_eq!(
+                result.error_code.as_deref(),
+                Some("VISION_CHAIN_NOT_CONFIGURED"),
+                "{name}: {}",
+                result.content
             );
         }
     }
