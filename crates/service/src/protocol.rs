@@ -124,7 +124,7 @@ pub enum Call {
     WebSearchClose(WebSearchOpenRequest),
     /// 改优先顺序。
     WebSearchPrioritySet(WebSearchPrioritySetRequest),
-    /// 改调度（没点名用哪家、每家取几条）。
+    /// 改调度（没点名时每家取几条）。
     WebSearchScheduleSet(WebSearchScheduleSetRequest),
     /// 存/换一家的 key。
     WebSearchKeySave(WebSearchKeySaveRequest),
