@@ -258,6 +258,9 @@ const CHECK_WRITER_POLICY: &str = "You are AIOS's check-writer for one milestone
 /// T120：写检查 Attempt 任务书里的那句要求（只放要求和 DoD，不放候选）。
 const CHECK_WRITER_INSTRUCTION: &str = "Write the milestone checks from the guarded task's requirement and DoD below, then call gate_checks_write once. The candidate and its output are not loaded here.";
 
+/// T120：核验 Attempt 的固定说明：可执行结果已由程序跑完定死，只核文字判据。
+const CHECK_VERIFIER_INSTRUCTION: &str = "This milestone gate's executable checks were already run by the program; the check_results below are final and you must not change or re-run them. Read the candidate in cwd and judge every criteria item in checks.items against the guarded task's requirement and DoD. Report once with task_report. If any check did not pass, say in the summary that this candidate needs fixes and name exactly which items failed; if all checks passed, say the candidate passed every check. Do not run commands and do not write files; the user decides pass or needs fix on the result card.";
+
 /// 向 ThinAgent 要状态时的输入（照 DSH STATUS_REQUEST）。
 const STATUS_REQUEST: &str = "Report the current task status with task_report. This is a status-only request: do not resume implementation or perform external actions.";
 
@@ -456,6 +459,10 @@ pub struct TaskRuntime {
     pump_wakes: AtomicUsize,
     /// T057：正在跑的程序门检查（按任务 id）；进程组停任务用。
     gate_jobs: Mutex<std::collections::HashMap<String, Arc<RunningGate>>>,
+    /// T120：里程碑核验 Attempt 里程序跑出的可执行检查结果（按任务 id）。
+    ///
+    /// 只在那个 Attempt 的生命期内有效：报告写入时合并进 checks；重启丢了就重跑检查。
+    gate_check_results: Mutex<std::collections::HashMap<String, (AttemptId, Vec<GateCheck>)>>,
     /// T058：任务事实变化（门判定/命令版本/接受）广播；任务 WS 用它在页面开着时重读。
     changed: broadcast::Sender<String>,
     /// 根宿主已打开的项目库；建任务解析归属/目录共用这一份，不每步重开。
@@ -593,6 +600,7 @@ impl TaskRuntime {
             session_relinquished: tokio::sync::Notify::new(),
             pump_wakes: AtomicUsize::new(0),
             gate_jobs: Mutex::new(std::collections::HashMap::new()),
+            gate_check_results: Mutex::new(std::collections::HashMap::new()),
             changed,
             projects: options.projects.clone(),
             crash_before_relay: AtomicBool::new(false),
@@ -3426,6 +3434,70 @@ impl TaskRuntime {
             self.finish_or_fail(&claim, Ok(()));
             return false;
         }
+        // T120：检查已冻住的里程碑——程序先按冻结版跑可执行项（不经过模型、不堵效果泵），
+        // 跑完再开只读 ThinAgent 核文字判据；结果逐条进报告（D183/D186）。
+        if task.is_gate() && task.has_gate_checks() {
+            let Some(candidate) = gate_candidate.clone() else {
+                self.finish_or_fail(&claim, Ok(()));
+                return false;
+            };
+            let prepared = match self.prepare(&task) {
+                Ok(prepared) => prepared,
+                Err(missing) => {
+                    self.record_missing(&task, missing);
+                    self.finish_or_fail(&claim, Ok(()));
+                    return false;
+                }
+            };
+            if let Err(error) = self.store.record_package_check(&task.id, Vec::new()) {
+                self.finish_or_fail(&claim, Err(error.to_string()));
+                return false;
+            }
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return false;
+            }
+            let handoffs: Vec<Handoff> = task
+                .needs
+                .iter()
+                .filter_map(|need| need.handoff.clone())
+                .collect();
+            let attempt_id = match self.store.begin_attempt_with(
+                &task.id,
+                Self::now(),
+                AttemptTrigger::GateRecheck { candidate },
+                handoffs,
+            ) {
+                Ok(attempt_id) => attempt_id,
+                Err(error) => {
+                    self.finish_or_fail(&claim, Err(error.to_string()));
+                    return false;
+                }
+            };
+            self.record_attempt_rules(&task.id, attempt_id);
+            let root = self
+                .data_dir
+                .join("gate-checks")
+                .join(format!("{}-{}", task.id, attempt_id.0));
+            let registry = Arc::new(TaskRegistry::detached(root));
+            let running = Arc::new(RunningGate {
+                attempt_id,
+                registry: Arc::clone(&registry),
+                job_id: Mutex::new(None),
+                current_index: Mutex::new(None),
+                stop_reason: Mutex::new(None),
+                cancelled: AtomicBool::new(false),
+            });
+            let runtime = Arc::clone(self);
+            let gate_id = task.id.clone();
+            tokio::spawn(async move {
+                runtime
+                    .run_milestone_checks(gate_id, attempt_id, prepared, registry, running)
+                    .await;
+            });
+            self.finish_or_fail(&claim, Ok(()));
+            // 席位留到核验会话结束（报告/轮次结束释放）；检查跑完但开不出会话时由 runner 释放。
+            return true;
+        }
         let prepared = match self.prepare(&task) {
             Ok(prepared) => prepared,
             Err(missing) => {
@@ -3489,7 +3561,26 @@ impl TaskRuntime {
                 }
             };
         self.record_attempt_rules(&task.id, attempt_id);
-        let host = match self.open_thin(&task, attempt_id, prepared, None).await {
+        let assignment = self.assignment_text(&task, false);
+        let opened = self
+            .open_attempt(&task, attempt_id, prepared, assignment)
+            .await;
+        self.finish_or_fail(&claim, Ok(()));
+        opened
+    }
+
+    /// 开一个已经开好的 Attempt 的 ThinAgent：重查还是最新、接上会话、登记在跑表、送任务书。
+    ///
+    /// 起跑（launch）与「里程碑可执行检查跑完」共用这一段；失败时照统一口径写失败报告并收尾，
+    /// 返回 false 表示没开成（调用方释放席位）。
+    async fn open_attempt(
+        self: &Arc<Self>,
+        task: &Task,
+        attempt_id: AttemptId,
+        prepared: (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
+        assignment: String,
+    ) -> bool {
+        let host = match self.open_thin(task, attempt_id, prepared, None).await {
             Ok(host) => Arc::new(host),
             Err(error) => {
                 best_effort(
@@ -3515,7 +3606,6 @@ impl TaskRuntime {
                         AttemptEnd::NotOpened,
                     ),
                 );
-                self.finish_or_fail(&claim, Ok(()));
                 return false;
             }
         };
@@ -3544,7 +3634,12 @@ impl TaskRuntime {
             ConversationId::new(conversation.as_str()),
         ) {
             host.shutdown().await;
-            self.finish_or_fail(&claim, Err(error.to_string()));
+            best_effort(
+                "会话没接上的 Attempt 没收尾",
+                self.store
+                    .end_attempt(&task.id, attempt_id, Self::now(), AttemptEnd::NotOpened),
+            );
+            eprintln!("任务 {} 的会话没接上：{error}", task.id);
             return false;
         }
         // 先订阅、登记、再发：turn 结束的事实和「会话还开着」都在第一条消息之前就位，
@@ -3561,7 +3656,6 @@ impl TaskRuntime {
         );
         self.monitor(task.id.clone(), attempt_id, conversation.clone(), events);
         self.notify_changed(&task.id);
-        let assignment = self.assignment_text(&task, false);
         let sent = host
             .send_message(
                 &format!("assignment:{}", task.id),
@@ -3590,10 +3684,8 @@ impl TaskRuntime {
                 self.store
                     .end_attempt(&task.id, attempt_id, Self::now(), AttemptEnd::Reported),
             );
-            self.finish_or_fail(&claim, Ok(()));
             return false;
         }
-        self.finish_or_fail(&claim, Ok(()));
         true
     }
 

@@ -507,6 +507,159 @@ impl TaskRuntime {
         ))
     }
 
+    /// T120：记下这次核验 Attempt 程序跑出的可执行结果（报告时合并进 checks）。
+    pub(crate) fn record_gate_check_results(
+        &self,
+        gate_id: &TaskId,
+        attempt_id: AttemptId,
+        results: Vec<GateCheck>,
+    ) {
+        self.gate_check_results
+            .lock()
+            .expect("里程碑检查结果锁被毒化")
+            .insert(gate_id.as_str().to_owned(), (attempt_id, results));
+    }
+
+    /// T120：报告写入之后清掉这份可执行结果。
+    pub(crate) fn clear_gate_check_results(&self, gate_id: &TaskId) {
+        self.gate_check_results
+            .lock()
+            .expect("里程碑检查结果锁被毒化")
+            .remove(gate_id.as_str());
+    }
+
+    /// T120：里程碑核验——程序先按冻结版跑可执行项，跑完再开只读 ThinAgent 核文字判据。
+    ///
+    /// 跑命令复用 D98 的 `run_gate_commands`（不经过模型、不堵效果泵）；可执行结果逐条进
+    /// 核验任务书，报告时再合并进 checks（D183/D186）。
+    pub(crate) async fn run_milestone_checks(
+        self: Arc<Self>,
+        gate_id: TaskId,
+        attempt_id: AttemptId,
+        prepared: (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
+        registry: Arc<TaskRegistry>,
+        running: Arc<RunningGate>,
+    ) {
+        let Some(task) = self.store.task(&gate_id).ok().flatten() else {
+            self.release_seat(gate_id.as_str());
+            return;
+        };
+        let Some(checks) = task.gate_checks().cloned() else {
+            self.release_seat(gate_id.as_str());
+            return;
+        };
+        let items = checks.current().items.clone();
+        // 可执行项按检查顺序跑；程序结果先按可执行序列编号，再映射回检查项下标。
+        let mut commands = Vec::new();
+        let mut executable_indices = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            if item.kind == tasks::GateCheckKind::Executable {
+                executable_indices.push(index);
+                commands.push(GateCommand {
+                    command: item.command.clone().unwrap_or_default(),
+                    timeout_ms: None,
+                });
+            }
+        }
+        let cwd = task.effective_cwd().to_path_buf();
+        let (mut results, _) = run_gate_commands(&registry, &commands, &cwd, &running).await;
+        for (position, result) in results.iter_mut().enumerate() {
+            let item_index = executable_indices
+                .get(position)
+                .copied()
+                .unwrap_or(position);
+            result.index = item_index;
+            result.kind = Some(tasks::GateCheckKind::Executable);
+            result.text = items.get(item_index).map(|item| item.text.clone());
+            result.passed =
+                Some(result.outcome == GateCheckOutcome::Ran && result.exit_code == Some(0));
+        }
+        self.record_gate_check_results(&gate_id, attempt_id, results.clone());
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.clear_gate_check_results(&gate_id);
+            self.release_seat(gate_id.as_str());
+            return;
+        }
+        let assignment = self.verification_assignment_text(&task, &checks, &results);
+        if !self
+            .open_attempt(&task, attempt_id, prepared, assignment)
+            .await
+        {
+            self.clear_gate_check_results(&gate_id);
+            self.release_seat(gate_id.as_str());
+        }
+    }
+
+    /// T120：核验 Attempt 的任务书：被把关任务的要求/DoD、候选事实、冻结检查与可执行结果。
+    pub(crate) fn verification_assignment_text(
+        &self,
+        gate: &Task,
+        checks: &tasks::GateChecks,
+        results: &[GateCheck],
+    ) -> String {
+        let guarded = gate
+            .needs
+            .first()
+            .and_then(|need| self.store.task(&need.from).ok().flatten());
+        let candidate = gate.needs.first().and_then(|need| need.handoff.as_ref());
+        let items: Vec<Value> = checks
+            .current()
+            .items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                json!({
+                    "index": index,
+                    "kind": gate_check_kind_key(item.kind),
+                    "text": item.text,
+                    "command": item.command,
+                })
+            })
+            .collect();
+        let results: Vec<Value> = results
+            .iter()
+            .map(|check| {
+                json!({
+                    "index": check.index,
+                    "text": check.text,
+                    "passed": check.passed,
+                    "exit_code": check.exit_code,
+                    "outcome": gate_check_outcome_key(check.outcome),
+                    "duration_ms": check.duration_ms,
+                    "tail": check.tail,
+                    "spill": check.spill,
+                })
+            })
+            .collect();
+        json!({
+            "task_id": gate.id.as_str(),
+            "title": gate.title,
+            "requirement": gate.requirement,
+            "dod": gate.dod,
+            "cwd": gate.effective_cwd().to_string_lossy(),
+            "guarded": guarded.as_ref().map(|guarded| json!({
+                "task_id": guarded.id.as_str(),
+                "title": guarded.title,
+                "requirement": guarded.requirement,
+                "dod": guarded.dod,
+            })),
+            "candidate": candidate.map(|handoff| json!({
+                "report_id": handoff.report_id.as_str(),
+                "requirement_version": handoff.requirement_version,
+                "summary": handoff.summary,
+            })),
+            "checks": {
+                "version": checks.version,
+                "requirement_version": checks.requirement_version,
+                "frozen_at": checks.frozen_at,
+                "items": items,
+            },
+            "check_results": results,
+            "instruction": CHECK_VERIFIER_INSTRUCTION,
+        })
+        .to_string()
+    }
+
     /// ：这个任务是不是里程碑门（结果卡判定前先认）。
     pub(crate) fn task_is_gate(&self, id: &TaskId) -> Result<bool, String> {
         self.store

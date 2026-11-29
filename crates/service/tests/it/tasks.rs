@@ -608,6 +608,20 @@ fn push_gate_checks_write(router: &Router, gate_id: &str) {
     router.push_thin_for(gate_id, crate::common::text_sse("好"));
 }
 
+/// T120：写检查 Attempt 回指定检查项（可执行项要带 command）。
+fn push_gate_checks_write_items(router: &Router, gate_id: &str, items: &str) {
+    router.push_thin_for(
+        gate_id,
+        crate::common::tool_use_sse(
+            2,
+            "call-gate-checks",
+            "gate_checks_write",
+            &format!("{{\"items\":{items}}}"),
+        ),
+    );
+    router.push_thin_for(gate_id, crate::common::text_sse("好"));
+}
+
 /// 建好门图、确认、B 报回、门报回，返回手头的事实；调用方再判或改动。
 async fn reach_gate_ready(
     host: &RootHost,
