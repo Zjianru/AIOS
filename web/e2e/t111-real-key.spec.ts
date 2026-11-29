@@ -1,6 +1,8 @@
 // 真 Kind（MiniMax）项目说明：Kind 用 object_note 给项目写一句说明，项目页显示同一句。
 // 无 key 时跳过，由 MiniMax 真 key 环境跑；401 停手报，不换厂商。
 import { expect, test, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { apiPost, startD78KernelFixture } from './service-fixture';
 
 test.skip(!process.env.MINIMAX_API_KEY, '需要 MINIMAX_API_KEY（T111 真 Kind）');
@@ -53,6 +55,19 @@ test('真 Kind：给项目写说明，项目页显示同一句、刷新还在、
       await page.waitForTimeout(1_000);
     }
     expect(noteText).not.toBe('');
+    console.log('Kind 写的项目说明：' + noteText);
+
+    // 写说明确实是 Kind 调的 object_note（根会话日志里有这次工具调用和这个项目 id）。
+    const root = JSON.parse(
+      await readFile(path.join(fixture.dataDir, 'kind-root.json'), 'utf8'),
+    ) as { sessionId: string };
+    const events = await readFile(
+      path.join(fixture.dataDir, 'sessions', root.sessionId + '.jsonl'),
+      'utf8',
+    );
+    expect(events).toContain('object_note');
+    expect(events).toContain(projectId);
+    expect(events).toContain('project:' + projectId);
 
     // 项目页显示同一句；刷新还在（不断言模型写的具体内容，只断言非空 + 同句）。
     await page.goto(urlOf(fixture, '#project:' + projectId));
