@@ -378,3 +378,53 @@ test('D78 问题卡等时直接发送：当回答、同一轮继续', async ({ p
   }
 });
 
+
+
+test('D78 T105：派任务带两条线，说改线出确认卡并落到任务', async ({ page, request }) => {
+  const fixture = await startD78KernelFixture();
+  try {
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
+    const readme = path.join(fixture.homeDir!, 'README.md');
+    await send(page, '帮我看下 ' + readme + ' 里写了什么，用一句话告诉我');
+
+    // 派发卡头一行：花费上限 · 硬期限（T105.4/D155）。
+    const lineRow = page.locator('[data-kind="task-dispatch-lines"]').last();
+    await expect(lineRow).toBeVisible({ timeout: 180_000 });
+    await expect(lineRow).toContainText('花费上限');
+    await expect(lineRow).toContainText('硬期限');
+
+    // 从根会话日志拿这次派出的任务 id。
+    const events = await rootEvents(fixture);
+    let taskId = '';
+    for (const event of events) {
+      if (event.type !== 'tool/result') continue;
+      const match = /已派出任务\s+([0-9A-Za-z_-]+)/.exec(JSON.stringify(event.data ?? {}));
+      if (match) taskId = match[1];
+    }
+    expect(taskId).not.toBe('');
+    const before = await apiPost(request, fixture, { method: 'task-read', taskId });
+    const beforeTask = (await before.json()) as { task: { line?: { costLimitCents?: number | null } | null } };
+    expect(beforeTask.task.line?.costLimitCents ?? 0).toBeGreaterThan(0);
+
+    // 要改线：Kind 应出 task_red_lines 确认卡，卡头写生效值。
+    await send(page, '把刚才派出去那个任务的花费上限改成 5 美元，别的照旧');
+    const card = page.locator('[data-kind="confirm-card"]').filter({ hasText: '花费上限' }).last();
+    await expect(card).toBeVisible({ timeout: 180_000 });
+    await expect(card).toContainText('硬期限');
+    await confirmCard(card);
+    await waitAnswer(page);
+
+    // 落到任务事实：task-read 的生效线变了（$5 允许模型把估计换个整数，容差 1 分）。
+    let cents = 0;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      const read = await apiPost(request, fixture, { method: 'task-read', taskId });
+      const body = (await read.json()) as { task: { line?: { costLimitCents?: number | null } | null } };
+      cents = body.task.line?.costLimitCents ?? 0;
+      if (Math.abs(cents - 500) <= 1) break;
+      await page.waitForTimeout(1_000);
+    }
+    expect(Math.abs(cents - 500)).toBeLessThanOrEqual(1);
+  } finally {
+    await fixture.close();
+  }
+});
