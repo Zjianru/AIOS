@@ -171,8 +171,9 @@ test('等你：接受项点「看交付记录」直接到任务页', async ({ pa
       page.locator('[data-kind="task-result"][data-state="review"]').last(),
     ).toBeVisible({ timeout: 40_000 });
     await page.goto(urlOf(fixture, '#work'));
+    // 等你列表照内核顺序平铺（D160/T118.3），不再按原因分组：按行上的 kind 找接受项。
     const accept = page
-      .locator('[data-kind="wait-group"][data-wait-group="accept"]')
+      .locator('[data-kind="wait-list"] [data-kind="wait-item"][data-wait-kind="accept"]')
       .locator('[data-action="wait-open"]')
       .first();
     await expect(accept).toContainText('看交付记录');

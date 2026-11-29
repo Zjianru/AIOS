@@ -49,6 +49,7 @@ const KIND_FULL = [
   'task_continue',
   'gate_check_again',
   'appointment_cancel',
+  'object_note',
   'memory_remember',
   'memory_note',
   'memory_about_draft',
@@ -100,6 +101,7 @@ const KIND_FULL_WITH_KEY = [
   'task_continue',
   'gate_check_again',
   'appointment_cancel',
+  'object_note',
   'memory_remember',
   'memory_note',
   'memory_about_draft',
@@ -190,7 +192,7 @@ async function allToolNames(
   );
 }
 
-test('Kind：无 Exa key 时全量 44（不含 web_* / write / edit / bash / job_*）', async ({ page, request }) => {
+test('Kind：无 Exa key 时全量 45（不含 web_* / write / edit / bash / job_*）', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ routeModel: 'replay-uncatalogued-model' });
   try {
@@ -244,7 +246,7 @@ test('ThinAgent：无 Exa key 时只读全量 23（不含 web_*），跨请求�
   }
 });
 
-test('存了 Exa key：Kind 47 / ThinAgent 26，含 web_*（D73 key 后出现）', async ({ page, request }) => {
+test('存了 Exa key：Kind 48 / ThinAgent 26，含 web_*（D73 key 后出现）', async ({ page, request }) => {
   test.setTimeout(180_000);
   const fixture = await startKernelFixture({
     taskResult: 'live',
