@@ -507,7 +507,7 @@ async fn typing_while_a_question_waits_answers_the_batch_and_continues_the_turn(
             .any(|event| matches!(event.kind, session::EventKind::QuestionAnswered { .. })),
         "直接回复不写 question/answered"
     );
-    // T090 b：直接回答记成 user/message（来源=用户），原话核对找得到这句。
+    // 直接回答记成 user/message（来源=用户），原话核对找得到这句。
     let recorded = store
         .events()
         .iter()
@@ -601,7 +601,7 @@ async fn typing_with_pastes_and_attachments_while_a_question_waits_answers_with_
     );
 
     let store = SessionStore::open_read_only(data_dir.path(), &id).unwrap();
-    // T090 b/c：直接回答记成 user/message，粘贴/附件/结果卡块随消息一起留。
+    // 直接回答记成 user/message，粘贴/附件/结果卡块随消息一起留。
     let recorded = store
         .events()
         .iter()
@@ -652,7 +652,7 @@ async fn typing_with_pastes_and_attachments_while_a_question_waits_answers_with_
     assert_eq!(quiet.pending_questions, 0, "回答后没有待答问题");
 }
 
-/// T090 a：卡片等待时程序注入的 Steer（任务报回/唤醒）不是「用户直接回答」：
+/// 卡片等待时程序注入的 Steer（任务报回/唤醒）不是「用户直接回答」：
 /// 卡还等、按原路投递，用户用答案路径答完后本轮继续。
 #[tokio::test]
 async fn program_steer_while_a_question_waits_is_not_an_answer() {
@@ -739,7 +739,7 @@ async fn program_steer_while_a_question_waits_is_not_an_answer() {
     );
 }
 
-/// T090 b/c：卡片等待时只发图片/引用/@对象也当回答——工具结果不空，原消息（含这些块）
+/// 卡片等待时只发图片/引用/@对象也当回答——工具结果不空，原消息（含这些块）
 /// 记成 user/message，原话核对能拿到。
 #[tokio::test]
 async fn typing_only_media_quotes_and_objects_while_a_question_waits_keeps_them() {
@@ -965,7 +965,7 @@ async fn events_carry_contiguous_seq_type_and_data() {
     assert_eq!(seen, logged, "服务事件必须与日志事件一致");
 }
 
-/// T122.1：消息带来源事实——用户手打=user、程序注入=program（含投递方式），
+/// 消息带来源事实——用户手打=user、程序注入=program（含投递方式），
 /// 事件面把同一个字段带给页面；内核程序消息判定读它（旧日志回退见 agent 单测）。
 #[tokio::test]
 async fn message_origin_is_carried_for_user_and_program_messages() {

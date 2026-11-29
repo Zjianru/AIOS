@@ -243,7 +243,7 @@ impl ServiceHost {
     ) -> Result<SendResponse, ServiceError> {
         // 问题卡等回答时，用户自己说的一句当回答这张卡：不排下一轮，工具结果带回原话
         // （图片/引用/@对象也转述），原消息记成 user/message，本轮继续。
-        // 程序注入的 Steer（任务报回/唤醒等）不是回答：按原路投递（T090 a）。
+        // 程序注入的 Steer（任务报回/唤醒等）不是回答：按原路投递。
         let wakes = !matches!(delivery, DeliveryMode::Inject);
         let delivery: agent::Delivery = delivery.into();
         if wakes

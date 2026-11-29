@@ -129,7 +129,7 @@ fn continue_package_appends_the_ledger_for_every_cause() {
     assert!(package.contains("缺文件"), "{package}");
 }
 
-/// T080：接着做任务包里的判断说明是 Kind 的话，标「Kind 的说明」；第一版的用户原话
+/// 接着做任务包里的判断说明是 Kind 的话，标「Kind 的说明」；第一版的用户原话
 /// 仍标「用户原话」（那是核对过的原话），两者不混。
 #[test]
 fn continue_package_labels_kind_note_as_kind_words_not_user_quote() {

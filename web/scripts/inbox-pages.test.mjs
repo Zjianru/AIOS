@@ -116,7 +116,7 @@ const unknownType = foldProjectionPages(
   80,
 );
 assert.equal(unknownType.restores[0].attachments[0].mime, null, '认不出扩展名才留 null（Composer 退 text/plain）');
-// T122.5：只带引用/@对象的消息也要放回成卡片，不静默丢。
+// 只带引用/@对象的消息也要放回成卡片，不静默丢。
 const cardOnly = foldProjectionPages(
   [
     [
