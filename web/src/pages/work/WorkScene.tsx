@@ -112,12 +112,22 @@ function TaskTile({ card }: { card: ReturnType<typeof boardOf>['queue'][number] 
 }
 
 function WaitCompact({ item }: { item: WaitItem }) {
+  const task = useWorkStore((state) =>
+    state.work?.tasks.find((candidate) => candidate.id === item.taskId),
+  );
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       data-kind="board-wait-item"
       data-wait-kind={item.kind}
       onClick={() => void openWaitItem(item)}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          void openWaitItem(item);
+        }
+      }}
       className="w-full rounded-info border border-wait/30 bg-wait-soft/30 px-2 py-1.5 text-left transition-colors hover:bg-wait-soft/60"
     >
       <span className="flex items-center gap-1.5 text-1 text-ink-3">
@@ -128,7 +138,15 @@ function WaitCompact({ item }: { item: WaitItem }) {
       </span>
       <span className="mt-0.5 block truncate text-2 text-ink">{item.title}</span>
       <span className="block truncate text-1 text-ink-3">{item.need}</span>
-    </button>
+      {task?.note ? (
+        <RichBody
+          text={task.note.text}
+          foldAt={600}
+          dataKind="work-card-note"
+          className="mt-0.5 break-words text-1 leading-4 text-ink-2"
+        />
+      ) : null}
+    </div>
   );
 }
 

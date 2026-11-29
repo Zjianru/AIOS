@@ -10,6 +10,7 @@ import { openAppointment } from '@/pages/calendar/CalendarPane';
 import { cn } from '@/lib/utils';
 import { WAIT_ACTION, WAIT_LABEL, stageLabel } from './workModel';
 import { plainText } from '@/lib/plain';
+import { RichBody } from '@/components/RichBody';
 import { useWorkStore } from './workStore';
 
 async function revealKindTurn(turn: number): Promise<boolean> {
@@ -87,6 +88,9 @@ function AcceptReceipt({ receipt }: { receipt: TaskAcceptManyResponse }) {
 
 export function WaitRow({ item, className }: { item: WaitItem; className?: string }) {
   const action = WAIT_ACTION[item.kind];
+  const task = useWorkStore((state) =>
+    state.work?.tasks.find((candidate) => candidate.id === item.taskId),
+  );
   const pick = item.pick;
   const selected = useWorkStore((state) => (pick ? Boolean(state.selection[pick.taskId]) : false));
   const accepting = useWorkStore((state) => state.accepting);
@@ -142,6 +146,14 @@ export function WaitRow({ item, className }: { item: WaitItem; className?: strin
         <div className="mt-0.5 truncate text-1 text-ink-3" data-kind="wait-need">
           {item.need}
         </div>
+      ) : null}
+      {task?.note ? (
+        <RichBody
+          text={task.note.text}
+          foldAt={600}
+          dataKind="work-card-note"
+          className="mt-0.5 break-words text-1 leading-4 text-ink-2"
+        />
       ) : null}
       <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
         {pick ? (

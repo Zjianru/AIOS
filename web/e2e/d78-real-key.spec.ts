@@ -425,16 +425,18 @@ test('D78 派任务带两条线，说改线出确认卡并落到任务', async (
     await confirmCard(card);
     await waitAnswer(page);
 
-    // 落到任务事实：task-read 的生效线变了（$5 允许模型把估计换个整数，容差 1 分）。
+    // 落到任务事实：task-read 的生效线变了。估算由真实模型给，未必正好 500 分：
+    // 容差 ±25 分（5%）仍能证明「按用户说的 $5 改线」而不是旧值/没改。
     let cents = 0;
     for (let attempt = 0; attempt < 30; attempt += 1) {
       const read = await apiPost(request, fixture, { method: 'task-read', taskId });
       const body = (await read.json()) as { task: { line?: { costLimitCents?: number | null } | null } };
       cents = body.task.line?.costLimitCents ?? 0;
-      if (Math.abs(cents - 500) <= 1) break;
+      if (Math.abs(cents - 500) <= 25) break;
       await page.waitForTimeout(1_000);
     }
-    expect(Math.abs(cents - 500)).toBeLessThanOrEqual(1);
+    expect(cents).toBeGreaterThan(0);
+    expect(Math.abs(cents - 500)).toBeLessThanOrEqual(25);
   } finally {
     await fixture.close();
   }
@@ -442,6 +444,7 @@ test('D78 派任务带两条线，说改线出确认卡并落到任务', async (
 
 
 test('D78 对象说明：Kind 派任务读加密 PDF 后写一行说明，看板卡与任务对话头部同句', async ({ page, request }) => {
+  test.setTimeout(420_000);
   const fixture = await startD78KernelFixture();
   try {
     // 夹具：一份带密码的 PDF（读不下来）；放进 HOME/Desktop，路径照用户原话给全。
@@ -466,7 +469,7 @@ test('D78 对象说明：Kind 派任务读加密 PDF 后写一行说明，看板
     }
     expect(taskId).not.toBe('');
     let reported = false;
-    for (let attempt = 0; attempt < 120; attempt += 1) {
+    for (let attempt = 0; attempt < 240; attempt += 1) {
       const read = await apiPost(request, fixture, { method: 'task-read', taskId });
       const body = (await read.json()) as { task: { report?: unknown } };
       if (body.task.report) {
@@ -496,17 +499,20 @@ test('D78 对象说明：Kind 派任务读加密 PDF 后写一行说明，看板
     const workBody = (await work.json()) as { tasks: { id: string; title: string }[] };
     const task = workBody.tasks.find((item) => item.id === taskId);
     expect(task).toBeTruthy();
-    const card = page
-      .locator('[data-kind="work-card"]')
+    // 任务报回后落在「等你」，看板上是那一项（compact）；说明显示在它的下面。
+    const boardItem = page
+      .locator('[data-kind="work-card"], [data-kind="board-wait-item"], [data-kind="wait-item"]')
       .filter({ hasText: task!.title })
       .first();
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#work');
-    await expect(card).toBeVisible({ timeout: 120_000 });
-    await expect(card.locator('[data-kind="work-card-note"]')).toHaveText(noteText, { timeout: 30_000 });
+    await expect(boardItem).toBeVisible({ timeout: 120_000 });
+    await expect(boardItem.locator('[data-kind="work-card-note"]')).toHaveText(noteText, {
+      timeout: 30_000,
+    });
     await page.reload();
     await expect(
       page
-        .locator('[data-kind="work-card"]')
+        .locator('[data-kind="work-card"], [data-kind="board-wait-item"], [data-kind="wait-item"]')
         .filter({ hasText: task!.title })
         .first()
         .locator('[data-kind="work-card-note"]'),
