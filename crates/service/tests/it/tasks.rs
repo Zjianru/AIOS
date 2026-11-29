@@ -595,17 +595,14 @@ fn gate_children(store: &Store, root: &Task) -> (Task, Task, Task) {
 }
 
 /// T120：门的第一次开跑是写检查 Attempt；先让它写一版检查再核候选。
+///
+/// 通用门流程测试用可执行项：程序跑、核验脚本不用带逐条判据结果。
 fn push_gate_checks_write(router: &Router, gate_id: &str) {
-    router.push_thin_for(
+    push_gate_checks_write_items(
+        router,
         gate_id,
-        crate::common::tool_use_sse(
-            2,
-            "call-gate-checks",
-            "gate_checks_write",
-            r#"{"items":[{"kind":"criteria","text":"候选覆盖要求里的每一句"},{"kind":"criteria","text":"DoD 每条都有证据"}]}"#,
-        ),
+        r#"[{"kind":"executable","text":"输出 ok","command":"true"},{"kind":"executable","text":"再跑一次也过","command":"true"}]"#,
     );
-    router.push_thin_for(gate_id, crate::common::text_sse("好"));
 }
 
 /// T120：写检查 Attempt 回指定检查项（可执行项要带 command）。

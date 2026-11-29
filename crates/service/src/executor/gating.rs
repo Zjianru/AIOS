@@ -520,6 +520,20 @@ impl TaskRuntime {
             .insert(gate_id.as_str().to_owned(), (attempt_id, results));
     }
 
+    /// T120：取这次 Attempt 的可执行结果；Attempt 对不上就当没有。
+    pub(crate) fn gate_check_results_for(
+        &self,
+        gate_id: &TaskId,
+        attempt_id: AttemptId,
+    ) -> Option<Vec<GateCheck>> {
+        self.gate_check_results
+            .lock()
+            .expect("里程碑检查结果锁被毒化")
+            .get(gate_id.as_str())
+            .filter(|(stored, _)| *stored == attempt_id)
+            .map(|(_, results)| results.clone())
+    }
+
     /// T120：报告写入之后清掉这份可执行结果。
     pub(crate) fn clear_gate_check_results(&self, gate_id: &TaskId) {
         self.gate_check_results

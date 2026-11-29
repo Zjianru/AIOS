@@ -22,7 +22,20 @@ impl TaskReportTool {
                 "properties": {
                     "state": {"type": "string", "enum": ["ready", "blocked", "failed"], "description": "ready: the DoD is met; blocked: cannot continue without the user or a missing condition; failed: the work cannot produce the result."},
                     "summary": {"type": "string", "description": "The answer or the reason, with the evidence it rests on."},
-                    "question": {"type": "string", "description": "One concrete question for the user, only with state=blocked and only when the user must answer it (at most 1000 characters)."}
+                    "question": {"type": "string", "description": "One concrete question for the user, only with state=blocked and only when the user must answer it (at most 1000 characters)."},
+                    "check_results": {
+                        "type": "array",
+                        "description": "Only on a milestone gate review report (state=ready): one entry per criteria item in checks.items. Executable items were already run by the program; do not include them.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "index": {"type": "integer", "description": "The item's index in checks.items."},
+                                "passed": {"type": "boolean", "description": "Whether the candidate meets this criteria item."},
+                                "evidence": {"type": "string", "description": "What you read in the candidate that proves it; cannot be empty."}
+                            },
+                            "required": ["index", "passed", "evidence"]
+                        }
+                    }
                 },
                 "required": ["state", "summary"]
             }),
@@ -36,7 +49,7 @@ impl Tool for TaskReportTool {
     }
 
     fn description(&self) -> &str {
-        "Report the task's final state once: ready with the result, blocked with what is missing and what the user must do, or failed with what failed. Do not report progress. The user sees it as a card and the Kind conversation receives it as a message."
+        "Report the task's final state once: ready with the result, blocked with what is missing and what the user must do, or failed with what failed. Do not report progress. The user sees it as a card and the Kind conversation receives it as a message. On a milestone gate review, pass check_results with one entry per criteria item (executable items are already run by the program)."
     }
 
     fn parameters(&self) -> &Value {
@@ -80,6 +93,44 @@ impl Tool for TaskReportTool {
                 .and_then(Value::as_str)
                 .filter(|question| !question.trim().is_empty())
                 .map(str::to_owned);
+            let check_results = match args.get("check_results") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(items)) => {
+                    let mut results = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(index) = item.get("index").and_then(Value::as_u64) else {
+                            return ToolResult::error(
+                                call.id,
+                                ToolFailure::plain("check_results 的每一项都要 index"),
+                            );
+                        };
+                        let Some(passed) = item.get("passed").and_then(Value::as_bool) else {
+                            return ToolResult::error(
+                                call.id,
+                                ToolFailure::plain("check_results 的每一项都要 passed"),
+                            );
+                        };
+                        let Some(evidence) = item.get("evidence").and_then(Value::as_str) else {
+                            return ToolResult::error(
+                                call.id,
+                                ToolFailure::plain("check_results 的每一项都要 evidence"),
+                            );
+                        };
+                        results.push(GateCriteriaResult {
+                            index: usize::try_from(index).unwrap_or(usize::MAX),
+                            passed,
+                            evidence: evidence.to_owned(),
+                        });
+                    }
+                    Some(results)
+                }
+                Some(_) => {
+                    return ToolResult::error(
+                        call.id,
+                        ToolFailure::plain("check_results 必须是数组"),
+                    );
+                }
+            };
             let conversation = context.session_id().unwrap_or_default().to_owned();
             let report = NewReport {
                 state,
@@ -92,6 +143,7 @@ impl Tool for TaskReportTool {
                 self.attempt_id,
                 &conversation,
                 report,
+                check_results,
             ) {
                 Ok(text) => ToolResult::success(call.id, text),
                 Err(failure) => ToolResult::error(call.id, failure),

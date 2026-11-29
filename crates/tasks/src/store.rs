@@ -2554,7 +2554,20 @@ impl Store {
         report: NewReport,
         now: i64,
     ) -> Result<ReportId, TaskError> {
-        self.record_report_in(id, attempt_id, report, now)
+        self.record_report_in(id, attempt_id, report, Vec::new(), now)
+            .map(|(report_id, _)| report_id)
+    }
+
+    /// 带检查逐条结果的报告（里程碑核验用）：和 record_report 同一事务语义。
+    pub fn record_report_with_checks(
+        &self,
+        id: &TaskId,
+        attempt_id: AttemptId,
+        report: NewReport,
+        checks: Vec<crate::task::GateCheck>,
+        now: i64,
+    ) -> Result<ReportId, TaskError> {
+        self.record_report_in(id, attempt_id, report, checks, now)
             .map(|(report_id, _)| report_id)
     }
 
@@ -2567,7 +2580,7 @@ impl Store {
         report: NewReport,
         now: i64,
     ) -> Result<(ReportId, bool), TaskError> {
-        self.record_report_in(id, attempt_id, report, now)
+        self.record_report_in(id, attempt_id, report, Vec::new(), now)
     }
 
     fn record_report_in(
@@ -2575,6 +2588,7 @@ impl Store {
         id: &TaskId,
         attempt_id: AttemptId,
         report: NewReport,
+        checks: Vec<crate::task::GateCheck>,
         now: i64,
     ) -> Result<(ReportId, bool), TaskError> {
         report.validate()?;
@@ -2627,7 +2641,7 @@ impl Store {
             question: report.question,
             at: now,
             version: task.requirement_version(),
-            checks: Vec::new(),
+            checks,
             changed_count: None,
         });
         save_task(Some(self), &transaction, &task)?;

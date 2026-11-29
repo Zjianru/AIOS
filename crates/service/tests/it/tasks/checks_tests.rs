@@ -205,13 +205,23 @@ async fn executable_checks_run_by_program_before_the_reviewer() {
         gate.id.as_str(),
         r#"[{"kind":"executable","text":"输出 ok","command":"printf ok"},{"kind":"executable","text":"退出码 3","command":"exit 3"},{"kind":"executable","text":"大输出要留完整文件","command":"yes x | head -c 100000"},{"kind":"criteria","text":"候选覆盖要求里的每一句"}]"#,
     );
+    // 第一次不报判据结果：被拒（判据缺一条）；下一次带上才写报告。
+    router.push_thin_for(
+        gate.id.as_str(),
+        crate::common::tool_use_sse(
+            2,
+            "call-gate-invalid",
+            "task_report",
+            r#"{"state":"ready","summary":"先报一个不完整的"}"#,
+        ),
+    );
     router.push_thin_for(
         gate.id.as_str(),
         crate::common::tool_use_sse(
             2,
             "call-gate-report",
             "task_report",
-            r#"{"state":"ready","summary":"需修正：第 2 条「退出码 3」没过"}"#,
+            r#"{"state":"ready","summary":"需修正：判据「候选覆盖要求里的每一句」没过","check_results":[{"index":3,"passed":false,"evidence":"候选只有一行数字，没有覆盖要求里的每一句"}]}"#,
         ),
     );
     router.push_thin_for(gate.id.as_str(), crate::common::text_sse("好"));
@@ -233,7 +243,7 @@ async fn executable_checks_run_by_program_before_the_reviewer() {
             .ok()
             .flatten()
             .and_then(|task| task.latest_report().map(|report| report.summary.clone()))
-            == Some("需修正：第 2 条「退出码 3」没过".to_owned())
+            == Some("需修正：判据「候选覆盖要求里的每一句」没过".to_owned())
     })
     .await;
 
@@ -247,7 +257,11 @@ async fn executable_checks_run_by_program_before_the_reviewer() {
         .iter()
         .filter(|body| assignment_with(body, "check_results").is_some())
         .collect();
-    assert_eq!(verify_bodies.len(), 1, "核验只发一次请求；检查交给程序跑");
+    assert_eq!(
+        verify_bodies.len(),
+        2,
+        "同一个核验 Attempt 先漏报判据被拒一次、补报一次；检查由程序跑"
+    );
     let assignment = assignment_with(verify_bodies[0], "check_results").expect("核验任务书");
     assert_eq!(assignment["checks"]["version"], 1);
     assert_eq!(assignment["checks"]["items"].as_array().unwrap().len(), 4);
@@ -286,10 +300,166 @@ async fn executable_checks_run_by_program_before_the_reviewer() {
                 .any(|text| text.contains(gate.id.as_str()))
         })
         .count();
-    assert_eq!(gate_bodies, 3, "写检查两次 + 核验一次，不随检查条数增长");
-    // 全程只有建图那张确认卡：同意放里程碑之后不再出确认卡。
+    assert_eq!(
+        gate_bodies, 4,
+        "写检查两次 + 核验两次（一次被拒一次补报），不随检查条数增长"
+    );
+
+    // 报告里的逐条结果 = 程序跑的 3 条可执行项 + 核验模型报的 1 条判据，按检查顺序排。
+    let first_report = gate_now.latest_report().expect("门核验报告");
+    assert_eq!(first_report.checks.len(), 4);
+    assert_eq!(
+        first_report.checks[0].kind,
+        Some(tasks::GateCheckKind::Executable)
+    );
+    assert_eq!(first_report.checks[0].exit_code, Some(0));
+    assert_eq!(first_report.checks[0].passed, Some(true));
+    assert_eq!(first_report.checks[1].exit_code, Some(3));
+    assert_eq!(first_report.checks[1].passed, Some(false));
+    assert_eq!(
+        first_report.checks[3].kind,
+        Some(tasks::GateCheckKind::Criteria)
+    );
+    assert_eq!(
+        first_report.checks[3].text.as_deref(),
+        Some("候选覆盖要求里的每一句")
+    );
+    assert_eq!(first_report.checks[3].passed, Some(false));
+    assert_eq!(
+        first_report.checks[3].tail,
+        "候选只有一行数字，没有覆盖要求里的每一句"
+    );
+
+    // 漏报判据的那次 task_report 被工具拒，Attempt 不结束、能补报。
+    let verify_attempt = gate_now.latest_attempt().expect("核验 Attempt").clone();
+    let thin = thin_events(data.path(), &verify_attempt);
+    let (refusal, is_error) = tool_result(&thin, "call-gate-invalid");
+    assert_eq!(is_error, Some(true), "缺判据的核验报告被拒");
+    assert!(
+        refusal.contains("还有判据没核"),
+        "拒绝原因写清缺哪条：{refusal}"
+    );
+
+    // 结果卡 relay 带冻结版、逐条项与逐条结果（形状照程序门，前端按 kind 渲染）。
     let events = crate::common::read_root_events(data.path());
-    let cards = events
+    let relays = relay_messages(&events);
+    let (_, card) = relays
+        .iter()
+        .find(|(_, body)| body["task"]["id"] == gate.id.as_str())
+        .expect("门的结果卡 relay");
+    assert_eq!(card["gate_checks"]["version"], 1);
+    assert_eq!(card["gate_checks"]["items"].as_array().unwrap().len(), 4);
+    let card_results = card["gate_checks"]["results"]
+        .as_array()
+        .expect("逐条结果");
+    assert_eq!(card_results.len(), 4);
+    assert_eq!(card_results[1]["exit_code"], 3);
+    assert_eq!(card_results[3]["passed"], false);
+    assert_eq!(
+        card["gate_checks"]["versions"].as_array().unwrap().len(),
+        1,
+        "第一版检查的版本链"
+    );
+
+    // 任务页交付记录：「依据什么」带同一份逐条结果，判据项显示检查文本。
+    let Response::TaskDelivery(read) = host
+        .dispatch(Call::TaskDelivery(service::TaskDeliveryRequest {
+            task_id: guarded.id.as_str().to_owned(),
+        }))
+        .await
+        .expect("交付记录")
+    else {
+        panic!("task-delivery 响应");
+    };
+    let delivery = read.delivery.expect("交付记录");
+    assert!(
+        delivery.basis.record.text.contains("4 条里过 2 条"),
+        "交付记录写清检查条数：{}",
+        delivery.basis.record.text
+    );
+    let delivery_checks = delivery.basis.checks.expect("检查逐条结果");
+    assert_eq!(delivery_checks.checks.len(), 4);
+    assert_eq!(
+        delivery_checks.checks[3].text.as_deref(),
+        Some("候选覆盖要求里的每一句")
+    );
+    assert_eq!(delivery_checks.checks[3].passed, Some(false));
+
+    // 同一版检查核第二份候选：检查版本不加、逐条结果换成本次候选的。
+    router.push_thin_for(
+        guarded.id.as_str(),
+        crate::common::tool_use_sse(
+            2,
+            "call-b-report-2",
+            "task_report",
+            r#"{"state":"ready","summary":"第二次结果：5 行"}"#,
+        ),
+    );
+    router.push_thin_for(guarded.id.as_str(), crate::common::text_sse("好"));
+    router.push_thin_for(
+        gate.id.as_str(),
+        crate::common::tool_use_sse(
+            2,
+            "call-gate-report-2",
+            "task_report",
+            r#"{"state":"ready","summary":"第二份候选过了全部检查","check_results":[{"index":3,"passed":true,"evidence":"候选覆盖了要求里的每一句"}]}"#,
+        ),
+    );
+    router.push_thin_for(gate.id.as_str(), crate::common::text_sse("好"));
+    host.dispatch(Call::TaskSay(TaskSayRequest {
+        task_id: guarded.id.as_str().to_owned(),
+        text: "再改一版".to_owned(),
+        pastes: Vec::new(),
+        attachments: Vec::new(),
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+    }))
+    .await
+    .expect("被把关任务再交一份");
+    wait_until("门第二次核完", || {
+        tasks_store(data.path())
+            .task(&gate.id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| {
+                let rechecks = task
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.attempts.iter())
+                    .filter(|attempt| {
+                        matches!(attempt.trigger, tasks::AttemptTrigger::GateRecheck { .. })
+                    })
+                    .count();
+                rechecks == 2
+                    && task
+                        .latest_report()
+                        .is_some_and(|report| report.summary == "第二份候选过了全部检查")
+            })
+    })
+    .await;
+    let after_second = store.task(&gate.id).unwrap().unwrap();
+    let frozen = after_second.gate_checks().expect("检查仍冻住");
+    assert_eq!(frozen.version, 1, "第二份候选还用同一版检查");
+    assert_eq!(frozen.versions.len(), 1);
+    let second_report = after_second.latest_report().expect("第二份核验报告");
+    assert_eq!(second_report.checks.len(), 4);
+    assert_eq!(second_report.checks[3].passed, Some(true));
+    assert_eq!(second_report.checks[3].tail, "候选覆盖了要求里的每一句");
+    let rechecks: Vec<&tasks::Attempt> = after_second
+        .runs
+        .iter()
+        .flat_map(|run| run.attempts.iter())
+        .filter(|attempt| matches!(attempt.trigger, tasks::AttemptTrigger::GateRecheck { .. }))
+        .collect();
+    assert_eq!(rechecks.len(), 2);
+    assert_ne!(
+        rechecks[0].handoffs[0].report_id,
+        rechecks[1].handoffs[0].report_id,
+        "两份候选不同"
+    );
+
+    // 全程只有建图那张确认卡：同意放里程碑之后不再出确认卡。
+    let cards = crate::common::read_root_events(data.path())
         .iter()
         .filter(|event| {
             matches!(&event.kind, session::EventKind::ToolCall { name, .. } if name == "propose_action")

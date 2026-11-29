@@ -407,15 +407,46 @@ fn basis_for(
 
         // 用户判的里程碑门。
         let report = gate_report_for(gate, &anchor.id);
+        let frozen = gate.gate_checks();
         let record = report.map_or_else(
             || "没有记录：核查还没报回".to_owned(),
             |report| {
-                format!(
-                    "没有程序记录。核查是门任务的 ThinAgent 做的，它报的：{}",
-                    report.summary
-                )
+                if report.checks.is_empty() {
+                    format!(
+                        "没有程序记录。核查是门任务的 ThinAgent 做的，它报的：{}",
+                        report.summary
+                    )
+                } else {
+                    let passed = report
+                        .checks
+                        .iter()
+                        .filter(|check| check.passed == Some(true))
+                        .count();
+                    format!(
+                        "检查第 {} 版（要求第 {} 版）：{} 条里过 {} 条；核查报的：{}",
+                        frozen.map_or(0, |frozen| frozen.version),
+                        frozen.map_or(0, |frozen| frozen.requirement_version),
+                        report.checks.len(),
+                        passed,
+                        report.summary
+                    )
+                }
             },
         );
+        // 检查逐条结果与程序门共用 DeliveryChecks：判据项的命令位放检查文本（前端优先显示 text）。
+        let checks = report.map(|report| DeliveryChecks {
+            commands: frozen
+                .map(|frozen| {
+                    frozen
+                        .current()
+                        .items
+                        .iter()
+                        .filter_map(|item| item.command.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            checks: report.checks.iter().map(read_check).collect(),
+        });
         if let Some(verdict) = verdict {
             let word = if verdict.conclusion == GateConclusion::Pass {
                 "你判了通过"
@@ -427,7 +458,7 @@ fn basis_for(
                 Some(sec(verdict.at)),
                 verdict.note.clone(),
                 record,
-                None,
+                checks,
                 verdict.conclusion == GateConclusion::Pass,
                 missing,
             );
@@ -437,7 +468,7 @@ fn basis_for(
             None,
             None,
             record,
-            None,
+            checks,
             false,
             missing,
         );
