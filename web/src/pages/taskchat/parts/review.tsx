@@ -5,7 +5,7 @@ import type { TaskReadGate } from '@/data/generated/TaskReadGate';
 import type { TaskReadGateChecksView } from '@/data/generated/TaskReadGateChecksView';
 import { gateChecksDiff } from '@/data/taskResult';
 
-/** T120：里程碑检查的每一版、两版差异和改的理由（数据来自 task-read 的 gate.checks）。 */
+/** 里程碑检查的每一版、两版差异和改的理由（数据来自 task-read 的 gate.checks）。 */
 function ChecksSection({ checks }: { checks: TaskReadGateChecksView }) {
   const versions = checks.versions;
   return (

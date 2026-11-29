@@ -1,4 +1,4 @@
-//! T120：里程碑先写检查（D183）——写检查 Attempt 看不到候选、检查冻住、核验才载入候选。
+//! 里程碑先写检查（D183）——写检查 Attempt 看不到候选、检查冻住、核验才载入候选。
 
 use super::*;
 
@@ -130,7 +130,7 @@ async fn milestone_write_check_attempt_is_isolated_then_freezes_checks() {
     assert!(!verify_body.contains("gate_checks_write"), "核验 Attempt 没有写检查工具");
 }
 
-/// T120：被把关任务的要求改了 → 下一次门开跑先按新要求重写检查（版本加一、理由留着），
+/// 被把关任务的要求改了 → 下一次门开跑先按新要求重写检查（版本加一、理由留着），
 /// 再用新一版核候选；旧版还在版本链里。
 #[tokio::test]
 async fn requirement_change_rewrites_checks_with_reason_before_verifying() {
@@ -331,7 +331,7 @@ fn assignment_with(body: &str, needle: &str) -> Option<Value> {
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
 }
 
-/// T120：可执行检查由程序先跑完（不经过模型）、结果逐条进核验任务书；
+/// 可执行检查由程序先跑完（不经过模型）、结果逐条进核验任务书；
 /// 检查条数不增加模型请求数，全程不再出确认卡。
 #[tokio::test]
 async fn executable_checks_run_by_program_before_the_reviewer() {

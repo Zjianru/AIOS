@@ -1,9 +1,9 @@
-//! T120：写检查 Attempt 的 gate_checks_write：写一版检查、冻住、结束这次 Attempt。
+//! 写检查 Attempt 的 gate_checks_write：写一版检查、冻住、结束这次 Attempt。
 
 use super::super::*;
 use super::*;
 
-/// T120：里程碑检查的写入工具（只有写检查 Attempt 的工具名单里有它）。
+/// 里程碑检查的写入工具（只有写检查 Attempt 的工具名单里有它）。
 pub(crate) struct GateChecksWriteTool {
     runtime: Arc<TaskRuntime>,
     task_id: TaskId,

@@ -303,7 +303,7 @@ impl TaskRuntime {
                         "checks": report.checks,
                     });
                 }
-                // T120：里程碑检查结果卡：当前版逐条项与逐条结果、各版理由（版本链页面用）。
+                // 里程碑检查结果卡：当前版逐条项与逐条结果、各版理由（版本链页面用）。
                 if !task.is_program_gate()
                     && task.has_gate_checks()
                     && let Some(frozen) = task.gate_checks()

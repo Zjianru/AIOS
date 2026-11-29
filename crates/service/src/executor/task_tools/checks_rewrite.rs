@@ -1,4 +1,4 @@
-//! T120：Kind 的 gate_checks_rewrite：按用户要求改一版里程碑检查（记理由、旧版留着）。
+//! Kind 的 gate_checks_rewrite：按用户要求改一版里程碑检查（记理由、旧版留着）。
 
 use super::super::*;
 use super::*;

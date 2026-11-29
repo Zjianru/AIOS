@@ -113,7 +113,7 @@ export interface GateCheckVersionFact {
   items: GateCheckItemFact[];
 }
 
-/** T120：里程碑结果卡上的检查事实：冻结版、逐条结果、版本链。 */
+/** 里程碑结果卡上的检查事实：冻结版、逐条结果、版本链。 */
 export interface GateChecksFact {
   version: number;
   requirement_version: number;
@@ -179,7 +179,7 @@ export interface TaskResultFact {
   gate?: GateCardFact;
   /** T057：程序门事实。 */
   programGate?: ProgramGateFact;
-  /** T120：里程碑检查事实（冻结版、逐条结果、版本链）。 */
+  /** 里程碑检查事实（冻结版、逐条结果、版本链）。 */
   gateChecks?: GateChecksFact;
   /** T053：这张结果卡对应的报告 id（服务 relay 里的程序事实；旧日志可缺）。 */
   reportId?: string;
@@ -242,7 +242,7 @@ export interface TaskResultSlots {
   gate?: GateCardFact;
   /** T057：程序门事实；不是程序门为空。 */
   programGate?: ProgramGateFact;
-  /** T120：里程碑检查事实；不是带检查的里程碑为空。 */
+  /** 里程碑检查事实；不是带检查的里程碑为空。 */
   gateChecks?: GateChecksFact;
   /** T053：门判定结论（从 card/decision 回填）。 */
   verdict?: 'pass' | 'needs_fix';
@@ -869,7 +869,7 @@ function parseGateCheckResults(value: unknown): GateCheckResultFact[] {
   });
 }
 
-/** T120：结果卡上的里程碑检查事实；形状不对当没有（旧卡片照旧只画摘要）。 */
+/** 结果卡上的里程碑检查事实；形状不对当没有（旧卡片照旧只画摘要）。 */
 function parseGateChecks(value: unknown): GateChecksFact | undefined {
   if (!isRecord(value)) return undefined;
   const version = typeof value.version === 'number' ? value.version : undefined;

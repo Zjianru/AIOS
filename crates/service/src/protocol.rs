@@ -693,13 +693,13 @@ pub struct TaskReadGateCommand {
 pub struct TaskReadGateCheck {
     pub index: usize,
     pub command: String,
-    /// T120：检查项种类（executable/criteria）；程序门命令结果为空。
+    /// 检查项种类（executable/criteria）；程序门命令结果为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// T120：检查项文本；程序门命令结果为空。
+    /// 检查项文本；程序门命令结果为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// T120：这一条过没过；旧行/程序门结果为空。
+    /// 这一条过没过；旧行/程序门结果为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -741,7 +741,7 @@ pub struct TaskReadGateAttempt {
 pub struct TaskReadGate {
     pub commands: Vec<TaskReadGateCommand>,
     pub commands_version: u32,
-    /// T120：里程碑先写后核的检查事实（版本链）；程序门/旧门为空。
+    /// 里程碑先写后核的检查事实（版本链）；程序门/旧门为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<TaskReadGateChecksView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,7 +759,7 @@ pub struct TaskReadGate {
     pub attempts: Vec<TaskReadGateAttempt>,
 }
 
-/// T120：里程碑检查事实的只读视图（绑要求版本 + 版本链）。
+/// 里程碑检查事实的只读视图（绑要求版本 + 版本链）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReadGateChecksView {
@@ -770,7 +770,7 @@ pub struct TaskReadGateChecksView {
     pub versions: Vec<TaskReadGateCheckVersion>,
 }
 
-/// T120：检查的一版（逐条项 + 理由 + 时间）。
+/// 检查的一版（逐条项 + 理由 + 时间）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReadGateCheckVersion {
@@ -782,7 +782,7 @@ pub struct TaskReadGateCheckVersion {
     pub at: i64,
 }
 
-/// T120：一条检查项。
+/// 一条检查项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReadGateCheckItem {

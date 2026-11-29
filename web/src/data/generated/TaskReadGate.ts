@@ -10,7 +10,7 @@ import type { TaskReadGateVerdict } from "./TaskReadGateVerdict";
  */
 export type TaskReadGate = { commands: Array<TaskReadGateCommand>, commandsVersion: number,
 /**
- * T120：里程碑先写后核的检查事实（版本链）；程序门/旧门为空。
+ * 里程碑先写后核的检查事实（版本链）；程序门/旧门为空。
  */
 checks?: TaskReadGateChecksView | null, judgedBy?: string | null, conclusion?: string | null,
 /**

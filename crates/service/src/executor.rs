@@ -243,7 +243,7 @@ Do not report progress, and do not claim work you did not do."
     )
 }
 
-/// T120：写检查 Attempt 的工具名单（只读 + 写检查；没有 bash/write/web，读不到候选路径）。
+/// 写检查 Attempt 的工具名单（只读 + 写检查；没有 bash/write/web，读不到候选路径）。
 const CHECK_WRITER_TOOLS: [&str; 7] = [
     "read",
     "glob",
@@ -254,16 +254,16 @@ const CHECK_WRITER_TOOLS: [&str; 7] = [
     "gate_checks_write",
 ];
 
-/// T120：写检查 Attempt 的固定说明（D183：候选与候选产物不载入）。
+/// 写检查 Attempt 的固定说明（D183：候选与候选产物不载入）。
 const CHECK_WRITER_POLICY: &str = "You are AIOS's check-writer for one milestone gate. The guarded task's requirement and DoD are the whole scope; write the checks that will judge future candidates against them. The candidate and everything it produced are NOT loaded in this attempt and you must not look for them or reconstruct them. For each check: if a command can test it, make it executable and give the command the program will run; otherwise write a criteria text a separate read-only reviewer will check. Copy the checks from the requirement and DoD exactly: do not weaken them, do not add requirements the user did not ask for, and do not infer hidden tests. Call gate_checks_write exactly once with the full list. After it succeeds, stop immediately: do not call other tools, do not report, do not continue working.";
 
-/// T120：写检查 Attempt 任务书里的那句要求（只放要求和 DoD，不放候选）。
+/// 写检查 Attempt 任务书里的那句要求（只放要求和 DoD，不放候选）。
 const CHECK_WRITER_INSTRUCTION: &str = "Write the milestone checks from the guarded task's requirement and DoD below, then call gate_checks_write once. The candidate and its output are not loaded here.";
 
-/// T120：要求改了重写检查 Attempt 的固定说明：在新要求上重写全量检查，理由照抄。
+/// 要求改了重写检查 Attempt 的固定说明：在新要求上重写全量检查，理由照抄。
 const CHECK_REWRITE_INSTRUCTION: &str = "The guarded task's requirement is now a new version. Rewrite the milestone checks for the current requirement and DoD: keep the checks that still apply, drop what the requirement no longer asks, add what it now asks, and call gate_checks_write once with the full new list. Set reason to the given rewrite_reason. The candidate and its output are not loaded here.";
 
-/// T120：核验 Attempt 的固定说明：可执行结果已由程序跑完定死，只核文字判据。
+/// 核验 Attempt 的固定说明：可执行结果已由程序跑完定死，只核文字判据。
 const CHECK_VERIFIER_INSTRUCTION: &str = "This milestone gate's executable checks were already run by the program; the check_results below are final and you must not change or re-run them. Read the candidate in cwd and judge every criteria item in checks.items against the guarded task's requirement and DoD. Report once with task_report. For every criteria item put a check_results entry with its checks.items index, passed, and the evidence you read in the candidate (evidence cannot be empty). Do not include executable items: the program already ran them. If any check did not pass, say in the summary that this candidate needs fixes and name exactly which items failed; if all checks passed, say the candidate passed every check. Do not run commands and do not write files; the user decides pass or needs fix on the result card.";
 
 /// 向 ThinAgent 要状态时的输入（照 DSH STATUS_REQUEST）。
@@ -464,7 +464,7 @@ pub struct TaskRuntime {
     pump_wakes: AtomicUsize,
     /// T057：正在跑的程序门检查（按任务 id）；进程组停任务用。
     gate_jobs: Mutex<std::collections::HashMap<String, Arc<RunningGate>>>,
-    /// T120：里程碑核验 Attempt 里程序跑出的可执行检查结果（按任务 id）。
+    /// 里程碑核验 Attempt 里程序跑出的可执行检查结果（按任务 id）。
     ///
     /// 只在那个 Attempt 的生命期内有效：报告写入时合并进 checks；重启丢了就重跑检查。
     gate_check_results: Mutex<std::collections::HashMap<String, (AttemptId, Vec<GateCheck>)>>,
@@ -3329,7 +3329,7 @@ impl TaskRuntime {
             return false;
         }
         // T053：门任务的准入——候选必须已经交接；同一候选不重复核；门还在跑就推迟。
-        // T120：里程碑第一次开跑先写检查（D183）：这次 Attempt 不载入候选，也不需要 handoff。
+        // 里程碑第一次开跑先写检查（D183）：这次 Attempt 不载入候选，也不需要 handoff。
         let mut gate_candidate = None;
         let mut write_checks = false;
         let mut rewrite_reason: Option<String> = None;
@@ -3398,7 +3398,7 @@ impl TaskRuntime {
                 });
             }
         }
-        // T120：第一次开跑（或要求改了重写）先单独开写检查 Attempt；候选与候选产物不载入。
+        // 第一次开跑（或要求改了重写）先单独开写检查 Attempt；候选与候选产物不载入。
         if write_checks {
             return self.start_write_check(&claim, &task, rewrite_reason).await;
         }
@@ -3462,7 +3462,7 @@ impl TaskRuntime {
             self.finish_or_fail(&claim, Ok(()));
             return false;
         }
-        // T120：检查已冻住的里程碑——程序先按冻结版跑可执行项（不经过模型、不堵效果泵），
+        // 检查已冻住的里程碑——程序先按冻结版跑可执行项（不经过模型、不堵效果泵），
         // 跑完再开只读 ThinAgent 核文字判据；结果逐条进报告（D183/D186）。
         if task.is_gate() && task.has_gate_checks() {
             let Some(candidate) = gate_candidate.clone() else {
@@ -4032,7 +4032,7 @@ impl TaskRuntime {
         Ok(ServiceHost::new(agent))
     }
 
-    /// T120：开写检查 Attempt 的会话：空目录、只读工具 + gate_checks_write、固定说明。
+    /// 开写检查 Attempt 的会话：空目录、只读工具 + gate_checks_write、固定说明。
     async fn open_check_writer(
         self: &Arc<Self>,
         gate: &Task,

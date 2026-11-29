@@ -292,7 +292,7 @@ pub(crate) async fn run_gate_commands(
 }
 
 impl TaskRuntime {
-    /// T120：里程碑第一次开跑（或要求改了要重写一版）——单独开写检查 Attempt（候选不载入，D183）。
+    /// 里程碑第一次开跑（或要求改了要重写一版）——单独开写检查 Attempt（候选不载入，D183）。
     pub(crate) async fn start_write_check(
         self: &Arc<Self>,
         claim: &EffectClaim,
@@ -430,7 +430,7 @@ impl TaskRuntime {
         false
     }
 
-    /// T120：写检查 Attempt 的任务书：只放被把关任务的要求、DoD 与要求版本（不放候选）。
+    /// 写检查 Attempt 的任务书：只放被把关任务的要求、DoD 与要求版本（不放候选）。
     ///
     /// 要求改了要重写一版时带上一版检查与重写原因，ThinAgent 在新要求上重写全量列表。
     pub(crate) fn check_writer_assignment_text(
@@ -476,7 +476,7 @@ impl TaskRuntime {
         value.to_string()
     }
 
-    /// T120：gate_checks_write 的写入：核对是写检查 Attempt，写并冻住检查，结束 Attempt 再排核验。
+    /// gate_checks_write 的写入：核对是写检查 Attempt，写并冻住检查，结束 Attempt 再排核验。
     pub(crate) fn write_checks_from_tool(
         &self,
         task_id: &TaskId,
@@ -541,7 +541,7 @@ impl TaskRuntime {
         ))
     }
 
-    /// T120：Kind 按用户要求改一版里程碑检查（记理由、版本加一、旧版留着，不出确认卡）。
+    /// Kind 按用户要求改一版里程碑检查（记理由、版本加一、旧版留着，不出确认卡）。
     pub(crate) fn rewrite_gate_checks_from_tool(
         &self,
         task_id: &TaskId,
@@ -581,7 +581,7 @@ impl TaskRuntime {
         ))
     }
 
-    /// T120：记下这次核验 Attempt 程序跑出的可执行结果（报告时合并进 checks）。
+    /// 记下这次核验 Attempt 程序跑出的可执行结果（报告时合并进 checks）。
     pub(crate) fn record_gate_check_results(
         &self,
         gate_id: &TaskId,
@@ -594,7 +594,7 @@ impl TaskRuntime {
             .insert(gate_id.as_str().to_owned(), (attempt_id, results));
     }
 
-    /// T120：取这次 Attempt 的可执行结果；Attempt 对不上就当没有。
+    /// 取这次 Attempt 的可执行结果；Attempt 对不上就当没有。
     pub(crate) fn gate_check_results_for(
         &self,
         gate_id: &TaskId,
@@ -608,7 +608,7 @@ impl TaskRuntime {
             .map(|(_, results)| results.clone())
     }
 
-    /// T120：报告写入之后清掉这份可执行结果。
+    /// 报告写入之后清掉这份可执行结果。
     pub(crate) fn clear_gate_check_results(&self, gate_id: &TaskId) {
         self.gate_check_results
             .lock()
@@ -616,7 +616,7 @@ impl TaskRuntime {
             .remove(gate_id.as_str());
     }
 
-    /// T120：里程碑核验——程序先按冻结版跑可执行项，跑完再开只读 ThinAgent 核文字判据。
+    /// 里程碑核验——程序先按冻结版跑可执行项，跑完再开只读 ThinAgent 核文字判据。
     ///
     /// 跑命令复用 D98 的 `run_gate_commands`（不经过模型、不堵效果泵）；可执行结果逐条进
     /// 核验任务书，报告时再合并进 checks（D183/D186）。
@@ -678,7 +678,7 @@ impl TaskRuntime {
         }
     }
 
-    /// T120：核验 Attempt 的任务书：被把关任务的要求/DoD、候选事实、冻结检查与可执行结果。
+    /// 核验 Attempt 的任务书：被把关任务的要求/DoD、候选事实、冻结检查与可执行结果。
     pub(crate) fn verification_assignment_text(
         &self,
         gate: &Task,

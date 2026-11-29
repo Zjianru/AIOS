@@ -2,6 +2,6 @@
 import type { TaskReadGateCheckItem } from "./TaskReadGateCheckItem";
 
 /**
- * T120：检查的一版（逐条项 + 理由 + 时间）。
+ * 检查的一版（逐条项 + 理由 + 时间）。
  */
 export type TaskReadGateCheckVersion = { version: number, requirementVersion: number, items: Array<TaskReadGateCheckItem>, reason?: string, at: number, };

@@ -2,7 +2,7 @@
 import type { TaskReadGateCheckVersion } from "./TaskReadGateCheckVersion";
 
 /**
- * T120：里程碑检查事实的只读视图（绑要求版本 + 版本链）。
+ * 里程碑检查事实的只读视图（绑要求版本 + 版本链）。
  */
 export type TaskReadGateChecksView = { version: number, requirementVersion: number, frozenAt: number,
 /**
