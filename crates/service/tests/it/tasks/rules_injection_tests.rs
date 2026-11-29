@@ -157,7 +157,10 @@ async fn kind_gets_a_projects_rules_only_on_the_turn_from_its_project_page() {
     let plain = fixture.router.bodies(false).pop().expect("普通轮请求");
     assert!(!plain.contains(RULE_A), "普通轮不能注入甲项目规则");
     assert!(!plain.contains(RULE_B), "普通轮不能注入乙项目规则");
-    assert!(!plain.contains("<project-rules"));
+    assert!(
+        !plain.contains("[page-context project:"),
+        "普通轮没有项目页来源"
+    );
 
     // 从甲项目页来的那一轮：带甲的规则、不带乙的；只注入一份。
     fixture.router.push_kind(crate::common::text_sse("看过了"));
@@ -175,7 +178,7 @@ async fn kind_gets_a_projects_rules_only_on_the_turn_from_its_project_page() {
     crate::common::wait_turns(&fixture.host, fixture.data(), 2).await;
     let body_a = fixture.router.bodies(false).pop().expect("甲项目页请求");
     assert!(
-        body_a.contains("<project-rules project:"),
+        body_a.contains(&format!("<project-rules project:{project_a}>")),
         "项目页那一轮要带项目规则块"
     );
     assert!(body_a.contains(RULE_A), "甲项目页那一轮要看到甲的规则");
