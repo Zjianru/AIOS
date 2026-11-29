@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::protocol::WorkResponse;
+use crate::settings;
 use tasks::{EffectKind, ReportState, Stage, Store, Task};
 
 const KIND_RESUME: &str = "resume";
@@ -89,6 +90,41 @@ pub struct WorkGraphFact {
     /// T105：最底层子任务 closed/全部；没有子任务为 None。
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "progress")]
     pub progress: Option<GraphProgress>,
+    /// T105：生效的两条线/颜色/拖线行；子任务图没有为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<LineFact>,
+}
+
+/// T105：总任务卡上的线事实（生效值 = 本任务覆盖 + 设置默认）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct LineFact {
+    pub cost_limit_cents: Option<i64>,
+    pub deadline_at: Option<i64>,
+    pub yellow_pct: u8,
+    pub red_pct: u8,
+    pub color: bool,
+    pub notify: bool,
+    /// 哪些项是本任务单独改过的（空 = 全跟默认）。
+    #[serde(default)]
+    pub owned: Vec<String>,
+    /// 时间线用掉百分比；没有期限为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_pct: Option<u8>,
+    /// green / yellow / red；花费未知时按时间线。
+    pub zone: String,
+    /// 拖线那件（没做完的叶子里开得最久的）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drag: Option<DragFact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DragFact {
+    pub title: String,
+    pub hours: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_cents: Option<i64>,
 }
 
 /// T105：总任务做到几成（最底层叶子口径）。
@@ -515,6 +551,8 @@ fn project_graphs(
     all: &[Task],
     by_id: &HashMap<String, Task>,
     facts: &[TaskFact],
+    settings: &settings::Settings,
+    now: i64,
 ) -> Vec<WorkGraphFact> {
     let mut graphs = Vec::new();
     for root in all.iter().filter(|task| {
@@ -645,11 +683,96 @@ fn project_graphs(
                 total: leaves.len() as u32,
             })
         };
+        let owned = {
+            let mut owned = Vec::new();
+            if root.red_line.cost_limit_cents.is_some() {
+                owned.push("cost".to_owned());
+            }
+            if root.red_line.deadline_at.is_some() {
+                owned.push("deadline".to_owned());
+            }
+            if root.red_line.yellow_pct.is_some() {
+                owned.push("yellowPct".to_owned());
+            }
+            if root.red_line.red_pct.is_some() {
+                owned.push("redPct".to_owned());
+            }
+            if root.red_line.color.is_some() {
+                owned.push("color".to_owned());
+            }
+            if root.red_line.notify.is_some() {
+                owned.push("notify".to_owned());
+            }
+            owned
+        };
+        let yellow_pct = root.red_line.yellow_pct.unwrap_or(settings.exec.yellow_pct);
+        let red_pct = root.red_line.red_pct.unwrap_or(settings.exec.red_pct);
+        let color = root.red_line.color.unwrap_or(settings.exec.color);
+        let notify = root.red_line.notify.unwrap_or(settings.exec.notify);
+        let deadline_at = root.red_line.deadline_at;
+        let time_pct = deadline_at.filter(|end| *end > root.created_at).map(|end| {
+            let used = (now - root.created_at).max(0);
+            let total = end - root.created_at;
+            (((used * 100) / total).clamp(0, 100)) as u8
+        });
+        let done_frac = progress
+            .map(|value| {
+                if value.total == 0 {
+                    0.0
+                } else {
+                    f64::from(value.done) / f64::from(value.total)
+                }
+            })
+            .unwrap_or(0.0);
+        let yellow_at = f64::from(yellow_pct) + (100.0 - f64::from(yellow_pct)) * done_frac;
+        let red_at = f64::from(red_pct) + (100.0 - f64::from(red_pct)) * done_frac;
+        let zone = match time_pct {
+            Some(pct) if f64::from(pct) >= red_at => "red",
+            Some(pct) if f64::from(pct) >= yellow_at => "yellow",
+            _ => "green",
+        }
+        .to_owned();
+        let drag = facts
+            .iter()
+            .filter(|fact| fact.stage != "closed")
+            .filter(|fact| {
+                let mut cursor = fact.parent.as_deref();
+                while let Some(id) = cursor {
+                    if id == root.id.as_str() {
+                        return true;
+                    }
+                    cursor = facts
+                        .iter()
+                        .find(|item| item.id == id)
+                        .and_then(|item| item.parent.as_deref());
+                }
+                false
+            })
+            .filter_map(|fact| fact.running_since.map(|since| (fact, since)))
+            .min_by_key(|(_, since)| *since)
+            .map(|(fact, since)| DragFact {
+                title: fact.title.clone(),
+                hours: (((now - since).max(0) / 3_600_000) as u32),
+                cost_cents: None,
+            });
+        let line = Some(LineFact {
+            cost_limit_cents: root.red_line.cost_limit_cents,
+            deadline_at,
+            yellow_pct,
+            red_pct,
+            color,
+            notify,
+            owned,
+            time_pct,
+            zone,
+            drag,
+        });
         graphs.push(WorkGraphFact {
             id: root.id.as_str().to_owned(),
             title: root.title.clone(),
             edges,
             progress,
+            line,
         });
     }
     graphs.sort_by(|left, right| left.id.cmp(&right.id));
@@ -697,6 +820,22 @@ pub(crate) fn snapshot(
     events: &[session::Event],
     pending_questions: &[agent::Question],
     now: i64,
+) -> Result<WorkResponse, tasks::TaskError> {
+    snapshot_with_settings(
+        store,
+        events,
+        pending_questions,
+        now,
+        &settings::Settings::default(),
+    )
+}
+
+pub(crate) fn snapshot_with_settings(
+    store: &Store,
+    events: &[session::Event],
+    pending_questions: &[agent::Question],
+    now: i64,
+    settings: &settings::Settings,
 ) -> Result<WorkResponse, tasks::TaskError> {
     let all = store.all_tasks()?;
     let by_id: HashMap<String, Task> = all
@@ -958,7 +1097,7 @@ pub(crate) fn snapshot(
             .then_with(|| right.at.cmp(&left.at))
             .then_with(|| left.title.cmp(&right.title))
     });
-    let graphs = project_graphs(&all, &by_id, &facts);
+    let graphs = project_graphs(&all, &by_id, &facts, settings, now);
     Ok(WorkResponse {
         generated_at: now,
         tasks: facts,
@@ -1049,8 +1188,15 @@ impl crate::root_lifecycle::RootHost {
                 None => (Vec::new(), Vec::new()),
             }
         };
-        let mut response = snapshot(runtime.tasks_store(), &events, &pending, now_millis())
-            .map_err(|error| crate::error::ServiceError::TaskUnavailable(error.to_string()))?;
+        let settings = settings::load(&self.options.data_dir);
+        let mut response = snapshot_with_settings(
+            runtime.tasks_store(),
+            &events,
+            &pending,
+            now_millis(),
+            &settings,
+        )
+        .map_err(|error| crate::error::ServiceError::TaskUnavailable(error.to_string()))?;
         if let Ok(waits) = runtime.calendar_pause_waits() {
             merge_waits(&mut response, waits);
         }
