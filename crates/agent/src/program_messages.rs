@@ -153,6 +153,33 @@ mod tests {
         assert!(is_kind_message(&kind));
     }
 
+    /// 同一份消息集合，五个消费方要判得一样。五处都只读这两个 helper
+    /// （ledger/dream/memory 索引用 is_typed_user_message，inbox 放回与气泡读 origin=user，
+    /// session_host 的卡片回答用 is_typed_user_message，fixed_block 的 real_user 也用它）。
+    #[test]
+    fn shared_fixture_is_judged_the_same_by_all_five_consumers() {
+        let typed = Message::user_text_with_request_id("用户的话", "uuid-1")
+            .with_origin(MessageOrigin::User);
+        let kind = Message::assistant(vec![], "deepseek", "deepseek-flash");
+        let program = program("任务报回", "task-report:t:r", "steer");
+        let relay_with_user_shape =
+            Message::user_text_with_request_id("程序注入但 rpc 像 uuid", "uuid-2")
+                .with_origin(MessageOrigin::program("follow-up"));
+
+        for (message, user, is_program, is_kind) in [
+            (&typed, true, false, false),
+            (&kind, false, false, true),
+            (&program, false, true, false),
+            (&relay_with_user_shape, false, true, false),
+        ] {
+            // ledger（原话核对）、dream（读窗口）、memory 索引、session_host（卡片回答）、
+            // fixed_block（真实用户消息）——五处同一个判断。
+            assert_eq!(is_typed_user_message(message), user);
+            assert_eq!(is_program_message(message), is_program);
+            assert_eq!(is_kind_message(message), is_kind);
+        }
+    }
+
     #[test]
     fn origin_wins_over_legacy_rpc_shape() {
         // 程序注入但 rpcId 不长在前缀表里：以 origin 为准，不再按形状误判。
