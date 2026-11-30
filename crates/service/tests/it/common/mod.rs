@@ -216,12 +216,26 @@ impl SequenceResponder {
     }
 }
 
+/// 任何 HTTP 响应都先叫醒等待者：等 mock 请求到达的测试不按时间轮询。
+pub struct PokeRespond(pub ResponseTemplate);
+
+impl Respond for PokeRespond {
+    fn respond(&self, _request: &Request) -> ResponseTemplate {
+        service::test_wake::poke();
+        self.0.clone()
+    }
+}
+
 impl Respond for SequenceResponder {
     fn respond(&self, _request: &Request) -> ResponseTemplate {
-        self.responses
+        let response = self
+            .responses
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front()
-            .unwrap_or_else(|| ResponseTemplate::new(500))
+            .unwrap_or_else(|| ResponseTemplate::new(500));
+        // 等 mock 请求的测试不按时间轮询：请求到达也叫醒等待者重查。
+        service::test_wake::poke();
+        response
     }
 }

@@ -2661,6 +2661,8 @@ impl TaskRuntime {
                 }
             }
             self.pump_wakes.fetch_add(1, Ordering::SeqCst);
+            // 计数改完再叫醒：等泵次数的测试醒来看到的是已经加过的数。
+            crate::notify_test_waiters();
         }
     }
 

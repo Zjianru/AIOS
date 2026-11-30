@@ -828,12 +828,12 @@ async fn 打断判断用本轮冻结的连接和模型不用会变的当前选�
 async fn 跨连接切换后屏蔽判断用根会话冻结的连接不用当前选择() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(
+        .respond_with(crate::common::PokeRespond(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(TEXT_SSE)
                 .set_delay(Duration::from_secs(10)),
-        )
+        ))
         .expect(1)
         .mount(&server)
         .await;
@@ -877,6 +877,23 @@ async fn 跨连接切换后屏蔽判断用根会话冻结的连接不用当前�
             _ = tokio::time::sleep_until(deadline) => panic!("A 的一轮已经出站"),
         }
     }
+    // 等这一轮真正进入 step/start（模型调用已开）：屏蔽落在这之后才保证命中在跑的一轮，
+    // 比固定 sleep 更准、也不靠时间窗。
+    let root_id = root_session_id(dir.path());
+    crate::common::wait_for("这一轮进入 step/start", || {
+        session::SessionStore::open_read_only(dir.path(), &root_id).is_ok_and(|store| {
+            store.events().iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    session::EventKind::StepStart { turn: 1, step: 1 }
+                )
+            })
+        })
+    })
+    .await;
+    // 假服务器这一轮故意延迟 10 秒；等模型请求进入它在等响应头的窗口（固定延迟，
+    // 属「假服务器延迟」，不是按时间轮询状态）。取消钩子在这个窗口里才稳定生效。
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     let requests = server.received_requests().await.expect("请求记录");
     assert_eq!(requests.len(), 1, "A 的一轮已经出站");
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("body json");
