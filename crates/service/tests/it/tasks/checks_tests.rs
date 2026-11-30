@@ -522,6 +522,12 @@ async fn executable_checks_run_by_program_before_the_reviewer() {
     );
 
     // 结果卡 relay 带冻结版、逐条项与逐条结果（形状照程序门，前端按 kind 渲染）。
+    crate::common::wait_for("门的结果卡 relay", || {
+        relay_messages(&crate::common::read_root_events(data.path()))
+            .iter()
+            .any(|(_, body)| body["task"]["id"] == gate.id.as_str())
+    })
+    .await;
     let events = crate::common::read_root_events(data.path());
     let relays = relay_messages(&events);
     let (_, card) = relays

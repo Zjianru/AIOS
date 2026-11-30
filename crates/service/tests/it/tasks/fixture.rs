@@ -213,10 +213,7 @@ impl Router {
     }
 
     pub(super) fn take_thin_script(&self, body: &str) -> Option<String> {
-        let Some((task_id, title)) = assignment_identity(body) else {
-            eprintln!("DEBUG thin: no identity");
-            return None;
-        };
+        let (task_id, title) = assignment_identity(body)?;
         if let Some(script) = self
             .state
             .thin_by_task
@@ -227,15 +224,12 @@ impl Router {
         {
             return Some(script);
         }
-        let script = self
-            .state
+        self.state
             .thin_by_title
             .lock()
             .unwrap()
             .get_mut(&title)
-            .and_then(VecDeque::pop_front);
-        eprintln!("DEBUG thin: id={task_id} title={title} found={}", script.is_some());
-        script
+            .and_then(VecDeque::pop_front)
     }
 
     pub(super) fn bodies(&self, thin: bool) -> Vec<String> {

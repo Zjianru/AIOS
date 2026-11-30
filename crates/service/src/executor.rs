@@ -4303,6 +4303,7 @@ impl TaskRuntime {
                             .await;
                         // 收尾的宿主/会话事实都落完再叫醒，等待者醒来看到的是新状态。
                         crate::notify_test_waiters();
+                        runtime.watch_turn_settles(conversation.as_str());
                     }
                     Ok(AgentEvent::JobCompleted { .. }) => {
                         runtime.finish_retained_if_idle(conversation.as_str());
@@ -4321,6 +4322,28 @@ impl TaskRuntime {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
+        });
+    }
+
+    /// 回合结束后宿主相位可能比 TurnEnded 事件晚一拍落定；测试里的「不在跑」等待
+    /// 靠这个补一次叫醒（只影响测试/调试构建，release 不排这个任务）。
+    #[cfg(any(test, debug_assertions))]
+    fn watch_turn_settles(&self, conversation: &str) {
+        let host = {
+            let running = self.running.lock().expect("thinagent 表锁被毒化");
+            running.get(conversation).map(|entry| Arc::clone(&entry.host))
+        };
+        let Some(host) = host else {
+            return;
+        };
+        tokio::spawn(async move {
+            for _ in 0..100_000 {
+                if !host.agent().is_running() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            crate::notify_test_waiters();
         });
     }
 

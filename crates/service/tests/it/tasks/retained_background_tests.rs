@@ -200,19 +200,18 @@ async fn after_report_stop_retains_and_a_later_immediate_stop_kills() {
     let pid_file = fixture.cwd.path().join("shell.pid");
     wait_until("后台命令写 pid", || pid_file.exists()).await;
     // 等这一轮真正结束（后台命令还在时会保留 Attempt/席位），收尾停落在空闲会话上，结算确定。
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         let header = task_read(&fixture, &task).await;
-        eprintln!("DEBUG header running={} background={}", header.running, header.background_running);
         if !header.running {
             break;
         }
         tokio::select! {
             _ = notified => {}
-            _ = tokio::time::sleep_until(deadline) => panic!("这一轮真正结束"),
+            _ = tokio::time::sleep_until(deadline) => panic!("这一轮真正结束：{header:?}"),
         }
     }
     // 收尾停：这一轮还没报、Attempt 未结束，不杀后台命令，转 retained。
