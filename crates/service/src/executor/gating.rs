@@ -12,6 +12,25 @@ pub(crate) struct RunningGate {
     pub(crate) cancelled: AtomicBool,
 }
 
+/// 门跑命令的目录：被把关任务开了工作树时，换到工作树里的同样相对位置跑
+/// （D86/D183：门核的必须是工作树里的成果）。
+fn gate_run_cwd(store: &tasks::Store, gate: &tasks::Task) -> std::path::PathBuf {
+    let Some(guarded) = gate
+        .needs
+        .first()
+        .and_then(|need| store.task(&need.from).ok().flatten())
+    else {
+        return gate.effective_cwd().to_path_buf();
+    };
+    let Some(worktree) = &guarded.worktree_state else {
+        return gate.effective_cwd().to_path_buf();
+    };
+    match gate.cwd.strip_prefix(&guarded.cwd) {
+        Ok(relative) if !relative.as_os_str().is_empty() => worktree.root.join(relative),
+        _ => worktree.cwd.clone(),
+    }
+}
+
 pub(crate) fn task_read_gate_checks(
     checks: &[GateCheck],
 ) -> Vec<crate::protocol::TaskReadGateCheck> {
@@ -651,7 +670,7 @@ impl TaskRuntime {
                 });
             }
         }
-        let cwd = task.effective_cwd().to_path_buf();
+        let cwd = gate_run_cwd(&self.store, &task);
         let (mut results, _) = run_gate_commands(&registry, &commands, &cwd, &running).await;
         for (position, result) in results.iter_mut().enumerate() {
             let item_index = executable_indices
@@ -977,7 +996,7 @@ impl TaskRuntime {
             }
         };
         let commands = task.gate_commands().to_vec();
-        let cwd = task.effective_cwd().to_path_buf();
+        let cwd = gate_run_cwd(&self.store, &task);
         // 跑命令这一段与里程碑可执行检查共用 run_gate_commands（D186：复用 D98 跑法，不另写）。
         let (checks, undetermined) = run_gate_commands(&registry, &commands, &cwd, &running).await;
         cleanup(&self);

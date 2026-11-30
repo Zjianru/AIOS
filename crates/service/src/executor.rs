@@ -243,16 +243,9 @@ Do not report progress, and do not claim work you did not do."
     )
 }
 
-/// 写检查 Attempt 的工具名单（只读 + 写检查；没有 bash/write/web，读不到候选路径）。
-const CHECK_WRITER_TOOLS: [&str; 7] = [
-    "read",
-    "glob",
-    "grep",
-    "skill",
-    "todo_write",
-    "task_report",
-    "gate_checks_write",
-];
+/// 写检查 Attempt 的工具名单（D183：只给写检查本身和载入技能；没有读文件、搜索、
+/// 跑命令，也读不到候选路径）。
+const CHECK_WRITER_TOOLS: [&str; 3] = ["skill", "task_report", "gate_checks_write"];
 
 /// 写检查 Attempt 的固定说明（D183：候选与候选产物不载入）。
 const CHECK_WRITER_POLICY: &str = "You are AIOS's check-writer for one milestone gate. The guarded task's requirement and DoD are the whole scope; write the checks that will judge future candidates against them. The candidate and everything it produced are NOT loaded in this attempt and you must not look for them or reconstruct them. For each check: if a command can test it, make it executable and give the command the program will run; otherwise write a criteria text a separate read-only reviewer will check. Copy the checks from the requirement and DoD exactly: do not weaken them, do not add requirements the user did not ask for, and do not infer hidden tests. Call gate_checks_write exactly once with the full list. After it succeeds, stop immediately: do not call other tools, do not report, do not continue working.";
