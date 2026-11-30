@@ -372,3 +372,99 @@ async fn the_add_capability_card_writes_only_that_task_and_reaches_the_next_requ
     })
     .await;
 }
+
+/// 第 23 条：任务图的子任务继承父任务的授权；web 已就绪但图没授权时，
+/// 图子任务的工具表和技能目录都不出现 web。
+#[tokio::test]
+async fn a_graph_subtask_without_web_authorization_stays_local() {
+    let server = MockServer::start().await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let router = Router::new();
+    mount(&server, &router).await;
+    router.enable_graph_kind();
+    let host = open_graph_host(&server, data.path(), cwd.path()).await;
+    // web 已就绪：子任务若漏继承授权，就会拿到联网能力。
+    save_search_key(data.path());
+    router.push_thin_for_title("先查行数", todo_call(1));
+    router.push_thin_for_title("先查行数", ready_report(2));
+    router.push_thin_for_title("先查行数", crate::common::text_sse("done"));
+    host.dispatch(Call::Send(send(
+        &host,
+        "kind-graph",
+        "先查 notes.md 有几行，再把行数写进 other.txt",
+    )))
+    .await
+    .expect("发送");
+    wait_until("建图", || {
+        tasks_store(data.path())
+            .task_ids()
+            .map(|ids| ids.len() == 3)
+            .unwrap_or(false)
+    })
+    .await;
+    crate::common::wait_turns(&host, data.path(), 1).await;
+    wait_until("出图确认卡", || {
+        crate::common::read_root_events(data.path())
+            .iter()
+            .any(|event| {
+                matches!(
+                    &event.kind,
+                    session::EventKind::ToolResult { message, meta: Some(_), .. }
+                        if message.tool_call_id.as_deref() == Some("call-graph-card")
+                )
+            })
+    })
+    .await;
+
+    let store = tasks_store(data.path());
+    let root = graph_root(&store);
+    assert_eq!(
+        root.authorized.as_deref(),
+        Some([].as_slice()),
+        "图根没授权 web"
+    );
+    let children = store.children(&root.id).expect("子任务");
+    assert_eq!(children.len(), 2);
+    for child in &children {
+        assert_eq!(
+            child.authorized.as_deref(),
+            Some([].as_slice()),
+            "子任务要继承父任务授权：{}",
+            child.title
+        );
+    }
+
+    let _ = host
+        .dispatch(Call::CardAct(CardActRequest {
+            call_id: "call-graph-card".to_owned(),
+            verb: CardVerb::Confirm,
+            option: Some("confirm".to_owned()),
+            note: None,
+            report_id: None,
+        }))
+        .await
+        .expect("确认图");
+    wait_until("第一个子任务发第一次请求", || {
+        task_bodies(&router, "先查行数").len() == 1
+    })
+    .await;
+    let body = task_bodies(&router, "先查行数").remove(0);
+    assert!(
+        !has_web_tools(&body),
+        "没授权 web 的图子任务工具表不能有 web：{body}"
+    );
+    assert!(
+        !body.contains("- `web`:"),
+        "没授权 web 的图子任务技能目录里不能有 web：{body}"
+    );
+    wait_until("第一个子任务收尾", || {
+        store
+            .task(&children[0].id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_report().map(|report| report.state))
+            == Some(tasks::ReportState::Ready)
+    })
+    .await;
+}

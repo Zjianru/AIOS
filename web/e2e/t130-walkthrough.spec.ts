@@ -32,14 +32,18 @@ async function taskIdOf(fixture: { dataDir: string }): Promise<string> {
   throw new Error('根会话日志里等不到 task_accept 的任务 id');
 }
 
-test('T130 walkthrough：首页、和 Kind 说一句、开一个任务对话', async ({ page, request }) => {
+test('walkthrough：首页、和 Kind 说一句、开一个任务对话', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ taskResult: 'live' });
   try {
-    await page.goto(urlOf(fixture));
-    await expect(page.getByPlaceholder('和 Kind 说…')).toBeVisible({ timeout: 20_000 });
+    // 首页是「现在」，不是 Kind。
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#now');
+    await expect(page.locator('[data-scene-page="now"]')).toBeVisible({ timeout: 20_000 });
     await page.screenshot({ path: 'test-results/t130-home.png', fullPage: true });
 
+    // 和 Kind 说一句：Kind 页只在对话里用。
+    await page.goto(urlOf(fixture));
+    await expect(page.getByPlaceholder('和 Kind 说…')).toBeVisible({ timeout: 20_000 });
     await send(page, TITLE);
     const taskId = await taskIdOf(fixture);
     for (let attempt = 0; attempt < 200; attempt += 1) {

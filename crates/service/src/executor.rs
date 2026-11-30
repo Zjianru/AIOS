@@ -4908,7 +4908,7 @@ impl TaskRuntime {
                     quote: Some(quote.clone()),
                     quote_source: Some(quote_source.clone()),
                     kind_note: kind_note.clone(),
-                    authorized: None,
+                    authorized: Some(capabilities.clone()),
                     title: item.title,
                     requirement: item.requirement,
                     dod: item.dod,
