@@ -1,13 +1,13 @@
-//! T129 .8 四页真内核走查：工作页 / Office 预览 / 监控 / 设置›联网搜索。
-//! 走查把每页截图写进 T129/evidence/walkthrough/，并断言关键内容在场。
-import { mkdir, readFileSync } from 'node:fs';
+//! 四页真内核走查：工作页 / Office 预览 / 监控 / 设置›联网搜索。
+//! 截图目录由 AIOS_EVIDENCE_DIR 指定，断言每页关键内容在场。
+import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, expect } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const OUT = path.resolve(HERE, '../../../aios-work/T129/evidence/walkthrough');
+const OUT = process.env.AIOS_EVIDENCE_DIR ?? path.resolve(HERE, '..', 'test-results', 'walkthrough');
 const OFFICE = path.join(HERE, 'fixtures', 'office');
 
 async function sendOfficeFile(request: any, fixture: KernelFixture, name: string) {
@@ -30,9 +30,9 @@ async function sendOfficeFile(request: any, fixture: KernelFixture, name: string
   expect(response.ok()).toBeTruthy();
 }
 
-test('T129 四页走查：工作页 / Office 预览 / 监控 / 设置联网搜索', async ({ page, request }) => {
+test('四页走查：工作页 / Office 预览 / 监控 / 设置联网搜索', async ({ page, request }) => {
   test.setTimeout(240_000);
-  await mkdir(OUT, { recursive: true });
+  mkdirSync(OUT, { recursive: true });
   const fixture = await startKernelFixture();
   const url = (hash: string) =>
     fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + hash;
@@ -68,7 +68,7 @@ test('T129 四页走查：工作页 / Office 预览 / 监控 / 设置联网搜�
     await expect(webSearch).toBeVisible({ timeout: 30_000 });
     await webSearch.scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(OUT, '04-settings-web-search.png'), fullPage: true });
-    console.log('T129_WALKTHROUGH_OK');
+    console.log('WALKTHROUGH_OK');
   } finally {
     await fixture.close();
   }

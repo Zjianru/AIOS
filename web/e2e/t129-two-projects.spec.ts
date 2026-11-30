@@ -1,4 +1,4 @@
-//! T129.13：两个项目各跑一段，监控选项目时「在忙」= 这个项目自己的时间环，
+//! 两个项目各跑一段，监控选项目时「在忙」= 这个项目自己的时间环，
 //! 和「全部项目」不同（真内核：真任务库、真 ThinAgent 会话、真监控快照）。
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';

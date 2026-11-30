@@ -1,4 +1,4 @@
-//! T129.15：联网搜索来源写 health 后，设置页不刷新就出现「冷却到」。
+//! 联网搜索来源写 health 后，设置页不刷新就出现「冷却到」。
 //!
 //! 真内核 + 真设置读口：假 Exa 回 429，Kind 这一搜把 Exa 推到冷却；
 //! 设置页开着（另一个标签）收到 settings/changed 后当场重读来源行。
@@ -59,7 +59,7 @@ test('搜索来源冷却：设置页开着，429 之后不刷新出现「冷却�
     await page.getByPlaceholder('和 Kind 说…').fill('帮我搜一下 AIOS 的原生工具');
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(page.locator('[data-kind="assistant-answer"]').last()).toContainText(
-      '（T014.7 e2e 回放）搜到了',
+      '搜到了',
       { timeout: 90_000 },
     );
     await expect(page.getByRole('button', { name: '停止', exact: true })).toHaveCount(0, {
