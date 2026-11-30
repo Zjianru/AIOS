@@ -3,7 +3,6 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use reqwest::Url;
-use tokio::net::lookup_host;
 use tools::ToolFailure;
 
 /// 读网页的 URL 上限（照 DSH）。
@@ -36,25 +35,6 @@ pub(super) fn validate_parsed_url(url: &Url) -> Result<(), FetchError> {
     Ok(())
 }
 
-/// 解析目标主机，回环、内网、链路本地、未指定地址、保留地址和 AIOS 自己的监听地址都拒绝。
-pub(super) async fn check_fetch_address(
-    url: &Url,
-    self_addr: Option<&std::sync::OnceLock<SocketAddr>>,
-) -> Result<(), FetchError> {
-    let port = url.port_or_known_default().ok_or(FetchError::InvalidUrl)?;
-    let self_addr = self_addr.and_then(|cell| cell.get().copied());
-    let addresses = resolve_addresses(url, port).await?;
-    for address in addresses {
-        if let Some(blocked) = classify_address(address) {
-            return Err(FetchError::Blocked(blocked));
-        }
-        if is_self_address(address, port, self_addr) {
-            return Err(FetchError::SelfAddress);
-        }
-    }
-    Ok(())
-}
-
 /// URL 里直接写 IP 的请求照旧在请求前判：reqwest 对 IP 字面量不调解析器，
 /// 直连路径没有解析器这一道；域名不在这里解析。
 pub(super) fn check_literal_address(
@@ -67,6 +47,13 @@ pub(super) fn check_literal_address(
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
     let Ok(address) = host.parse::<IpAddr>() else {
+        // 代理路径不看 DNS，只挡明显的本机名；其他域名交给代理解析（网络出口归宿主）。
+        if host.eq_ignore_ascii_case("localhost")
+            || host.to_ascii_lowercase().ends_with(".localhost")
+            || host.to_ascii_lowercase().ends_with(".local")
+        {
+            return Err(FetchError::Blocked(BlockedAddress::Loopback));
+        }
         return Ok(());
     };
     let port = url.port_or_known_default().ok_or(FetchError::InvalidUrl)?;
@@ -78,29 +65,6 @@ pub(super) fn check_literal_address(
         return Err(FetchError::SelfAddress);
     }
     Ok(())
-}
-
-/// 域名解析成所有候选地址；解析不出来要报错，不静默跳过。
-async fn resolve_addresses(url: &Url, port: u16) -> Result<Vec<IpAddr>, FetchError> {
-    let host = url.host_str().ok_or(FetchError::InvalidUrl)?;
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(address) = host.parse::<IpAddr>() {
-        return Ok(vec![address]);
-    }
-    let mut addresses = Vec::new();
-    for resolved in lookup_host((host, port))
-        .await
-        .map_err(|_| FetchError::Resolve)?
-    {
-        addresses.push(resolved.ip());
-    }
-    if addresses.is_empty() {
-        return Err(FetchError::Resolve);
-    }
-    Ok(addresses)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
