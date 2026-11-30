@@ -240,7 +240,10 @@ async fn dispatched_task_freezes_the_kind_conversations_current_selection() {
     let store = tasks_store(data.path());
     let task = one_task(&store);
     assert_eq!(task.model.connection, selection.connection);
-    assert_eq!(task.model.model, selection.model, "任务模型 = Kind 当前选择");
+    assert_eq!(
+        task.model.model, selection.model,
+        "任务模型 = Kind 当前选择"
+    );
     assert_eq!(
         task.model.effort_wanted, selection.effort_wanted,
         "任务档 = Kind 当前选择"
