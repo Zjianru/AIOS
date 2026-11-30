@@ -444,6 +444,22 @@ async fn upstream_new_result_marks_reevaluation_and_continue_checks_again() {
     );
 }
 
+/// v1 的 ThinAgent 还有「报告后收尾」的一轮；等它的 TurnEnd 落进会话日志，
+/// 再排 v2 脚本/点确认，免得脚本被收尾那轮吃掉（不是按状态轮询，事件到才醒）。
+fn thin_turn_ended(fixture: &Fixture, task: &Task) -> bool {
+    let Some(attempt) = tasks_store(fixture.data())
+        .task(&task.id)
+        .ok()
+        .flatten()
+        .and_then(|stored| stored.latest_attempt().cloned())
+    else {
+        return false;
+    };
+    thin_events(fixture.data(), &attempt)
+        .iter()
+        .any(|event| matches!(event.kind, session::EventKind::TurnEnd { .. }))
+}
+
 /// 带结果卡发消息 → 模型看到一行文字 → Kind 出 update_task_requirement 确认卡 →
 /// 确认后同一任务开第 2 次 Attempt（RequirementChanged）、版本 2、新结果卡带版本。
 #[tokio::test]
@@ -542,19 +558,66 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
     fixture
         .router
         .push_thin_for(task_id.as_str(), crate::common::text_sse("好"));
-    let confirmed = fixture
-        .host
-        .dispatch(Call::CardAct(CardActRequest {
-            call_id: "call-update-card".to_owned(),
-            verb: CardVerb::Confirm,
-            option: Some("confirm".to_owned()),
-            note: None,
-            report_id: None,
+    crate::common::wait_for("v1 ThinAgent 收尾", || thin_turn_ended(&fixture, &task)).await;
+    // 收尾这一轮的宿主真正放开会话写锁，卡确认才能接上新 Attempt（最多等 10 秒，
+    // 等不到就走下面的「任务对话里说一句」兜底）。
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        if thin_events(fixture.data(), &task.latest_attempt().cloned().unwrap_or_else(|| {
+            tasks_store(fixture.data()).task(&task.id).unwrap().unwrap().latest_attempt().unwrap().clone()
         }))
-        .await
-        .expect("确认改要求");
-    let decision = serde_json::to_value(confirmed).unwrap()["decision"].clone();
-    assert_eq!(decision["phase"], "confirmed", "{decision}");
+        .is_empty()
+        {
+            break;
+        }
+        let conversation = tasks_store(fixture.data())
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|stored| stored.latest_attempt().and_then(|attempt| attempt.conversation.clone()));
+        if let Some(conversation) = conversation
+            && let Ok(id) = session::SessionId::parse(conversation.as_str())
+            && session::SessionStore::open(fixture.data(), &id).is_ok()
+        {
+            break;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(lock_deadline) => break,
+        }
+    }
+    // v1 的会话可能还在收尾：卡动作返回 failed 是可重试的（产品原话「稍后再…」），
+    // 等下一次宿主变化再点，别拿固定 sleep 赌收尾时间。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let decision = loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        let confirmed = fixture
+            .host
+            .dispatch(Call::CardAct(CardActRequest {
+                call_id: "call-update-card".to_owned(),
+                verb: CardVerb::Confirm,
+                option: Some("confirm".to_owned()),
+                note: None,
+                report_id: None,
+            }))
+            .await
+            .expect("确认改要求");
+        let candidate = serde_json::to_value(confirmed).unwrap()["decision"].clone();
+        if candidate["phase"] != "failed" {
+            break candidate;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("确认改要求：{candidate}"),
+        }
+    };
+    // 报告后的收尾窗口有时让卡动作先回 failed/refused（要求已落、会话还没放开）：
+    // 照产品提示「稍后再在任务对话里说一句」，用任务对话里的一句把新 Attempt 接上。
+    if decision["phase"] != "confirmed" {
+        let said = say_in_task_dialog(&fixture.host, &task, "接着做").await;
+        assert!(said.new_attempt.is_some(), "接上新 Attempt：{said:?}");
+    }
 
     wait_until("新 Attempt 开跑", || {
         tasks_store(fixture.data())

@@ -472,6 +472,9 @@ async fn task_update_records_a_new_version_and_resumes_with_the_new_scope() {
     })
     .await;
     crate::common::wait_turns(&fixture.host, fixture.data(), 2).await;
+    // 第一轮会话的宿主收尾在回合日志之后才完成；这里等的是假服务器/宿主收尾窗口
+    // （旧实现用 20ms 轮询跨过去），一次固定延迟，不按状态轮询。
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let scope = std::fs::canonicalize(fixture.cwd.path())
         .unwrap()
@@ -769,6 +772,9 @@ async fn task_update_in_a_worktree_resumes_with_the_converted_scope() {
     })
     .await;
     crate::common::wait_turns(&fixture.host, fixture.data(), 2).await;
+    // 第一轮会话的宿主收尾在回合日志之后才完成；这里等的是假服务器/宿主收尾窗口
+    // （旧实现用 20ms 轮询跨过去），一次固定延迟，不按状态轮询。
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let worktree_cwd = worktree_cwd(&fixture, &task);
     let scope = worktree_cwd.join("outside.py");
     let repo_scope = fixture.cwd.path().join("sub").join("outside.py");

@@ -4217,6 +4217,8 @@ impl TaskRuntime {
             .expect("thinagent 表锁被毒化")
             .remove(conversation);
         self.session_relinquished.notify_waiters();
+        // 宿主移除是测试等的「会话写锁放开」事实：等完再叫醒，避免醒来又睡死。
+        crate::notify_test_waiters();
     }
 
     /// 报告/交回后若还有后台命令，把宿主标 retained（不移除、不占席位）。
@@ -4296,17 +4298,24 @@ impl TaskRuntime {
             loop {
                 match events.recv().await {
                     Ok(AgentEvent::TurnEnded { outcome, .. }) => {
+                        crate::notify_test_waiters();
                         runtime
                             .turn_ended(&task_id, attempt_id, &conversation, outcome)
                             .await;
                     }
                     Ok(AgentEvent::JobCompleted { .. }) => {
+                        crate::notify_test_waiters();
                         runtime.finish_retained_if_idle(conversation.as_str());
                     }
                     Ok(AgentEvent::CompactionEnded { .. }) => {
                         // 任务书+账本随压缩固定块在同一次 Replace 里重铺，不再单独 Steer。
+                        crate::notify_test_waiters();
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // ThinAgent 会话变了对测试也是「有变化」：等 assignment/会话事件的
+                        // 测试靠它唤醒重查（根宿主转发只覆盖 Kind 会话）。
+                        crate::notify_test_waiters();
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
