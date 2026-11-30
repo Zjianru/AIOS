@@ -174,6 +174,74 @@ async fn background_job_is_sandboxed() {
 }
 
 #[cfg(target_os = "macos")]
+#[tokio::test]
+async fn git_commit_works_inside_the_world() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .unwrap()
+    };
+    assert!(git(&["init", "-q", "-b", "main"]).success());
+    assert!(git(&["config", "user.email", "gate@example.com"]).success());
+    assert!(git(&["config", "user.name", "gate"]).success());
+
+    let context = world(root.path());
+    let result = sh("git -C repo add -A && git -C repo commit -m one", &context).await;
+    assert!(!result.is_error, "{}", result.content);
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(
+        head.status.success(),
+        "commit exited with: {}",
+        result.content
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn cargo_build_works_inside_the_world() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("gatebin");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"gatebin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let context = world(root.path());
+    let result = sh("cargo build --quiet --manifest-path gatebin/Cargo.toml", &context).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(project.join("target/debug/gatebin").exists(), "{}", result.content);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_file_scope_allows_only_that_file_for_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let only = root.path().join("only.txt");
+    let context = session_context(root.path(), root.path())
+        .with_command_sandbox(Some(CommandSandbox::new(vec![only.clone()])));
+    let result = sh(&format!("printf hi > {}", only.display()), &context).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(std::fs::read_to_string(&only).unwrap(), "hi");
+    let other = root.path().join("other.txt");
+    sh(&format!("printf no > {}", other.display()), &context).await;
+    assert!(!other.exists(), "文件写根只放这一个文件");
+}
+
+#[cfg(target_os = "macos")]
 #[test]
 fn profile_denies_home_launch_agents_and_crontab_spool() {
     let root = tempfile::tempdir().unwrap();
