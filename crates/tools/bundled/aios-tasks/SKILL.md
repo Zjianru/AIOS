@@ -1,18 +1,19 @@
 ---
 name: aios-tasks
-description: Stop or interrupt a running task, hold and resume new tasks globally, create projects, assign a task or graph to a project, speak in a task conversation, accept delivered results, judge a user milestone, offer to continue tasks a restart interrupted, choose or widen a writing task's write scope, and propose ordered task graphs. mode=now cancels the current Attempt immediately; mode=after_report lets it finish the current step, report once, then end.
+description: Stop or interrupt a running task, hold and resume new tasks globally, create projects, assign a task or graph to a project, tell a running task to change approach or add a boundary (补充、换办法、改限制), accept delivered results, judge a user milestone, offer to continue tasks a restart interrupted, choose or widen a writing task's write scope, add one capability to one task, and propose ordered task graphs. mode=now cancels the current Attempt immediately; mode=after_report lets it finish the current step, report once, then end.
 ---
 
 # AIOS tasks
 
-Use this when the user asks to stop a task they had you dispatch — "stop that task", "别查了", "把它停了" — or to hold new tasks — "暂停新任务", "先别开新的", "继续跑" — or when you dispatch a writing task or its write scope needs to change. Do not call it otherwise; work that is still useful should keep going.
+Use this when the user asks to stop a task they had you dispatch — "stop that task", "别查了", "把它停了" — or to hold new tasks — "暂停新任务", "先别开新的", "继续跑" — or to add a supplement, change approach, or add a limit to a running task (补充、换办法、改限制) — "告诉它换办法", "补充一句", "加个限制" — or when you dispatch a writing task or its write scope needs to change. Do not call it otherwise; work that is still useful should keep going.
+
+When the user asks about something a running task is already doing, do not take it over: pass it to that task with `task_say` (or a requirement/capability card when that is what changed), or ask the user which one should do it. Never drop the task that is already working on it.
 
 ## Task actions from a confirmation card
 
 The user decides on the card; you only propose it. Load this skill first, then call `propose_action` once with the exact action and details:
 
 - `task_interrupt`: `{ "task_id": "<id>" }`. Stops the task's current turn without closing the task or writing an Attempt end.
-- `task_say`: `{ "task_id": "<id>", "text": "<the user's words, verbatim>" }`. The program checks `text` against the user's typed messages; if it is not there, do not invent or rewrite it — tell the user that changing the requirement needs `update_task_requirement`.
 - `task_set_project`: `{ "task_id": "<id>", "project_id": "<project id>" | null }` (`null` = personal). The card shows the before → after project.
 - `accept_deliveries`: `{ "task_ids": ["<id>", ...] }`. This is a judgment card: its first fact is 「这是你的判断：接受…的交付」. Only the user's confirmation accepts; you never accept for them.
 - `gate_judge`: `{ "gate_task": "<id>", "gate_report": "<candidate report id>", "conclusion": "pass" | "needs_fix", "note": "<user's words when fixing>" }`. Use this only for a user-judged milestone, never a program gate; the first fact is 「这是你的判断：判…通过/不通过」.
@@ -20,6 +21,18 @@ The user decides on the card; you only propose it. Load this skill first, then c
   - The user named a concrete number ("上限 10 美元", "周六晚上 6 点前") → pass `cost_limit_usd` / `deadline_local` and the program writes the value exactly as given (no ×1.5).
   - The user only says the line should be wider/tighter and leaves the number to you → estimate the normal case again yourself and pass `estimate_cost_usd` / `estimate_minutes`; the program multiplies by 1.5 (D160 50% rule). Never pass both a user value and an estimate for the same line.
   - The card's first fact is the whole line row: 花费上限 · 硬期限 · 变黄 · 变红 · 效果.
+
+## 对在跑任务说一句（不出卡）
+
+When the user asks you to tell a task to change approach, add a boundary, or pass on a supplement, call the `task_say` tool directly; do not propose a card.
+
+- `task_say`: `{ "task_id": "<id>", "quote": "<the user's words, verbatim>", "kind_note": "<optional Kind supplement>" }`. `quote` is checked against the user's typed messages; put your own addition in `kind_note`, never in `quote`. The message reaches the task's current turn with the user's words first and your supplement marked as Kind's supplement (not a user requirement).
+- This is for a change of approach or a boundary inside the same task. To change the requirement or DoD, use `update_task_requirement` on a card; to stop the task, use `task_stop`.
+- If the task is not running, the same tool records the message and the task continues in a new Attempt.
+
+## A capability is not ready
+
+When the user's request needs web search or page reading and the `web` skill is not in your catalog (no search provider is ready), do not dispatch silently and do not pretend you searched. Tell the user which switch is off and where to turn it on: 设置 › 模型与连接 › 联网搜索. Ask whether to dispatch the task now without web, or wait until it is on. The same applies to any other missing capability: name the capability, the settings page, and the choice.
 
 ## 两条红线（D155/D160/D175）
 
@@ -104,13 +117,20 @@ When the user's message carries a result card and asks for a change, call `propo
 
 - `update_task_requirement`: `details` is `{ "task_id": "<the card's task id>", "quote": "<the user's words for this change, verbatim>", "requirement": "<Kind's understanding of the whole new requirement>", "dod": "<optional new dod>" }`. `quote` is required and is checked against the user's typed messages just like dispatch; `requirement` is Kind's understanding, not a copy of the user's words. Keep the rest of the original requirement; change nothing else. Load `aios-tasks` first.
 - Label the option "改任务要求". The card fills in the before → after and version lines; do not write those yourself.
-- After the user confirms, the same task starts a new Attempt (version N+1); the old acceptance stays in history.
+- After the user confirms: if the task is running, the new requirement is steered into the current turn and no new Attempt is opened; if it is not running, the same task continues in a new Attempt (version N+1). The old acceptance stays in history.
 - If the message only asks a question about the result, answer it directly and do not show a card.
+- Do not say ThinAgent shares your tools. Each task has its own tools: the capabilities authorized for it, intersected with what is ready. `task_status` lists them; read that instead of guessing.
 - When the user asks you to accept a delivered result, propose `accept_deliveries`; never accept for them or say it has been accepted before the card is confirmed.
+
+## Adding one capability to one task
+
+When the user wants one task to use web search or page reading, propose a card that adds `web` to that task only: call `propose_action` once with `action: "task_add_capability"` and `details: { "task_id": "<id>", "capability": "web" }`. The card says it is only for this task. After the user confirms, the capability is recorded for this task; if the provider is already configured it appears in the next request, otherwise it appears once the user finishes configuring it in settings. Do not change a global setting to authorize one task, and do not add a capability the request does not need.
 
 ## Stop now
 
 Call `task_stop` once with `{"task_id": "<the id task_accept returned>", "mode": "now"}`.
+
+When a task report says it stopped, do not send an empty acknowledgment. If there is nothing to pass on or decide, do not reply; if the user needs to know, say one concrete thing: what stopped, what is kept, and what they can do next.
 
 - It records the stop in the task store and cancels the task's running Attempt immediately. The user sees the stop in the task conversation.
 - You receive a `task_report` message with `state: "stopped"` as a notice; do not wait for it before answering.

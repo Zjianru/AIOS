@@ -320,6 +320,8 @@ pub(crate) struct TaskAcceptArgs {
     requirement: String,
     dod: String,
     kind_note: Option<String>,
+    /// 这项任务授权的能力（如 web）；空 = 不给联网工具和技能。
+    capabilities: Vec<String>,
     cwd: Option<String>,
     project: Option<String>,
     write_scope: Option<String>,
@@ -359,6 +361,8 @@ struct TaskGraphArgs {
     requirement: String,
     dod: String,
     kind_note: Option<String>,
+    /// 整张图授权的能力（如 web）；子任务沿用同一份。
+    capabilities: Vec<String>,
     cwd: Option<String>,
     project: Option<String>,
     subtasks: Vec<GraphSubtaskArgs>,
@@ -1463,7 +1467,7 @@ impl TaskRuntime {
                         )
                     })
                 },
-                tools: task.tools.clone(),
+                tools: self.effective_tool_names(&task),
                 attempts: task.runs.iter().map(|run| run.attempts.len() as u64).sum(),
                 running,
                 background_running,
@@ -1792,6 +1796,7 @@ impl TaskRuntime {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             title: appointment.title.clone(),
             requirement: appointment.condition.clone(),
             dod: "到点办完".to_owned(),
@@ -4101,6 +4106,42 @@ impl TaskRuntime {
             "You are AIOS's executor: you investigate and implement the task Kind hands you."
                 .to_owned(),
         );
+        // 授权 ∩ 就绪：任务记录里的能力名单是上限，工具自己的 key/插件条件是就绪。
+        // 每步读一次任务记录，运行中加能力（确认卡）下一次请求就按新名单拼表和目录。
+        {
+            let data_dir = self.data_dir.clone();
+            let base_tools = task.tools.clone();
+            let task_id = task.id.clone();
+            agent_config.authorized_tools = Some(std::sync::Arc::new(move || {
+                let all = || {
+                    base_tools
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                let store = match tasks::Store::open(data_dir.join(crate::TASKS_DB_FILE)) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        eprintln!("任务 {} 的授权读不出来，按基础工具表走：{error}", task_id);
+                        return Some(all());
+                    }
+                };
+                match store.task(&task_id) {
+                    Ok(Some(task)) => Some(tools::capabilities::authorized_tool_names(
+                        &base_tools,
+                        task.authorized.as_deref(),
+                    )),
+                    Ok(None) => {
+                        eprintln!("任务 {task_id} 不在了，按基础工具表走");
+                        Some(all())
+                    }
+                    Err(error) => {
+                        eprintln!("任务 {task_id} 的授权读不出来，按基础工具表走：{error}");
+                        Some(all())
+                    }
+                }
+            }));
+        }
         agent_config.project_instructions_path_only = false;
         // 任务挂在项目上：把该项目作用域的规则文件追加成这个 Attempt 的又一个
         // instruction root。全局规则（data-dir/rules/AGENTS.md）在前、项目规则在后；
@@ -4564,6 +4605,7 @@ impl TaskRuntime {
             requirement,
             dod,
             kind_note,
+            capabilities,
             cwd,
             project,
             write_scope,
@@ -4635,6 +4677,7 @@ impl TaskRuntime {
             quote: Some(quote),
             quote_source: Some(quote_source),
             kind_note,
+            authorized: Some(capabilities),
             project_id: project.clone(),
             cwd_source: cwd_source.clone(),
         };
@@ -4752,6 +4795,7 @@ impl TaskRuntime {
             requirement,
             dod,
             kind_note,
+            capabilities,
             cwd,
             project,
             subtasks,
@@ -4864,6 +4908,7 @@ impl TaskRuntime {
                     quote: Some(quote.clone()),
                     quote_source: Some(quote_source.clone()),
                     kind_note: kind_note.clone(),
+                    authorized: None,
                     title: item.title,
                     requirement: item.requirement,
                     dod: item.dod,
@@ -4896,6 +4941,7 @@ impl TaskRuntime {
                 quote: Some(quote),
                 quote_source: Some(quote_source),
                 kind_note,
+                authorized: Some(capabilities.clone()),
                 project_id: project.clone(),
                 cwd_source: cwd_source.clone(),
             },
@@ -5136,6 +5182,72 @@ Kind 的补充（不算用户要求）：{note_text}"
         note
     }
 
+    /// 运行中改要求：改任务记录、把新要求 Steer 进当前这一轮，不开新 Attempt（D191）。
+    ///
+    /// 任务刚好收尾了就只改记录，下一轮自然接上；不为了「送进这一轮」硬开一次 Attempt。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn update_requirement_in_place(
+        self: &Arc<Self>,
+        task_id: &str,
+        requirement: String,
+        dod: Option<String>,
+        constraints: Option<Vec<String>>,
+        quote: Option<String>,
+        quote_source: Option<tasks::QuoteSource>,
+        kind_note: Option<String>,
+    ) -> Result<String, String> {
+        let id = TaskId::from(task_id);
+        let updated = self
+            .store
+            .update_requirement_while_running_with_quote(
+                &id,
+                &requirement,
+                dod.as_deref(),
+                constraints,
+                quote.as_deref(),
+                quote_source,
+                kind_note.as_deref(),
+                Self::now(),
+            )
+            .map_err(|error| error.to_string())?;
+        let version = updated.requirement_version();
+        let Some(attempt) = updated.latest_attempt().cloned() else {
+            return Err("要求已经改了，但这个任务还没有可接着做的会话".to_owned());
+        };
+        if attempt.ended_at.is_some() {
+            self.notify_changed(&id);
+            return Ok(format!(
+                "要求已改成第 {version} 版；这一轮已经结束，下一轮接上。"
+            ));
+        }
+        let Some(running) = self.running_for(&id, attempt.id) else {
+            self.notify_changed(&id);
+            return Ok(format!(
+                "要求已改成第 {version} 版；这一轮没接上宿主，下一轮接上。"
+            ));
+        };
+        let mut note = self.requirement_change_note(&updated, &requirement, version);
+        note.push_str("\n\n这一轮就按新要求做，不另开 Attempt。");
+        let request_id = format!("task-requirement:{id}:{}:{version}", attempt.id.0);
+        if let Err(error) = running
+            .host
+            .send_message(
+                &request_id,
+                UserMessage::text(note).as_program("steer"),
+                DeliveryMode::Steer,
+            )
+            .await
+        {
+            return Err(format!(
+                "要求已改成第 {version} 版，但没送进这一轮：{error}"
+            ));
+        }
+        self.notify_changed(&id);
+        Ok(format!(
+            "要求已改成第 {version} 版；已送进这一轮，不另开 Attempt。"
+        ))
+    }
+
     /// T054.2：Kind 确认改要求后：同一事务改要求并追加版本，然后在原会话开新 Attempt。
     pub(crate) async fn update_requirement(
         self: &Arc<Self>,
@@ -5230,6 +5342,88 @@ Kind 的补充（不算用户要求）：{note_text}"
         ))
     }
 
+    /// 一次工具调用里给 Kind 看的对象：路径、模式、命令、名字等第一个字符串。
+    fn tool_target(arguments: &str) -> Option<String> {
+        let value: Value = serde_json::from_str(arguments).ok()?;
+        let object = value.as_object()?;
+        for key in [
+            "path", "pattern", "command", "name", "url", "task_id", "query", "title", "workdir",
+        ] {
+            if let Some(text) = object.get(key).and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.chars().take(120).collect());
+                }
+            }
+        }
+        object.values().find_map(|value| {
+            let text = value.as_str()?.trim();
+            (!text.is_empty()).then(|| text.chars().take(120).collect())
+        })
+    }
+
+    /// 这件任务当前能用的工具（授权 ∩ 就绪）：授权看任务记录，就绪看 key/插件。
+    /// 任务卡和 task_status 读同一份，不另开读口（D181）。
+    pub(crate) fn effective_tool_names(&self, task: &tasks::Task) -> Vec<String> {
+        let web_ready =
+            crate::web_search::ready_for(&self.data_dir, self.options.identity.as_deref());
+        let office_on = tools::plugins::switches_for(&self.data_dir).is_on(tools::PluginId::Office);
+        let mut names: Vec<String> =
+            tools::capabilities::authorized_tool_names(&task.tools, task.authorized.as_deref())
+                .into_iter()
+                .filter(|name| {
+                    if tools::capabilities::tools_for(tools::capabilities::WEB)
+                        .contains(&name.as_str())
+                    {
+                        return web_ready;
+                    }
+                    if name.starts_with("office_") {
+                        return office_on;
+                    }
+                    true
+                })
+                .collect();
+        names.sort();
+        names
+    }
+
+    /// 最近几步 ThinAgent 实际调了什么：工具名 + 对象，从任务会话日志读（D181）。
+    fn recent_action_lines(&self, task: &tasks::Task) -> Vec<String> {
+        let Some(attempt) = task.latest_attempt() else {
+            return vec!["最近动作：还没开跑".to_owned()];
+        };
+        let Some(conversation) = attempt.conversation.as_ref() else {
+            return vec!["最近动作：会话还没接上".to_owned()];
+        };
+        let Ok(session_id) = session::SessionId::parse(conversation.as_str()) else {
+            return vec!["最近动作：会话 id 读不出来".to_owned()];
+        };
+        let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, &session_id) else {
+            return vec!["最近动作：会话日志打不开".to_owned()];
+        };
+        let mut actions: Vec<String> = Vec::new();
+        for event in store.events().iter().rev() {
+            let session::EventKind::ToolCall {
+                name, arguments, ..
+            } = &event.kind
+            else {
+                continue;
+            };
+            let target = Self::tool_target(arguments);
+            actions.push(match target {
+                Some(target) => format!("{name}：{target}"),
+                None => name.clone(),
+            });
+            if actions.len() == 5 {
+                break;
+            }
+        }
+        if actions.is_empty() {
+            return vec!["最近动作：还没有工具调用".to_owned()];
+        }
+        vec![format!("最近动作（最新在前）：{}", actions.join("；"))]
+    }
+
     async fn status_text(&self, task_id: &str) -> Result<String, ToolFailure> {
         let id = TaskId::from(task_id);
         let task = self
@@ -5290,7 +5484,13 @@ Kind 的补充（不算用户要求）：{note_text}"
             format!("任务 {}：{}", task.id, task.title),
             format!("阶段：{}", stage_label(stage)),
             format!("Attempt 数：{attempts}"),
+            format!(
+                "可用工具（{} 件）：{}",
+                self.effective_tool_names(&task).len(),
+                self.effective_tool_names(&task).join(", ")
+            ),
         ];
+        lines.extend(self.recent_action_lines(&task));
         for (index, version) in task.versions.iter().enumerate() {
             if let Some(quote) = version.quote.as_deref() {
                 lines.push(format!("用户原话（第 {} 版）：{quote}", index + 1));
@@ -5662,6 +5862,7 @@ mod trigger_guard_tests {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             project_id: None,
             cwd_source: None,
             title: title.to_owned(),
@@ -5755,6 +5956,7 @@ mod trigger_tool_tests {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             project_id: None,
             cwd_source: None,
             title: "到点任务".to_owned(),

@@ -1121,6 +1121,15 @@ mod guide_tests {
             parsed.body.contains("update_task_requirement"),
             "task_say 拒绝要指改要求"
         );
+        for needle in [
+            "task_add_capability",
+            "no new Attempt",
+            "补充、换办法、改限制",
+            "设置 › 模型与连接 › 联网搜索",
+            "do not reply",
+        ] {
+            assert!(parsed.body.contains(needle), "SKILL.md 漏了 {needle}");
+        }
     }
 
     #[test]

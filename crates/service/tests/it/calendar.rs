@@ -96,21 +96,26 @@ async fn nearest_appointment_wakes_and_far_one_waits() {
     let session = session::SessionId::parse(&session_id).expect("会话 id");
     let prefix = format!("appointment-wake:{}:", near.id);
     // 运行记 sent 和根会话里的 wake 用户消息是两笔写；等消息真出现再读日志。
-    crate::common::wait_for("根会话日志里要有 appointment-wake 那条用户消息", || {
-        session::SessionStore::open_read_only(data, &session)
-            .ok()
-            .is_some_and(|snapshot| {
-                snapshot.events().iter().any(|event| {
-                    let session::EventKind::UserMessage { message, .. } = &event.kind else {
-                        return false;
-                    };
-                    let model::MessageSource::User { rpc_id } = &message.source else {
-                        return false;
-                    };
-                    rpc_id.as_deref().is_some_and(|rpc| rpc.starts_with(&prefix))
+    crate::common::wait_for(
+        "根会话日志里要有 appointment-wake 那条用户消息",
+        || {
+            session::SessionStore::open_read_only(data, &session)
+                .ok()
+                .is_some_and(|snapshot| {
+                    snapshot.events().iter().any(|event| {
+                        let session::EventKind::UserMessage { message, .. } = &event.kind else {
+                            return false;
+                        };
+                        let model::MessageSource::User { rpc_id } = &message.source else {
+                            return false;
+                        };
+                        rpc_id
+                            .as_deref()
+                            .is_some_and(|rpc| rpc.starts_with(&prefix))
+                    })
                 })
-            })
-    })
+        },
+    )
     .await;
     let snapshot = session::SessionStore::open_read_only(data, &session).expect("会话日志");
     let near_runs = store.runs(&near.id).unwrap();
@@ -515,6 +520,7 @@ async fn task_facts_watch_sends_then_unchanged() {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             project_id: None,
             cwd_source: None,
             title: "盯任务事实".to_owned(),

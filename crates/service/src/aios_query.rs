@@ -185,9 +185,7 @@ impl QueryTool {
             && let Ok(waits) = crate::work::calendar_pause_waits(&calendar)
         {
             crate::work::merge_waits(&mut response, waits, &store, &settings, &usage, now)
-                .map_err(|error| {
-                    ToolFailure::plain(format!("等你排序读不出来：{error}"))
-                })?;
+                .map_err(|error| ToolFailure::plain(format!("等你排序读不出来：{error}")))?;
         }
         Ok(project_work(&response, now))
     }
@@ -236,8 +234,7 @@ impl QueryTool {
                     .chain(view.notes.iter())
                     .chain(view.about_you.iter())
                 {
-                    if item.belongs_to_project(project_id)
-                    {
+                    if item.belongs_to_project(project_id) {
                         rows.push(json!({
                             "id": item.id,
                             "title": item.title,

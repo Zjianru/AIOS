@@ -402,7 +402,10 @@ fn corner_average(image: &RgbaImage) -> Rgba<u8> {
     ];
     let mut average = Rgba([0_u8; 4]);
     for channel in 0..4 {
-        let sum: u32 = corners.iter().map(|corner| u32::from(corner[channel])).sum();
+        let sum: u32 = corners
+            .iter()
+            .map(|corner| u32::from(corner[channel]))
+            .sum();
         average[channel] = (sum / 4) as u8;
     }
     average
@@ -564,11 +567,18 @@ mod tests {
             let pixels = u64::from(tile.right - tile.left) * u64::from(tile.bottom - tile.top);
             assert!(pixels <= 800_000, "{tile:?}");
         }
-        assert_eq!(tiles.first().map(|tile| (tile.left, tile.top)), Some((0, 0)));
+        assert_eq!(
+            tiles.first().map(|tile| (tile.left, tile.top)),
+            Some((0, 0))
+        );
         assert_eq!(tiles.last().map(|tile| tile.bottom), Some(900));
         // 普通窄长图仍是一张整宽条：1500×2000，chunk 1200。
         let narrow = bounded_ocr_tiles(1500, 2000, 1200, 120, 4_000_000);
-        assert!(narrow.iter().all(|tile| tile.left == 0 && tile.right == 1500));
+        assert!(
+            narrow
+                .iter()
+                .all(|tile| tile.left == 0 && tile.right == 1500)
+        );
         assert_eq!(narrow.len(), 2);
         assert_eq!(narrow[1].top, 1080);
     }

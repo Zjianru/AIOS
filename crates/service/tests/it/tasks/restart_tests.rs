@@ -360,6 +360,7 @@ async fn a_restart_report_carries_the_last_report_capped_at_300_characters() {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: "有旧报告的".to_owned(),

@@ -925,10 +925,13 @@ fn snapshot_with(
                     .unwrap_or_else(|| vec![task]);
                 crate::red_line::line_fact(task, &members, &all, settings, usage, now)
             }),
-            note: task.note.as_ref().map(|note| crate::protocol::ObjectNoteView {
-                text: note.text.clone(),
-                written_at: note.written_at,
-            }),
+            note: task
+                .note
+                .as_ref()
+                .map(|note| crate::protocol::ObjectNoteView {
+                    text: note.text.clone(),
+                    written_at: note.written_at,
+                }),
             gate,
             program: task.is_program_gate(),
             program_commands: task.gate_commands().len(),
@@ -1146,8 +1149,8 @@ fn sort_waits(
     wait: &mut [WaitItem],
     line_key_of: &dyn Fn(&WaitItem) -> Option<crate::red_line::LineKey>,
 ) {
-    wait.sort_by(|left, right| {
-        match (line_key_of(left), line_key_of(right)) {
+    wait.sort_by(
+        |left, right| match (line_key_of(left), line_key_of(right)) {
             (Some(ka), Some(kb)) => kb
                 .rank
                 .cmp(&ka.rank)
@@ -1160,8 +1163,8 @@ fn sort_waits(
                 .cmp(&kind_priority(&right.kind))
                 .then_with(|| left.at.cmp(&right.at))
                 .then_with(|| left.title.cmp(&right.title)),
-        }
-    });
+        },
+    );
 }
 
 fn now_millis() -> i64 {
@@ -1381,10 +1384,7 @@ impl crate::root_lifecycle::RootHost {
         let settings = settings::load(&self.options.data_dir);
         let usage = crate::red_line::DiskUsage::new(&self.options.data_dir);
         for outcome in outcomes.iter().filter(|outcome| outcome.refused.is_none()) {
-            let Some(task) = all
-                .iter()
-                .find(|task| task.id.as_str() == outcome.task_id)
-            else {
+            let Some(task) = all.iter().find(|task| task.id.as_str() == outcome.task_id) else {
                 continue;
             };
             let root = crate::red_line::root_of(task, &all);
@@ -1400,9 +1400,7 @@ impl crate::root_lifecycle::RootHost {
             }
             let members: Vec<&tasks::Task> = all
                 .iter()
-                .filter(|candidate| {
-                    crate::red_line::is_under(candidate, &all, root.id.as_str())
-                })
+                .filter(|candidate| crate::red_line::is_under(candidate, &all, root.id.as_str()))
                 .collect();
             let used = crate::red_line::root_usage(&members, &usage);
             let start = crate::red_line::start_at(root);

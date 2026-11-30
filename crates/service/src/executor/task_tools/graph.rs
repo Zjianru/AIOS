@@ -48,6 +48,7 @@ impl TaskGraphProposeTool {
                 },
                 "required": ["title", "quote", "requirement", "dod", "subtasks"]
         });
+        parameters["properties"]["capabilities"] = json!({"type": "array", "items": {"type": "string", "enum": ["web"]}, "description": "Capabilities the whole graph is authorized to use, chosen from what the user's request needs: \"web\" when steps must search the web or read pages; omit or [] for local-only work. Every step shares this list."});
         red_line_params(&mut parameters["properties"]);
         Self {
             runtime,
@@ -110,8 +111,12 @@ pub(crate) fn direct_deadline(
                 .as_str()
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
-                .ok_or_else(|| ToolFailure::plain("deadline_local 要用本地时间「YYYY-MM-DD HH:MM」"))?;
-            crate::red_line::parse_local_deadline(text).map(Some).map_err(ToolFailure::plain)
+                .ok_or_else(|| {
+                    ToolFailure::plain("deadline_local 要用本地时间「YYYY-MM-DD HH:MM」")
+                })?;
+            crate::red_line::parse_local_deadline(text)
+                .map(Some)
+                .map_err(ToolFailure::plain)
         }
     }
 }
@@ -126,7 +131,8 @@ pub(crate) fn validate_red_line_args(
 ) -> Result<(), ToolFailure> {
     if direct_cost_cents.is_some() && estimate_cost_usd.is_some() {
         return Err(ToolFailure::plain(
-            "花费上限只能给一种：用户直接给 cost_limit_usd，或 Kind 估 estimate_cost_usd".to_owned(),
+            "花费上限只能给一种：用户直接给 cost_limit_usd，或 Kind 估 estimate_cost_usd"
+                .to_owned(),
         ));
     }
     if direct_deadline.is_some() && estimate_minutes.is_some() {
@@ -350,6 +356,7 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
             program_gate,
         });
     }
+    let capabilities = parse_capabilities(args)?;
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
     let direct_cost_cents = direct_cost_cents(args)?;
@@ -366,6 +373,7 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
         requirement,
         dod,
         kind_note,
+        capabilities,
         cwd,
         project,
         subtasks,
@@ -412,7 +420,11 @@ mod red_line_required_tests {
         else {
             panic!("只给花费要拒");
         };
-        assert!(only_cost.message.contains("硬期限"), "{}", only_cost.message);
+        assert!(
+            only_cost.message.contains("硬期限"),
+            "{}",
+            only_cost.message
+        );
         let Err(only_time) = parse_graph_args(&graph_args(json!({"estimate_minutes": 5.0}))) else {
             panic!("只给时长要拒");
         };

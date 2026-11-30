@@ -71,7 +71,8 @@ impl RootHost {
     ) -> Result<(), ServiceError> {
         settings::update_checked(&self.options.data_dir, |settings| {
             settings.last_selection = Some(selection.clone());
-        }).map_err(|error| match error {
+        })
+        .map_err(|error| match error {
             crate::settings::UpdateError::Unreadable(reason) => {
                 ServiceError::SettingsUnreadable(reason)
             }
@@ -518,7 +519,8 @@ impl RootHost {
     pub(crate) fn set_exec_paused(&self, paused: bool) -> Result<(), ServiceError> {
         settings::update_checked(&self.options.data_dir, |settings| {
             settings.exec.paused = paused;
-        }).map_err(|error| match error {
+        })
+        .map_err(|error| match error {
             crate::settings::UpdateError::Unreadable(reason) => {
                 ServiceError::SettingsUnreadable(reason)
             }
@@ -545,7 +547,8 @@ impl RootHost {
         }
         settings::update_checked(&self.options.data_dir, |settings| {
             settings.exec.seats = seats;
-        }).map_err(|error| match error {
+        })
+        .map_err(|error| match error {
             crate::settings::UpdateError::Unreadable(reason) => {
                 ServiceError::SettingsUnreadable(reason)
             }
@@ -565,7 +568,8 @@ impl RootHost {
     pub fn set_exec_bash(&self, bash: bool) -> Result<(), ServiceError> {
         settings::update_checked(&self.options.data_dir, |settings| {
             settings.exec.bash = bash;
-        }).map_err(|error| match error {
+        })
+        .map_err(|error| match error {
             crate::settings::UpdateError::Unreadable(reason) => {
                 ServiceError::SettingsUnreadable(reason)
             }
@@ -638,12 +642,15 @@ impl RootHost {
                 if let Some(screen_capture) = request.screen_capture {
                     settings.vision.screen_capture = screen_capture;
                 }
-            }).map_err(|error| match error {
-            crate::settings::UpdateError::Unreadable(reason) => {
-                ServiceError::SettingsUnreadable(reason)
-            }
-            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
-        })?;
+            })
+            .map_err(|error| match error {
+                crate::settings::UpdateError::Unreadable(reason) => {
+                    ServiceError::SettingsUnreadable(reason)
+                }
+                crate::settings::UpdateError::Invalid(reason) => {
+                    ServiceError::SettingsInvalid(reason)
+                }
+            })?;
         }
         // G1：看图链从空变成有，末尾补一条静态通知；前面的请求字节不动。
         if request.vision_models.is_some()

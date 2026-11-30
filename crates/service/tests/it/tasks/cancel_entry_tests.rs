@@ -8,6 +8,7 @@ fn draft(title: &str) -> NewTask {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: title.to_owned(),
@@ -106,6 +107,7 @@ async fn cancel_tasks_act_reports_actual_downstream_ids() {
                 quote: None,
                 quote_source: None,
                 kind_note: None,
+                authorized: None,
                 project_id: None,
                 cwd_source: None,
                 title: title.to_owned(),
@@ -201,7 +203,11 @@ async fn root_user_turn_end_appends_local_now_message() {
             }
         })
     };
-    crate::common::wait_for("用户回合结束后要有「现在」程序消息", || find_now().is_some()).await;
+    crate::common::wait_for(
+        "用户回合结束后要有「现在」程序消息",
+        || find_now().is_some(),
+    )
+    .await;
     let text = find_now().expect("用户回合结束后要有「现在」程序消息");
     assert!(
         text.starts_with(

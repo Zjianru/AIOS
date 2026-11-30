@@ -66,6 +66,7 @@ fn seed_task(data_dir: &Path, cwd: &Path, title: &str) {
                 quote: None,
                 quote_source: None,
                 kind_note: None,
+                authorized: None,
                 project_id: None,
                 cwd_source: None,
                 title: title.to_owned(),
@@ -174,7 +175,9 @@ async fn serve_sigterm_kills_task_background_commands() {
         if let Ok(raw) = std::fs::read_to_string(&pid_file) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
-                pid = trimmed.parse().unwrap_or_else(|error| panic!("serve-pid 内容坏了：{error}"));
+                pid = trimmed
+                    .parse()
+                    .unwrap_or_else(|error| panic!("serve-pid 内容坏了：{error}"));
                 break;
             }
         }

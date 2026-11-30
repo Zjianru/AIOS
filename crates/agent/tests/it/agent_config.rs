@@ -143,6 +143,7 @@ async fn accepts_valid_non_default_values() {
         project_instructions_path_only: false,
         workspace_context: true,
         instruction_boundary: None,
+        authorized_tools: None,
         cwd_override: None,
         absolute_paths_only: false,
         compaction_profile: agent::CompactionProfile::Thin,

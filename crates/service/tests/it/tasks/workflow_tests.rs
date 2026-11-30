@@ -203,7 +203,9 @@ async fn a_write_task_without_bash_gets_eleven_tools_and_no_bash_note() {
         .router
         .push_thin_for_title("改一下判重", crate::common::text_sse("done"));
 
-    let task = fixture.accept_args(true, write_task_args(), 1).await;
+    let mut args = write_task_args();
+    args["capabilities"] = serde_json::json!(["web"]);
+    let task = fixture.accept_args(true, args, 1).await;
     assert!(!task.bash, "默认关：写任务不冻结 bash");
     assert_eq!(
         sorted(task.tools.clone()),
@@ -287,7 +289,9 @@ async fn the_bash_switch_on_freezes_fifteen_tools_into_the_write_task() {
         .router
         .push_thin_for_title("改一下判重", crate::common::text_sse("done"));
 
-    let task = fixture.accept_args(true, write_task_args(), 1).await;
+    let mut args = write_task_args();
+    args["capabilities"] = serde_json::json!(["web"]);
+    let task = fixture.accept_args(true, args, 1).await;
     assert!(task.bash, "创建时冻结打开");
     assert_eq!(
         sorted(task.tools.clone()),
@@ -409,7 +413,8 @@ async fn a_read_only_task_never_gets_bash_even_when_the_switch_is_on() {
             serde_json::json!({
                 "title": "查一下",
                 "requirement": "找答案",
-                "dod": "有答案"
+                "dod": "有答案",
+                "capabilities": ["web"]
             }),
             1,
         )

@@ -63,6 +63,7 @@ fn runtime_store_task(
                 quote: Some("账本注入原话".to_owned()),
                 quote_source: None,
                 kind_note: Some("Kind 的补充原话".to_owned()),
+                authorized: None,
                 project_id: None,
                 cwd_source: None,
                 title: "账本注入".to_owned(),
@@ -229,6 +230,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
             TaskAcceptArgs {
                 quote: "改一下".to_owned(),
                 kind_note: None,
+                capabilities: Vec::new(),
                 title: "带约束".to_owned(),
                 requirement: "把事做完".to_owned(),
                 dod: "有结果".to_owned(),
@@ -255,6 +257,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
             TaskAcceptArgs {
                 quote: "改一下".to_owned(),
                 kind_note: None,
+                capabilities: Vec::new(),
                 title: "伪造".to_owned(),
                 requirement: "把事做完".to_owned(),
                 dod: "有结果".to_owned(),
@@ -280,6 +283,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
     let graph = TaskGraphArgs {
         quote: "改一下".to_owned(),
         kind_note: None,
+        capabilities: Vec::new(),
         title: "图".to_owned(),
         requirement: "两步".to_owned(),
         dod: "都有结果".to_owned(),

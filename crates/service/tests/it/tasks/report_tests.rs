@@ -26,6 +26,7 @@ async fn task_status_returns_the_full_report_and_attempts() {
                 quote: None,
                 quote_source: None,
                 kind_note: None,
+                authorized: None,
                 project_id: None,
                 cwd_source: None,
                 title: "查一下".to_owned(),
@@ -577,6 +578,7 @@ async fn a_relay_for_another_kind_conversation_stays_later() {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: "另一个对话派的任务".to_owned(),
@@ -930,4 +932,126 @@ async fn task_accept_many_records_a_card_decision_for_each_accepted_report() {
     let data = data.expect("回执 data");
     assert_eq!(data["summary"], "你接受了");
     assert_eq!(data["report_id"], report_id.as_str());
+}
+
+/// ⑦：task_status 和任务卡（TaskReadHeader）都带可用工具和最近实际动作。
+#[tokio::test]
+async fn task_status_and_task_card_carry_effective_tools_and_recent_actions() {
+    let server = MockServer::start().await;
+    let router = Router::new();
+    mount(&server, &router).await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open_host(&server, data.path(), cwd.path()).await;
+    let note = cwd.path().join("note.txt");
+    std::fs::write(&note, "hello").unwrap();
+
+    router.push_thin(crate::common::tool_use_sse(
+        0,
+        "call-read",
+        "read",
+        &serde_json::json!({"path": note.to_string_lossy()}).to_string(),
+    ));
+    router.push_thin(crate::common::tool_use_sse(
+        1,
+        "call-report",
+        "task_report",
+        &serde_json::json!({"state": "ready", "summary": "读完了"}).to_string(),
+    ));
+    router.push_thin(crate::common::text_sse(""));
+    let store = tasks_store(data.path());
+    let task = store
+        .create_task(
+            tasks::NewTask {
+                quote: None,
+                quote_source: None,
+                kind_note: None,
+                authorized: None,
+                project_id: None,
+                cwd_source: None,
+                title: "读一个文件".to_owned(),
+                requirement: "读 note.txt".to_owned(),
+                dod: "读完了".to_owned(),
+                cwd: cwd.path().to_path_buf(),
+                conversation: tasks::ConversationId::new("another-kind-session"),
+                model: tasks::ModelChoice {
+                    connection: "deepseek".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    effort_wanted: "high".to_owned(),
+                },
+                tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+    wait_until("ready 报告", || {
+        store
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_report().map(|report| report.state))
+            == Some(ReportState::Ready)
+    })
+    .await;
+
+    let status_args = serde_json::json!({"task_id": task.id.as_str()}).to_string();
+    router.push_kind(crate::common::tool_use_sse(
+        1,
+        "call-status",
+        "task_status",
+        &status_args,
+    ));
+    router.push_kind(crate::common::text_sse("我看一下"));
+    host.dispatch(Call::Send(send(&host, "kind-1", "它刚才在干什么")))
+        .await
+        .expect("发送");
+    crate::common::wait_turns(&host, data.path(), 1).await;
+
+    let events = crate::common::read_root_events(data.path());
+    let result = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            session::EventKind::ToolResult { message, .. } => Some(
+                message
+                    .content
+                    .iter()
+                    .filter_map(model::ContentBlock::as_text)
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .find(|text| text.contains("可用工具"))
+        .expect("task_status 结果");
+    assert!(result.contains("可用工具（"), "{result}");
+    assert!(result.contains("read"), "工具名单要有 read：{result}");
+    assert!(
+        result.contains("read："),
+        "最近动作要有工具名和对象：{result}"
+    );
+    assert!(result.contains("note.txt"), "动作对象要带路径：{result}");
+    assert!(
+        !result.contains("web_search"),
+        "没配好联网不列 web：{result}"
+    );
+
+    let response = host
+        .dispatch(Call::TaskRead(service::TaskReadRequest {
+            task_id: task.id.as_str().to_owned(),
+            before_seq: None,
+        }))
+        .await
+        .expect("读任务卡");
+    let Response::TaskRead(read) = response else {
+        panic!("不是 TaskRead");
+    };
+    assert!(
+        read.task.tools.iter().any(|name| name == "read"),
+        "{:?}",
+        read.task.tools
+    );
+    assert!(
+        !read.task.tools.iter().any(|name| name.starts_with("web_")),
+        "没配好联网不列 web：{:?}",
+        read.task.tools
+    );
 }

@@ -36,6 +36,7 @@ use store_helpers::*;
 mod accept_tests;
 mod background_turn_tests;
 mod cancel_entry_tests;
+mod capabilities_tests;
 mod checks_tests;
 mod dialog_tests;
 mod misc_tests;
@@ -46,6 +47,7 @@ mod restart_tests;
 mod retained_background_tests;
 mod rules_injection_tests;
 mod stop_tests;
+mod task_say_tests;
 mod trigger_tests;
 mod usage_wait_tests;
 mod workflow_tests;
@@ -719,6 +721,7 @@ fn seed_ready_task(
                 quote: None,
                 quote_source: None,
                 kind_note: None,
+                authorized: None,
                 project_id: None,
                 cwd_source: None,
                 title: title.to_owned(),

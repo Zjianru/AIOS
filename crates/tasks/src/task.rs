@@ -492,6 +492,10 @@ pub struct Task {
     pub model: ModelChoice,
     /// 允许这个任务用的工具名单。
     pub tools: Vec<String>,
+    /// 授权这项任务用的能力（按名字，如 web）；None = 旧任务/未指定，照旧全开。
+    /// 能用的能力 = 这里 ∩ 就绪（D191）；工具和技能目录每一步按它重算。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized: Option<Vec<String>>,
     /// 当前写入范围（已按 cwd 解析的绝对路径）；None = 只读调查任务（D85）。
     #[serde(default)]
     pub write_scope: Option<PathBuf>,
@@ -1051,6 +1055,9 @@ impl MissingItem {
     }
 }
 
+/// 任务能力：一项能力对应一组工具和技能，授权和就绪两样都在运行中会变（D191）。
+pub const CAPABILITIES: [&str; 1] = ["web"];
+
 /// 建任务需要的字段；写集和 CodeMode 在 T024 固定为空/否。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewTask {
@@ -1061,6 +1068,8 @@ pub struct NewTask {
     pub conversation: ConversationId,
     pub model: ModelChoice,
     pub tools: Vec<String>,
+    /// 授权这项任务用的能力（按名字，如 web）；None = 旧路径，照旧全开。
+    pub authorized: Option<Vec<String>>,
     /// 第一版要求的用户原话；由 task_accept/task_graph_propose 必填并校验。
     pub quote: Option<String>,
     /// 原话出处；旧任务/到点任务可能没有。
@@ -1075,6 +1084,13 @@ pub struct NewTask {
 
 impl NewTask {
     pub fn validate(&self) -> Result<(), TaskError> {
+        if let Some(capabilities) = &self.authorized {
+            for capability in capabilities {
+                if !CAPABILITIES.contains(&capability.as_str()) {
+                    return Err(TaskError::UnknownCapability(capability.clone()));
+                }
+            }
+        }
         let title_length = self.title.chars().count();
         if !(1..=200).contains(&title_length) {
             return Err(TaskError::InvalidTitle(title_length));

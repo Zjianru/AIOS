@@ -342,10 +342,10 @@ impl TaskRuntime {
                 return false;
             }
         };
-        let scratch = self
-            .data_dir
-            .join("gate-check-writes")
-            .join(format!("{}-{}", gate.id, Self::now()));
+        let scratch =
+            self.data_dir
+                .join("gate-check-writes")
+                .join(format!("{}-{}", gate.id, Self::now()));
         if let Err(error) = std::fs::create_dir_all(&scratch) {
             self.finish_or_fail(claim, Err(format!("建写检查工作目录失败：{error}")));
             return false;
@@ -384,18 +384,23 @@ impl TaskRuntime {
                 );
                 best_effort(
                     "没开成的写检查 Attempt 没收尾",
-                    self.store
-                        .end_attempt(&gate.id, attempt_id, Self::now(), AttemptEnd::NotOpened),
+                    self.store.end_attempt(
+                        &gate.id,
+                        attempt_id,
+                        Self::now(),
+                        AttemptEnd::NotOpened,
+                    ),
                 );
                 self.finish_or_fail(claim, Ok(()));
                 return false;
             }
         };
         let conversation = host.agent().id().clone();
-        if let Err(error) =
-            self.store
-                .attach_session(&gate.id, attempt_id, ConversationId::new(conversation.as_str()))
-        {
+        if let Err(error) = self.store.attach_session(
+            &gate.id,
+            attempt_id,
+            ConversationId::new(conversation.as_str()),
+        ) {
             host.shutdown().await;
             self.finish_or_fail(claim, Err(error.to_string()));
             return false;
@@ -515,9 +520,7 @@ impl TaskRuntime {
             || latest.ended_at.is_some()
             || latest.trigger != AttemptTrigger::GateCheckWrite
         {
-            return Err(ToolFailure::plain(
-                "只有开着的写检查 Attempt 能写检查",
-            ));
+            return Err(ToolFailure::plain("只有开着的写检查 Attempt 能写检查"));
         }
         let guarded = task
             .needs
@@ -1254,6 +1257,7 @@ mod worktree_gate_tests {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             project_id: None,
             cwd_source: None,
         }
@@ -1340,6 +1344,10 @@ mod worktree_gate_tests {
         // 同一条命令在原目录跑：非 0（0 是换到工作树换来的，不是命令本身恒真）。
         let (original, _) =
             run_gate_commands(&registry, &commands, &repo.join("sub"), &running).await;
-        assert_ne!(original[0].exit_code, Some(0), "原目录没有产物：{original:?}");
+        assert_ne!(
+            original[0].exit_code,
+            Some(0),
+            "原目录没有产物：{original:?}"
+        );
     }
 }

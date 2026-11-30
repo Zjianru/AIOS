@@ -527,7 +527,12 @@ fn bundled_web_skill_needs_the_search_key_and_names_its_tools() {
 #[test]
 fn investigator_skill_is_only_visible_where_task_report_is_assembled() {
     let mut thin = ToolSet::empty();
-    for name in ["web_search_sources", "web_search", "web_fetch", "task_report"] {
+    for name in [
+        "web_search_sources",
+        "web_search",
+        "web_fetch",
+        "task_report",
+    ] {
         thin.push_shared(Arc::new(NamedTool(name)));
     }
     let names: Vec<&str> = bundled_skills_for(&thin)

@@ -10,6 +10,7 @@ fn draft(title: &str) -> NewTask {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: title.to_owned(),
@@ -706,7 +707,7 @@ async fn task_accept_directory_order_is_user_then_project_then_conversation() {
 }
 
 #[tokio::test]
-async fn read_only_task_starts_from_home_when_no_path_or_project() {
+async fn read_only_task_gets_its_own_empty_directory_without_a_project() {
     let fixture = Fixture::new().await;
     let task = fixture
         .accept_args(
@@ -721,8 +722,14 @@ async fn read_only_task_starts_from_home_when_no_path_or_project() {
         )
         .await;
     let home = std::fs::canonicalize(std::env::var("HOME").unwrap()).unwrap();
-    assert_eq!(task.cwd, home, "只读任务不回落对话目录");
-    assert_eq!(task.cwd_source.as_deref(), Some("home"));
+    assert_ne!(task.cwd, home, "只读任务不回落主目录");
+    assert_eq!(task.cwd_source.as_deref(), Some("task"));
+    assert!(
+        task.cwd.starts_with(fixture.data().join("tasks")),
+        "自己的空目录在数据目录下：{}",
+        task.cwd.display()
+    );
+    assert_eq!(std::fs::read_dir(&task.cwd).unwrap().count(), 0, "空目录");
     assert_ne!(task.cwd, std::fs::canonicalize(fixture.cwd.path()).unwrap());
 }
 
@@ -750,7 +757,7 @@ async fn read_only_task_uses_the_user_path_file_parent() {
 }
 
 #[tokio::test]
-async fn read_only_graph_starts_from_home_without_a_project() {
+async fn read_only_graph_gets_its_own_empty_directory_without_a_project() {
     let fixture = Fixture::new().await;
     fixture
         .host
@@ -788,10 +795,12 @@ async fn read_only_graph_starts_from_home_without_a_project() {
         .find(tasks::Task::is_graph_root)
         .expect("图");
     let home = std::fs::canonicalize(std::env::var("HOME").unwrap()).unwrap();
-    assert_eq!(root.cwd, home);
-    assert_eq!(root.cwd_source.as_deref(), Some("home"));
+    assert_ne!(root.cwd, home, "图也不回落主目录");
+    assert_eq!(root.cwd_source.as_deref(), Some("task"));
+    assert!(root.cwd.starts_with(fixture.data().join("tasks")));
+    assert_eq!(std::fs::read_dir(&root.cwd).unwrap().count(), 0, "空目录");
     for child in store.children(&root.id).unwrap() {
-        assert_eq!(child.cwd, home);
-        assert_eq!(child.cwd_source.as_deref(), Some("home"));
+        assert_eq!(child.cwd, root.cwd, "同一张图用同一处");
+        assert_eq!(child.cwd_source.as_deref(), Some("task"));
     }
 }

@@ -93,10 +93,7 @@ async fn milestone_write_check_attempt_is_isolated_then_freezes_checks() {
         .collect();
     assert_eq!(attempts.len(), 2, "写检查 + 核验两次 Attempt");
     assert_eq!(attempts[0].trigger, tasks::AttemptTrigger::GateCheckWrite);
-    assert!(
-        attempts[0].handoffs.is_empty(),
-        "写检查 Attempt 不载入候选"
-    );
+    assert!(attempts[0].handoffs.is_empty(), "写检查 Attempt 不载入候选");
     assert!(
         matches!(
             attempts[1].trigger,
@@ -141,7 +138,10 @@ async fn milestone_write_check_attempt_is_isolated_then_freezes_checks() {
         .rev()
         .find(|body| body.contains("第一次结果：3 行"))
         .expect("核验请求带候选");
-    assert!(!verify_body.contains("gate_checks_write"), "核验 Attempt 没有写检查工具");
+    assert!(
+        !verify_body.contains("gate_checks_write"),
+        "核验 Attempt 没有写检查工具"
+    );
 }
 
 /// 被把关任务的要求改了 → 下一次门开跑先按新要求重写检查（版本加一、理由留着），
@@ -536,9 +536,7 @@ async fn executable_checks_run_by_program_before_the_reviewer() {
         .expect("门的结果卡 relay");
     assert_eq!(card["gate_checks"]["version"], 1);
     assert_eq!(card["gate_checks"]["items"].as_array().unwrap().len(), 4);
-    let card_results = card["gate_checks"]["results"]
-        .as_array()
-        .expect("逐条结果");
+    let card_results = card["gate_checks"]["results"].as_array().expect("逐条结果");
     assert_eq!(card_results.len(), 4);
     assert_eq!(card_results[1]["exit_code"], 3);
     assert_eq!(card_results[3]["passed"], false);
@@ -640,8 +638,7 @@ async fn executable_checks_run_by_program_before_the_reviewer() {
         .collect();
     assert_eq!(rechecks.len(), 2);
     assert_ne!(
-        rechecks[0].handoffs[0].report_id,
-        rechecks[1].handoffs[0].report_id,
+        rechecks[0].handoffs[0].report_id, rechecks[1].handoffs[0].report_id,
         "两份候选不同"
     );
 

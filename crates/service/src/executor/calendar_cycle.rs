@@ -300,6 +300,7 @@ mod attempt_signature_tests {
                     quote: None,
                     quote_source: None,
                     kind_note: None,
+                    authorized: None,
                     project_id: None,
                     cwd_source: None,
                     title: "循环签名".to_owned(),

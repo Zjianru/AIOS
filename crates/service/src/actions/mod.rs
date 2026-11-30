@@ -21,6 +21,7 @@ mod settings_actions;
 mod start_task_graph;
 mod start_task_graph_without_gates;
 mod task_actions;
+mod task_capability;
 mod update_gate_commands;
 mod update_task_requirement;
 
@@ -143,9 +144,7 @@ impl ActionRegistry {
             data_dir.clone(),
         )));
         registry.register(Arc::new(
-            start_task_graph_without_gates::StartTaskGraphWithoutGatesAction::new(
-                data_dir.clone(),
-            ),
+            start_task_graph_without_gates::StartTaskGraphWithoutGatesAction::new(data_dir.clone()),
         ));
         registry.register(Arc::new(
             update_task_requirement::UpdateTaskRequirementAction::new(data_dir.clone()),
@@ -162,7 +161,9 @@ impl ActionRegistry {
         registry.register(Arc::new(task_actions::TaskInterruptAction::new(
             data_dir.clone(),
         )));
-        registry.register(Arc::new(task_actions::TaskSayAction::new(data_dir.clone())));
+        registry.register(Arc::new(task_capability::AddTaskCapabilityAction::new(
+            data_dir.clone(),
+        )));
         registry.register(Arc::new(task_actions::TaskSetProjectAction::new(
             data_dir.clone(),
         )));

@@ -319,6 +319,7 @@ mod ledger_tests {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             project_id: None,
             cwd_source: None,
             title: title.to_owned(),

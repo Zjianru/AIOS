@@ -14,9 +14,8 @@ use tasks::{Stage, Store, Task, TaskId};
 use crate::protocol::{
     MonitorAnomaly, MonitorAttempt, MonitorContextParts, MonitorDay, MonitorDayGroup,
     MonitorProject, MonitorProjectRings, MonitorRange, MonitorRings, MonitorRunning,
-    MonitorSnapshotResponse,
-    MonitorTaskInfo, MonitorTaskRequest, MonitorTaskResponse, MonitorTaskSummary, MonitorTodo,
-    MonitorUsageRow,
+    MonitorSnapshotResponse, MonitorTaskInfo, MonitorTaskRequest, MonitorTaskResponse,
+    MonitorTaskSummary, MonitorTodo, MonitorUsageRow,
 };
 use crate::{ServiceError, stats};
 
@@ -1044,6 +1043,7 @@ mod tests {
                         quote: None,
                         quote_source: None,
                         kind_note: None,
+                        authorized: None,
                         project_id: None,
                         cwd_source: None,
                         title: format!("任务 {index}"),
@@ -1904,6 +1904,7 @@ mod t075_usage_tests {
                     quote: None,
                     quote_source: None,
                     kind_note: None,
+                    authorized: None,
                     project_id: None,
                     cwd_source: None,
                     title: "D78 标记文件".to_owned(),
@@ -2017,6 +2018,7 @@ mod t075_usage_tests {
                     quote: None,
                     quote_source: None,
                     kind_note: None,
+                    authorized: None,
                     project_id: None,
                     cwd_source: None,
                     title: "异常事实任务".to_owned(),

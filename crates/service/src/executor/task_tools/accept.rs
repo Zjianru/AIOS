@@ -65,6 +65,7 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
             return Err(ToolFailure::plain("kind_note 必须是字符串"));
         }
     };
+    let capabilities = parse_capabilities(args)?;
     let constraints = parse_constraints(args)?;
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
@@ -82,6 +83,7 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
         quote,
         requirement,
         kind_note,
+        capabilities,
         dod,
         cwd,
         project,
@@ -93,6 +95,35 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
         cost_limit_cents,
         deadline_at,
     })
+}
+
+/// 任务授权的能力；只认 tasks::CAPABILITIES，重复的去掉。缺省 = 什么都不授权。
+pub(crate) fn parse_capabilities(
+    args: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, ToolFailure> {
+    let mut capabilities = Vec::new();
+    match args.get("capabilities") {
+        None | Some(Value::Null) => return Ok(capabilities),
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty())
+                else {
+                    return Err(ToolFailure::plain("capabilities 里的项必须是非空字符串"));
+                };
+                if !tasks::CAPABILITIES.contains(&name) {
+                    return Err(ToolFailure::plain(format!(
+                        "不认识的能力：{name}；能写的是 {}",
+                        tasks::CAPABILITIES.join(", ")
+                    )));
+                }
+                if !capabilities.iter().any(|existing| existing == name) {
+                    capabilities.push(name.to_owned());
+                }
+            }
+            Ok(capabilities)
+        }
+        Some(_) => Err(ToolFailure::plain("capabilities 必须是字符串数组")),
+    }
 }
 
 /// Kind 估的正常花费（美元）/时长（分钟）；缺省为 None，给了就必须是正数。
@@ -143,7 +174,7 @@ impl Tool for TaskAcceptTool {
     }
 
     fn description(&self) -> &str {
-        "When the user wants a file changed (even a single typo), a command run, or an investigation that reads more than one or two files, call task_accept to dispatch a task; then answer in the user's language with what you dispatched and the result you expect. If one message contains several unrelated things, dispatch them as separate tasks, one task per thing; do not split one thing into several. Always pass quote: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Put Kind's understanding in requirement and any Kind-only addition in kind_note, not in quote. Omit write_scope for a read-only investigation; for a writing task follow the write_scope description. If the user wants a file written but gave no path, do not ask for content/audience/format and do not call ask_user_question: load aios-tasks, then propose confirm_write_scope with one concrete path. Use ask_user_question only when the user gave a path but not yet what to write. A task may belong to at most one project: pass project only when the task clearly belongs to one of the fixed block's projects. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. Pass worktree=true only when the user explicitly asked for a git worktree. The result arrives later as a task_report message; the user already sees a card. If the user later asks how a task is going, call task_status once before answering."
+        "When the user wants a file changed (even a single typo), a command run, or an investigation that reads more than one or two files, call task_accept to dispatch a task; then answer in the user's language with what you dispatched and the result you expect. If one message contains several unrelated things, dispatch them as separate tasks, one task per thing; do not split one thing into several. Always pass quote: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Put Kind's understanding in requirement and any Kind-only addition in kind_note, not in quote. Omit write_scope for a read-only investigation; for a writing task follow the write_scope description. If the user wants a file written but gave no path, do not ask for content/audience/format and do not call ask_user_question: load aios-tasks, then propose confirm_write_scope with one concrete path. Use ask_user_question only when the user gave a path but not yet what to write. A task may belong to at most one project: pass project only when the task clearly belongs to one of the fixed block's projects. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. Pass worktree=true only when the user explicitly asked for a git worktree. Pass capabilities with only what the user's request needs (for example \"web\" for searching or reading pages); omit it for local-only work. The result arrives later as a task_report message; the user already sees a card. If the user later asks how a task is going, call task_status once before answering."
     }
 
     fn parameters(&self) -> &Value {
@@ -225,7 +256,11 @@ mod red_line_required_tests {
         else {
             panic!("只给花费要拒");
         };
-        assert!(only_cost.message.contains("硬期限"), "{}", only_cost.message);
+        assert!(
+            only_cost.message.contains("硬期限"),
+            "{}",
+            only_cost.message
+        );
         let Err(only_time) = parse_accept_args(&accept_args(json!({"estimate_minutes": 5.0})))
         else {
             panic!("只给时长要拒");
@@ -256,10 +291,6 @@ mod red_line_required_tests {
         )) else {
             panic!("同一条线两种给法要拒");
         };
-        assert!(
-            mixed.message.contains("只能给一种"),
-            "{}",
-            mixed.message
-        );
+        assert!(mixed.message.contains("只能给一种"), "{}", mixed.message);
     }
 }

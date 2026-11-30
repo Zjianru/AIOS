@@ -41,6 +41,8 @@ pub enum TaskError {
     InvalidTitle(usize),
     #[error("任务要求不能为空")]
     EmptyRequirement,
+    #[error("不认识的能力：{0}")]
+    UnknownCapability(String),
     #[error("DoD 不能为空")]
     EmptyDod,
     #[error("工作目录不能为空")]

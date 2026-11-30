@@ -61,6 +61,7 @@ fn draft(cwd: PathBuf) -> NewTask {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: "用量等待".to_owned(),

@@ -14,6 +14,7 @@ fn draft(title: &str) -> NewTask {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: title.to_owned(),
@@ -240,7 +241,10 @@ fn kind_rewrite_keeps_old_versions_and_refuses_while_verifying() {
     let checks = gate.gate_checks().expect("有检查");
     assert_eq!(checks.version, 2);
     assert_eq!(checks.versions.len(), 2);
-    assert_eq!(checks.versions[0].items, items(&[("跑测试", Some("cargo test"))]));
+    assert_eq!(
+        checks.versions[0].items,
+        items(&[("跑测试", Some("cargo test"))])
+    );
     assert_eq!(checks.versions[1].items, v2);
     assert_eq!(checks.versions[1].reason, "用户说漏了 README");
 

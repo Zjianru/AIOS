@@ -2447,6 +2447,7 @@ async fn update_gate_commands_act_stops_a_running_gate_then_reruns_the_new_comma
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: title.to_owned(),

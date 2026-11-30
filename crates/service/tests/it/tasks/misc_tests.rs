@@ -15,6 +15,7 @@ async fn a_task_frozen_with_the_eight_tool_list_still_launches() {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: "升级前受理的任务".to_owned(),
@@ -576,9 +577,18 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
         let notified = service::test_wake::NOTIFY.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if thin_events(fixture.data(), &task.latest_attempt().cloned().unwrap_or_else(|| {
-            tasks_store(fixture.data()).task(&task.id).unwrap().unwrap().latest_attempt().unwrap().clone()
-        }))
+        if thin_events(
+            fixture.data(),
+            &task.latest_attempt().cloned().unwrap_or_else(|| {
+                tasks_store(fixture.data())
+                    .task(&task.id)
+                    .unwrap()
+                    .unwrap()
+                    .latest_attempt()
+                    .unwrap()
+                    .clone()
+            }),
+        )
         .is_empty()
         {
             break;
@@ -587,7 +597,11 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
             .task(&task.id)
             .ok()
             .flatten()
-            .and_then(|stored| stored.latest_attempt().and_then(|attempt| attempt.conversation.clone()));
+            .and_then(|stored| {
+                stored
+                    .latest_attempt()
+                    .and_then(|attempt| attempt.conversation.clone())
+            });
         if let Some(conversation) = conversation
             && let Ok(id) = session::SessionId::parse(conversation.as_str())
             && session::SessionStore::open(fixture.data(), &id).is_ok()
@@ -685,9 +699,9 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
     assert_eq!(closed.acceptances[0].version, 2);
 }
 
-/// 动作的三种拒绝：在排队、在跑、要求和 DoD 都没变；reconcile 回「要求改过了」。
+/// 在排队仍拒绝；在跑不再拒，卡上写清这一轮就按新要求做。
 #[tokio::test]
-async fn update_task_requirement_action_rejects_queued_running_and_unchanged() {
+async fn update_task_requirement_action_allows_running_and_rejects_queued() {
     let fixture = Fixture::new().await;
     let task = fixture.accept(true).await; // pause：launch 还排在队里
     let registry = service::ActionRegistry::settings(fixture.data().to_path_buf(), None);
@@ -733,17 +747,129 @@ async fn update_task_requirement_action_rejects_queued_running_and_unchanged() {
         events: &events,
         conversation: None,
     };
-    let running = action.describe(
-        &serde_json::json!({"task_id": task.id.as_str(), "quote": "改一下", "requirement": "新要求"}),
-        &env,
-    );
+    let running = action
+        .describe(
+            &serde_json::json!({"task_id": task.id.as_str(), "quote": "改一下", "requirement": "新要求"}),
+            &env,
+        )
+        .expect("运行中也允许改要求");
     assert!(
         running
-            .as_ref()
-            .err()
-            .is_some_and(|reason| reason.contains("还在跑")),
-        "{running:?}"
+            .iter()
+            .any(|fact| fact.value.contains("这一轮就按新要求做")),
+        "卡上写清不另开 Attempt：{running:?}"
     );
+}
+
+/// ⑥：运行中改要求点卡后，Attempt 数不变，下一次请求带新要求。
+#[tokio::test]
+async fn update_task_requirement_while_running_keeps_the_attempt_and_reaches_the_turn() {
+    let fixture = Fixture::new_with_actions().await;
+    let title = "改运行中要求";
+    fixture.router.push_thin_for_title(
+        title,
+        crate::common::tool_use_sse(
+            1,
+            "call-todo",
+            "todo_write",
+            &serde_json::json!({"todos": [{"content": "查", "status": "in_progress"}]}).to_string(),
+        ),
+    );
+    fixture
+        .router
+        .push_thin_for_title(title, report_sse(2, "call-report", "ready", "改好了", None));
+    fixture
+        .router
+        .push_thin_for_title(title, crate::common::text_sse("done"));
+    let task = fixture
+        .accept_args(
+            true,
+            serde_json::json!({
+                "title": title,
+                "quote": "改一下",
+                "requirement": "查现状",
+                "dod": "有结论",
+            }),
+            0,
+        )
+        .await;
+    fixture.router.set_thin_delay(Duration::from_secs(2));
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(false);
+    wait_until("任务第一次请求", || {
+        fixture
+            .router
+            .bodies(true)
+            .iter()
+            .any(|body| body.contains(title))
+    })
+    .await;
+    let before = tasks_store(fixture.data()).task(&task.id).unwrap().unwrap();
+    let attempts_before: u64 = before
+        .runs
+        .iter()
+        .map(|run| run.attempts.len() as u64)
+        .sum();
+    assert_eq!(attempts_before, 1, "先有一次 Attempt");
+    assert!(
+        before
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.ended_at.is_none()),
+        "这一轮在跑"
+    );
+
+    let registry = service::ActionRegistry::settings(fixture.data().to_path_buf(), None);
+    let action = registry.get("update_task_requirement").expect("动作登记");
+    let details = serde_json::json!({
+        "task_id": task.id.as_str(),
+        "quote": "改一下",
+        "requirement": "先读本地缓存，再决定要不要联网",
+    });
+    let events = crate::common::read_root_events(fixture.data());
+    let env = service::ActionEnv {
+        data_dir: fixture.data(),
+        identity: None,
+        events: &events,
+        conversation: Some(task.conversation.as_str()),
+    };
+    let facts = action.describe(&details, &env).expect("运行中能出卡");
+    assert!(
+        facts
+            .iter()
+            .any(|fact| fact.value.contains("不开新 Attempt")),
+        "{facts:?}"
+    );
+    let outcome = service::ActionKind::act(action.as_ref(), &details, &fixture.host)
+        .await
+        .expect("点了改要求");
+    assert!(
+        outcome.summary.contains("不另开 Attempt"),
+        "{}",
+        outcome.summary
+    );
+
+    let after = tasks_store(fixture.data()).task(&task.id).unwrap().unwrap();
+    let attempts_after: u64 = after.runs.iter().map(|run| run.attempts.len() as u64).sum();
+    assert_eq!(attempts_after, attempts_before, "不新开 Attempt");
+    assert_eq!(
+        after.latest_attempt().map(|attempt| attempt.id),
+        before.latest_attempt().map(|attempt| attempt.id),
+        "还是同一轮"
+    );
+    assert_eq!(after.requirement, "先读本地缓存，再决定要不要联网");
+
+    wait_until("下一次请求带新要求", || {
+        fixture
+            .router
+            .bodies(true)
+            .iter()
+            .any(|body| body.contains("先读本地缓存，再决定要不要联网"))
+    })
+    .await;
+    fixture.router.clear_thin_delay();
 }
 
 /// 动作的 reconcile 在卡上「改前」已经不符时回固定原因；要求和 DoD 都没变也被拒。
@@ -840,6 +966,7 @@ async fn update_task_requirement_act_rejects_a_never_started_task_without_writin
                 quote: None,
                 quote_source: None,
                 kind_note: None,
+                authorized: None,
                 project_id: None,
                 cwd_source: None,
                 title: "没开跑".to_owned(),
