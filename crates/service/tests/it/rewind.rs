@@ -670,8 +670,8 @@ async fn list_keeps_attachment_only_messages_and_skips_empty_first_lines() {
             .iter()
             .map(|message| message.text.as_str())
             .collect::<Vec<_>>(),
-        vec!["", "第二行有字"],
-        "只带附件的消息按 seq 进菜单；首行空时取第一行非空文字"
+        vec!["（附件：pic.png）", "第二行有字"],
+        "只带附件的消息按 seq 进菜单；没字时按附件叫法兜底，首行空时取第一行非空文字"
     );
     assert!(listed.messages[0].seq > 0, "附件消息也有可回退的 seq");
 }

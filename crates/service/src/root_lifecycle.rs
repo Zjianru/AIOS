@@ -317,6 +317,49 @@ impl RootHost {
         guard.as_ref().is_none_or(|host| !host.agent().is_running())
     }
 
+    /// 测试/调试同步：等根 Kind 真正空闲（agent 的 idle 是事件驱动的，不按时间轮询）。
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub async fn wait_agent_idle(&self) {
+        let agent = {
+            let guard = self.inner.lock().await;
+            guard.as_ref().map(|host| host.agent().clone())
+        };
+        if let Some(agent) = agent {
+            agent.idle().await;
+        }
+    }
+
+    /// 测试/调试同步：等根 Kind 开跑（等 agent 事件，不按时间轮询）。
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub async fn wait_agent_running(&self) {
+        let Some((agent, mut events)) = ({
+            let guard = self.inner.lock().await;
+            guard
+                .as_ref()
+                .map(|host| (host.agent().clone(), host.agent().subscribe()))
+        }) else {
+            return;
+        };
+        if agent.is_running() {
+            return;
+        }
+        loop {
+            match events.recv().await {
+                Ok(agent::AgentEvent::TurnEnded { .. }) => {
+                    panic!("这一轮结束了，也没等到开跑事件");
+                }
+                Ok(_) => {
+                    if agent.is_running() {
+                        return;
+                    }
+                }
+                Err(error) => panic!("agent 事件通道关闭：{error}"),
+            }
+        }
+    }
+
     /// 当前 Kind 根会话的轮号（确认卡 act 记来源轮用）。
     /// 发起会话里包含这段文字的最近一条用户消息全文（建约定原话用）。
     pub(crate) fn user_words_containing(&self, wanted: &str) -> Option<String> {

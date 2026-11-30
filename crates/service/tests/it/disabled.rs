@@ -143,18 +143,9 @@ async fn request_count(server: &MockServer) -> usize {
     server.received_requests().await.expect("请求记录").len()
 }
 
+/// 等一轮真正结束：等 agent 的 idle（事件驱动，不按时间轮询）。
 async fn wait_host_idle(host: &RootHost) {
-    for _ in 0..600 {
-        let response = host.dispatch(Call::Status(StatusRequest {})).await;
-        let Ok(Response::Status(status)) = response else {
-            panic!("status 应可用：{response:?}");
-        };
-        if !status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("等待根会话空闲超时");
+    host.wait_agent_idle().await;
 }
 
 /// 等 agent 明确发出某一轮的结束事件（`idle()` 返回之前一定已经发出）。
@@ -171,18 +162,9 @@ async fn wait_turn_ended(
     }
 }
 
+/// 等第一步真的开始：等 agent 事件（不按时间轮询）。
 async fn wait_host_running(host: &RootHost) {
-    for _ in 0..600 {
-        let response = host.dispatch(Call::Status(StatusRequest {})).await;
-        let Ok(Response::Status(status)) = response else {
-            panic!("status 应可用：{response:?}");
-        };
-        if status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("等待根会话开跑超时");
+    host.wait_agent_running().await;
 }
 
 fn root_session_id(dir: &Path) -> session::SessionId {

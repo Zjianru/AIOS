@@ -1941,22 +1941,9 @@ async fn wait_for_requests(server: &MockServer, n: usize) {
     panic!("等待 mock 收到 {n} 个请求超时");
 }
 
-/// 轮询根会话空闲（一轮结束）。
+/// 等一轮真正结束：等 agent 的 idle（事件驱动，不按时间轮询）。
 async fn wait_host_idle(host: &RootHost) {
-    for _ in 0..600 {
-        let response = host
-            .dispatch(Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let service::Response::Status(status) = response else {
-            panic!("expected Status");
-        };
-        if !status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("等待根会话空闲超时");
+    host.wait_agent_idle().await;
 }
 
 /// 轮询上下文占用变成期望值（usage 事件由转发任务异步落进 context）。

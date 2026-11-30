@@ -115,6 +115,12 @@ impl MemoryItem {
             self.scope
         }
     }
+
+    /// 这条记忆属不属于某个项目（D189）：项目 scope 的条目和打了该项目标签的个人
+    /// 笔记都算。页面读口和 aios_query 只调这一处，别处不再各判一次。
+    pub fn belongs_to_project(&self, project_id: &str) -> bool {
+        self.project_id.as_deref() == Some(project_id)
+    }
 }
 
 /// 一条只追加的修订。

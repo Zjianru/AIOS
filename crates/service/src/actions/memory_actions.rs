@@ -194,6 +194,10 @@ impl MemoryAction {
 
     /// act 再核一次用户原话；ActionAct 直接带 details 也不能绕过卡上的核对。
     fn check_act_words(&self, details: &Value, host: &RootHost) -> Result<(), String> {
+        // 只有 Correct 要核用户原话；Forget 等动作不读根会话，没开也能点。
+        if self.kind != Kind::Correct {
+            return Ok(());
+        }
         let conversation = host
             .info()
             .session_id
