@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use tokio::task::JoinSet;
 use tools::{
     Tool, ToolCall, ToolCondition, ToolContext, ToolFailure, ToolFuture, ToolKey, ToolResult,
 };
@@ -224,7 +223,8 @@ impl<'a> SearchRun<'a> {
         rank: usize,
         queries: &[usize],
     ) -> Vec<usize> {
-        let mut pending = JoinSet::new();
+        let mut pending: Vec<tokio::task::JoinHandle<(usize, Result<Vec<SearchSource>, SearchError>)>> =
+            Vec::new();
         for &query_index in queries {
             let spec = row.spec;
             let host = row.host.clone();
@@ -237,7 +237,7 @@ impl<'a> SearchRun<'a> {
                 topic: self.request.topic.clone(),
                 category: self.request.category.clone(),
             };
-            pending.spawn(async move {
+            pending.push(tokio::spawn(async move {
                 let basic = basic
                     .as_ref()
                     .map(|(user, password)| (user.as_str(), password.as_str()));
@@ -252,12 +252,12 @@ impl<'a> SearchRun<'a> {
                 )
                 .await;
                 (query_index, result)
-            });
+            }));
         }
         let mut succeeded = Vec::new();
         let mut first_error = None;
-        while let Some(joined) = pending.join_next().await {
-            match joined {
+        for handle in pending {
+            match handle.await {
                 Ok((query_index, Ok(sources))) => {
                     self.merge(sources, row.spec.id, rank);
                     succeeded.push(query_index);
@@ -267,7 +267,9 @@ impl<'a> SearchRun<'a> {
                 }
                 Err(join_error) => {
                     if !join_error.is_cancelled() {
-                        self.failures.push("搜索任务没有正常结束".to_owned());
+                        // 这家自己的搜索任务炸了：报给这家，不混进别家。
+                        self.failures
+                            .push(format!("{}: 搜索任务没有正常结束", row.spec.id));
                     }
                     first_error.get_or_insert(SearchError::Task);
                 }
@@ -328,7 +330,11 @@ impl<'a> SearchRun<'a> {
         if chosen.is_empty() {
             return;
         }
-        let mut pending = JoinSet::new();
+        let mut pending: Vec<(
+            usize,
+            &'static str,
+            tokio::task::JoinHandle<(usize, &'static str, Result<Vec<SearchSource>, SearchError>)>,
+        )> = Vec::new();
         for (rank, row) in &chosen {
             for query_index in 0..self.request.queries.len() {
                 let spec = row.spec;
@@ -344,27 +350,31 @@ impl<'a> SearchRun<'a> {
                 };
                 let rank = *rank;
                 let provider_id = row.spec.id;
-                pending.spawn(async move {
-                    let basic = basic
-                        .as_ref()
-                        .map(|(user, password)| (user.as_str(), password.as_str()));
-                    let result = providers::search_one_filtered(
-                        spec,
-                        &host,
-                        key.as_deref(),
-                        basic,
-                        &query,
-                        &filters,
-                        std::time::Duration::from_secs(30),
-                    )
-                    .await;
-                    (rank, provider_id, result)
-                });
+                pending.push((
+                    rank,
+                    provider_id,
+                    tokio::spawn(async move {
+                        let basic = basic
+                            .as_ref()
+                            .map(|(user, password)| (user.as_str(), password.as_str()));
+                        let result = providers::search_one_filtered(
+                            spec,
+                            &host,
+                            key.as_deref(),
+                            basic,
+                            &query,
+                            &filters,
+                            std::time::Duration::from_secs(30),
+                        )
+                        .await;
+                        (rank, provider_id, result)
+                    }),
+                ));
             }
         }
         let mut failed: BTreeMap<&'static str, SearchError> = BTreeMap::new();
-        while let Some(joined) = pending.join_next().await {
-            match joined {
+        for (_, provider_id, handle) in pending {
+            match handle.await {
                 Ok((rank, provider_id, Ok(sources))) => {
                     self.succeeded = true;
                     self.merge(sources, provider_id, rank);
@@ -373,8 +383,12 @@ impl<'a> SearchRun<'a> {
                     failed.entry(provider_id).or_insert(error);
                 }
                 Err(join_error) => {
+                    // 任务炸了也要记到它那家：handle 旁边就带着 provider id；
+                    // 被取消不算这家健康成功，所以同样记一次失败。
+                    failed.entry(provider_id).or_insert(SearchError::Task);
                     if !join_error.is_cancelled() {
-                        self.failures.push("搜索任务没有正常结束".to_owned());
+                        self.failures
+                            .push(format!("{provider_id}: 搜索任务没有正常结束"));
                     }
                 }
             }

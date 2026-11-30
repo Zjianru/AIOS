@@ -309,21 +309,15 @@ impl RootHost {
                 "这家服务商不支持 Basic 认证".to_owned(),
             ));
         }
-        let mut settings = crate::settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        let mut auth = settings
-            .web_search
-            .auth
-            .get(spec.id)
-            .cloned()
-            .unwrap_or_default();
-        auth.user = request.user.trim().to_owned();
-        if auth.user.is_empty() {
-            settings.web_search.auth.remove(spec.id);
-        } else {
-            settings.web_search.auth.insert(spec.id.to_owned(), auth);
-        }
-        self.save_web_settings(&settings)?;
+        self.update_web_settings(|web| {
+            let mut auth = web.auth.get(spec.id).cloned().unwrap_or_default();
+            auth.user = request.user.trim().to_owned();
+            if auth.user.is_empty() {
+                web.auth.remove(spec.id);
+            } else {
+                web.auth.insert(spec.id.to_owned(), auth);
+            }
+        })?;
         if let Some(password) = request.password {
             if password.trim().is_empty() {
                 self.keyring()?.delete_search_basic()?;
