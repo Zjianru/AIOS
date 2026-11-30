@@ -4,7 +4,7 @@ use super::*;
 fn protocol_version_is_57() {
     assert_eq!(
         PROTOCOL_VERSION, 57,
-        "协议 56：里程碑门检查事实（D183/D184）；55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        "协议 57：file-reveal 请求/响应 + MonitorSnapshotResponse.project_rings；56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
     );
 }
 

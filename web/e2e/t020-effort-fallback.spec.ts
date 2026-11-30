@@ -67,20 +67,19 @@ test('确认卡换模型缺当前档：选择器显示实际档并提示按实�
       models: [],
     });
     expect(updated.ok()).toBeTruthy();
-    // 卡确认时服务要按 DeepSeek 预设的档位规则算实际档：等服务的 Keyring 视图真的
-    // 看到新地址再点确认，不等固定时间（设置写入和视图重载是两件事）。
-    await expect
-      .poll(
-        async () => {
-          const response = await apiPost(request, fixture, { method: 'model-settings' });
-          const body = (await response.json()) as {
-            settings?: { connections?: { id: string; endpoint: string }[] };
-          };
-          return body.settings?.connections?.find((item) => item.id === 'deepseek')?.endpoint ?? '';
-        },
-        { timeout: 30_000, intervals: [50, 100, 200, 500] },
-      )
-      .toBe('https://api.deepseek.com/anthropic');
+    // 回执带写后的连接：endpoint 已生效才算这次更新落地。
+    const saved = (await updated.json()) as {
+      connection?: { id?: string; endpoint?: string };
+    };
+    expect(saved.connection?.endpoint).toBe('https://api.deepseek.com/anthropic');
+    // 卡确认时服务要按 DeepSeek 预设的档位规则算实际档；刷新页面让首屏 status
+    //（和模型选择同源）按新连接重建一次，再点卡确认。
+    await page.reload();
+    await expect(page.locator('[data-kind="confirm-card"]').first()).toHaveAttribute(
+      'data-state',
+      'pending',
+      { timeout: 30_000 },
+    );
 
     // 第一项只换模型、不带档；换到的 V4 Pro 也没有 minimal。
     await card.locator('[data-action="card-option"]').nth(0).click();

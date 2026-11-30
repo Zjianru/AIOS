@@ -714,8 +714,8 @@ async function readReady(page: Page): Promise<Record<string, unknown>> {
   );
 }
 
-/** 验收：ready 帧协议版本（只增；当前 56），旧的 root/context 字段照旧。 */
-test('ready 帧：协议版本 56，旧的 root/context 字段不变', async ({ page }) => {
+/** 验收：ready 帧协议版本（只增；当前 57），旧的 root/context 字段照旧。 */
+test('ready 帧：协议版本 57，旧的 root/context 字段不变', async ({ page }) => {
   const fixture = await startKernelFixture({ canvas: 'interactive' });
   try {
     await page.goto(urlOf(fixture));
