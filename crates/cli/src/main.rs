@@ -33,6 +33,23 @@ enum Command {
     Serve(ServeArgs),
     /// 配置 Keyring（key 只从标准输入读；命令行给 key 会被 clap 拒绝）
     Keyring(KeyringArgs),
+    /// 向在跑的进程要一份当下状态（T131.6）
+    Ops(OpsArgs),
+}
+
+#[derive(Args)]
+struct OpsArgs {
+    /// 数据目录（默认 ~/.aios-dev）
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    #[command(subcommand)]
+    action: OpsAction,
+}
+
+#[derive(Subcommand)]
+enum OpsAction {
+    /// 打印在跑会话、任务、排队/席位、定时器、子进程和监控目录大小
+    State,
 }
 
 #[derive(Args)]
@@ -173,6 +190,7 @@ async fn main() -> ExitCode {
         Command::Run(args) => run(args).await,
         Command::Serve(args) => serve(args).await,
         Command::Keyring(args) => keyring(args),
+        Command::Ops(args) => ops(args).await,
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -731,6 +749,15 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
         handle.addr.port(),
         handle.token
     );
+    // T131.6：把端点写给同机的 aios-dev ops state（同一启动令牌，只落本机用户可读的 0600 文件）。
+    let endpoint_path =
+        match write_ops_endpoint(monitor.dir(), &args.host, handle.addr.port(), &handle.token) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                eprintln!("aios-dev: ops 端点没写成：{error}");
+                None
+            }
+        };
     // 正常退出/Ctrl-C/SIGTERM 走同一个收尾顺序。
     #[cfg(unix)]
     {
@@ -747,10 +774,207 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
     }
     // T006.18：停服务收尾（取消正在跑的一轮、日志收尾完整）；骨架阶段等价 abort。
     handle.shutdown().await;
+    if let Some(path) = endpoint_path {
+        let _ = std::fs::remove_file(path);
+    }
     // T011.4：退出写 shutdown 并排空监控队列。
     record_ops(&monitor, "shutdown", Severity::Info, vec![]);
     monitor.shutdown();
     Ok(0)
+}
+
+/// T131.6：serve 的 ops 端点文件（0600，退出删掉）。内容是同一进程的启动令牌。
+fn write_ops_endpoint(
+    monitor_dir: &std::path::Path,
+    host: &str,
+    port: u16,
+    token: &str,
+) -> Result<PathBuf, CliError> {
+    let path = monitor_dir.join(format!("endpoint-{}.json", std::process::id()));
+    let payload = serde_json::json!({
+        "address": format!("{host}:{port}"),
+        "token": token,
+        "pid": std::process::id(),
+    });
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .map_err(|error| CliError::Message(format!("写 ops 端点失败：{error}")))?;
+    file.write_all(payload.to_string().as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| CliError::Message(format!("写 ops 端点失败：{error}")))?;
+    Ok(path)
+}
+
+/// T131.6：aios-dev ops state——找在跑的 serve，用同一启动令牌换 cookie，再读 /ops/state。
+async fn ops(args: OpsArgs) -> Result<u8, CliError> {
+    let data_dir = match &args.data_dir {
+        Some(path) => path.clone(),
+        None => default_data_dir()?,
+    };
+    match args.action {
+        OpsAction::State => {
+            let (address, token) = find_ops_endpoint(&data_dir)?;
+            let (_, headers, _) =
+                http_get(&address, &format!("/connect?token={token}"), None).await?;
+            let cookie = headers
+                .iter()
+                .find(|(name, _)| name == "set-cookie")
+                .map(|(_, value)| value.split(';').next().unwrap_or(value).to_owned())
+                .ok_or_else(|| CliError::Message("serve 没给登录 cookie".to_owned()))?;
+            let (status, _, body) = http_get(&address, "/ops/state", Some(&cookie)).await?;
+            if status != 200 {
+                return Err(CliError::Message(format!(
+                    "ops state 失败（HTTP {status}）：{body}"
+                )));
+            }
+            let value: serde_json::Value = serde_json::from_str(&body)
+                .map_err(|error| CliError::Message(format!("ops state 不是 JSON：{error}")))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_else(|_| body.clone())
+            );
+            Ok(0)
+        }
+    }
+}
+
+/// 找最新的、进程还活着的 ops 端点；没有就报清怎么起。
+fn find_ops_endpoint(data_dir: &std::path::Path) -> Result<(String, String), CliError> {
+    let dir = data_dir.join("monitor");
+    let mut endpoints: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
+        .map_err(|error| {
+            CliError::Message(format!(
+                "没有监控目录 {}：{error}；先起 aios-dev serve",
+                dir.display()
+            ))
+        })?
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("endpoint-") && name.ends_with(".json"))
+        })
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .collect();
+    endpoints.sort();
+    for (_, path) in endpoints.into_iter().rev() {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(address) = value["address"].as_str() else {
+            continue;
+        };
+        let Some(token) = value["token"].as_str() else {
+            continue;
+        };
+        let Some(pid) = value["pid"].as_u64() else {
+            continue;
+        };
+        if process_alive(pid as u32) {
+            return Ok((address.to_owned(), token.to_owned()));
+        }
+    }
+    Err(CliError::Message(format!(
+        "没有在跑的 aios-dev serve（{} 里没有活着的端点）；先起 serve 再查",
+        dir.display()
+    )))
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// 本机回环的极简 HTTP/1.1 GET（只给 ops state 用；不引 HTTP 客户端依赖）。
+async fn http_get(
+    address: &str,
+    path: &str,
+    cookie: Option<&str>,
+) -> Result<(u16, Vec<(String, String)>, String), CliError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .map_err(|error| CliError::Message(format!("连不上 {address}：{error}")))?;
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAccept: application/json\r\n"
+    );
+    if let Some(cookie) = cookie {
+        request.push_str(&format!("Cookie: {cookie}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|error| CliError::Message(format!("发请求失败：{error}")))?;
+    let mut bytes = Vec::new();
+    stream
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| CliError::Message(format!("读响应失败：{error}")))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| CliError::Message("响应没有头".to_owned()))?;
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| CliError::Message("响应没有状态码".to_owned()))?;
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let chunked = headers.iter().any(|(name, value)| {
+        name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
+    });
+    let body = if chunked {
+        decode_chunked(body)?
+    } else {
+        body.to_owned()
+    };
+    Ok((status, headers, body))
+}
+
+fn decode_chunked(body: &str) -> Result<String, CliError> {
+    let mut rest = body;
+    let mut out = String::new();
+    loop {
+        let (size_line, tail) = rest
+            .split_once("\r\n")
+            .ok_or_else(|| CliError::Message("chunked 响应不完整".to_owned()))?;
+        let size = usize::from_str_radix(size_line.trim(), 16)
+            .map_err(|_| CliError::Message("chunked 长度不合法".to_owned()))?;
+        if size == 0 {
+            break;
+        }
+        let (chunk, tail) = tail
+            .split_at_checked(size)
+            .ok_or_else(|| CliError::Message("chunked 块不完整".to_owned()))?;
+        out.push_str(chunk);
+        rest = tail
+            .strip_prefix("\r\n")
+            .ok_or_else(|| CliError::Message("chunked 块结尾不合法".to_owned()))?;
+    }
+    Ok(out)
 }
 
 fn default_data_dir() -> Result<PathBuf, CliError> {

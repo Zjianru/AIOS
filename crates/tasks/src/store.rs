@@ -59,7 +59,32 @@ const CREATE_TABLES: &str = "
         task_id TEXT NOT NULL,
         at INTEGER NOT NULL
     );
+    -- T131.2：派工/Attempt 的 trace 连接；Task 行的 JSON 形状不动。
+    CREATE TABLE IF NOT EXISTS task_trace (
+        task_id TEXT PRIMARY KEY,
+        trace_id TEXT NOT NULL,
+        origin_trace_id TEXT,
+        dispatch_call_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS attempt_trace (
+        task_id TEXT NOT NULL,
+        attempt_id INTEGER NOT NULL,
+        trace_id TEXT NOT NULL,
+        origin_trace_id TEXT,
+        dispatch_call_id TEXT,
+        PRIMARY KEY (task_id, attempt_id)
+    );
 ";
+
+/// T131.2：一次派工/Attempt 的 trace 连接。任务库单独存，不改 Task 行的 JSON 形状。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TraceLink {
+    pub trace_id: String,
+    /// 不是 Kind 一句话直接引起的 Attempt：指回原 trace。
+    pub origin_trace_id: Option<String>,
+    /// 派工那条 execute_tool 的 callId；Attempt 的 invoke_agent 父 span。
+    pub dispatch_call_id: Option<String>,
+}
 
 /// 任务库写入后的变化通知（任务 id）。
 pub type TaskChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
@@ -2294,6 +2319,93 @@ impl Store {
         save_task(Some(self), &transaction, &task)?;
         transaction.commit()?;
         Ok(attempt_id)
+    }
+
+    /// T131.2：记下一次派工的 trace 和 callId（幂等覆盖）。
+    pub fn set_task_trace(&self, id: &TaskId, trace: &TraceLink) -> Result<(), TaskError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO task_trace (task_id, trace_id, origin_trace_id, dispatch_call_id)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET
+                 trace_id = excluded.trace_id,
+                 origin_trace_id = excluded.origin_trace_id,
+                 dispatch_call_id = excluded.dispatch_call_id",
+            params![
+                id.as_str(),
+                trace.trace_id,
+                trace.origin_trace_id,
+                trace.dispatch_call_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 一次派工的 trace；旧任务或不是 Kind 派出的任务没有。
+    pub fn task_trace(&self, id: &TaskId) -> Result<Option<TraceLink>, TaskError> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT trace_id, origin_trace_id, dispatch_call_id FROM task_trace WHERE task_id = ?1",
+                params![id.as_str()],
+                |row| {
+                    Ok(TraceLink {
+                        trace_id: row.get(0)?,
+                        origin_trace_id: row.get(1)?,
+                        dispatch_call_id: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// T131.2：记下一次 Attempt 用的 trace（启动/续跑时写）。
+    pub fn set_attempt_trace(
+        &self,
+        task: &TaskId,
+        attempt: AttemptId,
+        trace: &TraceLink,
+    ) -> Result<(), TaskError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO attempt_trace (task_id, attempt_id, trace_id, origin_trace_id, dispatch_call_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(task_id, attempt_id) DO UPDATE SET
+                 trace_id = excluded.trace_id,
+                 origin_trace_id = excluded.origin_trace_id,
+                 dispatch_call_id = excluded.dispatch_call_id",
+            params![
+                task.as_str(),
+                attempt.0 as i64,
+                trace.trace_id,
+                trace.origin_trace_id,
+                trace.dispatch_call_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 一次 Attempt 用的 trace；旧 Attempt 没有。
+    pub fn attempt_trace(
+        &self,
+        task: &TaskId,
+        attempt: AttemptId,
+    ) -> Result<Option<TraceLink>, TaskError> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT trace_id, origin_trace_id, dispatch_call_id FROM attempt_trace
+                 WHERE task_id = ?1 AND attempt_id = ?2",
+                params![task.as_str(), attempt.0 as i64],
+                |row| {
+                    Ok(TraceLink {
+                        trace_id: row.get(0)?,
+                        origin_trace_id: row.get(1)?,
+                        dispatch_call_id: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// 用户在任务对话里说一句：在一个事务里记输入、排 delivery 和 notice；

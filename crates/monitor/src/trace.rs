@@ -3,6 +3,9 @@
 //! 字段名照 OTel（trace_id/span_id/parent_span_id、gen_ai.*、process.*、url.full），
 //! 值用已有 id 拼接（会话 id + turn/step、callId），不落额外映射文件。
 //! 进程内的会话 trace 上下文只在这里的内存表里；任务 Attempt 由服务在开会话后登记。
+//!
+//! 授权判定字段留给 T132：前缀是 aios.authz.*；本票只记工具碰到的路径/URL 和 AIOS 判断，
+//! 不产出授权判定事件（D196/D197 与 claude-reply-20261130n 第 11 行）。
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -50,6 +53,8 @@ struct SessionView {
     trace: Option<SessionTrace>,
     model: Option<ModelInfo>,
     calls: HashMap<String, CallInfo>,
+    /// 这个会话记过几条 session/model：第一条是打开时写下的默认选择，之后是用户改的。
+    model_events: u64,
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, SessionView>>> =
@@ -238,6 +243,7 @@ pub fn observe(session_id: &str, event: &session::Event) {
                 connection: connection.clone(),
                 model: model.clone(),
             });
+            view.model_events = view.model_events.saturating_add(1);
         }
         session::EventKind::ToolCall {
             call_id,
@@ -309,6 +315,38 @@ fn first_path(arguments: &Map<String, Value>) -> Option<String> {
         }
     }
     None
+}
+
+/// 所有像路径的参数值（读/写/glob 等可能一次碰多个），去重保序。
+fn all_paths(arguments: &Map<String, Value>) -> Vec<String> {
+    let mut paths = Vec::new();
+    for (key, value) in arguments {
+        let key_is_path = matches!(
+            key.as_str(),
+            "path" | "file_path" | "filePath" | "dir" | "directory" | "cwd" | "workdir"
+        ) || key == "paths"
+            || key == "files";
+        if !key_is_path {
+            continue;
+        }
+        let mut push = |text: &str| {
+            if !text.trim().is_empty() && !paths.iter().any(|existing| existing == text) {
+                paths.push(text.to_owned());
+            }
+        };
+        match value {
+            Value::String(text) => push(text),
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(text) = item.as_str() {
+                        push(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
 }
 
 fn first_url(arguments: &Map<String, Value>) -> Option<String> {
@@ -393,6 +431,23 @@ fn tool_text(kind: &session::EventKind) -> Option<(&str, String, bool)> {
     }
 }
 
+/// 助手消息自己记了产出它的 provider/model（MessageSource::Model）；会话状态还没
+/// 观察到 session/model 时用它兜底（首条默认选择可能在钩子挂上之前就写了）。
+fn message_model(kind: &session::EventKind) -> Option<(String, String)> {
+    let session::EventKind::AssistantMessage { message, .. } = kind else {
+        return None;
+    };
+    let value = serde_json::to_value(message).ok()?;
+    let source = value.get("source")?;
+    if source.get("kind")?.as_str()? != "model" {
+        return None;
+    }
+    Some((
+        source.get("provider")?.as_str()?.to_owned(),
+        source.get("model")?.as_str()?.to_owned(),
+    ))
+}
+
 /// 给一条 ledger/ops 记录补 OTel 字段和 AIOS 事实。
 pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<String, Value>) {
     let fields = trace_fields(session_id, event);
@@ -401,6 +456,10 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
         let call = call_id_of(&event.kind).and_then(|id| view.calls.get(id).cloned());
         (view.model.clone(), call)
     });
+    let model_names = model_info
+        .as_ref()
+        .map(|model| (model.connection.clone(), model.model.clone()))
+        .or_else(|| message_model(&event.kind));
     match &event.kind {
         session::EventKind::AssistantMessage {
             usage,
@@ -409,19 +468,10 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
             ..
         } => {
             attributes.insert("gen_ai.operation.name".to_owned(), json!("chat"));
-            if let Some(model) = &model_info {
-                attributes.insert(
-                    "gen_ai.provider.name".to_owned(),
-                    json!(model.connection.clone()),
-                );
-                attributes.insert(
-                    "gen_ai.request.model".to_owned(),
-                    json!(model.model.clone()),
-                );
-                attributes.insert(
-                    "gen_ai.response.model".to_owned(),
-                    json!(model.model.clone()),
-                );
+            if let Some((provider, model)) = &model_names {
+                attributes.insert("gen_ai.provider.name".to_owned(), json!(provider));
+                attributes.insert("gen_ai.request.model".to_owned(), json!(model));
+                attributes.insert("gen_ai.response.model".to_owned(), json!(model));
             }
             if let Some(request_at) = request_at {
                 attributes.insert("requestAt".to_owned(), json!(request_at));
@@ -454,15 +504,9 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
         }
         session::EventKind::AssistantAttempt { request_at, .. } => {
             attributes.insert("gen_ai.operation.name".to_owned(), json!("chat"));
-            if let Some(model) = &model_info {
-                attributes.insert(
-                    "gen_ai.provider.name".to_owned(),
-                    json!(model.connection.clone()),
-                );
-                attributes.insert(
-                    "gen_ai.request.model".to_owned(),
-                    json!(model.model.clone()),
-                );
+            if let Some((provider, model)) = &model_names {
+                attributes.insert("gen_ai.provider.name".to_owned(), json!(provider));
+                attributes.insert("gen_ai.request.model".to_owned(), json!(model));
             }
             if let Some(request_at) = request_at {
                 attributes.insert("requestAt".to_owned(), json!(request_at));
@@ -486,6 +530,10 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
             if let Some(object) = json_object(arguments) {
                 if let Some(path) = first_path(&object) {
                     attributes.insert("file.path".to_owned(), json!(path));
+                }
+                let paths = all_paths(&object);
+                if paths.len() > 1 {
+                    attributes.insert("file.paths".to_owned(), json!(paths));
                 }
                 if let Some(url) = first_url(&object) {
                     attributes.insert("url.full".to_owned(), json!(url));
@@ -515,6 +563,10 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
                 if let Some(object) = json_object(&call.arguments) {
                     if let Some(path) = first_path(&object) {
                         attributes.insert("file.path".to_owned(), json!(path));
+                    }
+                    let paths = all_paths(&object);
+                    if paths.len() > 1 {
+                        attributes.insert("file.paths".to_owned(), json!(paths));
                     }
                     if let Some(url) = first_url(&object) {
                         attributes.insert("url.full".to_owned(), json!(url));
@@ -579,6 +631,14 @@ pub fn decision_records(session_id: &str, event: &session::Event) -> Vec<Record>
             effort_wanted,
         } => {
             let mut attributes = decision_attributes(session_id, event);
+            let source = with_view(session_id, |view| {
+                if view.model_events <= 1 {
+                    "default"
+                } else {
+                    "user"
+                }
+            });
+            attributes.insert("aios.model.source".to_owned(), json!(source));
             attributes.insert("aios.model.connection".to_owned(), json!(connection));
             attributes.insert("aios.model.name".to_owned(), json!(model));
             attributes.insert("aios.model.effort".to_owned(), json!(effort_wanted));

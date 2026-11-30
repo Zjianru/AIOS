@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 pub use trace::{
     SessionTrace, TraceFields, forget_session_trace, register_session_trace, span_id_for_call,
-    trace_id_for_attempt, trace_id_for_turn,
+    span_id_for_turn, trace_id_for_attempt, trace_id_for_turn,
 };
 
 /// 队列上限（T011.7 写进开发规范）。

@@ -80,6 +80,19 @@ pub struct JobView {
     pub detail: Option<String>,
 }
 
+/// T131.6：ops state 用的在跑子进程（只读内存快照）。
+#[derive(Debug, Clone)]
+pub struct RunningJob {
+    pub id: String,
+    pub kind: &'static str,
+    /// 命令首行（job label）。
+    pub command: String,
+    /// 进程组 id。
+    pub pid: u32,
+    pub started_at: u64,
+    pub turn: u64,
+}
+
 /// 读一次任务输出（非消耗式快照）。
 #[derive(Debug, Clone)]
 pub struct JobRead {
@@ -311,6 +324,28 @@ impl TaskRegistry {
 
     pub fn is_enabled(&self) -> bool {
         self.root.is_some()
+    }
+
+    /// T131.6：现在还在跑的子进程（只读，不新加追踪）。
+    pub fn running_jobs(&self) -> Vec<RunningJob> {
+        let jobs = self.jobs.lock().expect("jobs 表锁被毒化");
+        let mut running = Vec::new();
+        for record in jobs.values() {
+            let state = record.state.lock().expect("job 状态锁被毒化");
+            if state.status != JobStatus::Running {
+                continue;
+            }
+            running.push(RunningJob {
+                id: record.id.clone(),
+                kind: record.kind,
+                command: record.label.clone(),
+                pid: record.pid,
+                started_at: state.started_at,
+                turn: record.turn,
+            });
+        }
+        running.sort_by_key(|job| job.started_at);
+        running
     }
 
     pub fn set_on_registered(&self, callback: JobRegisteredCallback) {

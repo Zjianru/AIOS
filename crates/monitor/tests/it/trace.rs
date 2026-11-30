@@ -177,6 +177,11 @@ fn kind_turn_trace_tree_links_tools_back_to_user_message() {
         "chat 挂在 turn 下"
     );
     assert_eq!(
+        chat["attributes"]["gen_ai.provider.name"], "minimax",
+        "没观察到 session/model 时用助手消息自己的 provider"
+    );
+    assert_eq!(chat["attributes"]["gen_ai.request.model"], "MiniMax-M2");
+    assert_eq!(
         call["attributes"]["parent_span_id"], turn["attributes"]["span_id"],
         "execute_tool 与 chat 并列"
     );

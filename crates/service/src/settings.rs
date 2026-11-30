@@ -416,6 +416,19 @@ fn log_settings_change(data_dir: &Path, before: &Settings, after: &Settings) {
     {
         let _ = writeln!(file, "{line}");
     }
+    // T131.4：同一处进 ops 频道；只记键名，不记值（T130 E1 的口径）。
+    monitor::emit_ops(
+        "aios.settings.changed",
+        monitor::Severity::Info,
+        vec![(
+            "aios.settings.keys".to_owned(),
+            serde_json::json!(keys.clone()),
+        )],
+        serde_json::json!({
+            "cause": "设置写入口",
+            "result": "只记改动键名，不记值"
+        }),
+    );
 }
 
 /// 变化的设置键：顶层节变了就逐字段比，只回「节.字段」；数组/标量回节名。
@@ -498,7 +511,9 @@ mod tests {
     #[test]
     fn settings_writes_log_key_names_without_values() {
         let dir = tempfile::tempdir().expect("dir");
+        let monitor = monitor::Monitor::open(dir.path()).expect("监控");
         super::update(dir.path(), |settings| settings.exec.seats = 5).expect("写设置");
+        monitor.shutdown();
         let log =
             std::fs::read_to_string(dir.path().join("logs/settings.jsonl")).expect("设置改动日志");
         let line = log.lines().last().expect("一行日志");
@@ -511,6 +526,30 @@ mod tests {
         assert!(value.get("values").is_none(), "不记值：{line}");
         assert!(!line.contains("\"5\""), "不写值：{line}");
         assert!(!line.contains(":5"), "不写值：{line}");
+
+        // T131.4：同一个写入口进 ops 频道，事件只有键名、没有值。
+        let mut ops_line = None;
+        for entry in std::fs::read_dir(dir.path().join("monitor")).expect("监控目录") {
+            let path = entry.expect("项").path();
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("读监控");
+            for line in text.lines() {
+                let record: serde_json::Value = serde_json::from_str(line).expect("监控 JSON");
+                if record["attributes"]["telemetry.op"] == "aios.settings.changed" {
+                    ops_line = Some(record);
+                }
+            }
+        }
+        let record = ops_line.expect("设置改动 ops 事件");
+        assert_eq!(
+            record["attributes"]["aios.settings.keys"],
+            serde_json::json!(["exec.seats"])
+        );
+        let text = record.to_string();
+        assert!(!text.contains("\"5\""), "ops 事件不写值：{text}");
+        assert!(!text.contains(":5"), "ops 事件不写值：{text}");
     }
 
     #[test]
