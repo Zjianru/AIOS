@@ -824,6 +824,21 @@ mod tests {
     }
 
     #[test]
+    fn web_skill_tells_the_model_to_cite_site_and_fetch_date() {
+        let skill = bundled_skills()
+            .iter()
+            .find(|skill| skill.name == "web")
+            .expect("web 自带 skill");
+        assert!(
+            skill.raw.contains("which site it came from"),
+            "{}",
+            skill.raw
+        );
+        assert!(skill.raw.contains("when you fetched it"), "{}", skill.raw);
+        assert!(skill.raw.contains("say it is a mirror"), "{}", skill.raw);
+    }
+
+    #[test]
     fn invalid_frontmatter_is_rejected() {
         for raw in [
             "no frontmatter",
