@@ -1233,3 +1233,113 @@ impl TaskRuntime {
         None
     }
 }
+
+#[cfg(test)]
+mod worktree_gate_tests {
+    use super::*;
+
+    fn draft(cwd: &std::path::Path, title: &str) -> tasks::NewTask {
+        tasks::NewTask {
+            title: title.to_owned(),
+            requirement: "在工作树里写产物".to_owned(),
+            dod: "产物存在".to_owned(),
+            cwd: cwd.to_path_buf(),
+            conversation: tasks::ConversationId::new("kind"),
+            model: tasks::ModelChoice {
+                connection: "deepseek".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                effort_wanted: "high".to_owned(),
+            },
+            tools: Vec::new(),
+            quote: None,
+            quote_source: None,
+            kind_note: None,
+            project_id: None,
+            cwd_source: None,
+        }
+    }
+
+    /// D86/D183：被把关任务开了工作树，程序门的命令要跑在工作树的同样相对位置；
+    /// 产物只在工作树里时 test -f 退出码 0，在原目录跑则非 0。
+    #[tokio::test]
+    async fn a_program_gate_command_finds_only_the_worktree_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let worktree_root = temp.path().join("worktrees").join("guarded");
+        let worktree_cwd = worktree_root.join("sub");
+        std::fs::create_dir_all(&worktree_cwd).unwrap();
+        std::fs::write(worktree_cwd.join("result.txt"), "done").unwrap();
+
+        let store = tasks::Store::open(temp.path().join("tasks.sqlite")).unwrap();
+        let root = store
+            .create_graph(
+                tasks::NewGraph {
+                    root: draft(&repo, "总任务"),
+                    subtasks: vec![
+                        tasks::NewSubtask {
+                            task: draft(&repo.join("sub"), "被把关"),
+                            policy: tasks::TaskPolicy {
+                                worktree: true,
+                                ..tasks::TaskPolicy::default()
+                            },
+                            after: Vec::new(),
+                            milestone: false,
+                            program_gate: Vec::new(),
+                        },
+                        tasks::NewSubtask {
+                            task: draft(&repo.join("sub"), "程序门"),
+                            policy: tasks::TaskPolicy::default(),
+                            after: vec![0],
+                            milestone: true,
+                            program_gate: vec![tasks::GateCommand {
+                                command: "test -f result.txt".to_owned(),
+                                timeout_ms: None,
+                            }],
+                        },
+                    ],
+                },
+                0,
+            )
+            .unwrap();
+        let children = store.children(&root.id).unwrap();
+        let guarded = store.task(&children[0].id).unwrap().unwrap();
+        store
+            .attach_worktree(
+                &guarded.id,
+                tasks::Worktree {
+                    root: worktree_root.clone(),
+                    repo: repo.clone(),
+                    cwd: worktree_cwd.clone(),
+                },
+            )
+            .unwrap();
+        let gate = store.task(&children[1].id).unwrap().unwrap();
+        let cwd = gate_run_cwd(&store, &gate);
+        assert_eq!(cwd, worktree_cwd, "门换到工作树里同样的相对位置");
+
+        let registry = Arc::new(TaskRegistry::detached(temp.path().to_path_buf()));
+        let running = RunningGate {
+            attempt_id: AttemptId(1),
+            registry: Arc::clone(&registry),
+            job_id: Mutex::new(None),
+            current_index: Mutex::new(None),
+            stop_reason: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+        };
+        let commands = gate.gate_commands().to_vec();
+        let (checks, undetermined) = run_gate_commands(&registry, &commands, &cwd, &running).await;
+        assert!(undetermined.is_none(), "{undetermined:?}");
+        assert_eq!(checks.len(), 1);
+        assert_eq!(
+            checks[0].exit_code,
+            Some(0),
+            "工作树里 test -f 应当 0：{checks:?}"
+        );
+
+        // 同一条命令在原目录跑：非 0（0 是换到工作树换来的，不是命令本身恒真）。
+        let (original, _) =
+            run_gate_commands(&registry, &commands, &repo.join("sub"), &running).await;
+        assert_ne!(original[0].exit_code, Some(0), "原目录没有产物：{original:?}");
+    }
+}
