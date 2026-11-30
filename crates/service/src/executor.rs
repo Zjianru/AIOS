@@ -333,6 +333,10 @@ pub(crate) struct TaskAcceptArgs {
     estimate_cost_usd: Option<f64>,
     /// Kind 估的正常时长（分钟）；程序 ×1.5 折算成硬期限（本地时刻）。
     estimate_minutes: Option<f64>,
+    /// 用户直给的花费上限（分）：原样写，不乘 1.5（T129）。
+    cost_limit_cents: Option<i64>,
+    /// 用户直给的硬期限（Unix 毫秒）：原样写，不乘 1.5（T129）。
+    deadline_at: Option<i64>,
 }
 
 /// T052：task_graph_propose 的一个子任务参数。
@@ -366,6 +370,9 @@ struct TaskGraphArgs {
     /// Kind 对整张图估的正常花费（美元）和时长（分钟）；程序按 50% 规则给总任务填线。
     estimate_cost_usd: Option<f64>,
     estimate_minutes: Option<f64>,
+    /// 用户直给的花费上限（分）/硬期限（Unix 毫秒）：原样写，不乘 1.5（T129）。
+    cost_limit_cents: Option<i64>,
+    deadline_at: Option<i64>,
 }
 
 /// 任务没在跑时接着开一次的方式：普通说话，或重启打断后的接续。
@@ -4501,6 +4508,8 @@ impl TaskRuntime {
             constraints,
             estimate_cost_usd,
             estimate_minutes,
+            cost_limit_cents,
+            deadline_at,
         } = args;
         let conversation = context
             .session_id()
@@ -4585,7 +4594,13 @@ impl TaskRuntime {
             self.notify_projects_changed();
         }
         self.mark_dispatched(&conversation, &task);
-        self.fill_red_line(&task, estimate_cost_usd, estimate_minutes);
+        self.fill_red_line(
+            &task,
+            estimate_cost_usd,
+            estimate_minutes,
+            cost_limit_cents,
+            deadline_at,
+        );
         self.wake();
         Ok((task, created))
     }
@@ -4598,12 +4613,26 @@ impl TaskRuntime {
         task: &Task,
         estimate_cost_usd: Option<f64>,
         estimate_minutes: Option<f64>,
+        direct_cost_cents: Option<i64>,
+        direct_deadline: Option<i64>,
     ) {
-        if estimate_cost_usd.is_none() && estimate_minutes.is_none() {
+        if estimate_cost_usd.is_none()
+            && estimate_minutes.is_none()
+            && direct_cost_cents.is_none()
+            && direct_deadline.is_none()
+        {
             return;
         }
         let applied = std::cell::Cell::new(false);
         if let Err(error) = self.store.update_red_line(&task.id, |line| {
+            if let Some(cents) = direct_cost_cents {
+                line.cost_limit_cents = Some(cents);
+                applied.set(true);
+            }
+            if let Some(at) = direct_deadline {
+                line.deadline_at = Some(at);
+                applied.set(true);
+            }
             if let Some(usd) = estimate_cost_usd {
                 let cents = (usd * 1.5 * 100.0).round() as i64;
                 if cents > 0 {
@@ -4665,6 +4694,8 @@ impl TaskRuntime {
             constraints,
             estimate_cost_usd,
             estimate_minutes,
+            cost_limit_cents,
+            deadline_at,
         } = args;
         let conversation = context
             .session_id()
@@ -4814,7 +4845,13 @@ impl TaskRuntime {
             self.notify_projects_changed();
         }
         self.mark_dispatched(&conversation, &root);
-        self.fill_red_line(&root, estimate_cost_usd, estimate_minutes);
+        self.fill_red_line(
+            &root,
+            estimate_cost_usd,
+            estimate_minutes,
+            cost_limit_cents,
+            deadline_at,
+        );
         self.wake();
         Ok((root, count))
     }

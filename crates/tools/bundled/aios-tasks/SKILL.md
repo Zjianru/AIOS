@@ -25,12 +25,14 @@ The user decides on the card; you only propose it. Load this skill first, then c
 
 Every root task (a single dispatched task, or a graph root) carries two red lines: a spend cap and a hard deadline. They are the task's own facts, not settings defaults.
 
-- On every `task_accept` and `task_graph_propose`, pass **both** `estimate_cost_usd` (your estimate of the normal-case spend in USD, e.g. `0.05`) and `estimate_minutes` (normal-case wall-clock minutes, e.g. `30`). Both are required: the call is rejected and nothing is dispatched if either one is missing. Neither is a worst case; the program multiplies each by 1.5 (D160's 50% rule) to set the cap and the hard deadline. Do not multiply by 1.5 yourself and do not put these numbers in `quote` or `requirement`.
-- These estimates are for the first fill. If the user then names an exact cap or deadline, do not re-estimate: propose `task_red_lines` with `cost_limit_usd` / `deadline_local` so the program writes the user's value verbatim.
+- On every `task_accept` and `task_graph_propose`, fill both lines, using whichever form the user gave:
+  - The user named a concrete number ("上限 10 美元", "周六晚上 6 点前") → pass `cost_limit_usd` / `deadline_local` on the same call. The program writes the user's value verbatim (no 1.5); do not re-estimate it.
+  - The user left the number to you → pass your estimate of the normal case: `estimate_cost_usd` (USD, e.g. `0.05`) and/or `estimate_minutes` (minutes, e.g. `30`). Neither is a worst case; the program multiplies each by 1.5 (D160's 50% rule) to set the cap and the hard deadline. Do not multiply by 1.5 yourself and do not put these numbers in `quote` or `requirement`.
+  - Each line must end up with a value (one form or the other), and never pass both forms for the same line; the whole call is rejected and nothing is dispatched otherwise.
 - The hard deadline is only for the program: never tell the ThinAgent about it, and do not put it in the task package fields.
 - The card header shows the effective line: 花费上限 $X · 硬期限 <local time> · 变黄 Y% · 变红 Z% · 效果（跟设置里的默认 or which overrides this task has）.
 - Yellow/red points and the color/notify switches follow the settings › 执行 defaults unless this task overrides them; changing the defaults changes every task that has not overridden them (including running ones) immediately. Lines themselves never follow the defaults.
-- To change a line, ask the user's intent, re-estimate the normal case, then propose `task_red_lines`; never edit line values directly and never invent a line the user did not ask for.
+- To change a line: if the user named a concrete number, pass it verbatim as `cost_limit_usd` / `deadline_local`; if the user only said the line should be wider/tighter and left the number to you, re-estimate the normal case and pass `estimate_*`; never pass both forms for one line. Never edit line values directly and never invent a line the user did not ask for.
 
 ## Writing tasks and the write scope
 

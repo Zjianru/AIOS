@@ -88,12 +88,17 @@ fn with_red_line_estimates(name: &str, arguments: &str) -> String {
     else {
         return arguments.to_owned();
     };
-    object
-        .entry("estimate_cost_usd".to_owned())
-        .or_insert_with(|| serde_json::json!(0.05));
-    object
-        .entry("estimate_minutes".to_owned())
-        .or_insert_with(|| serde_json::json!(30));
+    // 用户直给了某条线（T129），那条线不再补估算：同一条线两种给法会被拒。
+    if !object.contains_key("cost_limit_usd") {
+        object
+            .entry("estimate_cost_usd".to_owned())
+            .or_insert_with(|| serde_json::json!(0.05));
+    }
+    if !object.contains_key("deadline_local") {
+        object
+            .entry("estimate_minutes".to_owned())
+            .or_insert_with(|| serde_json::json!(30));
+    }
     serde_json::Value::Object(object).to_string()
 }
 

@@ -14,6 +14,25 @@ use crate::settings;
 use crate::work::{DragFact, GraphProgress, LineFact};
 use tasks::Task;
 
+/// 用户直接给的硬期限（本地时间）→ Unix 毫秒。
+///
+/// 用户给值就原样写、不乘 1.5（×1.5 只用于 Kind 的估计）；三处入口（task_red_lines、
+/// task_accept、task_graph_propose）共用这一份解析。
+pub(crate) fn parse_local_deadline(text: &str) -> Result<i64, String> {
+    use chrono::{Local, NaiveDateTime, TimeZone};
+    const FORMATS: [&str; 3] = ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"];
+    for format in FORMATS {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(text, format)
+            && let Some(at) = Local.from_local_datetime(&naive).earliest()
+        {
+            return Ok(at.timestamp_millis());
+        }
+    }
+    Err(format!(
+        "deadline_local 要用本地时间「YYYY-MM-DD HH:MM」：{text}"
+    ))
+}
+
 /// 一条线算出来的名次（D160 排序用）：颜色 rank 2/1/0，越过黄点多少（万分之几，越大越紧）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LineKey {

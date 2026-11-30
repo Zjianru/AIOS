@@ -46,7 +46,7 @@ impl TaskGraphProposeTool {
                         }
                     }
                 },
-                "required": ["title", "quote", "requirement", "dod", "subtasks", "estimate_cost_usd", "estimate_minutes"]
+                "required": ["title", "quote", "requirement", "dod", "subtasks"]
         });
         red_line_params(&mut parameters["properties"]);
         Self {
@@ -67,8 +67,84 @@ pub(crate) fn red_line_params(properties: &mut Value) {
     );
     object.insert(
         "estimate_minutes".to_owned(),
-        json!({"type": "number", "description": "Your estimate of the normal (not worst-case) wall-clock duration in minutes, e.g. 30 for a single task or 60 for a whole graph. Always pass it: the program multiplies it by 1.5 and converts it to the hard deadline (local time), which is never shown to the ThinAgent."}),
+        json!({"type": "number", "description": "Your estimate of the normal (not worst-case) wall-clock duration in minutes, e.g. 30 for a single task or 60 for a whole graph. Pass it only when the user left the number to you: the program multiplies it by 1.5 and converts it to the hard deadline (local time), which is never shown to the ThinAgent. When the user named an exact deadline, pass deadline_local instead and do not pass this."}),
     );
+    object.insert(
+        "cost_limit_usd".to_owned(),
+        json!({"type": "number", "description": "The exact spend cap in USD the user named in this conversation (e.g. 上限 10 美元 -> 10). The program writes it verbatim, no x1.5. Use instead of estimate_cost_usd for the same line; never pass both. Only pass a number the user actually said."}),
+    );
+    object.insert(
+        "deadline_local".to_owned(),
+        json!({"type": "string", "description": "The exact hard deadline the user named, as local time YYYY-MM-DD HH:MM. The program writes it verbatim, no x1.5. Use instead of estimate_minutes for the same line; never pass both. Only pass a time the user actually said."}),
+    );
+}
+
+/// 用户直接给的花费上限（USD）→ 分；原样写，不乘 1.5。
+pub(crate) fn direct_cost_cents(
+    args: &serde_json::Map<String, Value>,
+) -> Result<Option<i64>, ToolFailure> {
+    match args.get("cost_limit_usd") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let usd = value
+                .as_f64()
+                .filter(|number| number.is_finite() && *number > 0.0)
+                .ok_or_else(|| ToolFailure::plain("cost_limit_usd 必须是正数（美元）"))?;
+            let cents = (usd * 100.0).round() as i64;
+            if cents <= 0 {
+                return Err(ToolFailure::plain("cost_limit_usd 太小，算不出花费上限"));
+            }
+            Ok(Some(cents))
+        }
+    }
+}
+
+/// 用户直接给的硬期限（本地时间）→ Unix 毫秒；原样写，不乘 1.5。
+pub(crate) fn direct_deadline(
+    args: &serde_json::Map<String, Value>,
+) -> Result<Option<i64>, ToolFailure> {
+    match args.get("deadline_local") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let text = value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| ToolFailure::plain("deadline_local 要用本地时间「YYYY-MM-DD HH:MM」"))?;
+            crate::red_line::parse_local_deadline(text).map(Some).map_err(ToolFailure::plain)
+        }
+    }
+}
+
+/// 两条线各接受一种给法：Kind 估（estimate_*，×1.5）或用户直给（cost_limit_usd/
+/// deadline_local，原样写）；同一条线两种一起给拒；两条线都必须各有值（D155）。
+pub(crate) fn validate_red_line_args(
+    estimate_cost_usd: Option<f64>,
+    estimate_minutes: Option<f64>,
+    direct_cost_cents: Option<i64>,
+    direct_deadline: Option<i64>,
+) -> Result<(), ToolFailure> {
+    if direct_cost_cents.is_some() && estimate_cost_usd.is_some() {
+        return Err(ToolFailure::plain(
+            "花费上限只能给一种：用户直接给 cost_limit_usd，或 Kind 估 estimate_cost_usd".to_owned(),
+        ));
+    }
+    if direct_deadline.is_some() && estimate_minutes.is_some() {
+        return Err(ToolFailure::plain(
+            "硬期限只能给一种：用户直接给 deadline_local，或 Kind 估 estimate_minutes".to_owned(),
+        ));
+    }
+    if direct_cost_cents.is_none() && estimate_cost_usd.is_none() {
+        return Err(ToolFailure::plain(
+            "两条红线都要有：花费上限要给 cost_limit_usd（用户说的数）或 estimate_cost_usd（你估的正数）。".to_owned(),
+        ));
+    }
+    if direct_deadline.is_none() && estimate_minutes.is_none() {
+        return Err(ToolFailure::plain(
+            "两条红线都要有：硬期限要给 deadline_local（用户说的本地时间）或 estimate_minutes（你估的正数）。".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 impl Tool for TaskGraphProposeTool {
@@ -276,8 +352,14 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
     }
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
-    // 两条红线都必填：只给一条也拒（D155）。
-    require_red_line_estimates(estimate_cost_usd, estimate_minutes)?;
+    let direct_cost_cents = direct_cost_cents(args)?;
+    let direct_deadline = direct_deadline(args)?;
+    validate_red_line_args(
+        estimate_cost_usd,
+        estimate_minutes,
+        direct_cost_cents,
+        direct_deadline,
+    )?;
     Ok(TaskGraphArgs {
         title,
         quote,
@@ -290,26 +372,9 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
         constraints: parse_constraints(args)?,
         estimate_cost_usd,
         estimate_minutes,
+        cost_limit_cents: direct_cost_cents,
+        deadline_at: direct_deadline,
     })
-}
-
-/// 两条红线都必填：只给一条也拒（D155）。
-pub(crate) fn require_red_line_estimates(
-    estimate_cost_usd: Option<f64>,
-    estimate_minutes: Option<f64>,
-) -> Result<(), ToolFailure> {
-    match (estimate_cost_usd.is_some(), estimate_minutes.is_some()) {
-        (true, true) => Ok(()),
-        (false, false) => Err(ToolFailure::plain(
-            "两条红线都要有：estimate_cost_usd 和 estimate_minutes 都没给。先估正常情况的花费和时长，再派任务。".to_owned(),
-        )),
-        (true, false) => Err(ToolFailure::plain(
-            "两条红线都要有：还缺 estimate_minutes（正常情况的时长，分钟）。两条都填再派任务。".to_owned(),
-        )),
-        (false, true) => Err(ToolFailure::plain(
-            "两条红线都要有：还缺 estimate_cost_usd（正常情况的花费，美元）。两条都填再派任务。".to_owned(),
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -334,7 +399,7 @@ mod red_line_required_tests {
     }
 
     #[test]
-    fn both_red_line_estimates_are_required() {
+    fn red_lines_accept_estimates_or_user_values() {
         let Err(missing) = parse_graph_args(&graph_args(json!({}))) else {
             panic!("两条都没给要拒");
         };
@@ -347,23 +412,34 @@ mod red_line_required_tests {
         else {
             panic!("只给花费要拒");
         };
-        assert!(
-            only_cost.message.contains("estimate_minutes"),
-            "{}",
-            only_cost.message
-        );
+        assert!(only_cost.message.contains("硬期限"), "{}", only_cost.message);
         let Err(only_time) = parse_graph_args(&graph_args(json!({"estimate_minutes": 5.0}))) else {
             panic!("只给时长要拒");
         };
         assert!(
-            only_time.message.contains("estimate_cost_usd"),
+            only_time.message.contains("花费上限"),
             "{}",
             only_time.message
         );
         let both = parse_graph_args(&graph_args(
             json!({"estimate_cost_usd": 1.0, "estimate_minutes": 5.0}),
         ))
-        .expect("两条都给要过");
+        .expect("两条估计都给要过");
         assert_eq!(both.estimate_cost_usd, Some(1.0));
+        let direct = parse_graph_args(&graph_args(
+            json!({"cost_limit_usd": 10.0, "deadline_local": "2026-12-05 18:30"}),
+        ))
+        .expect("用户直给两条都要过");
+        assert_eq!(direct.cost_limit_cents, Some(1000));
+        assert_eq!(
+            direct.deadline_at,
+            Some(crate::red_line::parse_local_deadline("2026-12-05 18:30").unwrap())
+        );
+        let Err(mixed) = parse_graph_args(&graph_args(
+            json!({"cost_limit_usd": 10.0, "estimate_cost_usd": 1.0, "estimate_minutes": 5.0}),
+        )) else {
+            panic!("同一条线两种给法要拒");
+        };
+        assert!(mixed.message.contains("只能给一种"), "{}", mixed.message);
     }
 }

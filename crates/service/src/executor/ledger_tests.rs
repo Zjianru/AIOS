@@ -239,6 +239,8 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 constraints: vec!["别加新依赖".to_owned()],
                 estimate_cost_usd: None,
                 estimate_minutes: None,
+                cost_limit_cents: None,
+                deadline_at: None,
             },
             false,
         )
@@ -263,6 +265,8 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 constraints: vec!["用户没说过".to_owned()],
                 estimate_cost_usd: None,
                 estimate_minutes: None,
+                cost_limit_cents: None,
+                deadline_at: None,
             },
             false,
         )
@@ -306,6 +310,8 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
         constraints: vec!["别加新依赖".to_owned()],
         estimate_cost_usd: None,
         estimate_minutes: None,
+        cost_limit_cents: None,
+        deadline_at: None,
     };
     let (root, _) = runtime
         .propose_graph(&context, "graph-ok", graph)

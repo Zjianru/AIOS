@@ -1717,6 +1717,44 @@ async fn write_scope_in_user_words_dispatches_and_starts_at_its_directory() {
     assert_eq!(task.cwd_source.as_deref(), Some("write_scope"));
 }
 
+/// T129：用户在派任务时直接给红线数值，就照原值写，不乘 1.5、不重估。
+#[tokio::test]
+async fn accept_writes_user_given_red_lines_verbatim() {
+    use chrono::TimeZone;
+    let fixture = Fixture::new().await;
+    let user_text = "查一下今天北京天气，最多花 10 美元，2030-01-02 03:04 前给我";
+    let deadline = "2030-01-02 03:04";
+    let events = one_accept_turn(
+        &fixture,
+        "call-direct-lines",
+        user_text,
+        serde_json::json!({
+            "title": "查天气",
+            "quote": user_text,
+            "requirement": "查今天北京天气",
+            "dod": "有结果",
+            "cost_limit_usd": 10.0,
+            "deadline_local": deadline
+        }),
+    )
+    .await;
+    let text = serde_json::to_string(&events).unwrap_or_default();
+    assert!(text.contains("已派出任务"), "{text}");
+    let task = one_task(&tasks_store(fixture.data()));
+    assert_eq!(
+        task.red_line.cost_limit_cents,
+        Some(1000),
+        "用户说 10 美元就写 10 美元，不乘 1.5"
+    );
+    let naive = chrono::NaiveDateTime::parse_from_str(deadline, "%Y-%m-%d %H:%M").unwrap();
+    let expected = chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(task.red_line.deadline_at, Some(expected), "用户说的时限原样写");
+}
+
 #[tokio::test]
 async fn write_scope_tilde_is_checked_raw_before_expansion() {
     let fixture = Fixture::new().await;

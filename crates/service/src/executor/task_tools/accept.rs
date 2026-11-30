@@ -68,8 +68,15 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
     let constraints = parse_constraints(args)?;
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
-    // 两条红线都必填：只给一条也拒（D155）。
-    super::require_red_line_estimates(estimate_cost_usd, estimate_minutes)?;
+    let cost_limit_cents = super::graph::direct_cost_cents(args)?;
+    let deadline_at = super::graph::direct_deadline(args)?;
+    // 每条线各给一种：用户直给原样写，或 Kind 估 ×1.5；同一条线两种一起给拒（D155）。
+    super::graph::validate_red_line_args(
+        estimate_cost_usd,
+        estimate_minutes,
+        cost_limit_cents,
+        deadline_at,
+    )?;
     Ok(TaskAcceptArgs {
         title,
         quote,
@@ -83,6 +90,8 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
         constraints,
         estimate_cost_usd,
         estimate_minutes,
+        cost_limit_cents,
+        deadline_at,
     })
 }
 
@@ -118,7 +127,7 @@ impl TaskAcceptTool {
 
                     "constraints": {"type": "array", "items": {"type": "string"}, "description": "The user's hard requirements (must/never rules), each copied verbatim from a user message. Omit when the user stated none. Every string is checked against the originating conversation and the whole call is rejected if one is not verbatim user text."}
                 },
-                "required": ["title", "quote", "requirement", "dod", "estimate_cost_usd", "estimate_minutes"]
+                "required": ["title", "quote", "requirement", "dod"]
         });
         super::graph::red_line_params(&mut parameters["properties"]);
         Self {
@@ -203,7 +212,7 @@ mod red_line_required_tests {
     }
 
     #[test]
-    fn both_red_line_estimates_are_required() {
+    fn red_lines_accept_estimates_or_user_values() {
         let Err(missing) = parse_accept_args(&accept_args(json!({}))) else {
             panic!("两条都没给要拒");
         };
@@ -216,24 +225,41 @@ mod red_line_required_tests {
         else {
             panic!("只给花费要拒");
         };
-        assert!(
-            only_cost.message.contains("estimate_minutes"),
-            "{}",
-            only_cost.message
-        );
+        assert!(only_cost.message.contains("硬期限"), "{}", only_cost.message);
         let Err(only_time) = parse_accept_args(&accept_args(json!({"estimate_minutes": 5.0})))
         else {
             panic!("只给时长要拒");
         };
         assert!(
-            only_time.message.contains("estimate_cost_usd"),
+            only_time.message.contains("花费上限"),
             "{}",
             only_time.message
         );
         let both = parse_accept_args(&accept_args(
             json!({"estimate_cost_usd": 1.0, "estimate_minutes": 5.0}),
         ))
-        .expect("两条都给要过");
+        .expect("两条估计都给要过");
         assert_eq!(both.estimate_minutes, Some(5.0));
+        assert_eq!(both.cost_limit_cents, None);
+        let direct = parse_accept_args(&accept_args(
+            json!({"cost_limit_usd": 10.0, "deadline_local": "2026-12-05 18:30"}),
+        ))
+        .expect("用户直给两条都要过");
+        assert_eq!(direct.cost_limit_cents, Some(1000));
+        assert_eq!(
+            direct.deadline_at,
+            Some(crate::red_line::parse_local_deadline("2026-12-05 18:30").unwrap())
+        );
+        assert_eq!(direct.estimate_cost_usd, None);
+        let Err(mixed) = parse_accept_args(&accept_args(
+            json!({"cost_limit_usd": 10.0, "estimate_cost_usd": 1.0, "estimate_minutes": 5.0}),
+        )) else {
+            panic!("同一条线两种给法要拒");
+        };
+        assert!(
+            mixed.message.contains("只能给一种"),
+            "{}",
+            mixed.message
+        );
     }
 }
