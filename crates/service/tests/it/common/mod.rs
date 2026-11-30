@@ -88,7 +88,7 @@ fn with_red_line_estimates(name: &str, arguments: &str) -> String {
     else {
         return arguments.to_owned();
     };
-    // 用户直给了某条线（T129），那条线不再补估算：同一条线两种给法会被拒。
+    // 用户直给了某条线，那条线不再补估算：同一条线两种给法会被拒。
     if !object.contains_key("cost_limit_usd") {
         object
             .entry("estimate_cost_usd".to_owned())

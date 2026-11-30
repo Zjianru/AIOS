@@ -1,7 +1,7 @@
 // 产品（src + 构建产物 + index.html）里不得出现原型专属标记。
 //
-// 排除清单只收还没接内核的样例页，每项写明随哪张票拿掉（T129.12）：
-//   阅读页随 T113；能力、流程编辑器随 T110；原始记录页随 T114。
+// 排除清单只收还没接内核的样例页，每项写明随哪张票拿掉（票号见 T129/tickets.md 文末映射）：
+//   阅读页（阅读样例票）；能力、流程编辑器（样例页票）；原始记录页（通知/设置补齐票）。
 // 构建产物里这两个标记只可能来自被排除的样例页，因此 dist 里只放过这两个词，
 // 其余标记照旧查。
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -10,9 +10,9 @@ import path from 'node:path';
 const roots = ['src', 'dist', 'index.html'];
 const markers = ['原型：', '（原型）', '第 3 期', 'AIOS 概念 ·', '内核状态', '__v14', 'kindDemo'];
 const exclusions = [
-  ['src/pages/read/', '阅读页样例随 T113 拿掉'],
-  ['src/pages/ability/', '能力/流程编辑器样例随 T110 拿掉'],
-  ['src/pages/raw/', '原始记录页样例随 T114 拿掉'],
+  ['src/pages/read/', '阅读页样例随阅读样例票拿掉'],
+  ['src/pages/ability/', '能力/流程编辑器样例随样例页票拿掉'],
+  ['src/pages/raw/', '原始记录页样例随通知/设置补齐票拿掉'],
 ];
 const bundledFromExcluded = new Set(['（原型）', '第 3 期']);
 const hits = [];

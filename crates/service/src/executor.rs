@@ -326,9 +326,9 @@ pub(crate) struct TaskAcceptArgs {
     estimate_cost_usd: Option<f64>,
     /// Kind 估的正常时长（分钟）；程序 ×1.5 折算成硬期限（本地时刻）。
     estimate_minutes: Option<f64>,
-    /// 用户直给的花费上限（分）：原样写，不乘 1.5（T129）。
+    /// 用户直给的花费上限（分）：原样写，不乘 1.5。
     cost_limit_cents: Option<i64>,
-    /// 用户直给的硬期限（Unix 毫秒）：原样写，不乘 1.5（T129）。
+    /// 用户直给的硬期限（Unix 毫秒）：原样写，不乘 1.5。
     deadline_at: Option<i64>,
 }
 
@@ -363,7 +363,7 @@ struct TaskGraphArgs {
     /// Kind 对整张图估的正常花费（美元）和时长（分钟）；程序按 50% 规则给总任务填线。
     estimate_cost_usd: Option<f64>,
     estimate_minutes: Option<f64>,
-    /// 用户直给的花费上限（分）/硬期限（Unix 毫秒）：原样写，不乘 1.5（T129）。
+    /// 用户直给的花费上限（分）/硬期限（Unix 毫秒）：原样写，不乘 1.5。
     cost_limit_cents: Option<i64>,
     deadline_at: Option<i64>,
 }

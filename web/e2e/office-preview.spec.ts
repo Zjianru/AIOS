@@ -91,7 +91,7 @@ test('文件卡：插件关写「Office 插件没开」，去设置打开后点�
     await expect(page.locator('[data-kind="office-no-fidelity"]')).toContainText('没有保真预览');
     await expect(page.locator('[data-kind="office-no-fidelity"]')).toContainText('xlsx');
     await expect(page.getByRole('button', { name: '打开原件' })).toBeVisible();
-    // T129.10：只有附件（sha256: id）没有本机路径，不显示「在 Finder 中显示」。
+    // 只有附件（sha256: id）没有本机路径，不显示「在 Finder 中显示」。
     await expect(page.getByRole('button', { name: '在 Finder 中显示' })).toHaveCount(0);
   } finally {
     await fixture.close();
@@ -134,7 +134,7 @@ test('docx/pptx 同一张无保真卡；坏文件写原因，不白屏', async (
     const corruptCard = page.locator('[data-kind="attachment-binary"]', { hasText: 'corrupt.xlsx' }).last();
     await corruptCard.locator('[data-kind="file-open"]').click();
     await expect(page.locator('[data-kind="office-broken"]')).toContainText('文件不是有效的 Office 压缩包');
-    // T129.10：只有附件（sha256: id）没有本机路径，不显示「在 Finder 中显示」。
+    // 只有附件（sha256: id）没有本机路径，不显示「在 Finder 中显示」。
     await expect(page.getByRole('button', { name: '在 Finder 中显示' })).toHaveCount(0);
   } finally {
     await fixture.close();

@@ -114,7 +114,7 @@ async fn milestone_write_check_attempt_is_isolated_then_freezes_checks() {
         .expect("写检查请求");
     assert!(write_body.contains("查 notes.md 有几行"), "被把关任务要求");
     assert!(write_body.contains("给出行数"), "被把关任务 DoD");
-    // T129.18：写检查 Attempt 的工具表只有写检查本身、载入技能和上报；
+    // 写检查 Attempt 的工具表只有写检查本身、载入技能和上报；
     // 不给读文件/搜索/跑命令（D183），否则又能从工作区读到候选。
     let write_json: serde_json::Value = serde_json::from_str(write_body).expect("写检查请求 JSON");
     let tool_names: Vec<&str> = write_json["tools"]

@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
 
-/** T129.9：工作页「交给 Kind 一件事」= 一个输入框 + 发给 Kind；不再让人选档。 */
+/** 工作页「交给 Kind 一件事」= 一个输入框 + 发给 Kind；不再让人选档。 */
 test('交给 Kind 一件事：发给 Kind 直接进 Kind 对话，不选档', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({});

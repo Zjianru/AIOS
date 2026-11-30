@@ -1717,7 +1717,7 @@ async fn write_scope_in_user_words_dispatches_and_starts_at_its_directory() {
     assert_eq!(task.cwd_source.as_deref(), Some("write_scope"));
 }
 
-/// T129：用户在派任务时直接给红线数值，就照原值写，不乘 1.5、不重估。
+/// 用户在派任务时直接给红线数值，就照原值写，不乘 1.5、不重估。
 #[tokio::test]
 async fn accept_writes_user_given_red_lines_verbatim() {
     use chrono::TimeZone;
