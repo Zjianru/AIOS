@@ -372,3 +372,58 @@ async fn the_add_capability_card_writes_only_that_task_and_reaches_the_next_requ
     })
     .await;
 }
+
+/// 第 9 条：要的能力还没就绪时，先拒绝派出并让 Kind 说清设置页、问用户。
+#[tokio::test]
+async fn an_unready_capability_is_refused_before_dispatch() {
+    let fixture = Fixture::new().await;
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
+    fixture.router.push_kind(crate::common::tool_use_sse(
+        0,
+        "call-unready",
+        "task_accept",
+        &serde_json::json!({
+            "title": "查 GitHub 用户",
+            "quote": "查一下",
+            "requirement": "联网查 GitHub 用户 zjianru",
+            "dod": "有答案",
+            "capabilities": ["web"],
+        })
+        .to_string(),
+    ));
+    fixture
+        .router
+        .push_kind(crate::common::text_sse("先问用户"));
+    fixture
+        .host
+        .dispatch(Call::Send(send(&fixture.host, "kind-unready", "查一下")))
+        .await
+        .expect("发送");
+    crate::common::wait_turns(&fixture.host, fixture.data(), 1).await;
+
+    let events = crate::common::read_root_events(fixture.data());
+    let result = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            session::EventKind::ToolResult { message, .. } => Some(
+                message
+                    .content
+                    .iter()
+                    .filter_map(model::ContentBlock::as_text)
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .find(|text| text.contains("还没就绪"))
+        .expect("工具结果要说清能力没就绪");
+    assert!(result.contains("设置 › 模型与连接 › 联网搜索"), "{result}");
+    assert!(result.contains("要不要先派"), "{result}");
+    assert!(
+        tasks_store(fixture.data()).all_tasks().unwrap().is_empty(),
+        "没就绪的能力不能先把任务派出去"
+    );
+}
