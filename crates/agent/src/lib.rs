@@ -172,6 +172,9 @@ pub struct AgentConfig {
     pub spill_cleanup_period_days: u64,
     /// 用户级指令文件根目录；Agent 还会固定加入 <data-dir>。默认 ~/.agents（DSH 的 agents home）。
     pub instruction_roots: Vec<PathBuf>,
+    /// 指令文件发现的上界；Some 时项目根探测不越过这里，观察到的路径也只在界内补目录。
+    /// None = 照 DSH 从 cwd 向上找项目根。个人任务用任务自己的目录当界，根外的 AGENTS.md 不进。
+    pub instruction_boundary: Option<PathBuf>,
     /// 用户级 skill 根目录；Agent 还会固定加入 <data-dir>/skills。默认 ~/.agents/skills。
     pub skill_roots: Vec<PathBuf>,
     /// 程序自带的 skill（正文编在二进制里，排在用户根后面）。
@@ -277,6 +280,7 @@ impl Default for AgentConfig {
             bundled_skills: Vec::new(),
             tool_keys: tools::ToolKeySource::none(),
             instruction_roots: home.map(|home| vec![home]).unwrap_or_default(),
+            instruction_boundary: None,
             allow_parallel_in_progress: true,
             no_wait: false,
             policy_prompt: None,
@@ -391,6 +395,9 @@ impl AgentConfig {
         }
         validate_roots("instruction_roots", &self.instruction_roots)?;
         validate_roots("skill_roots", &self.skill_roots)?;
+        if let Some(boundary) = &self.instruction_boundary {
+            validate_roots("instruction_boundary", std::slice::from_ref(boundary))?;
+        }
         Ok(())
     }
 }

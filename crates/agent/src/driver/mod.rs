@@ -385,6 +385,7 @@ impl Inner {
                 instruction_roots,
                 config.project_instructions_path_only,
                 config.workspace_context,
+                config.instruction_boundary.clone(),
             );
         let (memory_identity, memory_context, memory_delivery) =
             crate::memory_capability::MemoryCapability::load(

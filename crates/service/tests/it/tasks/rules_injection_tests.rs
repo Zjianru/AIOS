@@ -1,6 +1,7 @@
 //! 项目规则注入：任务 Attempt 只看自己项目的规则；Kind 只在项目页那一轮拿到该项目的规则。
 
 use super::*;
+use std::path::{Path, PathBuf};
 
 async fn create_project(host: &RootHost, name: &str) -> String {
     let created = host
@@ -209,4 +210,182 @@ async fn kind_gets_a_projects_rules_only_on_the_turn_from_its_project_page() {
         "甲规则只在历史里，不在乙这一轮新注入"
     );
     assert_eq!(body_b.matches(RULE_B).count(), 1, "乙规则只注入一份");
+}
+
+fn write_skill_sentinel(data: &Path) {
+    let dir = data.join("skills-home/sentinel-skill");
+    std::fs::create_dir_all(&dir).expect("skill dir");
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: sentinel-skill\ndescription: SENTINEL_SKILL_DESC\n---\n\nSENTINEL_SKILL_BODY\n",
+    )
+    .expect("skill file");
+}
+
+fn seed_repo(root: &Path) -> PathBuf {
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).expect("git marker");
+    std::fs::create_dir_all(repo.join("work")).expect("work dir");
+    std::fs::write(repo.join("AGENTS.md"), "REPO_ROOT_AGENTS_SENTINEL").expect("root agents");
+    std::fs::write(repo.join("work/AGENTS.md"), "WORK_ROOT_AGENTS_SENTINEL").expect("work agents");
+    repo.join("work")
+}
+
+/// 个人任务的指令发现只到自己的工作目录：仓库根的 AGENTS.md 不进；用户技能目录也不进。
+#[tokio::test]
+async fn a_personal_task_reads_only_instructions_inside_its_work_root() {
+    let fixture = Fixture::new().await;
+    let work = seed_repo(fixture.cwd.path());
+    write_skill_sentinel(fixture.data());
+    let title = "看工作目录";
+    fixture
+        .router
+        .push_thin_for_title(title, crate::common::text_sse("看完了"));
+    let args = serde_json::json!({
+        "title": title,
+        "requirement": "看这个目录",
+        "dod": "看完了",
+        "cwd": work.to_string_lossy(),
+    });
+    let task = fixture.accept_args(true, args, 0).await;
+    fixture
+        .host
+        .task_runtime()
+        .expect("任务运行时")
+        .set_pump_paused(false);
+    wait_until("个人任务第一次请求", || {
+        fixture
+            .router
+            .bodies(true)
+            .iter()
+            .any(|body| body.contains("看这个目录"))
+    })
+    .await;
+    let body = fixture
+        .router
+        .bodies(true)
+        .into_iter()
+        .find(|body| body.contains("看这个目录"))
+        .expect("ThinAgent 请求");
+    assert!(
+        body.contains("WORK_ROOT_AGENTS_SENTINEL"),
+        "工作目录自己的 AGENTS.md 要在：{body}"
+    );
+    assert!(
+        !body.contains("REPO_ROOT_AGENTS_SENTINEL"),
+        "工作根外的 AGENTS.md 不能进个人任务：{body}"
+    );
+    assert!(
+        !body.contains("sentinel-skill"),
+        "个人任务不读用户技能目录：{body}"
+    );
+    assert_eq!(
+        std::fs::canonicalize(&task.cwd).expect("cwd"),
+        std::fs::canonicalize(&work).expect("work"),
+        "任务目录就是用户点的那个"
+    );
+}
+
+/// 挂了项目的任务照旧读项目根到 cwd 的指令，也读用户技能目录（D191 只排除个人任务）。
+#[tokio::test]
+async fn a_project_task_keeps_user_skills_and_the_repo_root_instructions() {
+    let fixture = Fixture::new().await;
+    let work = seed_repo(fixture.cwd.path());
+    write_skill_sentinel(fixture.data());
+    let project = create_project(&fixture.host, "甲项目").await;
+    let title = "看项目目录";
+    fixture
+        .router
+        .push_thin_for_title(title, crate::common::text_sse("看完了"));
+    let args = serde_json::json!({
+        "title": title,
+        "requirement": "看这个项目目录",
+        "dod": "看完了",
+        "cwd": work.to_string_lossy(),
+        "project": project,
+    });
+    fixture.accept_args(true, args, 0).await;
+    fixture
+        .host
+        .task_runtime()
+        .expect("任务运行时")
+        .set_pump_paused(false);
+    wait_until("项目任务第一次请求", || {
+        fixture
+            .router
+            .bodies(true)
+            .iter()
+            .any(|body| body.contains("看这个项目目录"))
+    })
+    .await;
+    let body = fixture
+        .router
+        .bodies(true)
+        .into_iter()
+        .find(|body| body.contains("看这个项目目录"))
+        .expect("ThinAgent 请求");
+    assert!(
+        body.contains("WORK_ROOT_AGENTS_SENTINEL"),
+        "自己的 AGENTS.md 要在：{body}"
+    );
+    assert!(
+        body.contains("REPO_ROOT_AGENTS_SENTINEL"),
+        "项目任务照旧能读项目根的 AGENTS.md：{body}"
+    );
+    assert!(
+        body.contains("sentinel-skill"),
+        "项目任务照旧读用户技能目录：{body}"
+    );
+}
+
+/// 没给起点的任务用自己的空目录，不用 Kind 的主目录；~ 照 shell 展开。
+#[tokio::test]
+async fn a_task_without_a_cwd_gets_its_own_empty_directory_and_tilde_expands() {
+    let fixture = Fixture::new().await;
+    let title = "自己找答案";
+    fixture
+        .router
+        .push_thin_for_title(title, crate::common::text_sse("做完了"));
+    let args = serde_json::json!({
+        "title": title,
+        "requirement": "找答案",
+        "dod": "有答案",
+    });
+    let task = fixture.accept_args(true, args, 0).await;
+    let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
+    assert_ne!(task.cwd, home, "不能落到 Kind 的主目录");
+    assert!(
+        task.cwd.starts_with(fixture.data().join("tasks")),
+        "自己的空目录在数据目录下：{}",
+        task.cwd.display()
+    );
+    assert_eq!(
+        task.cwd_source.as_deref(),
+        Some("task"),
+        "目录来源记成任务自己的目录"
+    );
+    assert_eq!(
+        std::fs::read_dir(&task.cwd).expect("任务目录").count(),
+        0,
+        "第一次用时是空的"
+    );
+
+    // 第二件：cwd 写 ~，照 shell 展开到主目录。
+    let fixture = Fixture::new().await;
+    let title = "看主目录";
+    fixture
+        .router
+        .push_thin_for_title(title, crate::common::text_sse("看完了"));
+    let args = serde_json::json!({
+        "title": title,
+        "requirement": "看主目录",
+        "dod": "看完了",
+        "cwd": "~",
+    });
+    let task = fixture.accept_args(true, args, 0).await;
+    assert_eq!(
+        std::fs::canonicalize(&task.cwd).expect("cwd"),
+        std::fs::canonicalize(&home).expect("home"),
+        "~ 展开成主目录"
+    );
 }

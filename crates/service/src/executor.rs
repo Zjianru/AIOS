@@ -60,11 +60,11 @@ use gating::*;
 use report::*;
 
 #[cfg(test)]
+mod checks_rewrite_tests;
+#[cfg(test)]
 mod ledger_tests;
 #[cfg(test)]
 mod missing_tool_policy_tests;
-#[cfg(test)]
-mod checks_rewrite_tests;
 #[cfg(test)]
 mod program_gate_tests;
 #[cfg(test)]
@@ -232,13 +232,16 @@ fn thin_policy(bash: bool) -> String {
     format!(
         "You are a ThinAgent: the execution carrier for one task. \
 The task's requirement and DoD are the whole scope; work inside them and inside the task's working directory.
+Work only inside this task's working directory and the paths its requirement or Kind's note names. Do not read other software's configuration, the keychain, key files, or AIOS's own source.
+When a tool refuses (no network, a blocked address, a missing capability), report blocked on the first step; do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser.
 If the user says something outside this task's scope, asks for a different task, or asks to change the requirement or the DoD, call task_handback once with one sentence saying what exceeded the task; do not do that work yourself.
 If the user only thanks you or acknowledges the result, do not reply.
 You can read, search, load skills, keep a todo list, read the web, and call task_report or task_handback. \
 When the assignment has a write_scope, you also have write and edit, and they only work inside that scope; if what the user asks needs a path outside it, call task_handback instead of trying to get around it. \
 {shell}
 Your ledger tools keep durable notes for a later attempt: task_ledger_note records a rejected approach with its reason, or what the next attempt should do when you stop or hand back; task_ledger_history reads all lines. Use a short topic; a new line with the same kind and topic replaces the old one. Record progress only through task_report, never in the ledger. \
-When the requirement or DoD names a specific tool, command, or approach (for example, \"take the date with the date command\"), that approach is part of the task scope: if this task does not have that tool or permission (for example bash is off), report blocked on the first step with exactly what is missing and what the user should do, and put that direct question in question when the user must decide; do not substitute another tool, do not simulate its output, and do not wait until the ready report to mention it. \
+When the requirement, the DoD, or Kind's note names a specific tool, command, or approach (for example, \"take the date with the date command\"), that approach is part of the task scope: if this task does not have that tool or permission (for example bash is off), report blocked on the first step with exactly what is missing and what the user should do, and put that direct question in question when the user must decide; do not substitute another tool, do not simulate its output, and do not wait until the ready report to mention it. \
+Do not investigate or read AIOS's own source; if the task needs to know how AIOS works, say so in your report and Kind will check. \
 Do not report progress, and do not claim work you did not do."
     )
 }
@@ -4106,6 +4109,11 @@ impl TaskRuntime {
             agent_config
                 .instruction_roots
                 .push(crate::rules::project_rules_root(&self.data_dir, project_id));
+        } else {
+            // 个人任务不读用户的 ~/.agents（D191，和 Kind 两侧同一口径）；指令发现也只
+            // 到任务自己的目录为止，工作根外的 AGENTS.md 不进。
+            agent_config.skill_roots = Vec::new();
+            agent_config.instruction_boundary = Some(task.effective_cwd().to_path_buf());
         }
         if let Ok(memory) = crate::memory::MemoryRuntime::open(&self.data_dir) {
             let memory = std::sync::Arc::new(memory);
@@ -4175,7 +4183,10 @@ impl TaskRuntime {
                 .to_owned(),
         );
         agent_config.project_instructions_path_only = false;
-        let tools_list: Vec<String> = CHECK_WRITER_TOOLS.iter().map(|name| (*name).to_owned()).collect();
+        let tools_list: Vec<String> = CHECK_WRITER_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
         let agent = agent::Agent::open(AgentOpenOptions {
             data_dir: self.data_dir.clone(),
             cwd: scratch.to_path_buf(),
@@ -4331,7 +4342,9 @@ impl TaskRuntime {
     fn watch_turn_settles(&self, conversation: &str) {
         let host = {
             let running = self.running.lock().expect("thinagent 表锁被毒化");
-            running.get(conversation).map(|entry| Arc::clone(&entry.host))
+            running
+                .get(conversation)
+                .map(|entry| Arc::clone(&entry.host))
         };
         let Some(host) = host else {
             return;
@@ -4378,9 +4391,26 @@ impl TaskRuntime {
     /// 任务归属与起点：项目 id、用户点名起点都先校验；项目默认目录不存在就报错，
     /// 不偷偷退回对话目录。只读任务的起点按 用户路径（文件取父目录）→ 项目默认 → $HOME；
     /// 写任务：用户路径（文件取父目录）→ 写范围所在目录。返回 (cwd, 项目 id, 来源)。
+    /// 没给起点的任务自己的空目录；键 = 受理幂等键，同一个键重试还是同一处。
+    ///
+    /// 目录第一次用时建出来，之后不清理、不换位置；它不在用户按名字点的路径里，
+    /// 所以也不会冒充项目目录。
+    fn task_home(&self, placement_key: &str) -> Result<PathBuf, ToolFailure> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in placement_key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let path = self.data_dir.join("tasks").join(format!("{hash:016x}"));
+        std::fs::create_dir_all(&path)
+            .map_err(|error| ToolFailure::plain(format!("任务目录建不出来：{error}")))?;
+        Ok(path)
+    }
+
     fn resolve_placement(
         &self,
         context: &ToolContext,
+        placement_key: &str,
         cwd: Option<String>,
         project: Option<String>,
         read_only: bool,
@@ -4401,7 +4431,18 @@ impl TaskRuntime {
             }
         };
         if let Some(raw) = cwd {
-            let path = PathBuf::from(raw);
+            let raw = raw.trim();
+            let path = if raw == "~" {
+                std::env::var_os("HOME")
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|home| home.is_absolute())
+                    .ok_or_else(|| ToolFailure::plain("找不到主目录，不能展开 ~"))?
+            } else if raw.starts_with("~/") {
+                crate::write_scope::expand(raw).map_err(ToolFailure::plain)?
+            } else {
+                PathBuf::from(raw)
+            };
             let path = if path.is_absolute() {
                 path
             } else {
@@ -4461,23 +4502,14 @@ impl TaskRuntime {
                 Some("project".to_owned()),
             ));
         }
-        // 只读调查没有目录也不问：用户没点、项目没默认目录，就从主目录起。
+        // 只读调查没有目录也不问：用户没点、项目没默认目录，就给它自己一个空目录（D191），
+        // 不再落到 Kind 的主目录。目录名由受理幂等键定，重试拿到同一个。
         if read_only {
-            let home = std::env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .map(PathBuf::from)
-                .filter(|home| home.is_absolute())
-                .ok_or_else(|| ToolFailure::plain("找不到主目录，不能给只读任务定起点"))?;
-            if !home.is_dir() {
-                return Err(ToolFailure::plain(format!(
-                    "主目录不存在：{}",
-                    home.display()
-                )));
-            }
+            let path = self.task_home(placement_key)?;
             return Ok((
-                home,
+                path,
                 project.map(|project| project.id),
-                Some("home".to_owned()),
+                Some("task".to_owned()),
             ));
         }
         Err(ToolFailure::plain(
@@ -4566,8 +4598,9 @@ impl TaskRuntime {
             .zip(write_path.as_deref())
             .map(|(raw, path)| crate::write_scope::start_dir(raw, path));
         let write_scope = write_path.map(|path| path.to_string_lossy().into_owned());
+        let placement_key = format!("{conversation}:{call_id}");
         let (cwd, project, cwd_source) =
-            self.resolve_placement(context, cwd, project, !writing, write_start)?;
+            self.resolve_placement(context, &placement_key, cwd, project, !writing, write_start)?;
         let selection = self
             .selection
             .lock()
@@ -4790,8 +4823,15 @@ impl TaskRuntime {
                     Some(crate::write_scope::start_dir(raw, scope))
                 })
         };
-        let (cwd, project, cwd_source) =
-            self.resolve_placement(context, cwd, project, read_only, graph_write_start)?;
+        let placement_key = format!("{conversation}:{call_id}");
+        let (cwd, project, cwd_source) = self.resolve_placement(
+            context,
+            &placement_key,
+            cwd,
+            project,
+            read_only,
+            graph_write_start,
+        )?;
         let selection = self
             .selection
             .lock()
