@@ -1284,6 +1284,48 @@ fn root_session_id(dir: &std::path::Path) -> session::SessionId {
 }
 
 #[tokio::test]
+async fn 换模型在会话末尾追加当前模型和强度且旧前缀不变() {
+    let dir = tempdir().unwrap();
+    let host = host(dir.path()).await;
+    let id = root_session_id(dir.path());
+    let before = session::SessionStore::open_read_only(dir.path(), &id)
+        .expect("snapshot")
+        .events()
+        .to_vec();
+    host.dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+        connection: Some("deepseek".to_owned()),
+        model: Some("deepseek-pro".to_owned()),
+        effort_wanted: Some("low".to_owned()),
+    }))
+    .await
+    .expect("session-model-select");
+    let after = session::SessionStore::open_read_only(dir.path(), &id)
+        .expect("snapshot")
+        .events()
+        .to_vec();
+    assert!(after.len() > before.len(), "换选择要在会话末尾追加");
+    assert_eq!(&after[..before.len()], before.as_slice(), "旧消息前缀不动");
+    let last = after.last().expect("最后一条");
+    let session::EventKind::UserMessage { message, .. } = &last.kind else {
+        panic!("末条应是程序消息，实际 {:?}", last.kind);
+    };
+    assert!(
+        agent::is_program_message(message),
+        "备注是程序消息，不画成用户气泡"
+    );
+    let text = message
+        .content
+        .iter()
+        .filter_map(model::ContentBlock::as_text)
+        .collect::<String>();
+    assert!(text.contains("deepseek-pro"), "带当前模型：{text}");
+    assert!(
+        text.contains("low") || text.contains("低"),
+        "带实际档：{text}"
+    );
+}
+
+#[tokio::test]
 async fn 选模型写会话日志事件并保存上次选择() {
     // 故事 2/8：选择是 durable 事实（session/model 事件 + settings 上次选择）。
     let dir = tempdir().unwrap();

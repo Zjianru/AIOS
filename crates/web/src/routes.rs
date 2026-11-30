@@ -365,6 +365,27 @@ pub(crate) fn trust_error_response(error: TrustError) -> Response {
     error_response(status, error.to_string().as_str())
 }
 
+/// GET /ops/state：根会话、任务执行者、子进程、定时器的只读快照（ops state）。
+async fn ops_state_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    if let Err(error) = authorize_api_request(&state.trust, &headers, &uri) {
+        return trust_error_response(error);
+    }
+    let mut value = state.host.ops_state().await;
+    if let Some(monitor) = &state.monitor {
+        value["monitor"] = serde_json::json!({
+            "dir": monitor.dir().display().to_string(),
+            "currentFile": monitor.path().display().to_string(),
+            "bytes": monitor.dir_size_bytes(),
+            "dropped": monitor.dropped_count(),
+        });
+    }
+    (StatusCode::OK, Json(value)).into_response()
+}
+
 /// POST /api：Call JSON → dispatch → Response JSON。
 async fn api_handler(
     State(state): State<Arc<AppState>>,
@@ -591,6 +612,8 @@ pub(crate) fn router_with_state(state: Arc<AppState>) -> Router {
         .route("/", get(root_handler))
         .route("/connect", get(connect_handler))
         .route("/api", post(api_handler))
+        // ops state：只在跑的进程给的当下状态（只读；同一套 cookie 认证）。
+        .route("/ops/state", get(ops_state_handler))
         .route("/ws", get(ws_handler))
         .route("/canvas-frame", get(canvas_frame_handler))
         // T015.1 fix：web/public 里的同名文件会被静态 fallback 原样 200（无 CSP），

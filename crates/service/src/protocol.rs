@@ -2524,7 +2524,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 57;
+pub const PROTOCOL_VERSION: u64 = 58;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2988,6 +2988,9 @@ pub struct MonitorSnapshotResponse {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub project_rings: Vec<MonitorProjectRings>,
+    /// 个人任务的环（无项目、不含 Kind）；E2：选「个人」时只读这一份。
+    #[serde(rename = "personalRings", default)]
+    pub personal_rings: MonitorRings,
     #[serde(default)]
     pub anomalies: Vec<MonitorAnomaly>,
     pub running: MonitorRunning,

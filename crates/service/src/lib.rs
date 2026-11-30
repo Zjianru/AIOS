@@ -102,6 +102,7 @@ mod input;
 pub mod installer;
 pub(crate) mod kind_output;
 mod ledger;
+mod ops_state;
 mod plugins;
 mod projects;
 mod propose;

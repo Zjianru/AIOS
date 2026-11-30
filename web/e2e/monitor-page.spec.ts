@@ -414,6 +414,8 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     const projectA = ((await createdA.json()) as { project: { id: string } }).project.id;
     const createdB = await apiPost(request, fixture, { method: 'project_create', name: '项目乙', goal: '看监控' });
     const projectB = ((await createdB.json()) as { project: { id: string } }).project.id;
+    const createdC = await apiPost(request, fixture, { method: 'project_create', name: '空项目', goal: '没有任务' });
+    const emptyProject = ((await createdC.json()) as { project: { id: string } }).project.id;
     const now = Date.now();
     const dayOf = (offset: number) => new Date(Date.now() - offset * 86_400_000).toLocaleDateString('sv-SE');
     const today = dayOf(0);
@@ -451,6 +453,11 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
       tools: [{ key: 'read', label: 'read', projectId: projectA, requests: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: null, unpriced: false }],
       commands: [{ key: 'ls', label: 'ls', projectId: projectA, requests: 1, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: null, unpriced: false }],
       rings: { costUsd: 2, unpriced: false, busyMs: 120_000, requestMs: 90_000, toolMs: 20_000, commandMs: 10_000, tokens: 1_100 },
+      projectRings: [
+        { projectId: projectA, rings: { costUsd: 1.5, unpriced: false, busyMs: 60_000, requestMs: 50_000, toolMs: 8_000, commandMs: 2_000, tokens: 900 } },
+        { projectId: projectB, rings: { costUsd: 0.3, unpriced: false, busyMs: 30_000, requestMs: 20_000, toolMs: 8_000, commandMs: 2_000, tokens: 200 } },
+      ],
+      personalRings: { costUsd: 0.2, unpriced: false, busyMs: 45_000, requestMs: 40_000, toolMs: 4_000, commandMs: 1_000, tokens: 150 },
       anomalies: [], running: { seats: 2, running: 1, queue: 0, anomalous: 0, tasks: [task] }, queue: [],
     };
     // 「今天」要显示整月柱：month 快照给 8 天，today 只给 2 天，证明页面取的是 month 那份。
@@ -559,6 +566,15 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '花费' })).toContainText('个人');
     await expect(page.locator('[data-kind="rank-row"]').filter({ hasText: 'Kind 对话 · Kind 模型' })).toHaveCount(0);
     await expect(page.locator('[data-kind="cost-bar-group"][data-project-id="kind"]')).toHaveCount(0);
+
+    // E2：个人/项目/空项目各读自己那一份环；个人是 45 秒，不是全站 2 分钟。
+    await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '在忙' })).toContainText('00:45');
+    await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '在忙' })).not.toContainText('02:00');
+    await page.locator('[data-kind="monitor-project-tag"][data-project="' + projectA + '"]').click();
+    await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '在忙' })).toContainText('01:00');
+    await page.locator('[data-kind="monitor-project-tag"][data-project="' + emptyProject + '"]').click();
+    await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '在忙' })).toContainText('00:00');
+    await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '在忙' })).not.toContainText('02:00');
 
     // 模型回复从上下文蓝条移除；整条悬浮给约值。
     await page.goto(urlOf(fixture, '#monitor?tab=live'));

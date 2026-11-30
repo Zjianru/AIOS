@@ -498,6 +498,45 @@ pub struct TaskRuntime {
     red_line_checked_at: AtomicI64,
 }
 
+/// 任务 trace：会话开出来后，把 Attempt 的 trace 登记给监控写线程。
+fn register_attempt_session(
+    store: &tasks::Store,
+    task: &Task,
+    attempt_id: tasks::AttemptId,
+    session_id: &str,
+) {
+    let Ok(Some(link)) = store.attempt_trace(&task.id, attempt_id) else {
+        return;
+    };
+    monitor::register_session_trace(
+        session_id,
+        monitor::SessionTrace {
+            trace_id: link.trace_id,
+            parent_span_id: link
+                .dispatch_call_id
+                .as_deref()
+                .map(monitor::span_id_for_call),
+            task_id: Some(task.id.as_str().to_owned()),
+            origin_trace_id: link.origin_trace_id,
+        },
+    );
+}
+
+/// 调度事件的起因词：Attempt 是怎么开始的。
+fn trigger_word(trigger: &tasks::AttemptTrigger) -> &'static str {
+    use tasks::AttemptTrigger as T;
+    match trigger {
+        T::Launch => "dispatch",
+        T::UserMessage => "user-message",
+        T::Resume => "resume",
+        T::RequirementChanged => "requirement-changed",
+        T::GateRecheck { .. } => "gate-recheck",
+        T::GateCheckWrite => "gate-check-write",
+        T::KindContinue { .. } => "kind-continue",
+        T::UsageResume => "usage-resume",
+    }
+}
+
 fn quote_source_text(source: &tasks::QuoteSource) -> String {
     match source {
         tasks::QuoteSource::UserMessage { conversation, seq } => {
@@ -516,6 +555,74 @@ impl TaskRuntime {
         if let Err(error) = self.store.set_attempt_meta(task_id, attempt_id, Some(meta)) {
             eprintln!("任务 {task_id} 的规则版本没写进 Attempt：{error}");
         }
+    }
+
+    /// 任务 trace：一次 Attempt 的 trace。Kind 直接派出的第一次 Attempt 沿用派工那条 trace，
+    /// 父 span 是派工 callId；其余（续跑/门/任务对话）开新 trace，并指回任务原 trace。
+    fn record_attempt_trace(
+        &self,
+        task: &Task,
+        attempt_id: tasks::AttemptId,
+        trigger: &tasks::AttemptTrigger,
+    ) -> tasks::TraceLink {
+        let task_trace = self
+            .store
+            .task_trace(&task.id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let direct = matches!(trigger, tasks::AttemptTrigger::Launch)
+            && task_trace.dispatch_call_id.is_some();
+        let link = if direct {
+            tasks::TraceLink {
+                trace_id: task_trace.trace_id.clone(),
+                origin_trace_id: None,
+                dispatch_call_id: task_trace.dispatch_call_id.clone(),
+            }
+        } else {
+            tasks::TraceLink {
+                trace_id: monitor::trace_id_for_attempt(task.id.as_str(), attempt_id.0),
+                origin_trace_id: (!task_trace.trace_id.is_empty())
+                    .then(|| task_trace.trace_id.clone()),
+                dispatch_call_id: None,
+            }
+        };
+        if let Err(error) = self.store.set_attempt_trace(&task.id, attempt_id, &link) {
+            eprintln!("任务 {} 的 Attempt trace 没写进库：{error}", task.id);
+        }
+        self.emit_schedule(
+            "start",
+            task.id.as_str(),
+            trigger_word(trigger),
+            Some(&link),
+        );
+        link
+    }
+
+    /// 判断事件：调度事实（派出/排队/续跑/门触发）一个类名 aios.schedule。
+    fn emit_schedule(
+        &self,
+        action: &str,
+        task_id: &str,
+        cause: &str,
+        trace: Option<&tasks::TraceLink>,
+    ) {
+        let mut attributes = vec![
+            ("aios.schedule.action".to_owned(), serde_json::json!(action)),
+            ("aios.task.id".to_owned(), serde_json::json!(task_id)),
+            ("aios.schedule.cause".to_owned(), serde_json::json!(cause)),
+        ];
+        if let Some(trace) = trace {
+            // 这是判断事件，不是新的 span：只带 trace 上下文；派工那条事件在 accept 里
+            // 自己带 tool span 和 turn 父 span。
+            attributes.push(("trace_id".to_owned(), serde_json::json!(trace.trace_id)));
+        }
+        monitor::emit_ops(
+            "aios.schedule",
+            monitor::Severity::Info,
+            attributes,
+            serde_json::json!({"cause": cause, "result": action}),
+        );
     }
 
     /// D182：Kind 给一个任务写说明（对象自己的 note 属性）；写完通知任务页重读。
@@ -1677,6 +1784,70 @@ impl TaskRuntime {
         crate::monitor_facts::task(&self.store, &self.data_dir, request, running)
     }
 
+    /// ops state：ops state 的任务段——只读现有内存状态，不新加追踪。
+    pub(crate) fn ops_state(&self) -> serde_json::Value {
+        let mut running_tasks = Vec::new();
+        let mut processes = Vec::new();
+        let mut running_keys = Vec::new();
+        {
+            let running = self.running.lock().expect("thinagent 表锁被毒化");
+            for entry in running.values() {
+                running_keys.push(entry.task_id.as_str().to_owned());
+                let task = self.store.task(&entry.task_id).ok().flatten();
+                let attempt = task
+                    .as_ref()
+                    .and_then(|task| task.attempt(entry.attempt_id));
+                let step = entry.host.agent().current_step();
+                running_tasks.push(serde_json::json!({
+                    "taskId": entry.task_id.as_str(),
+                    "title": task.as_ref().map(|task| task.title.clone()),
+                    "attemptId": entry.attempt_id.0,
+                    "sessionId": entry.host.agent().id().as_str(),
+                    "startedAt": attempt.map(|attempt| attempt.started_at),
+                    "currentTurn": step.map(|(turn, _)| turn),
+                    "currentStep": step.map(|(_, step)| step),
+                    "running": entry.host.agent().is_running(),
+                    "retained": entry.retained,
+                }));
+                for job in entry.host.agent().running_jobs() {
+                    processes.push(serde_json::json!({
+                        "kind": job.kind,
+                        "jobId": job.id,
+                        "pid": job.pid,
+                        "command": job.command,
+                        "startedAt": job.started_at,
+                        "taskId": entry.task_id.as_str(),
+                        "sessionId": entry.host.agent().id().as_str(),
+                    }));
+                }
+            }
+        }
+        running_tasks.sort_by_key(|task| task["startedAt"].as_i64());
+        processes.sort_by_key(|process| process["startedAt"].as_i64());
+        let (used, starting) = {
+            let slots = self.slots.lock().expect("席位表锁被毒化");
+            (slots.used(&running_keys), slots.starting())
+        };
+        let next_wake = self
+            .calendar
+            .as_ref()
+            .and_then(|calendar| calendar.next_wake_at().ok().flatten());
+        serde_json::json!({
+            "runningTasks": running_tasks,
+            "seats": {
+                "used": used,
+                "max": self.exec_seats.load(Ordering::SeqCst),
+                "starting": starting.clone(),
+            },
+            "queue": starting,
+            "timers": {
+                "calendarNextWakeAt": next_wake,
+                "redLineNextDeadlineAt": self.next_red_line_deadline(),
+            },
+            "processes": processes,
+        })
+    }
+
     /// `/ws?task=` 的打开面：补齐 `lastSeq` 之后的日志；任务还在跑时带上 live 订阅。
     ///
     /// 先订阅、再 follow：补齐和 live 之间不留缝；同一段事件由调用方按 seq 去重。
@@ -2334,11 +2505,16 @@ impl TaskRuntime {
     fn reserve_launch(&self, task_id: &str) -> bool {
         let running = self.running_tasks();
         let max = self.exec_seats.load(Ordering::SeqCst);
-        self.slots
+        let reserved = self
+            .slots
             .lock()
             .expect("席位表锁被毒化")
             .reserve(task_id, SlotKind::Launch, &running, max)
-            .is_ok()
+            .is_ok();
+        if !reserved {
+            self.emit_schedule("queued", task_id, "seats-full", None);
+        }
+        reserved
     }
 
     /// 释放一个任务的起跑席位，并叫醒效果泵去领下一条排队的效果。
@@ -3131,25 +3307,30 @@ impl TaskRuntime {
             .is_err()
         {
             // 席位满（说话接续含 person 多占的那 1 个）：效果留在库里，腾出来再领。
+            self.emit_schedule("queued", task.id.as_str(), "seats-full", None);
             return Err(ResumeBlock::Later);
         }
-        let attempt_id =
-            match self
-                .store
-                .begin_followup_with_handoffs(&task.id, trigger, handoffs, Self::now())
-            {
-                Ok(Some(attempt_id)) => attempt_id,
-                Ok(None) => {
-                    self.release_seat(&key);
-                    return Err(ResumeBlock::AlreadyStarted);
-                }
-                Err(error) => {
-                    self.release_seat(&key);
-                    return Err(ResumeBlock::NoSession(format!(
-                        "接着做没写进任务库：{error}"
-                    )));
-                }
-            };
+        let attempt_id = match self.store.begin_followup_with_handoffs(
+            &task.id,
+            trigger.clone(),
+            handoffs,
+            Self::now(),
+        ) {
+            Ok(Some(attempt_id)) => {
+                self.record_attempt_trace(task, attempt_id, &trigger);
+                attempt_id
+            }
+            Ok(None) => {
+                self.release_seat(&key);
+                return Err(ResumeBlock::AlreadyStarted);
+            }
+            Err(error) => {
+                self.release_seat(&key);
+                return Err(ResumeBlock::NoSession(format!(
+                    "接着做没写进任务库：{error}"
+                )));
+            }
+        };
         let prepared = match self.prepare(task) {
             Ok(prepared) => prepared,
             Err(missing) => {
@@ -3538,10 +3719,13 @@ impl TaskRuntime {
                 .iter()
                 .filter_map(|need| need.handoff.clone())
                 .collect();
+            let trigger = AttemptTrigger::GateRecheck {
+                candidate: candidate.clone(),
+            };
             let attempt_id = match self.store.begin_attempt_with(
                 &task.id,
                 Self::now(),
-                AttemptTrigger::GateRecheck { candidate },
+                trigger.clone(),
                 handoffs,
             ) {
                 Ok(attempt_id) => attempt_id,
@@ -3550,6 +3734,7 @@ impl TaskRuntime {
                     return false;
                 }
             };
+            self.record_attempt_trace(&task, attempt_id, &trigger);
             self.record_attempt_rules(&task.id, attempt_id);
             let root = self
                 .data_dir
@@ -3605,10 +3790,13 @@ impl TaskRuntime {
                 .iter()
                 .filter_map(|need| need.handoff.clone())
                 .collect();
+            let trigger = AttemptTrigger::GateRecheck {
+                candidate: candidate.clone(),
+            };
             let attempt_id = match self.store.begin_attempt_with(
                 &task.id,
                 Self::now(),
-                AttemptTrigger::GateRecheck { candidate },
+                trigger.clone(),
                 handoffs,
             ) {
                 Ok(attempt_id) => attempt_id,
@@ -3617,6 +3805,7 @@ impl TaskRuntime {
                     return false;
                 }
             };
+            self.record_attempt_trace(&task, attempt_id, &trigger);
             self.record_attempt_rules(&task.id, attempt_id);
             let root = self
                 .data_dir
@@ -3701,7 +3890,7 @@ impl TaskRuntime {
         let attempt_id =
             match self
                 .store
-                .begin_attempt_with(&task.id, Self::now(), trigger, handoffs)
+                .begin_attempt_with(&task.id, Self::now(), trigger.clone(), handoffs)
             {
                 Ok(attempt_id) => attempt_id,
                 Err(error) => {
@@ -3709,6 +3898,7 @@ impl TaskRuntime {
                     return false;
                 }
             };
+        self.record_attempt_trace(&task, attempt_id, &trigger);
         self.record_attempt_rules(&task.id, attempt_id);
         let assignment = self.assignment_text(&task, false);
         let opened = self
@@ -3859,6 +4049,7 @@ impl TaskRuntime {
                 return;
             }
         };
+        self.record_attempt_trace(&task, attempt, &tasks::AttemptTrigger::Launch);
         self.record_attempt_rules(&task.id, attempt);
         best_effort(
             "任务包缺项报告没写进去",
@@ -4192,6 +4383,7 @@ impl TaskRuntime {
         })
         .await
         .map_err(|error| error.to_string())?;
+        register_attempt_session(&self.store, task, attempt_id, agent.id().as_str());
         Ok(ServiceHost::new(agent))
     }
 
@@ -4245,6 +4437,7 @@ impl TaskRuntime {
         })
         .await
         .map_err(|error| error.to_string())?;
+        register_attempt_session(&self.store, gate, attempt_id, agent.id().as_str());
         Ok(ServiceHost::new(agent))
     }
 
@@ -4701,6 +4894,77 @@ impl TaskRuntime {
             self.notify_projects_changed();
         }
         self.mark_dispatched(&conversation, &task);
+        if created {
+            // 任务 trace：任务记下发起 trace 和派工 callId；派工那条 execute_tool 在 ledger 里
+            // 带 gen_ai.transfer.mode=pass_control（monitor 按工具名补）。
+            let trace_id = monitor::trace_id_for_turn(&conversation, context.turn());
+            let link = tasks::TraceLink {
+                trace_id: trace_id.clone(),
+                origin_trace_id: None,
+                dispatch_call_id: Some(call_id.to_owned()),
+            };
+            if let Err(error) = self.store.set_task_trace(&task.id, &link) {
+                eprintln!("任务 {} 的派工 trace 没写进库：{error}", task.id);
+            }
+            monitor::emit_ops(
+                "aios.schedule",
+                monitor::Severity::Info,
+                vec![
+                    (
+                        "aios.schedule.action".to_owned(),
+                        serde_json::json!("dispatch"),
+                    ),
+                    (
+                        "aios.task.id".to_owned(),
+                        serde_json::json!(task.id.as_str()),
+                    ),
+                    ("trace_id".to_owned(), serde_json::json!(trace_id)),
+                    (
+                        "span_id".to_owned(),
+                        serde_json::json!(monitor::span_id_for_call(call_id)),
+                    ),
+                    (
+                        "parent_span_id".to_owned(),
+                        serde_json::json!(monitor::span_id_for_turn(&conversation, context.turn())),
+                    ),
+                ],
+                serde_json::json!({"cause": "Kind 的 task_accept", "result": "dispatch"}),
+            );
+            // 判断事件：Kind 派工时冻结的模型和档，来源记 kind。
+            monitor::emit_ops(
+                "aios.model.select",
+                monitor::Severity::Info,
+                vec![
+                    ("aios.model.source".to_owned(), serde_json::json!("kind")),
+                    (
+                        "aios.model.connection".to_owned(),
+                        serde_json::json!(task.model.connection),
+                    ),
+                    (
+                        "aios.model.name".to_owned(),
+                        serde_json::json!(task.model.model),
+                    ),
+                    (
+                        "aios.model.effort".to_owned(),
+                        serde_json::json!(task.model.effort_wanted),
+                    ),
+                    (
+                        "aios.task.id".to_owned(),
+                        serde_json::json!(task.id.as_str()),
+                    ),
+                    ("trace_id".to_owned(), serde_json::json!(trace_id)),
+                    (
+                        "span_id".to_owned(),
+                        serde_json::json!(monitor::span_id_for_call(call_id)),
+                    ),
+                    (
+                        "parent_span_id".to_owned(),
+                        serde_json::json!(monitor::span_id_for_turn(&conversation, context.turn())),
+                    ),
+                ],
+                serde_json::json!({"cause": "Kind 派工时冻结选择", "result": "任务用这个模型跑"}),
+            );
+        }
         self.fill_red_line(
             &task,
             estimate_cost_usd,
@@ -4962,6 +5226,52 @@ impl TaskRuntime {
             self.notify_projects_changed();
         }
         self.mark_dispatched(&conversation, &root);
+        if created {
+            // 任务 trace：图根和每个子任务都记下同一个派工 trace/callId（同一次 execute_tool）。
+            let trace_id = monitor::trace_id_for_turn(&conversation, context.turn());
+            let link = tasks::TraceLink {
+                trace_id: trace_id.clone(),
+                origin_trace_id: None,
+                dispatch_call_id: Some(call_id.to_owned()),
+            };
+            let mut ids = vec![root.id.clone()];
+            if let Ok(children) = self.store.children(&root.id) {
+                ids.extend(children.into_iter().map(|child| child.id));
+            }
+            for id in &ids {
+                if let Err(error) = self.store.set_task_trace(id, &link) {
+                    eprintln!("任务 {id} 的派工 trace 没写进库：{error}");
+                }
+            }
+            monitor::emit_ops(
+                "aios.schedule",
+                monitor::Severity::Info,
+                vec![
+                    (
+                        "aios.schedule.action".to_owned(),
+                        serde_json::json!("dispatch"),
+                    ),
+                    (
+                        "aios.task.id".to_owned(),
+                        serde_json::json!(root.id.as_str()),
+                    ),
+                    (
+                        "aios.schedule.tasks".to_owned(),
+                        serde_json::json!(ids.len()),
+                    ),
+                    ("trace_id".to_owned(), serde_json::json!(trace_id)),
+                    (
+                        "span_id".to_owned(),
+                        serde_json::json!(monitor::span_id_for_call(call_id)),
+                    ),
+                    (
+                        "parent_span_id".to_owned(),
+                        serde_json::json!(monitor::span_id_for_turn(&conversation, context.turn())),
+                    ),
+                ],
+                serde_json::json!({"cause": "Kind 的 task_graph_propose", "result": "dispatch"}),
+            );
+        }
         self.fill_red_line(
             &root,
             estimate_cost_usd,

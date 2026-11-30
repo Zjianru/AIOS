@@ -218,6 +218,17 @@ pub(crate) fn kind_fixed_block_text() -> String {
     )
 }
 
+/// 固定块里的当前模型和思考强度（E3）：Kind 的请求跑在这份模型配置上，
+/// 估花费/时长时按它算；用户中途换选择会在会话末尾再追加一行。
+pub(crate) fn kind_model_line(config: &model::DeepSeekConfig) -> String {
+    let actual = model::actual_effort(&config.base_url, &config.model, &config.effort);
+    format!(
+        "当前模型：{} · 思考强度 {actual}。估花费和时长时按这一份模型和强度算。
+",
+        config.model
+    )
+}
+
 /// 本机身份：用户名和 git user.name。Kind 查人和账号时先分清是不是用户本人。
 fn local_identity_line() -> String {
     let user = std::env::var("USER")
@@ -436,7 +447,11 @@ pub async fn open_root_session_with(
     config.cwd_override = Some(options.cwd.clone());
     config.project_instructions_path_only = false;
     config.fixed_block = Some(agent::FixedBlock {
-        text: kind_fixed_block_text(),
+        text: format!(
+            "{}{}",
+            kind_fixed_block_text(),
+            kind_model_line(&options.model)
+        ),
         now_message: true,
     });
     if let Some(projects) = options.projects.clone() {
@@ -802,5 +817,26 @@ mod kind_office_tools {
     fn kind_has_office_read_but_never_office_create() {
         assert!(KIND_TOOLS.contains(&"office_read"), "Kind 能读 Office");
         assert!(!KIND_TOOLS.contains(&"office_create"), "Kind 不直接生成");
+    }
+
+    #[test]
+    fn kind_model_line_carries_the_current_model_and_actual_effort() {
+        let config = model::DeepSeekConfig {
+            provider: "deepseek".to_owned(),
+            base_url: "https://api.deepseek.com/anthropic".to_owned(),
+            model: "deepseek-v4-pro".to_owned(),
+            effort: model::Effort::new("minimal"),
+            ..Default::default()
+        };
+        let line = super::kind_model_line(&config);
+        assert!(line.contains("deepseek-v4-pro"), "{line}");
+        assert!(
+            line.contains("低") || line.contains("low"),
+            "实际档 low：{line}"
+        );
+        assert!(
+            !line.contains("minimal"),
+            "要写实际档，不写想要的档：{line}"
+        );
     }
 }

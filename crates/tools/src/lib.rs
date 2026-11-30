@@ -36,7 +36,7 @@ pub use fs::{check_write, resolve_read_path};
 pub use jobs::{
     JobCause, JobNotifyCallback, JobOutputRead, JobRead, JobRegistered, JobRegisteredCallback,
     JobSettled, JobSettledCallback, JobSpec, JobStatus, JobToolCall, JobView, KILL_GRACE,
-    MAX_WAIT_MS, TaskRegistry, command_env, render_model_delta,
+    MAX_WAIT_MS, RunningJob, TaskRegistry, command_env, render_model_delta,
 };
 pub use plugins::{PluginId, PluginSwitches};
 pub use session::{

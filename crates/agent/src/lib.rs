@@ -879,6 +879,26 @@ impl Agent {
         self.inner.in_flight_request_at()
     }
 
+    /// ops state：ops state 用的最近一轮/一步（只读会话日志里已有的事件）。
+    pub fn current_step(&self) -> Option<(u64, u64)> {
+        let store = self.inner.store.lock().ok()?;
+        let mut turn = 0;
+        let mut step = 0;
+        for event in store.events() {
+            match &event.kind {
+                session::EventKind::TurnStart { turn: value } => turn = *value,
+                session::EventKind::StepStart { step: value, .. } => step = *value,
+                _ => {}
+            }
+        }
+        (turn > 0).then_some((turn, step))
+    }
+
+    /// ops state：这个会话现在还在跑的子进程（ops state 只读快照）。
+    pub fn running_jobs(&self) -> Vec<tools::RunningJob> {
+        self.inner.job_session().tasks().running_jobs()
+    }
+
     /// 等到 agent 空闲（没有正在跑的轮次，也没有会唤醒它的排队输入）。
     pub async fn idle(&self) {
         self.inner.idle().await;

@@ -17,4 +17,8 @@ days: Array<MonitorDay>, tasks: Array<MonitorTaskSummary>, projects: Array<Monit
 /**
  * 每个项目自己的时间环；Kind 对话不算进项目（10 篇 :561）。
  */
-projectRings?: Array<MonitorProjectRings>, anomalies: Array<MonitorAnomaly>, running: MonitorRunning, queue: Array<MonitorTaskSummary>, };
+projectRings?: Array<MonitorProjectRings>,
+/**
+ * 个人任务的环（无项目、不含 Kind）；E2：选「个人」时只读这一份。
+ */
+personalRings: MonitorRings, anomalies: Array<MonitorAnomaly>, running: MonitorRunning, queue: Array<MonitorTaskSummary>, };

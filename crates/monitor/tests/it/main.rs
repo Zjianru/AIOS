@@ -3,3 +3,4 @@
 mod common;
 mod ledger;
 mod redact;
+mod trace;

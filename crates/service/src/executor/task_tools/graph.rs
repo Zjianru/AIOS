@@ -64,7 +64,7 @@ pub(crate) fn red_line_params(properties: &mut Value) {
     };
     object.insert(
         "estimate_cost_usd".to_owned(),
-        json!({"type": "number", "description": "Your estimate of the normal (not worst-case) spend in USD, e.g. 0.05 for a single task or 0.15 for a whole graph. Always pass it: the program multiplies it by 1.5 to set the spend red line (50% rule). Do not multiply by 1.5 yourself and do not copy it into quote or requirement."}),
+        json!({"type": "number", "description": "Your estimate of the normal (not worst-case) spend in USD, e.g. 0.05 for a single task or 0.15 for a whole graph. Pass it only when the user left the number to you: the program multiplies it by 1.5 to set the spend red line (50% rule). Do not multiply by 1.5 yourself and do not copy it into quote or requirement. When the user named an exact spend cap, pass cost_limit_usd instead and do not pass this. The task runs on your current model and effort; estimate from that."}),
     );
     object.insert(
         "estimate_minutes".to_owned(),
@@ -453,5 +453,39 @@ mod red_line_required_tests {
             panic!("同一条线两种给法要拒");
         };
         assert!(mixed.message.contains("只能给一种"), "{}", mixed.message);
+    }
+
+    #[test]
+    fn red_line_descriptions_never_tell_the_model_to_always_pass() {
+        let mut parameters = serde_json::json!({});
+        red_line_params(&mut parameters);
+        let object = parameters.as_object().expect("properties");
+        for key in [
+            "estimate_cost_usd",
+            "estimate_minutes",
+            "cost_limit_usd",
+            "deadline_local",
+        ] {
+            let description = object
+                .get(key)
+                .and_then(|value| value.get("description"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("{key} 要有说明"));
+            assert!(
+                !description.contains("Always pass"),
+                "{key} 的说明不能再写 Always pass：{description}"
+            );
+        }
+        let cost = object["estimate_cost_usd"]["description"]
+            .as_str()
+            .expect("estimate_cost_usd 说明");
+        assert!(
+            cost.contains("current model and effort"),
+            "estimate_cost_usd 要写按当前模型和思考强度估：{cost}"
+        );
+        assert!(
+            cost.contains("cost_limit_usd"),
+            "estimate_cost_usd 要指向用户直给上限：{cost}"
+        );
     }
 }

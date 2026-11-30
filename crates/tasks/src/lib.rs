@@ -38,7 +38,7 @@ pub use project::{
 };
 pub use slots::{Later, SlotKind, WorkerSlots};
 pub use stage::Stage;
-pub use store::{BootScan, GateJudgeOutcome, SCHEMA_VERSION, StopAttempt, Store};
+pub use store::{BootScan, GateJudgeOutcome, SCHEMA_VERSION, StopAttempt, Store, TraceLink};
 pub use task::{
     AcceptBatch, AcceptOutcome, Acceptance, AppointmentOrigin, AppointmentRole, Arrangement,
     Attempt, AttemptEnd, AttemptMeta, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE, CAPABILITIES,

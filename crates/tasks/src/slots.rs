@@ -30,6 +30,11 @@ impl WorkerSlots {
         Self::default()
     }
 
+    /// ops state：还没释放的起跑预约键（ops state 的排队段）。
+    pub fn starting(&self) -> Vec<String> {
+        self.starting.keys().cloned().collect()
+    }
+
     /// 在跑任务和起跑预约合并后的席位数。
     pub fn used(&self, running: &[String]) -> usize {
         let mut keys: BTreeSet<&str> = running.iter().map(String::as_str).collect();
