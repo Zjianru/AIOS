@@ -10,8 +10,7 @@ use tasks::TaskId;
 
 use super::{ActionEnv, ActionFuture, ActionKind, ActionOutcome, CardFact};
 use crate::protocol::{
-    GateJudgeConclusion, GateJudgeRequest, TaskAcceptManyRequest, TaskSayRequest,
-    TaskSetProjectRequest,
+    GateJudgeConclusion, GateJudgeRequest, TaskAcceptManyRequest, TaskSetProjectRequest,
 };
 use crate::root_lifecycle::RootHost;
 
@@ -34,16 +33,6 @@ fn task_id(raw: &Value) -> Result<String, String> {
         .filter(|id| !id.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| "details.task_id 必须是非空的任务 id".to_owned())
-}
-
-fn task_text(raw: &Value) -> Result<String, String> {
-    raw.as_object()
-        .and_then(|object| object.get("text").or_else(|| object.get("message")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "details.text 必须是非空的用户原话".to_owned())
 }
 
 fn task_store(data_dir: &std::path::Path) -> Result<tasks::Store, String> {
@@ -150,93 +139,6 @@ impl ActionKind for TaskInterruptAction {
             Ok(ActionOutcome {
                 summary: response.message,
                 data: json!({ "interrupted": response.interrupted }),
-            })
-        })
-    }
-}
-
-pub(crate) struct TaskSayAction {
-    data_dir: PathBuf,
-}
-
-impl TaskSayAction {
-    pub(crate) fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir }
-    }
-}
-
-impl ActionKind for TaskSayAction {
-    fn name(&self) -> &str {
-        "task_say"
-    }
-
-    fn skill(&self) -> &str {
-        "aios-tasks"
-    }
-
-    fn details(&self, raw: &Value) -> Result<Value, String> {
-        Ok(json!({
-            "task_id": task_id(raw)?,
-            "text": task_text(raw)?,
-        }))
-    }
-
-    fn describe(&self, details: &Value, env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
-        let id = task_id(details)?;
-        let text = task_text(details)?;
-        let conversation = env
-            .conversation
-            .ok_or_else(|| "没有发起这次对话的会话，核不了原话".to_owned())?;
-        if crate::ledger::find_user_words(env.data_dir, conversation, &text)?.is_none() {
-            return Err(format!(
-                "task_say.text 要用用户原话：『{text}』不在用户消息里；要改要求请用 update_task_requirement。"
-            ));
-        }
-        let store = task_store(&self.data_dir)?;
-        let task = task(&store, &id)?;
-        Ok(vec![
-            CardFact {
-                name: "原话".to_owned(),
-                value: text,
-            },
-            CardFact {
-                name: "任务".to_owned(),
-                value: task.title,
-            },
-            CardFact {
-                name: "送进".to_owned(),
-                value: "任务对话".to_owned(),
-            },
-        ])
-    }
-
-    fn act<'a>(
-        &'a self,
-        details: &'a Value,
-        host: &'a RootHost,
-    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
-        Box::pin(async move {
-            let runtime = host
-                .task_runtime()
-                .ok_or_else(|| "任务执行者没起来，说不了".to_owned())?;
-            let request = TaskSayRequest {
-                task_id: task_id(details)?,
-                text: task_text(details)?,
-                pastes: Vec::new(),
-                attachments: Vec::new(),
-                object_refs: Vec::new(),
-                quotes: Vec::new(),
-            };
-            let response = runtime
-                .say_task(request)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(ActionOutcome {
-                summary: "已经送进任务对话".to_owned(),
-                data: json!({
-                    "input_id": response.input_id,
-                    "new_attempt": response.new_attempt,
-                }),
             })
         })
     }
@@ -1024,6 +926,7 @@ mod red_line_direct_value_tests {
                     quote: None,
                     quote_source: None,
                     kind_note: None,
+                    authorized: None,
                     project_id: None,
                     cwd_source: None,
                 },

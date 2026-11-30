@@ -19,6 +19,7 @@ fn draft(conversation: &ConversationId, cwd: &Path, title: &str) -> NewTask {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: title.to_owned(),
@@ -188,7 +189,20 @@ async fn returns_the_header_and_the_tail_page() {
         !read.task.sees_images,
         "测试夹具没有 Keyring/目录，查不到按看不了图算"
     );
-    assert_eq!(read.task.tools, THIN_TOOLS.map(str::to_owned).to_vec());
+    assert!(
+        read.task.tools.iter().any(|name| name == "read"),
+        "{:?}",
+        read.task.tools
+    );
+    assert!(
+        !read
+            .task
+            .tools
+            .iter()
+            .any(|name| name == "web_search" || name == "office_read"),
+        "没配好联网、插件默认关时不出这两类：{:?}",
+        read.task.tools
+    );
     assert_eq!(read.task.attempts, 1);
     assert_eq!(
         read.task.reported_at,

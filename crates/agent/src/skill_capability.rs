@@ -28,6 +28,8 @@ pub(crate) struct SkillCapability {
     workspace_context: bool,
     /// 插件开关：Office skill 插件关着时整份不进目录。
     plugin_switches: tools::PluginSwitches,
+    /// 每步求值的授权工具名单；None = 不按能力授权收紧。
+    authorized_tools: Option<crate::AuthorizedTools>,
 }
 
 /// 装载带回来的两样：目录状态 + 用户根；自带的来源由调用方另存（能力不重复持有）。
@@ -54,6 +56,7 @@ impl SkillCapability {
     pub(crate) fn new(
         (state, roots, bundled, plugin_switches): Loaded,
         workspace_context: bool,
+        authorized_tools: Option<crate::AuthorizedTools>,
     ) -> Self {
         Self {
             state,
@@ -61,7 +64,33 @@ impl SkillCapability {
             bundled,
             workspace_context,
             plugin_switches,
+            authorized_tools,
         }
+    }
+
+    /// 能力授权允许出现的自带 skill；目录还要按凭证/插件把它们分成可用和缺项两种。
+    fn authorized_bundled(&self) -> Vec<tools::BundledSkill> {
+        let authorized = self.authorized_tools.as_ref().and_then(|source| source());
+        self.bundled
+            .iter()
+            .copied()
+            .filter(|skill| {
+                authorized
+                    .as_ref()
+                    .is_none_or(|names| skill.tools.iter().all(|tool| names.contains(*tool)))
+            })
+            .collect()
+    }
+
+    /// 现在能进目录、也能被显式加载的自带 skill：授权、凭证、插件三样都过。
+    fn available_bundled(
+        &self,
+        tool_keys: &std::collections::BTreeSet<tools::ToolKey>,
+    ) -> Vec<tools::BundledSkill> {
+        self.authorized_bundled()
+            .into_iter()
+            .filter(|skill| skill.available(tool_keys, &self.plugin_switches))
+            .collect()
     }
 }
 
@@ -90,7 +119,9 @@ impl Capability for SkillCapability {
             }
             let host = event.host();
             let tool_keys = host.tool_keys();
+            let available = self.available_bundled(&tool_keys);
             if *phase == PreStepPhase::FixedBlocks {
+                let authorized = self.authorized_bundled();
                 let catalog = self
                     .state
                     .lock()
@@ -99,7 +130,7 @@ impl Capability for SkillCapability {
                         host.cwd(),
                         host.data_dir(),
                         &self.roots,
-                        &self.bundled,
+                        &authorized,
                         &tool_keys,
                         &self.plugin_switches,
                         self.workspace_context,
@@ -120,12 +151,7 @@ impl Capability for SkillCapability {
 
             // T006.11b：用户显式 /name（只扫 source=user 的 claimed 消息，排除注入上下文）。
             // 凭证没存的自带 skill 不进这条通道，和目录保持一致。
-            let available: Vec<tools::BundledSkill> = self
-                .bundled
-                .iter()
-                .copied()
-                .filter(|skill| skill.available(&tool_keys, &self.plugin_switches))
-                .collect();
+            // available 已在上面按凭证、插件和能力授权过滤。
             let mut injected: Vec<String> = Vec::new();
             for message in messages.iter() {
                 if !matches!(message.source, MessageSource::User { .. }) {

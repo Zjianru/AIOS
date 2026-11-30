@@ -467,7 +467,7 @@ fn schema(name: &str) -> Value {
             json!({"type":"object","properties":{"attachment_id":{"type":"string"},"path":{"type":"string"}},"required":["attachment_id","path"]})
         }
         "vision_html_screenshot" => {
-            json!({"type":"object","properties":{"html":{"type":"string"},"path":{"type":"string"},"url":{"type":"string"},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1}},"required":[],"anyOf":[{"required":["html"]},{"required":["url"]},{"required":["path"]}]})
+            json!({"type":"object","properties":{"html":{"type":"string"},"path":{"type":"string"},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1}},"required":[],"anyOf":[{"required":["html"]},{"required":["path"]}]})
         }
         _ => json!({"type":"object","properties":{},"required":[]}),
     }
@@ -498,7 +498,9 @@ fn description(name: &str) -> &'static str {
             "把图片矢量化成 SVG（本机 vtracer 0.6.4，不调模型）；默认保色，colors=1–16 限制主色数；color=false 按 steps=1–16 做灰度分层。"
         }
         "vision_extract_foreground" => "抠图：按边界洪泛去掉接近背景色的底，输出透明 PNG。",
-        "vision_html_screenshot" => "用系统 Chrome 无头截本地 HTML；外网地址被断网策略挡住。",
+        "vision_html_screenshot" => {
+            "用系统 Chrome 无头截本地 HTML；不收 URL，只渲染本地文件，页面里的 http 请求被离线策略拦住。"
+        }
         "vision_screenshot" => "截桌面；开关默认关，没录屏权限会指系统设置。",
         "vision_present" => {
             "把图片附件给用户看；ground 之后把它返回的两张图 id 原样传进来，两张才都会出现在回答下。"
@@ -512,7 +514,7 @@ fn description(name: &str) -> &'static str {
 mod tests {
     use super::ground::{extract_json, normalize_detect};
     use super::ocr::merge_long_ocr;
-    use super::screenshot::find_chrome;
+    use super::screenshot::{chrome_failure_line, find_chrome, write_chrome_log};
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tools::ToolSessionState;
@@ -552,6 +554,20 @@ mod tests {
             context,
         )
         .await
+    }
+
+    #[test]
+    fn chrome_failure_gives_one_line_and_keeps_the_full_stderr_in_the_log() {
+        let stderr = "first line\nsecond line\nthird line";
+        let line = chrome_failure_line(stderr);
+        assert_eq!(line, "first line", "模型只拿一行");
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_chrome_log(dir.path(), "call-1", stderr);
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("first line"));
+        assert!(text.contains("second line"));
+        assert!(text.contains("third line"));
+        assert!(!line.contains("second line"));
     }
 
     #[test]
@@ -640,7 +656,7 @@ mod tests {
         (
             "vision_html_screenshot",
             &[],
-            &["height", "html", "path", "url", "width"],
+            &["height", "html", "path", "width"],
         ),
         ("vision_screenshot", &[], &[]),
         ("vision_present", &["attachment_ids"], &["attachment_ids"]),
@@ -702,7 +718,8 @@ mod tests {
             );
         }
         let html = schema("vision_html_screenshot");
-        assert_eq!(html["anyOf"].as_array().unwrap().len(), 3, "{html}");
+        assert_eq!(html["anyOf"].as_array().unwrap().len(), 2, "{html}");
+        assert!(html["properties"].get("url").is_none(), "{html}");
     }
 
     #[tokio::test]
@@ -746,7 +763,7 @@ mod tests {
         );
         let html = execute(find("vision_html_screenshot"), &context, json!({})).await;
         assert!(
-            html.content.contains("要 html、path 或 url"),
+            html.content.contains("要 html 或 path（本地文件）"),
             "{}",
             html.content
         );
@@ -993,38 +1010,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn html_screenshot_blocks_external_urls_with_network_log() {
+    async fn html_screenshot_rejects_urls_and_keeps_page_requests_offline() {
         let (dir, tools, session) = setup(ScreenPermissionState::Denied);
-        if find_chrome().is_none() {
-            return;
-        }
         let context = tool_context(&dir, session);
         let tool = tools
             .readonly()
             .into_iter()
             .find(|tool| tool.name() == "vision_html_screenshot")
             .unwrap();
-        let result = execute(
-            tool,
+        let url = execute(
+            tool.clone(),
             &context,
-            json!({"url": "https://example.com/should-not-load", "width": 320, "height": 200}),
+            json!({"url": "https://example.com/should-not-load"}),
         )
         .await;
+        assert!(url.is_error, "传 URL 要拒：{}", url.content);
+        assert!(url.content.contains("不收 URL"), "{}", url.content);
+
+        if find_chrome().is_none() {
+            return;
+        }
+        // 一个本地 HTTP 监听：页面里的 fetch 若真发出去，计数就会变。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_thread = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if listener.accept().is_ok() {
+                    hits_thread.fetch_add(1, Ordering::SeqCst);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let page = dir.path().join("page.html");
+        std::fs::write(
+            &page,
+            format!(
+                "<html><head></head><body><h1>本地页</h1><script>fetch('http://127.0.0.1:{port}/leak').catch(()=>{{}})</script></body></html>"
+            ),
+        )
+        .unwrap();
+        let result = execute(tool, &context, json!({"path": page.to_string_lossy()})).await;
+        assert!(!result.is_error, "本地文件应能截：{}", result.content);
+        let meta = result.meta.expect("截图 meta");
+        let images = meta["images"].as_array().expect("图");
+        assert_eq!(images.len(), 1, "{meta}");
+        let id = images[0].as_str().unwrap();
         assert!(
-            result.is_error,
-            "外网应被挡住，不能出成功报告：{}",
+            result.content.contains(id),
+            "文字要有附件 id：{}",
             result.content
         );
+        assert_eq!(meta["offline"], true, "{meta}");
+        let _ = handle.join();
         assert_eq!(
-            result.error_code.as_deref(),
-            Some("VISION_CHROME_UNAVAILABLE")
-        );
-        assert!(
-            result.content.contains("ERR_PROXY_CONNECTION_FAILED")
-                || result.content.contains("ERR_CONNECTION_REFUSED")
-                || result.content.contains("ERR_NAME_NOT_RESOLVED"),
-            "网络失败要有日志证据：{}",
-            result.content
+            hits.load(Ordering::SeqCst),
+            0,
+            "页面里的 http 请求不能发出去"
         );
         let tmp = dir.path().join("vision").join("tmp");
         if let Ok(entries) = std::fs::read_dir(&tmp) {

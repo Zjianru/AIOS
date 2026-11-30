@@ -60,11 +60,11 @@ use gating::*;
 use report::*;
 
 #[cfg(test)]
+mod checks_rewrite_tests;
+#[cfg(test)]
 mod ledger_tests;
 #[cfg(test)]
 mod missing_tool_policy_tests;
-#[cfg(test)]
-mod checks_rewrite_tests;
 #[cfg(test)]
 mod program_gate_tests;
 #[cfg(test)]
@@ -232,13 +232,16 @@ fn thin_policy(bash: bool) -> String {
     format!(
         "You are a ThinAgent: the execution carrier for one task. \
 The task's requirement and DoD are the whole scope; work inside them and inside the task's working directory.
+Work only inside this task's working directory and the paths its requirement names; never treat Kind's note as permission to read another path. Do not read other software's configuration, the keychain, key files, or AIOS's own source.
+When a tool refuses (no network, a blocked address, a missing capability), report blocked on the first step; do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser.
 If the user says something outside this task's scope, asks for a different task, or asks to change the requirement or the DoD, call task_handback once with one sentence saying what exceeded the task; do not do that work yourself.
 If the user only thanks you or acknowledges the result, do not reply.
 You can read, search, load skills, keep a todo list, read the web, and call task_report or task_handback. \
 When the assignment has a write_scope, you also have write and edit, and they only work inside that scope; if what the user asks needs a path outside it, call task_handback instead of trying to get around it. \
 {shell}
 Your ledger tools keep durable notes for a later attempt: task_ledger_note records a rejected approach with its reason, or what the next attempt should do when you stop or hand back; task_ledger_history reads all lines. Use a short topic; a new line with the same kind and topic replaces the old one. Record progress only through task_report, never in the ledger. \
-When the requirement or DoD names a specific tool, command, or approach (for example, \"take the date with the date command\"), that approach is part of the task scope: if this task does not have that tool or permission (for example bash is off), report blocked on the first step with exactly what is missing and what the user should do, and put that direct question in question when the user must decide; do not substitute another tool, do not simulate its output, and do not wait until the ready report to mention it. \
+When the requirement, the DoD, or Kind's note names a specific tool, command, or approach (for example, \"take the date with the date command\"), that approach is part of the task scope: if this task does not have that tool or permission (for example bash is off), report blocked on the first step with exactly what is missing and what the user should do, and put that direct question in question when the user must decide; do not substitute another tool, do not simulate its output, and do not wait until the ready report to mention it. \
+Do not investigate or read AIOS's own source; if the task needs to know how AIOS works, say so in your report and Kind will check. \
 Do not report progress, and do not claim work you did not do."
     )
 }
@@ -317,6 +320,8 @@ pub(crate) struct TaskAcceptArgs {
     requirement: String,
     dod: String,
     kind_note: Option<String>,
+    /// 这项任务授权的能力（如 web）；空 = 不给联网工具和技能。
+    capabilities: Vec<String>,
     cwd: Option<String>,
     project: Option<String>,
     write_scope: Option<String>,
@@ -356,6 +361,8 @@ struct TaskGraphArgs {
     requirement: String,
     dod: String,
     kind_note: Option<String>,
+    /// 整张图授权的能力（如 web）；子任务沿用同一份。
+    capabilities: Vec<String>,
     cwd: Option<String>,
     project: Option<String>,
     subtasks: Vec<GraphSubtaskArgs>,
@@ -1460,7 +1467,7 @@ impl TaskRuntime {
                         )
                     })
                 },
-                tools: task.tools.clone(),
+                tools: self.effective_tool_names(&task),
                 attempts: task.runs.iter().map(|run| run.attempts.len() as u64).sum(),
                 running,
                 background_running,
@@ -1789,6 +1796,7 @@ impl TaskRuntime {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             title: appointment.title.clone(),
             requirement: appointment.condition.clone(),
             dod: "到点办完".to_owned(),
@@ -4098,6 +4106,42 @@ impl TaskRuntime {
             "You are AIOS's executor: you investigate and implement the task Kind hands you."
                 .to_owned(),
         );
+        // 授权 ∩ 就绪：任务记录里的能力名单是上限，工具自己的 key/插件条件是就绪。
+        // 每步读一次任务记录，运行中加能力（确认卡）下一次请求就按新名单拼表和目录。
+        {
+            let data_dir = self.data_dir.clone();
+            let base_tools = task.tools.clone();
+            let task_id = task.id.clone();
+            agent_config.authorized_tools = Some(std::sync::Arc::new(move || {
+                let all = || {
+                    base_tools
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                let store = match tasks::Store::open(data_dir.join(crate::TASKS_DB_FILE)) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        eprintln!("任务 {} 的授权读不出来，按基础工具表走：{error}", task_id);
+                        return Some(all());
+                    }
+                };
+                match store.task(&task_id) {
+                    Ok(Some(task)) => Some(tools::capabilities::authorized_tool_names(
+                        &base_tools,
+                        task.authorized.as_deref(),
+                    )),
+                    Ok(None) => {
+                        eprintln!("任务 {task_id} 不在了，按基础工具表走");
+                        Some(all())
+                    }
+                    Err(error) => {
+                        eprintln!("任务 {task_id} 的授权读不出来，按基础工具表走：{error}");
+                        Some(all())
+                    }
+                }
+            }));
+        }
         agent_config.project_instructions_path_only = false;
         // 任务挂在项目上：把该项目作用域的规则文件追加成这个 Attempt 的又一个
         // instruction root。全局规则（data-dir/rules/AGENTS.md）在前、项目规则在后；
@@ -4106,6 +4150,11 @@ impl TaskRuntime {
             agent_config
                 .instruction_roots
                 .push(crate::rules::project_rules_root(&self.data_dir, project_id));
+        } else {
+            // 个人任务不读用户的 ~/.agents（D191，和 Kind 两侧同一口径）；指令发现也只
+            // 到任务自己的目录为止，工作根外的 AGENTS.md 不进。
+            agent_config.skill_roots = Vec::new();
+            agent_config.instruction_boundary = Some(task.effective_cwd().to_path_buf());
         }
         if let Ok(memory) = crate::memory::MemoryRuntime::open(&self.data_dir) {
             let memory = std::sync::Arc::new(memory);
@@ -4175,7 +4224,10 @@ impl TaskRuntime {
                 .to_owned(),
         );
         agent_config.project_instructions_path_only = false;
-        let tools_list: Vec<String> = CHECK_WRITER_TOOLS.iter().map(|name| (*name).to_owned()).collect();
+        let tools_list: Vec<String> = CHECK_WRITER_TOOLS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
         let agent = agent::Agent::open(AgentOpenOptions {
             data_dir: self.data_dir.clone(),
             cwd: scratch.to_path_buf(),
@@ -4331,7 +4383,9 @@ impl TaskRuntime {
     fn watch_turn_settles(&self, conversation: &str) {
         let host = {
             let running = self.running.lock().expect("thinagent 表锁被毒化");
-            running.get(conversation).map(|entry| Arc::clone(&entry.host))
+            running
+                .get(conversation)
+                .map(|entry| Arc::clone(&entry.host))
         };
         let Some(host) = host else {
             return;
@@ -4378,9 +4432,26 @@ impl TaskRuntime {
     /// 任务归属与起点：项目 id、用户点名起点都先校验；项目默认目录不存在就报错，
     /// 不偷偷退回对话目录。只读任务的起点按 用户路径（文件取父目录）→ 项目默认 → $HOME；
     /// 写任务：用户路径（文件取父目录）→ 写范围所在目录。返回 (cwd, 项目 id, 来源)。
+    /// 没给起点的任务自己的空目录；键 = 受理幂等键，同一个键重试还是同一处。
+    ///
+    /// 目录第一次用时建出来，之后不清理、不换位置；它不在用户按名字点的路径里，
+    /// 所以也不会冒充项目目录。
+    fn task_home(&self, placement_key: &str) -> Result<PathBuf, ToolFailure> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in placement_key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let path = self.data_dir.join("tasks").join(format!("{hash:016x}"));
+        std::fs::create_dir_all(&path)
+            .map_err(|error| ToolFailure::plain(format!("任务目录建不出来：{error}")))?;
+        Ok(path)
+    }
+
     fn resolve_placement(
         &self,
         context: &ToolContext,
+        placement_key: &str,
         cwd: Option<String>,
         project: Option<String>,
         read_only: bool,
@@ -4401,7 +4472,18 @@ impl TaskRuntime {
             }
         };
         if let Some(raw) = cwd {
-            let path = PathBuf::from(raw);
+            let raw = raw.trim();
+            let path = if raw == "~" {
+                std::env::var_os("HOME")
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|home| home.is_absolute())
+                    .ok_or_else(|| ToolFailure::plain("找不到主目录，不能展开 ~"))?
+            } else if raw.starts_with("~/") {
+                crate::write_scope::expand(raw).map_err(ToolFailure::plain)?
+            } else {
+                PathBuf::from(raw)
+            };
             let path = if path.is_absolute() {
                 path
             } else {
@@ -4461,23 +4543,14 @@ impl TaskRuntime {
                 Some("project".to_owned()),
             ));
         }
-        // 只读调查没有目录也不问：用户没点、项目没默认目录，就从主目录起。
+        // 只读调查没有目录也不问：用户没点、项目没默认目录，就给它自己一个空目录（D191），
+        // 不再落到 Kind 的主目录。目录名由受理幂等键定，重试拿到同一个。
         if read_only {
-            let home = std::env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .map(PathBuf::from)
-                .filter(|home| home.is_absolute())
-                .ok_or_else(|| ToolFailure::plain("找不到主目录，不能给只读任务定起点"))?;
-            if !home.is_dir() {
-                return Err(ToolFailure::plain(format!(
-                    "主目录不存在：{}",
-                    home.display()
-                )));
-            }
+            let path = self.task_home(placement_key)?;
             return Ok((
-                home,
+                path,
                 project.map(|project| project.id),
-                Some("home".to_owned()),
+                Some("task".to_owned()),
             ));
         }
         Err(ToolFailure::plain(
@@ -4532,6 +4605,7 @@ impl TaskRuntime {
             requirement,
             dod,
             kind_note,
+            capabilities,
             cwd,
             project,
             write_scope,
@@ -4566,8 +4640,9 @@ impl TaskRuntime {
             .zip(write_path.as_deref())
             .map(|(raw, path)| crate::write_scope::start_dir(raw, path));
         let write_scope = write_path.map(|path| path.to_string_lossy().into_owned());
+        let placement_key = format!("{conversation}:{call_id}");
         let (cwd, project, cwd_source) =
-            self.resolve_placement(context, cwd, project, !writing, write_start)?;
+            self.resolve_placement(context, &placement_key, cwd, project, !writing, write_start)?;
         let selection = self
             .selection
             .lock()
@@ -4602,6 +4677,7 @@ impl TaskRuntime {
             quote: Some(quote),
             quote_source: Some(quote_source),
             kind_note,
+            authorized: Some(capabilities),
             project_id: project.clone(),
             cwd_source: cwd_source.clone(),
         };
@@ -4719,6 +4795,7 @@ impl TaskRuntime {
             requirement,
             dod,
             kind_note,
+            capabilities,
             cwd,
             project,
             subtasks,
@@ -4790,8 +4867,15 @@ impl TaskRuntime {
                     Some(crate::write_scope::start_dir(raw, scope))
                 })
         };
-        let (cwd, project, cwd_source) =
-            self.resolve_placement(context, cwd, project, read_only, graph_write_start)?;
+        let placement_key = format!("{conversation}:{call_id}");
+        let (cwd, project, cwd_source) = self.resolve_placement(
+            context,
+            &placement_key,
+            cwd,
+            project,
+            read_only,
+            graph_write_start,
+        )?;
         let selection = self
             .selection
             .lock()
@@ -4824,6 +4908,7 @@ impl TaskRuntime {
                     quote: Some(quote.clone()),
                     quote_source: Some(quote_source.clone()),
                     kind_note: kind_note.clone(),
+                    authorized: Some(capabilities.clone()),
                     title: item.title,
                     requirement: item.requirement,
                     dod: item.dod,
@@ -4856,6 +4941,7 @@ impl TaskRuntime {
                 quote: Some(quote),
                 quote_source: Some(quote_source),
                 kind_note,
+                authorized: Some(capabilities.clone()),
                 project_id: project.clone(),
                 cwd_source: cwd_source.clone(),
             },
@@ -5096,6 +5182,72 @@ Kind 的补充（不算用户要求）：{note_text}"
         note
     }
 
+    /// 运行中改要求：改任务记录、把新要求 Steer 进当前这一轮，不开新 Attempt（D191）。
+    ///
+    /// 任务刚好收尾了就只改记录，下一轮自然接上；不为了「送进这一轮」硬开一次 Attempt。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn update_requirement_in_place(
+        self: &Arc<Self>,
+        task_id: &str,
+        requirement: String,
+        dod: Option<String>,
+        constraints: Option<Vec<String>>,
+        quote: Option<String>,
+        quote_source: Option<tasks::QuoteSource>,
+        kind_note: Option<String>,
+    ) -> Result<String, String> {
+        let id = TaskId::from(task_id);
+        let updated = self
+            .store
+            .update_requirement_while_running_with_quote(
+                &id,
+                &requirement,
+                dod.as_deref(),
+                constraints,
+                quote.as_deref(),
+                quote_source,
+                kind_note.as_deref(),
+                Self::now(),
+            )
+            .map_err(|error| error.to_string())?;
+        let version = updated.requirement_version();
+        let Some(attempt) = updated.latest_attempt().cloned() else {
+            return Err("要求已经改了，但这个任务还没有可接着做的会话".to_owned());
+        };
+        if attempt.ended_at.is_some() {
+            self.notify_changed(&id);
+            return Ok(format!(
+                "要求已改成第 {version} 版；这一轮已经结束，下一轮接上。"
+            ));
+        }
+        let Some(running) = self.running_for(&id, attempt.id) else {
+            self.notify_changed(&id);
+            return Ok(format!(
+                "要求已改成第 {version} 版；这一轮没接上宿主，下一轮接上。"
+            ));
+        };
+        let mut note = self.requirement_change_note(&updated, &requirement, version);
+        note.push_str("\n\n这一轮就按新要求做，不另开 Attempt。");
+        let request_id = format!("task-requirement:{id}:{}:{version}", attempt.id.0);
+        if let Err(error) = running
+            .host
+            .send_message(
+                &request_id,
+                UserMessage::text(note).as_program("steer"),
+                DeliveryMode::Steer,
+            )
+            .await
+        {
+            return Err(format!(
+                "要求已改成第 {version} 版，但没送进这一轮：{error}"
+            ));
+        }
+        self.notify_changed(&id);
+        Ok(format!(
+            "要求已改成第 {version} 版；已送进这一轮，不另开 Attempt。"
+        ))
+    }
+
     /// T054.2：Kind 确认改要求后：同一事务改要求并追加版本，然后在原会话开新 Attempt。
     pub(crate) async fn update_requirement(
         self: &Arc<Self>,
@@ -5190,6 +5342,116 @@ Kind 的补充（不算用户要求）：{note_text}"
         ))
     }
 
+    /// 一次工具调用里给 Kind 看的对象：路径、模式、命令、名字等第一个字符串。
+    fn tool_target(arguments: &str) -> Option<String> {
+        let value: Value = serde_json::from_str(arguments).ok()?;
+        let object = value.as_object()?;
+        for key in [
+            "path", "pattern", "command", "name", "url", "task_id", "query", "title", "workdir",
+        ] {
+            if let Some(text) = object.get(key).and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.chars().take(120).collect());
+                }
+            }
+        }
+        object.values().find_map(|value| {
+            let text = value.as_str()?.trim();
+            (!text.is_empty()).then(|| text.chars().take(120).collect())
+        })
+    }
+
+    /// 一项能力现在是否就绪；不认识的按没就绪。
+    fn capability_ready(&self, capability: &str) -> bool {
+        if capability == tools::capabilities::WEB {
+            return crate::web_search::ready_for(&self.data_dir, self.options.identity.as_deref());
+        }
+        false
+    }
+
+    /// 这件任务授权了、但还没就绪的能力；回执里提醒 Kind 去设置页说清楚。
+    pub(crate) fn unready_capabilities(&self, task: &tasks::Task) -> Vec<String> {
+        let Some(capabilities) = task.authorized.as_deref() else {
+            return Vec::new();
+        };
+        capabilities
+            .iter()
+            .filter(|capability| {
+                if capability.as_str() == tools::capabilities::WEB {
+                    return !crate::web_search::ready_for(
+                        &self.data_dir,
+                        self.options.identity.as_deref(),
+                    );
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 这件任务当前能用的工具（授权 ∩ 就绪）：授权看任务记录，就绪看 key/插件。
+    /// 任务卡和 task_status 读同一份，不另开读口（D181）。
+    pub(crate) fn effective_tool_names(&self, task: &tasks::Task) -> Vec<String> {
+        let web_ready =
+            crate::web_search::ready_for(&self.data_dir, self.options.identity.as_deref());
+        let office_on = tools::plugins::switches_for(&self.data_dir).is_on(tools::PluginId::Office);
+        let mut names: Vec<String> =
+            tools::capabilities::authorized_tool_names(&task.tools, task.authorized.as_deref())
+                .into_iter()
+                .filter(|name| {
+                    if tools::capabilities::tools_for(tools::capabilities::WEB)
+                        .contains(&name.as_str())
+                    {
+                        return web_ready;
+                    }
+                    if name.starts_with("office_") {
+                        return office_on;
+                    }
+                    true
+                })
+                .collect();
+        names.sort();
+        names
+    }
+
+    /// 最近几步 ThinAgent 实际调了什么：工具名 + 对象，从任务会话日志读（D181）。
+    fn recent_action_lines(&self, task: &tasks::Task) -> Vec<String> {
+        let Some(attempt) = task.latest_attempt() else {
+            return vec!["最近动作：还没开跑".to_owned()];
+        };
+        let Some(conversation) = attempt.conversation.as_ref() else {
+            return vec!["最近动作：会话还没接上".to_owned()];
+        };
+        let Ok(session_id) = session::SessionId::parse(conversation.as_str()) else {
+            return vec!["最近动作：会话 id 读不出来".to_owned()];
+        };
+        let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, &session_id) else {
+            return vec!["最近动作：会话日志打不开".to_owned()];
+        };
+        let mut actions: Vec<String> = Vec::new();
+        for event in store.events().iter().rev() {
+            let session::EventKind::ToolCall {
+                name, arguments, ..
+            } = &event.kind
+            else {
+                continue;
+            };
+            let target = Self::tool_target(arguments);
+            actions.push(match target {
+                Some(target) => format!("{name}：{target}"),
+                None => name.clone(),
+            });
+            if actions.len() == 5 {
+                break;
+            }
+        }
+        if actions.is_empty() {
+            return vec!["最近动作：还没有工具调用".to_owned()];
+        }
+        vec![format!("最近动作（最新在前）：{}", actions.join("；"))]
+    }
+
     async fn status_text(&self, task_id: &str) -> Result<String, ToolFailure> {
         let id = TaskId::from(task_id);
         let task = self
@@ -5250,7 +5512,13 @@ Kind 的补充（不算用户要求）：{note_text}"
             format!("任务 {}：{}", task.id, task.title),
             format!("阶段：{}", stage_label(stage)),
             format!("Attempt 数：{attempts}"),
+            format!(
+                "可用工具（{} 件）：{}",
+                self.effective_tool_names(&task).len(),
+                self.effective_tool_names(&task).join(", ")
+            ),
         ];
+        lines.extend(self.recent_action_lines(&task));
         for (index, version) in task.versions.iter().enumerate() {
             if let Some(quote) = version.quote.as_deref() {
                 lines.push(format!("用户原话（第 {} 版）：{quote}", index + 1));
@@ -5622,6 +5890,7 @@ mod trigger_guard_tests {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             project_id: None,
             cwd_source: None,
             title: title.to_owned(),
@@ -5715,6 +5984,7 @@ mod trigger_tool_tests {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             project_id: None,
             cwd_source: None,
             title: "到点任务".to_owned(),

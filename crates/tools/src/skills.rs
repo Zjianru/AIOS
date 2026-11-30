@@ -824,6 +824,21 @@ mod tests {
     }
 
     #[test]
+    fn web_skill_tells_the_model_to_cite_site_and_fetch_date() {
+        let skill = bundled_skills()
+            .iter()
+            .find(|skill| skill.name == "web")
+            .expect("web 自带 skill");
+        assert!(
+            skill.raw.contains("which site it came from"),
+            "{}",
+            skill.raw
+        );
+        assert!(skill.raw.contains("when you fetched it"), "{}", skill.raw);
+        assert!(skill.raw.contains("say it is a mirror"), "{}", skill.raw);
+    }
+
+    #[test]
     fn invalid_frontmatter_is_rejected() {
         for raw in [
             "no frontmatter",
@@ -1121,6 +1136,15 @@ mod guide_tests {
             parsed.body.contains("update_task_requirement"),
             "task_say 拒绝要指改要求"
         );
+        for needle in [
+            "task_add_capability",
+            "no new Attempt",
+            "补充、换办法、改限制",
+            "设置 › 模型与连接 › 联网搜索",
+            "do not reply",
+        ] {
+            assert!(parsed.body.contains(needle), "SKILL.md 漏了 {needle}");
+        }
     }
 
     #[test]

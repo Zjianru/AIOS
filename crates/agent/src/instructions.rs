@@ -105,6 +105,8 @@ pub struct InstructionState {
     project_paths_only: bool,
     /// 是否按会话 cwd 读项目指令；Kind 无工作目录时为 false（只读 data-dir 全局）。
     workspace_context: bool,
+    /// 指令发现的上界：Some 时项目根探测不越过它，observed 也只在界内扩目录。
+    boundary: Option<PathBuf>,
     /// 最近一次发现的完整内容（不随增量消息丢），压缩固定块用。
     /// 独立锁，压缩回调不等指令能力自己的异步锁。
     current_full: Arc<std::sync::RwLock<Option<String>>>,
@@ -123,6 +125,10 @@ impl InstructionState {
 
     pub fn set_workspace_context(&mut self, workspace_context: bool) {
         self.workspace_context = workspace_context;
+    }
+
+    pub fn set_boundary(&mut self, boundary: Option<PathBuf>) {
+        self.boundary = boundary;
     }
 
     /// 当前 owner 的完整指令文本（保留给测试/诊断；压缩固定块走独立 handle）。
@@ -175,7 +181,8 @@ impl InstructionState {
         // 只保留 data-dir 的全局指令。identity 用 data-dir 做稳定基线（不随 cwd 变）。
         let (cwd, project_root) = if self.workspace_context {
             let cwd = absolute(cwd);
-            let (project_root, root_warning) = find_project_root(&cwd).await;
+            let (project_root, root_warning) =
+                find_project_root(&cwd, self.boundary.as_deref()).await;
             if let Some(warning) = root_warning {
                 // DSH 把 marker 探测错误交给调用方（files.ts:224-249 `@throws`）；AIOS 没有请求级
                 // 抛错接缝（P11 适配），选择降级 cwd + stderr 留痕。
@@ -191,7 +198,12 @@ impl InstructionState {
             Vec::new()
         };
         if self.workspace_context {
-            extend_with_observed(&mut dirs, &cwd, observed.into_iter());
+            extend_with_observed(
+                &mut dirs,
+                &cwd,
+                self.boundary.as_deref(),
+                observed.into_iter(),
+            );
         }
         let instruction_roots = if self.workspace_context {
             instruction_roots
@@ -460,7 +472,8 @@ fn absolute(path: &Path) -> PathBuf {
 /// 找项目根；T006.10b：非 NotFound 的 marker 探测失败不再静默退化为 cwd，
 /// 而是连同原因返回（调用方降级到 cwd 但留痕，照 DSH 的 files.ts:224-249 把探测错误交给调用方；
 /// AIOS 没有「请求级抛错」的接缝，选择降级 + stderr 留痕）。
-async fn find_project_root(cwd: &Path) -> (PathBuf, Option<String>) {
+async fn find_project_root(cwd: &Path, boundary: Option<&Path>) -> (PathBuf, Option<String>) {
+    let floor = boundary.filter(|boundary| cwd.starts_with(boundary));
     let mut current = cwd.to_path_buf();
     loop {
         let marker = current.join(PROJECT_ROOT_MARKER);
@@ -476,6 +489,9 @@ async fn find_project_root(cwd: &Path) -> (PathBuf, Option<String>) {
                     )),
                 );
             }
+        }
+        if floor == Some(current.as_path()) {
+            return (cwd.to_path_buf(), None);
         }
         let Some(parent) = current.parent() else {
             return (cwd.to_path_buf(), None);
@@ -505,6 +521,7 @@ fn ancestor_chain(root: &Path, cwd: &Path) -> Vec<PathBuf> {
 fn extend_with_observed(
     dirs: &mut Vec<PathBuf>,
     cwd: &Path,
+    boundary: Option<&Path>,
     observed: impl Iterator<Item = PathBuf>,
 ) {
     let mut observed: Vec<PathBuf> = observed.map(|path| absolute(&path)).collect();
@@ -514,7 +531,9 @@ fn extend_with_observed(
         let Some(parent) = path.parent() else {
             continue;
         };
-        if !parent.starts_with(cwd) {
+        if !parent.starts_with(cwd)
+            || boundary.is_some_and(|boundary| !parent.starts_with(boundary))
+        {
             continue;
         }
         for dir in ancestor_chain(cwd, parent).into_iter().skip(1) {
@@ -1379,7 +1398,7 @@ mod instruction_material_tests {
         // 自指符号链接：metadata 报 ELOOP（非 NotFound），照 DSH files.ts:224-249 应把探测错误交给调用方；
         // AIOS 的适配是降级 cwd + 留痕。
         std::os::unix::fs::symlink(".git", cwd.join(".git")).unwrap();
-        let (root, warning) = find_project_root(&cwd).await;
+        let (root, warning) = find_project_root(&cwd, None).await;
         assert_eq!(root, cwd, "探测失败时降级 cwd");
         let warning = warning.expect("非 NotFound 的探测失败要留痕");
         assert!(

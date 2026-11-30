@@ -21,6 +21,7 @@ async fn accept_freezes_the_task_and_the_launch_uses_it() {
         "quote": "查一下 Exa 怎么用",
         "requirement": "读官方文档，给出能操作的例子",
         "dod": "给出例子和出处",
+        "capabilities": ["web"],
         "cwd": cwd.path().to_string_lossy()
     })
     .to_string();
@@ -248,6 +249,7 @@ async fn the_kind_system_prompt_is_neutral_with_only_routing() {
         "On a greeting or simple opener, do not enumerate your capabilities",
         "Attachments: when a message contains an image or file block",
         "Object references: when the user quotes a task, report, or project",
+        "When a tool fails, tell the user what failed",
         "Tokens prefixed with @ are paths the user explicitly referenced.",
     ];
     let paragraphs: Vec<&str> = system.split("\n\n").collect();
@@ -458,8 +460,10 @@ async fn the_kind_system_prompt_is_neutral_with_only_routing() {
         );
         let cwd = cwd_description(name);
         assert!(
-            cwd.contains("The starting path the user pointed at") && cwd.contains("then $HOME"),
-            "{name} 的 cwd 要写用户点的起点和只读 HOME 回落：{cwd}"
+            cwd.contains("The starting path the user pointed at")
+                && cwd.contains("then the task's own empty directory")
+                && cwd.contains("never pass the home directory"),
+            "{name} 的 cwd 要写用户点的起点和任务自己的空目录：{cwd}"
         );
     }
 }
@@ -1394,6 +1398,7 @@ async fn task_writes_reach_the_root_ws_changed_channel() {
                 quote: None,
                 quote_source: None,
                 kind_note: None,
+                authorized: None,
                 project_id: None,
                 cwd_source: None,
                 title: "查一下 changed".to_owned(),
@@ -1775,7 +1780,11 @@ async fn accept_writes_user_given_red_lines_verbatim() {
         .earliest()
         .unwrap()
         .timestamp_millis();
-    assert_eq!(task.red_line.deadline_at, Some(expected), "用户说的时限原样写");
+    assert_eq!(
+        task.red_line.deadline_at,
+        Some(expected),
+        "用户说的时限原样写"
+    );
 }
 
 #[tokio::test]

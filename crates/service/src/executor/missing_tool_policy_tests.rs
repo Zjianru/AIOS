@@ -29,3 +29,37 @@ fn bash_off_policy_makes_a_missing_tool_a_first_step_blocked() {
 fn bash_on_policy_states_the_same_rule_for_other_missing_tools() {
     assert_missing_tool_rule(&thin_policy(true));
 }
+
+#[test]
+fn thin_policy_states_the_task_directory_and_refusal_boundaries() {
+    let policy = thin_policy(false);
+    for needle in [
+        "Work only inside this task's working directory and the paths its requirement names",
+        "Do not read other software's configuration, the keychain, key files, or AIOS's own source",
+        "When a tool refuses (no network, a blocked address, a missing capability)",
+        "do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser",
+    ] {
+        assert!(
+            policy.contains(needle),
+            "thin_policy 缺关键句「{needle}」：{policy}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_tool_named_in_kind_note_is_also_a_first_step_blocked() {
+    let policy = thin_policy(false);
+    assert!(
+        policy.contains("When the requirement, the DoD, or Kind's note names a specific tool"),
+        "Kind 补充里点名的工具也算：{policy}"
+    );
+}
+
+#[test]
+fn thin_policy_tells_the_executor_not_to_investigate_aios_itself() {
+    let policy = thin_policy(false);
+    assert!(
+        policy.contains("Do not investigate or read AIOS's own source"),
+        "缺 D118 那句：{policy}"
+    );
+}

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// 设置文件名（数据目录下）。
 pub const SETTINGS_FILE: &str = "settings.json";
@@ -385,9 +386,78 @@ pub fn update_checked<T>(
         .lock()
         .map_err(|reason| UpdateError::Invalid(format!("settings 写锁被毒化：{reason}")))?;
     let mut settings = load_for_write(data_dir).map_err(UpdateError::Unreadable)?;
+    let before = settings.clone();
     let outcome = change(&mut settings);
     save(data_dir, &settings).map_err(UpdateError::Invalid)?;
+    log_settings_change(data_dir, &before, &settings);
     Ok(outcome)
+}
+
+/// E1：设置的写入口只把变了的键名记进运维日志，不记值。
+fn log_settings_change(data_dir: &Path, before: &Settings, after: &Settings) {
+    let keys = changed_setting_keys(before, after);
+    if keys.is_empty() {
+        return;
+    }
+    let line = serde_json::json!({
+        "at": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or(0),
+        "keys": keys,
+    });
+    let dir = data_dir.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("settings.jsonl"))
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// 变化的设置键：顶层节变了就逐字段比，只回「节.字段」；数组/标量回节名。
+fn changed_setting_keys(before: &Settings, after: &Settings) -> Vec<String> {
+    let Ok(before) = serde_json::to_value(before) else {
+        return Vec::new();
+    };
+    let Ok(after) = serde_json::to_value(after) else {
+        return Vec::new();
+    };
+    let (Some(before), Some(after)) = (before.as_object(), after.as_object()) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for (key, value) in after {
+        let old = before.get(key);
+        if old == Some(value) {
+            continue;
+        }
+        if let (Some(old), Some(new)) = (old.and_then(Value::as_object), value.as_object()) {
+            for (field, field_value) in new {
+                if old.get(field) != Some(field_value) {
+                    keys.push(format!("{key}.{field}"));
+                }
+            }
+            for field in old.keys() {
+                if !new.contains_key(field) {
+                    keys.push(format!("{key}.{field}"));
+                }
+            }
+        } else {
+            keys.push(key.clone());
+        }
+    }
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            keys.push(key.clone());
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
 }
 
 pub fn update<T>(data_dir: &Path, change: impl FnOnce(&mut Settings) -> T) -> Result<T, String> {
@@ -423,6 +493,24 @@ mod tests {
             model: "MiniMax-M3.1-Flash".to_owned(),
             effort_wanted: "low".to_owned(),
         }
+    }
+
+    #[test]
+    fn settings_writes_log_key_names_without_values() {
+        let dir = tempfile::tempdir().expect("dir");
+        super::update(dir.path(), |settings| settings.exec.seats = 5).expect("写设置");
+        let log =
+            std::fs::read_to_string(dir.path().join("logs/settings.jsonl")).expect("设置改动日志");
+        let line = log.lines().last().expect("一行日志");
+        let value: serde_json::Value = serde_json::from_str(line).expect("日志是 JSON");
+        assert_eq!(
+            value["keys"],
+            serde_json::json!(["exec.seats"]),
+            "只记变了的键名：{line}"
+        );
+        assert!(value.get("values").is_none(), "不记值：{line}");
+        assert!(!line.contains("\"5\""), "不写值：{line}");
+        assert!(!line.contains(":5"), "不写值：{line}");
     }
 
     #[test]

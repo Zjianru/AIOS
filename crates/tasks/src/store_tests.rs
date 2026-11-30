@@ -22,6 +22,7 @@ fn draft() -> NewTask {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: "查一下 exa 怎么用".to_owned(),
@@ -323,26 +324,31 @@ fn attempt_meta_records_rules_version_and_old_attempts_are_none() {
     assert_eq!(meta.rules, vec!["r1@2".to_owned(), "r2@1".to_owned()]);
 }
 
-
 #[test]
 fn note_is_written_read_back_and_idempotent_by_request_id() {
     let (_directory, store) = open_store();
     let task = store.create_task(draft(), T0).unwrap();
     assert!(task.note.is_none(), "旧/新任务默认没有说明");
 
-    let first = store.write_note(&task.id, "  加了密码，打不开  ", "req-1", T0 + 10).unwrap();
+    let first = store
+        .write_note(&task.id, "  加了密码，打不开  ", "req-1", T0 + 10)
+        .unwrap();
     assert!(first.created);
     assert_eq!(first.task.note.as_ref().unwrap().text, "加了密码，打不开");
     assert_eq!(first.task.note.as_ref().unwrap().written_at, T0 + 10);
 
     // 同一个 request id 再来一次：不覆盖、不再写一份。
-    let again = store.write_note(&task.id, "换一句", "req-1", T0 + 20).unwrap();
+    let again = store
+        .write_note(&task.id, "换一句", "req-1", T0 + 20)
+        .unwrap();
     assert!(!again.created);
     assert_eq!(again.task.note.as_ref().unwrap().text, "加了密码，打不开");
     assert_eq!(again.task.note.as_ref().unwrap().written_at, T0 + 10);
 
     // 新 request id 才覆盖。
-    let second = store.write_note(&task.id, "等你确认文件在哪", "req-2", T0 + 30).unwrap();
+    let second = store
+        .write_note(&task.id, "等你确认文件在哪", "req-2", T0 + 30)
+        .unwrap();
     assert!(second.created);
     assert_eq!(second.task.note.as_ref().unwrap().text, "等你确认文件在哪");
 
@@ -357,7 +363,9 @@ fn note_is_written_read_back_and_idempotent_by_request_id() {
 fn empty_text_clears_the_note_and_empty_request_id_is_rejected() {
     let (_directory, store) = open_store();
     let task = store.create_task(draft(), T0).unwrap();
-    let written = store.write_note(&task.id, "旧说明", "req-1", T0 + 1).unwrap();
+    let written = store
+        .write_note(&task.id, "旧说明", "req-1", T0 + 1)
+        .unwrap();
     assert!(written.task.note.is_some());
     // 空文字=清掉说明，不是错误。
     let cleared = store.write_note(&task.id, "   ", "req-2", T0 + 2).unwrap();

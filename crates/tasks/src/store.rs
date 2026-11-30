@@ -1261,7 +1261,12 @@ impl Store {
             }
             // Kind 直接改版：必须先有一版冻住的检查；门在跑就先停或用 gate_check_again 那类路径。
             GateCheckWriter::Kind => {
-                if gate.gate.as_ref().and_then(|data| data.checks.as_ref()).is_none() {
+                if gate
+                    .gate
+                    .as_ref()
+                    .and_then(|data| data.checks.as_ref())
+                    .is_none()
+                {
                     return Err(TaskError::GateChecksMissing);
                 }
                 if gate
@@ -2987,6 +2992,58 @@ impl Store {
         kind_note: Option<&str>,
         now: i64,
     ) -> Result<Task, TaskError> {
+        self.update_requirement_with_quote_inner(
+            id,
+            requirement,
+            dod,
+            constraints,
+            quote,
+            quote_source,
+            kind_note,
+            now,
+            false,
+        )
+    }
+
+    /// 运行中改要求：不拒这一轮，只追加版本；调用方把新要求 Steer 进当前这一轮，
+    /// 不开新 Attempt（D191）。
+    pub fn update_requirement_while_running_with_quote(
+        &self,
+        id: &TaskId,
+        requirement: &str,
+        dod: Option<&str>,
+        constraints: Option<Vec<String>>,
+        quote: Option<&str>,
+        quote_source: Option<crate::QuoteSource>,
+        kind_note: Option<&str>,
+        now: i64,
+    ) -> Result<Task, TaskError> {
+        self.update_requirement_with_quote_inner(
+            id,
+            requirement,
+            dod,
+            constraints,
+            quote,
+            quote_source,
+            kind_note,
+            now,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_requirement_with_quote_inner(
+        &self,
+        id: &TaskId,
+        requirement: &str,
+        dod: Option<&str>,
+        constraints: Option<Vec<String>>,
+        quote: Option<&str>,
+        quote_source: Option<crate::QuoteSource>,
+        kind_note: Option<&str>,
+        now: i64,
+        allow_running: bool,
+    ) -> Result<Task, TaskError> {
         let requirement = requirement.trim();
         if requirement.is_empty() {
             return Err(TaskError::EmptyRequirement);
@@ -3000,9 +3057,10 @@ impl Store {
         if effect_pending_in(&transaction, EffectKind::Launch, id.as_str())? {
             return Err(TaskError::RequirementWhileQueued);
         }
-        if task
-            .latest_attempt()
-            .is_some_and(|attempt| attempt.ended_at.is_none())
+        if !allow_running
+            && task
+                .latest_attempt()
+                .is_some_and(|attempt| attempt.ended_at.is_none())
         {
             return Err(TaskError::RequirementWhileRunning);
         }
@@ -3031,6 +3089,28 @@ impl Store {
         task.requirement = requirement.to_owned();
         task.dod = next_dod;
         save_task(Some(self), &transaction, &task)?;
+        transaction.commit()?;
+        Ok(task)
+    }
+
+    /// 给一件任务加一项能力授权；只动这一件。旧任务没有授权字段（None = 全开）时
+    /// 保持全开，不算新增。运行中也能加：下一次请求按新名单拼工具表和技能目录（D191）。
+    pub fn add_capability(&self, id: &TaskId, capability: &str) -> Result<Task, TaskError> {
+        if !crate::CAPABILITIES.contains(&capability) {
+            return Err(TaskError::UnknownCapability(capability.to_owned()));
+        }
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, id)?;
+        ensure_not_cancelled(&task)?;
+        let Some(capabilities) = task.authorized.as_mut() else {
+            transaction.commit()?;
+            return Ok(task);
+        };
+        if !capabilities.iter().any(|name| name == capability) {
+            capabilities.push(capability.to_owned());
+            save_task(Some(self), &transaction, &task)?;
+        }
         transaction.commit()?;
         Ok(task)
     }
@@ -3250,6 +3330,7 @@ fn task_row(
         conversation: draft.conversation,
         model: draft.model,
         tools: draft.tools,
+        authorized: draft.authorized,
         write_scope: policy.write_scope.clone(),
         bash: policy.bash,
         worktree: policy.worktree,

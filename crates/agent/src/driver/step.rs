@@ -157,13 +157,14 @@ pub(super) async fn prepare_step(
         crate::tool_gate::loaded_skills(store.events(), None)
     };
     let tool_keys = inner.tool_keys.present();
+    let authorized = inner.authorized_tools.as_ref().and_then(|source| source());
     // T046：路由没声明 addition-only（MiniMax 等）时，工具表从第一轮起就是该会话角色 ToolSet 的
     // 全量成员——skill 加载只加载内容、不再改变工具表，前缀（含工具表）全程稳定。技能条件不再筛选
     // 工具，但角色/安全边界在构造期 retain_named 已收窄，这里不会跨边界；执行门禁用同一份全量表，
     // 模型看到就能调，不出现「看到却 TOOL_NOT_FOUND」。
     // 声明了 addition-only 的路由保持原样（条件 gate + tool/registry + tool_addition 投影）。
     let supports_tool_updates = inner.model.config().tool_update.is_some();
-    let (enabled, additions) = if supports_tool_updates {
+    let (mut enabled, additions) = if supports_tool_updates {
         let enabled = {
             let gate = inner.tool_gate.lock().expect("加载记录锁被毒化");
             gate.enabled(&inner.tools, &loaded_skills, &tool_keys)
@@ -179,6 +180,18 @@ pub(super) async fn prepare_step(
             Vec::new(),
         )
     };
+    if let Some(authorized) = authorized.as_ref() {
+        // 任务授权是能力层的上限：没授权的能力，工具不出现、调用也拒绝（D191）。
+        enabled.retain(|name| authorized.contains(name));
+    }
+    let additions: Vec<model::ToolSchema> = additions
+        .into_iter()
+        .filter(|schema| {
+            authorized
+                .as_ref()
+                .is_none_or(|set| set.contains(&schema.name))
+        })
+        .collect();
     if !additions.is_empty() {
         inner
             .append(&[EventKind::ToolRegistry {

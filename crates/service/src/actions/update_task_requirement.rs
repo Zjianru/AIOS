@@ -116,12 +116,9 @@ impl UpdateTaskRequirementAction {
         {
             return Err("这个任务还在排队；等它开跑或停下再改要求".to_owned());
         }
-        if task
+        let running = task
             .latest_attempt()
-            .is_some_and(|attempt| attempt.ended_at.is_none())
-        {
-            return Err("这个任务这一轮还在跑；等它结束再改要求".to_owned());
-        }
+            .is_some_and(|attempt| attempt.ended_at.is_none());
         let main_unchanged = requirement == task.requirement.trim();
         let dod = dod.map(str::trim).filter(|dod| !dod.is_empty());
         let dod_unchanged = dod.is_none_or(|dod| dod == task.dod);
@@ -148,7 +145,14 @@ DoD：{} → {dod}",
             },
             CardFact {
                 name: "版本".to_owned(),
-                value: format!("第 {current} 版 → 第 {} 版，同一个任务接着做", current + 1),
+                value: if running {
+                    format!(
+                        "第 {current} 版 → 第 {} 版，这一轮就按新要求做，不开新 Attempt",
+                        current + 1
+                    )
+                } else {
+                    format!("第 {current} 版 → 第 {} 版，同一个任务接着做", current + 1)
+                },
             },
         ])
     }
@@ -233,12 +237,9 @@ impl ActionKind for UpdateTaskRequirementAction {
             {
                 return Err("这个任务还在排队；等它开跑或停下再改要求".to_owned());
             }
-            if task
+            let running = task
                 .latest_attempt()
-                .is_some_and(|attempt| attempt.ended_at.is_none())
-            {
-                return Err("这个任务这一轮还在跑；等它结束再改要求".to_owned());
-            }
+                .is_some_and(|attempt| attempt.ended_at.is_none());
             if task.latest_attempt().is_none() {
                 return Err("这个任务还没开跑，没有可接着做的会话；请重新派任务".to_owned());
             }
@@ -257,17 +258,31 @@ impl ActionKind for UpdateTaskRequirementAction {
             let runtime = host
                 .task_runtime()
                 .ok_or_else(|| "任务执行者没起来，改不了要求".to_owned())?;
-            let summary = runtime
-                .update_requirement(
-                    &task_id,
-                    requirement.clone(),
-                    dod,
-                    constraints,
-                    Some(quote),
-                    Some(quote_source),
-                    None,
-                )
-                .await?;
+            let summary = if running {
+                runtime
+                    .update_requirement_in_place(
+                        &task_id,
+                        requirement.clone(),
+                        dod,
+                        constraints,
+                        Some(quote),
+                        Some(quote_source),
+                        None,
+                    )
+                    .await?
+            } else {
+                runtime
+                    .update_requirement(
+                        &task_id,
+                        requirement.clone(),
+                        dod,
+                        constraints,
+                        Some(quote),
+                        Some(quote_source),
+                        None,
+                    )
+                    .await?
+            };
             Ok(ActionOutcome {
                 summary,
                 data: json!({ "task_id": task_id, "requirement": requirement }),

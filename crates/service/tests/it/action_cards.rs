@@ -1315,6 +1315,7 @@ fn seed_task(store: &tasks::Store, data_dir: &std::path::Path, title: &str) -> t
                 quote: None,
                 quote_source: None,
                 kind_note: None,
+                authorized: None,
                 project_id: None,
                 cwd_source: None,
                 title: title.to_owned(),
@@ -1437,6 +1438,7 @@ fn update_gate_commands_card_shows_before_after_and_version() {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: title.to_owned(),
@@ -1556,10 +1558,10 @@ fn task_actions_are_registered_under_aios_tasks() {
     let registry = ActionRegistry::settings(data_dir.to_path_buf(), None);
     for name in [
         "task_interrupt",
-        "task_say",
         "task_set_project",
         "accept_deliveries",
         "gate_judge",
+        "task_add_capability",
     ] {
         let action = registry
             .get(name)
@@ -1679,6 +1681,7 @@ fn gate_judge_starts_with_the_judgment_object() {
         quote: None,
         quote_source: None,
         kind_note: None,
+        authorized: None,
         project_id: None,
         cwd_source: None,
         title: title.to_owned(),
@@ -1735,45 +1738,6 @@ fn gate_judge_starts_with_the_judgment_object() {
     assert!(facts[0].value.contains("通过"), "{}", facts[0].value);
     assert_eq!(facts[1].value, "看结果");
     assert_eq!(facts[2].value, "report-1");
-}
-
-/// task_say.text 只能逐字来自用户消息；改写拒绝并提示改要求。
-#[tokio::test]
-async fn task_say_checks_the_users_words() {
-    let scenario = scenario(vec![skill_script()], Arc::new(ActionRegistry::empty())).await;
-    let data_dir = scenario.data_dir.clone();
-    let store = task_store(&data_dir);
-    let task = seed_task(&store, &data_dir, "对稿");
-    scenario
-        .host
-        .append_user_message_for_test("把「周五下午对稿」这句说给任务")
-        .await
-        .expect("追加用户消息");
-    let conversation = scenario.host.info().session_id.expect("根会话");
-    let identity = data_dir.join("identity.txt");
-    let env = ActionEnv {
-        data_dir: &data_dir,
-        identity: Some(&identity),
-        events: &[],
-        conversation: Some(&conversation),
-    };
-    let action = settings_action(&data_dir, "task_say");
-    let facts = action
-        .describe(
-            &json!({ "task_id": task.id.as_str(), "text": "周五下午对稿" }),
-            &env,
-        )
-        .expect("原话通过");
-    assert_eq!(facts[0].name, "原话");
-    assert_eq!(facts[0].value, "周五下午对稿");
-    assert_eq!(facts[2].value, "任务对话");
-    let error = action
-        .describe(
-            &json!({ "task_id": task.id.as_str(), "text": "周五下午对稿（Kind 改写）" }),
-            &env,
-        )
-        .expect_err("改写拒绝");
-    assert!(error.contains("update_task_requirement"), "{error}");
 }
 
 /// accept_deliveries act 走页面同一份 accept_many，点后任务关闭。

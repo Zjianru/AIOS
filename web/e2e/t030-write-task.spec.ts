@@ -183,7 +183,7 @@ test('写任务：点名直接派，卡「待你核」+清单只该文件；接�
     // ThinAgent 的工具表正好 11 件；文件真的改成按 url。
     const header = await taskHeader(request, fixture, taskId);
     expect((header as { rulesVersion?: number }).rulesVersion).toBe(0);
-    expect(header.tools).toHaveLength(31);
+    expect(header.tools).toHaveLength(26);
     expect(header.tools).toContain('write');
     expect(header.tools).toContain('edit');
     expect(header.tools).not.toContain('bash');
@@ -261,7 +261,7 @@ test('写任务：没说改哪里时 Kind 先问并给具体路径；同意前�
     expect(after).toHaveLength(1);
     expect(after[0].data?.arguments ?? '').toContain('"write_scope":"hello.txt"');
     const taskId = await taskIdOf(fixture);
-    expect((await taskHeader(request, fixture, taskId)).tools).toHaveLength(31);
+    expect((await taskHeader(request, fixture, taskId)).tools).toHaveLength(26);
   } finally {
     await fixture.close();
   }
@@ -395,7 +395,7 @@ test('写任务页头：有写入范围写「写任务 · 写入范围 notes.md�
   }
 });
 
-test('bash 开关：打开后刷新还在；写任务 31 件、卡上说明；关掉不影响已派的任务', async ({
+test('bash 开关：打开后刷新还在；写任务 26 件、卡上说明；关掉不影响已派的任务', async ({
   page,
   request,
 }) => {
@@ -437,7 +437,7 @@ test('bash 开关：打开后刷新还在；写任务 31 件、卡上说明；�
 
     const taskId = await taskIdOf(fixture);
     const header = await taskHeader(request, fixture, taskId);
-    expect(header.tools).toHaveLength(35);
+    expect(header.tools).toHaveLength(30);
     for (const tool of ['bash', 'job_output', 'job_list', 'job_kill']) {
       expect(header.tools).toContain(tool);
     }
@@ -459,7 +459,7 @@ test('bash 开关：打开后刷新还在；写任务 31 件、卡上说明；�
       'aria-checked',
       'false',
     );
-    expect((await taskHeader(request, fixture, taskId)).tools).toHaveLength(35);
+    expect((await taskHeader(request, fixture, taskId)).tools).toHaveLength(30);
     await page.goto(urlOf(fixture));
     await expect(reviewCard(page)).toContainText(BASH_NOTE);
 
@@ -498,7 +498,7 @@ test('工作树：ThinAgent 在工作树里改，原目录不动，卡上写工�
     expect(row.worktree_state?.cwd).toBe(worktree);
     expect(await readText(path.join(worktree, 'hello.txt'))).toBe(CHANGED);
     expect(await readText(path.join(fixture.dataDir, 'hello.txt'))).toBe(ORIGINAL);
-    expect((await taskHeader(request, fixture, taskId)).tools).toHaveLength(31);
+    expect((await taskHeader(request, fixture, taskId)).tools).toHaveLength(26);
   } finally {
     await fixture.close();
   }

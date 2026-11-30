@@ -65,6 +65,7 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
             return Err(ToolFailure::plain("kind_note 必须是字符串"));
         }
     };
+    let capabilities = parse_capabilities(args)?;
     let constraints = parse_constraints(args)?;
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
@@ -82,6 +83,7 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
         quote,
         requirement,
         kind_note,
+        capabilities,
         dod,
         cwd,
         project,
@@ -93,6 +95,35 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
         cost_limit_cents,
         deadline_at,
     })
+}
+
+/// 任务授权的能力；只认 tasks::CAPABILITIES，重复的去掉。缺省 = 什么都不授权。
+pub(crate) fn parse_capabilities(
+    args: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, ToolFailure> {
+    let mut capabilities = Vec::new();
+    match args.get("capabilities") {
+        None | Some(Value::Null) => return Ok(capabilities),
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(name) = item.as_str().map(str::trim).filter(|name| !name.is_empty())
+                else {
+                    return Err(ToolFailure::plain("capabilities 里的项必须是非空字符串"));
+                };
+                if !tasks::CAPABILITIES.contains(&name) {
+                    return Err(ToolFailure::plain(format!(
+                        "不认识的能力：{name}；能写的是 {}",
+                        tasks::CAPABILITIES.join(", ")
+                    )));
+                }
+                if !capabilities.iter().any(|existing| existing == name) {
+                    capabilities.push(name.to_owned());
+                }
+            }
+            Ok(capabilities)
+        }
+        Some(_) => Err(ToolFailure::plain("capabilities 必须是字符串数组")),
+    }
 }
 
 /// Kind 估的正常花费（美元）/时长（分钟）；缺省为 None，给了就必须是正数。
@@ -120,7 +151,7 @@ impl TaskAcceptTool {
                     "kind_note": {"type": "string", "description": "Optional note from Kind: assumptions or additions that are not the user's own words. Keep it out of quote and requirement."},
                     "requirement": {"type": "string", "description": "Kind's understanding of what the task must do, not a copy of the user's words."},
                     "dod": {"type": "string", "description": "How the result will be judged complete."},
-                    "cwd": {"type": "string", "description": "The starting path the user pointed at (a file or directory). Omit for a read-only task to use the project's default directory, then $HOME; write-task placement is settled by its write scope. A path you pass must already exist; only pass a path the user actually pointed at, never infer one."},
+                    "cwd": {"type": "string", "description": "The starting path the user pointed at (a file or directory). Omit for a read-only task to use the project's default directory, then the task's own empty directory; never pass the home directory unless the user pointed at it. Write-task placement is settled by its write scope. A path you pass must already exist; only pass a path the user actually pointed at, never infer one."},
                     "project": {"type": "string", "description": "Project id from the fixed block's project list that this task belongs to. Decide it from what the user is talking about: which client or matter, and whether they named a project. If the user did not mention a project in this conversation, do not fill project at all; never infer it from cwd, and a sole project is not a reason. Never invent a project. If it is genuinely unclear, ask one short question (including the personal choice) before dispatching. If the project's default directory does not exist, tell the user and ask what to do. Any directory you pass must be one the user pointed at."},
                     "write_scope": {"type": "string", "description": "One path this task may write: a file, or a directory and everything under it. Write it in full, starting with / or ~/; copy it exactly from the user's message, including a leading ~/. If the user named a path, pass that exact raw path. If the user wants a file written but did not name a path, do not dispatch and do not call ask_user_question: first load skill aios-tasks, then propose_action once with action confirm_write_scope, write_scope set to one concrete / or ~/ path you propose, and task set to the full task_accept arguments; let the user confirm where to write. If the user named a path but did not say what to write, ask what to write instead of dispatching. Omit for a read-only investigation."},
                     "worktree": {"type": "boolean", "description": "Run the task in a new git worktree under the data directory. Only when the user explicitly asks for a worktree. Defaults to false."},
@@ -143,7 +174,7 @@ impl Tool for TaskAcceptTool {
     }
 
     fn description(&self) -> &str {
-        "When the user wants a file changed (even a single typo), a command run, or an investigation that reads more than one or two files, call task_accept to dispatch a task; then answer in the user's language with what you dispatched and the result you expect. If one message contains several unrelated things, dispatch them as separate tasks, one task per thing; do not split one thing into several. Always pass quote: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Put Kind's understanding in requirement and any Kind-only addition in kind_note, not in quote. Omit write_scope for a read-only investigation; for a writing task follow the write_scope description. If the user wants a file written but gave no path, do not ask for content/audience/format and do not call ask_user_question: load aios-tasks, then propose confirm_write_scope with one concrete path. Use ask_user_question only when the user gave a path but not yet what to write. A task may belong to at most one project: pass project only when the task clearly belongs to one of the fixed block's projects. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. Pass worktree=true only when the user explicitly asked for a git worktree. The result arrives later as a task_report message; the user already sees a card. If the user later asks how a task is going, call task_status once before answering."
+        "When the user wants a file changed (even a single typo), a command run, or an investigation that reads more than one or two files, call task_accept to dispatch a task; then answer in the user's language with what you dispatched and the result you expect. If one message contains several unrelated things, dispatch them as separate tasks, one task per thing; do not split one thing into several. Always pass quote: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Put Kind's understanding in requirement and any Kind-only addition in kind_note, not in quote. kind_note must not grant paths, permissions, or actions outside the requirement; only the user's words do. Omit write_scope for a read-only investigation; for a writing task follow the write_scope description. If the user wants a file written but gave no path, do not ask for content/audience/format and do not call ask_user_question: load aios-tasks, then propose confirm_write_scope with one concrete path. Use ask_user_question only when the user gave a path but not yet what to write. A task may belong to at most one project: pass project only when the task clearly belongs to one of the fixed block's projects. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. Pass worktree=true only when the user explicitly asked for a git worktree. Pass capabilities with only what the user's request needs (for example \"web\" for searching or reading pages); omit it for local-only work. The result arrives later as a task_report message; the user already sees a card. If the user later asks how a task is going, call task_status once before answering."
     }
 
     fn parameters(&self) -> &Value {
@@ -174,13 +205,24 @@ impl Tool for TaskAcceptTool {
                 Err(failure) => return ToolResult::error(call.id, failure),
             };
             match self.runtime.accept(context, &call.id, args, false) {
-                Ok((task, true)) => ToolResult::success(
-                    call.id,
-                    format!(
-                        "已派出任务 {}。结果会作为 task_report 消息送来；用户已经看到卡片，只按需回答。",
-                        task.id
-                    ),
-                ),
+                Ok((task, true)) => {
+                    let unready = self.runtime.unready_capabilities(&task);
+                    let note = if unready.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "这件任务授权了还没就绪的能力（{}）：回答里要告诉用户去设置 › 模型与连接 › 联网搜索打开，并问用户要不要先派出去做不依赖它的部分、还是等配好再派。\n",
+                            unready.join(", ")
+                        )
+                    };
+                    ToolResult::success(
+                        call.id,
+                        format!(
+                            "已派出任务 {}。{}结果会作为 task_report 消息送来；用户已经看到卡片，只按需回答。",
+                            task.id, note
+                        ),
+                    )
+                }
                 Ok((task, false)) => ToolResult::success(
                     call.id,
                     format!(
@@ -225,7 +267,11 @@ mod red_line_required_tests {
         else {
             panic!("只给花费要拒");
         };
-        assert!(only_cost.message.contains("硬期限"), "{}", only_cost.message);
+        assert!(
+            only_cost.message.contains("硬期限"),
+            "{}",
+            only_cost.message
+        );
         let Err(only_time) = parse_accept_args(&accept_args(json!({"estimate_minutes": 5.0})))
         else {
             panic!("只给时长要拒");
@@ -256,10 +302,6 @@ mod red_line_required_tests {
         )) else {
             panic!("同一条线两种给法要拒");
         };
-        assert!(
-            mixed.message.contains("只能给一种"),
-            "{}",
-            mixed.message
-        );
+        assert!(mixed.message.contains("只能给一种"), "{}", mixed.message);
     }
 }

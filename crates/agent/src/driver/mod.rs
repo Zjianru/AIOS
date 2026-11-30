@@ -57,6 +57,8 @@ pub(crate) struct Inner {
     data_dir: PathBuf,
     /// 现在已存的工具凭证（产品装配注入；每步求值一次）。
     tool_keys: tools::ToolKeySource,
+    /// 这一步允许的工具名（任务授权）；None = 不按授权收紧。
+    authorized_tools: Option<crate::AuthorizedTools>,
     /// 追加在系统提示末尾的产品规则；只在建系统提示那一次用到。
     policy_prompt: Option<String>,
     /// 压缩前记一笔的钩子；只给 Kind 根会话配。
@@ -385,6 +387,7 @@ impl Inner {
                 instruction_roots,
                 config.project_instructions_path_only,
                 config.workspace_context,
+                config.instruction_boundary.clone(),
             );
         let (memory_identity, memory_context, memory_delivery) =
             crate::memory_capability::MemoryCapability::load(
@@ -491,6 +494,7 @@ impl Inner {
             cwd,
             data_dir,
             tool_keys,
+            authorized_tools: config.authorized_tools.clone(),
             policy_prompt,
             pre_compaction: config.pre_compaction.clone(),
             pre_compaction_instruction: config.pre_compaction_instruction.clone(),
@@ -539,6 +543,7 @@ impl Inner {
                 skill_roots,
                 bundled_skills,
                 workspace_context,
+                authorized_tools: config.authorized_tools.clone(),
                 plugin_switches,
                 fixed_block: fixed_block_state,
                 dynamic_block: dynamic_block_state,

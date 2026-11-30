@@ -41,13 +41,13 @@ pub use stage::Stage;
 pub use store::{BootScan, GateJudgeOutcome, SCHEMA_VERSION, StopAttempt, Store};
 pub use task::{
     AcceptBatch, AcceptOutcome, Acceptance, AppointmentOrigin, AppointmentRole, Arrangement,
-    Attempt, AttemptEnd, AttemptMeta, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE, Cancellation,
-    CancellationReason, CancellationSource, Confirmation, ContinueCause, GateCandidate, GateCheck,
-    GateCheckItem, GateCheckKind, GateCheckOutcome, GateCheckVersion, GateChecks, GateCommand,
-    GateConclusion, GateVerdict, Handoff, Input, InputAttachment, InputObjectRef, InputQuote,
-    InputSource, MilestoneGate, MissingItem, ModelChoice, Need, NewGraph, NewInput, NewReport,
-    NewSubtask, NewTask, ObjectNote, ProgramGateOutcome, QuoteSource, RedLinePause,
-    RedLineSettings, RedLineSettlement, Report, ReportOrigin, ReportState, RequirementVersion,
-    RoundEnd, Run, SayOutcome, Task, TaskCancellation, TaskPolicy, VerdictSource, VersionSource,
-    Worktree, validate_gate_check_items, validate_gate_commands,
+    Attempt, AttemptEnd, AttemptMeta, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE, CAPABILITIES,
+    Cancellation, CancellationReason, CancellationSource, Confirmation, ContinueCause,
+    GateCandidate, GateCheck, GateCheckItem, GateCheckKind, GateCheckOutcome, GateCheckVersion,
+    GateChecks, GateCommand, GateConclusion, GateVerdict, Handoff, Input, InputAttachment,
+    InputObjectRef, InputQuote, InputSource, MilestoneGate, MissingItem, ModelChoice, Need,
+    NewGraph, NewInput, NewReport, NewSubtask, NewTask, ObjectNote, ProgramGateOutcome,
+    QuoteSource, RedLinePause, RedLineSettings, RedLineSettlement, Report, ReportOrigin,
+    ReportState, RequirementVersion, RoundEnd, Run, SayOutcome, Task, TaskCancellation, TaskPolicy,
+    VerdictSource, VersionSource, Worktree, validate_gate_check_items, validate_gate_commands,
 };

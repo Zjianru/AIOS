@@ -17,8 +17,8 @@ use tools::{
 
 use super::resolver::{PublicResolver, ResolveFailure};
 use super::url_policy::{
-    FetchError, WEB_FETCH_MAX_REDIRECTS, check_fetch_address, check_literal_address,
-    is_followable_redirect, parse_fetch_url, same_origin, validate_parsed_url,
+    FetchError, WEB_FETCH_MAX_REDIRECTS, check_literal_address, is_followable_redirect,
+    parse_fetch_url, same_origin, validate_parsed_url,
 };
 use super::{EXTERNAL_WEB_CONTENT_NOTICE, WEB_TOOL_TIMEOUT_MS};
 
@@ -93,9 +93,9 @@ impl WebFetchTool {
             .map_err(|_| FetchError::Client.into_failure())?
             .is_some();
         let client = if proxied {
-            // 走代理时域名由代理解析，程序只能请求前解析一次、逐个查地址。
-            check_fetch_address(&original, self.config.self_addr.as_deref())
-                .await
+            // 走代理时网络出口归宿主/代理：域名交给代理解析，本地不再解析一遍。
+            // 本地只拦字面地址和本机名，不经 DNS 判分类（Clash fake-ip 会解析成 198.18/15）。
+            check_literal_address(&original, self.config.self_addr.as_deref())
                 .map_err(FetchError::into_failure)?;
             model::http::client_with_env_without_redirects(self.config.http.clone())
                 .map_err(|_| FetchError::Client.into_failure())?
@@ -131,14 +131,8 @@ impl WebFetchTool {
                     .map_err(|_| FetchError::InvalidUrl.into_failure())?;
                 validate_parsed_url(&next).map_err(FetchError::into_failure)?;
                 // 只跟同源重定向，走不走代理不随跳变化；直连的下一跳由解析器在连接时判。
-                if proxied {
-                    check_fetch_address(&next, self.config.self_addr.as_deref())
-                        .await
-                        .map_err(FetchError::into_failure)?;
-                } else {
-                    check_literal_address(&next, self.config.self_addr.as_deref())
-                        .map_err(FetchError::into_failure)?;
-                }
+                check_literal_address(&next, self.config.self_addr.as_deref())
+                    .map_err(FetchError::into_failure)?;
                 if !same_origin(&original, &next) {
                     return Err(FetchError::CrossOrigin(next.to_string()).into_failure());
                 }

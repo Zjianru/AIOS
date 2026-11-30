@@ -228,6 +228,7 @@ mod tests {
             quote: None,
             quote_source: None,
             kind_note: None,
+            authorized: None,
             project_id: None,
             cwd_source: None,
             title: "要取消的任务".to_owned(),

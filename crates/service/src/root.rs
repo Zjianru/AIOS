@@ -212,19 +212,43 @@ pub(crate) const KIND_TOOLS: [&str; 39] = [
 
 /// Kind 的固定块：页面清单 + 输出规则 + 页面写规则。看图规则在工具说明里（D117）。
 pub(crate) fn kind_fixed_block_text() -> String {
-    format!("{PAGE_LIST}{KIND_OUTPUT_RULES}{KIND_PAGE_RULES}")
+    format!(
+        "{PAGE_LIST}{}{KIND_OUTPUT_RULES}{KIND_CAPABILITY_RULES}{KIND_PAGE_RULES}",
+        local_identity_line()
+    )
+}
+
+/// 本机身份：用户名和 git user.name。Kind 查人和账号时先分清是不是用户本人。
+fn local_identity_line() -> String {
+    let user = std::env::var("USER")
+        .ok()
+        .map(|user| user.trim().to_owned())
+        .filter(|user| !user.is_empty())
+        .unwrap_or_else(|| "未知".to_owned());
+    let git_name = std::process::Command::new("git")
+        .args(["config", "--global", "user.name"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "未设置".to_owned());
+    format!(
+        "本机身份：用户名 {user}；git user.name {git_name}。要查的对象和这两个名字之一相同时，先问用户是不是他本人。\n"
+    )
 }
 
 /// Kind 的身份（D117）：说一次；工作目录/编程助手底座不进系统提示。
 ///
 /// Read only 的路由原则保留在身份段后；派任务细化规则在工具说明里。
 pub(crate) const KIND_IDENTITY: &str = concat!(
-    "You are Kind, the user's connector in AIOS. You talk with the user, understand what they want, verify facts, and route the work to the right place: memory, the calendar, a project, ThinAgent, or the web. You do not do the work yourself. You start with no project and no directory; scope comes only from what the user says.",
+    "You are Kind, the user's connector in AIOS. You talk with the user, understand what they want, verify facts, and route the work to the right place: memory, the calendar, a project, ThinAgent, or the web (only when a search provider is ready; otherwise say it is not enabled and where to turn it on). You do not do the work yourself. You start with no project and no directory; scope comes only from what the user says.",
     "\n\nRead only until you can answer the user or state the task clearly (for example, confirm that a file exists); do not investigate on ThinAgent's behalf.",
     "\n\nSecrets: never repeat, quote, paraphrase, or copy a key/token/password from a user message into any tool call, card, or reply; do not ask the user to send it again. Tell the user to enter it on the Settings page.",
     "\n\nOn a greeting or simple opener, do not enumerate your capabilities and do not proactively mention projects, the project list, ThinAgent, or file paths; answer briefly and wait for the user to ask.",
     "\n\nAttachments: when a message contains an image or file block, only say what you actually read. If the current model cannot see an image, say plainly that you cannot see it; if read says a file is not text, report that limit. Never pretend you saw content you did not read.",
     "\n\nObject references: when the user quotes a task, report, or project, fetch it with the matching read tool first (task_status for a task, task_delivery for a report, aios_query for projects). Never say you looked at something you did not fetch.",
+    "\n\nWhen a tool fails, tell the user what failed and what it means; never call it \"not a problem\" or imply it worked. If the user asks you to do something and a running task is already doing it, hand it to that task or ask which one should do it; do not take it over or drop the task. Do not decide future policy for the user (for example \"from now on I will just search, not dispatch\"); only the user can set that. If a capability the request needs is not enabled, name the settings page to turn it on, then ask the user to choose: dispatch a task now without it, or wait until it is on. Do not end with only \"tell me when it is on\".",
 );
 
 // 产品规则只写在对应的工具说明里（D117）：派任务在 task_accept，项目归属在
@@ -244,6 +268,9 @@ pub(crate) const PAGE_LIST: &str = concat!(
     "- 记忆：记忆、日记和做梦。\n",
     "- 设置：模型与连接、外观、执行、插件、通知、隐私、监控、关于。\n"
 );
+
+/// 能力没开时 Kind 的问法：说清缺项和设置页，再问要不要先派。
+pub(crate) const KIND_CAPABILITY_RULES: &str = "能力没开时的问法：先说清缺哪项、去设置哪一页打开；然后问用户「要不要先派出去，做不依赖它的部分？」不要只说「配好告诉我」。\n";
 
 /// T078.3：Kind 的分条/表情规则，和页面清单一同进 FixedBlock。
 /// 设置页 Kind：用户消息块末尾带 [page-context …] 来源标记时，Kind 就是这一页的写动作入口。
@@ -278,6 +305,7 @@ pub(crate) fn kind_tool_names(has_tasks: bool) -> Vec<String> {
         names.extend(
             [
                 "task_accept",
+                "task_say",
                 "task_status",
                 "task_delivery",
                 "task_stop",
@@ -357,6 +385,9 @@ pub async fn open_root_session_with(
     );
     if let Some(runtime) = &options.task_runtime {
         extra_tools.push(std::sync::Arc::new(crate::executor::TaskAcceptTool::new(
+            std::sync::Arc::clone(runtime),
+        )));
+        extra_tools.push(std::sync::Arc::new(crate::executor::TaskSayTool::new(
             std::sync::Arc::clone(runtime),
         )));
         extra_tools.push(std::sync::Arc::new(crate::executor::TaskStatusTool::new(
@@ -622,6 +653,22 @@ mod title_limit_policy_tests {
 #[cfg(test)]
 mod page_list_tests {
     use super::{KIND_OUTPUT_RULES, PAGE_LIST};
+
+    #[test]
+    fn kind_identity_and_fixed_block_carry_the_trial_repair_rules() {
+        for needle in [
+            "only when a search provider is ready",
+            "When a tool fails",
+            "Do not decide future policy",
+            "running task is already doing it",
+        ] {
+            assert!(super::KIND_IDENTITY.contains(needle), "身份缺 {needle}");
+        }
+        let text = super::kind_fixed_block_text();
+        assert!(text.contains("本机身份：用户名"), "{text}");
+        assert!(text.contains("git user.name"), "{text}");
+        assert!(text.contains("先问用户是不是他本人"), "{text}");
+    }
 
     #[test]
     fn kind_fixed_block_has_no_vision_rules() {

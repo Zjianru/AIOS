@@ -581,7 +581,7 @@ async fn web_fetch_connects_with_the_address_from_the_direct_resolver() {
 
 /// 走代理时域名由代理解析，程序只能在请求前解析一次；查不到就报解析不出来，不发请求。
 #[tokio::test]
-async fn web_fetch_still_resolves_before_using_a_proxy() {
+async fn web_fetch_lets_the_proxy_resolve_the_host() {
     let dir = tempfile::tempdir().expect("临时目录");
     let data = dir.path();
     save_key(data);
@@ -589,10 +589,9 @@ async fn web_fetch_still_resolves_before_using_a_proxy() {
     let tool = WebFetchTool::new(config(data, &server));
 
     let result = run(&tool, data, "http://unresolvable.test/").await;
-    assert!(result.is_error, "查不到的域名要拒绝：{}", result.content);
     assert!(
-        result.content.contains("解析不出来"),
-        "走代理时预检还在：{}",
+        !result.content.contains("解析不出来"),
+        "走代理时域名交给代理，本地不解析：{}",
         result.content
     );
     assert_eq!(
@@ -601,8 +600,8 @@ async fn web_fetch_still_resolves_before_using_a_proxy() {
             .await
             .expect("假代理的请求")
             .len(),
-        0,
-        "预检失败一条请求都不发"
+        1,
+        "请求要交给代理，本地不预检域名"
     );
 }
 
@@ -671,4 +670,41 @@ async fn web_fetch_allows_documentation_addresses() {
         assert!(!result.is_error, "{host} 该放行：{}", result.content);
         assert!(result.content.contains("HTTP 200"), "{}", result.content);
     }
+}
+
+/// ⑨：走代理时本地不解析域名；Clash fake-ip 解析出的 198.18.x 也放行；字面地址仍拦。
+#[tokio::test]
+async fn web_fetch_lets_the_proxy_resolve_the_host_but_blocks_literal_reserved_addresses() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_key(data);
+    let proxy = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw("proxy body".as_bytes().to_vec(), "text/plain"),
+        )
+        .expect(1)
+        .mount(&proxy)
+        .await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let lookup_calls = Arc::clone(&calls);
+    let tool = WebFetchTool::with_lookup(config(data, &proxy), move |_host| {
+        let calls = Arc::clone(&lookup_calls);
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![IpAddr::from(Ipv4Addr::new(198, 18, 0, 5))])
+        }
+    });
+    let body = tool
+        .fetch_body("http://fake-ip.test/page")
+        .await
+        .expect("走代理时交代理，不拿本地解析结果拦");
+    assert!(body.contains("proxy body"), "{body}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "代理路径本地不解析域名");
+
+    let literal = tool
+        .fetch_body("http://198.18.0.1/page")
+        .await
+        .expect_err("字面保留地址仍拦");
+    assert!(literal.message.contains("保留"), "{}", literal.message);
 }

@@ -323,6 +323,7 @@ async fn project_topic_returns_goal_dir_agents_memory_and_active_tasks() {
                 quote: None,
                 quote_source: None,
                 kind_note: None,
+                authorized: None,
                 project_id: Some(project.id.clone()),
                 cwd_source: Some("project".to_owned()),
                 title: "查台账".to_owned(),
