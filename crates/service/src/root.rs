@@ -447,7 +447,11 @@ pub async fn open_root_session_with(
     config.cwd_override = Some(options.cwd.clone());
     config.project_instructions_path_only = false;
     config.fixed_block = Some(agent::FixedBlock {
-        text: format!("{}{}", kind_fixed_block_text(), kind_model_line(&options.model)),
+        text: format!(
+            "{}{}",
+            kind_fixed_block_text(),
+            kind_model_line(&options.model)
+        ),
         now_message: true,
     });
     if let Some(projects) = options.projects.clone() {
@@ -826,7 +830,13 @@ mod kind_office_tools {
         };
         let line = super::kind_model_line(&config);
         assert!(line.contains("deepseek-v4-pro"), "{line}");
-        assert!(line.contains("低") || line.contains("low"), "实际档 low：{line}");
-        assert!(!line.contains("minimal"), "要写实际档，不写想要的档：{line}");
+        assert!(
+            line.contains("低") || line.contains("low"),
+            "实际档 low：{line}"
+        );
+        assert!(
+            !line.contains("minimal"),
+            "要写实际档，不写想要的档：{line}"
+        );
     }
 }

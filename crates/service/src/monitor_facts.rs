@@ -1011,7 +1011,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn personal_and_project_tasks_get_their_own_rings() {
         let (data, cwd, store) = temp_store();

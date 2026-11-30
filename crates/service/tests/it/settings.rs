@@ -1283,7 +1283,6 @@ fn root_session_id(dir: &std::path::Path) -> session::SessionId {
     session::SessionId::parse(value["sessionId"].as_str().expect("sessionId")).expect("id")
 }
 
-
 #[tokio::test]
 async fn 换模型在会话末尾追加当前模型和强度且旧前缀不变() {
     let dir = tempdir().unwrap();
@@ -1310,14 +1309,20 @@ async fn 换模型在会话末尾追加当前模型和强度且旧前缀不变()
     let session::EventKind::UserMessage { message, .. } = &last.kind else {
         panic!("末条应是程序消息，实际 {:?}", last.kind);
     };
-    assert!(agent::is_program_message(message), "备注是程序消息，不画成用户气泡");
+    assert!(
+        agent::is_program_message(message),
+        "备注是程序消息，不画成用户气泡"
+    );
     let text = message
         .content
         .iter()
         .filter_map(model::ContentBlock::as_text)
         .collect::<String>();
     assert!(text.contains("deepseek-pro"), "带当前模型：{text}");
-    assert!(text.contains("low") || text.contains("低"), "带实际档：{text}");
+    assert!(
+        text.contains("low") || text.contains("低"),
+        "带实际档：{text}"
+    );
 }
 
 #[tokio::test]
