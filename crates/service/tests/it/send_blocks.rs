@@ -63,6 +63,8 @@ async fn wait_user_blocks(host: &RootHost, data_dir: &Path) -> Vec<model::Conten
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(content) = user_blocks_now(host, data_dir).await {
             return content;
         }

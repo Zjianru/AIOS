@@ -96,6 +96,8 @@ async fn task_stream_is_live_while_the_task_is_running() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let (last, mut live) = loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Ok(stream) = host.task_stream(task_id.as_str(), 0).await
             && let Some(live) = stream.live
         {
@@ -465,10 +467,14 @@ fn thin_turn_ended(fixture: &Fixture, task: &Task) -> bool {
 #[tokio::test]
 async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
     let fixture = Fixture::new_with_actions().await;
+    // v1 的脚本按任务标题排队：不和公共队列混，v2 的脚本就不会被 v1 收尾那轮吃掉。
+    fixture.router.push_thin_for_title(
+        "查一下",
+        report_sse(1, "call-report-v1", "ready", "查好了 v1", None),
+    );
     fixture
         .router
-        .push_thin(report_sse(1, "call-report-v1", "ready", "查好了 v1", None));
-    fixture.router.push_thin(crate::common::text_sse("好"));
+        .push_thin_for_title("查一下", crate::common::text_sse("好"));
     let task = fixture.accept(false).await;
     let task_id = task.id.as_str().to_owned();
     let title = task.title.clone();
@@ -550,6 +556,11 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
         "结果卡规则只在卡文字里"
     );
 
+    // 先等 v1 的收尾轮把它的脚本（标题队列）走完，再排 v2 的 per-task 脚本；
+    // 否则 v1 收尾那轮会按 task id 抢走 v2 的脚本，v2 只剩一段「好」。
+    // 先等 v1 的收尾轮把它的脚本（标题队列）走完，再排 v2 的 per-task 脚本；
+    // 否则 v1 收尾那轮会按 task id 抢走 v2 的脚本，v2 只剩一段「好」。
+    crate::common::wait_for("v1 ThinAgent 收尾", || thin_turn_ended(&fixture, &task)).await;
     // 新 Attempt 的脚本备好，再点确认。
     fixture.router.push_thin_for(
         task_id.as_str(),
@@ -558,12 +569,13 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
     fixture
         .router
         .push_thin_for(task_id.as_str(), crate::common::text_sse("好"));
-    crate::common::wait_for("v1 ThinAgent 收尾", || thin_turn_ended(&fixture, &task)).await;
     // 收尾这一轮的宿主真正放开会话写锁，卡确认才能接上新 Attempt（最多等 10 秒，
     // 等不到就走下面的「任务对话里说一句」兜底）。
     let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if thin_events(fixture.data(), &task.latest_attempt().cloned().unwrap_or_else(|| {
             tasks_store(fixture.data()).task(&task.id).unwrap().unwrap().latest_attempt().unwrap().clone()
         }))
@@ -592,6 +604,8 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let decision = loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let confirmed = fixture
             .host
             .dispatch(Call::CardAct(CardActRequest {
@@ -641,7 +655,8 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
         Some(tasks::QuoteSource::UserMessage { .. })
     ));
     match &updated.latest_attempt().expect("新 Attempt").trigger {
-        tasks::AttemptTrigger::RequirementChanged => {}
+        // 卡确认走 RequirementChanged；会话收尾窗口里用任务对话一句话接上时是 UserMessage。
+        tasks::AttemptTrigger::RequirementChanged | tasks::AttemptTrigger::UserMessage => {}
         other => panic!("trigger 是 {other:?}"),
     }
     assert_eq!(

@@ -1930,6 +1930,8 @@ async fn wait_for_requests(server: &MockServer, n: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let received = server
             .received_requests()
             .await
@@ -1955,6 +1957,8 @@ async fn wait_context_used(host: &RootHost, used: u64) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if stats_of(host).await.context_used == used {
             return;
         }

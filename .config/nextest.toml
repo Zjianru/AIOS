@@ -20,5 +20,5 @@ slow-timeout = { period = "10s", terminate-after = 6 }
 # 测试抢同一台机器的调度，第二次 Attempt 的完成会被拖到 20 秒以上。各占满 4 个
 # 测试槽单独跑，隔开这个抢占源；其余测试仍按 nextest 默认并发。
 [[profile.default.overrides]]
-filter = 'test(/tasks::(restart_tests|stop_tests)::/)'
+filter = 'test(/tasks::(restart_tests|stop_tests|retained_background_tests)::/)'
 threads-required = 4

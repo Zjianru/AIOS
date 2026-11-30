@@ -53,6 +53,8 @@ async fn wait_request(server: &MockServer, count: usize) -> Vec<serde_json::Valu
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let requests = server.received_requests().await.unwrap_or_default();
         let parsed: Vec<serde_json::Value> = requests
             .iter()

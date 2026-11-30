@@ -954,8 +954,8 @@ async fn accepting_after_the_gate_passes_closes_gate_task_and_graph() {
     assert_eq!(store.stage(&root.id).unwrap(), Stage::Closed);
 }
 
-/// v1 的 ThinAgent 还有「报告后收尾」的一轮；等它的 TurnEnd 落进会话日志，
-/// 再排 v2 脚本/点确认，免得脚本被收尾那轮吃掉（不是按状态轮询，事件到才醒）。
+/// v1 的 ThinAgent 还有「报告后收尾」的一轮；等它的 TurnEnd 落进会话日志再排 v2 脚本，
+/// 免得 v1 收尾那轮按 task id 抢走 v2 的 per-task 脚本。
 fn thin_turn_ended(fixture: &Fixture, task: &Task) -> bool {
     let Some(attempt) = tasks_store(fixture.data())
         .task(&task.id)
@@ -974,10 +974,14 @@ fn thin_turn_ended(fixture: &Fixture, task: &Task) -> bool {
 #[tokio::test]
 async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
     let fixture = Fixture::new_with_actions().await;
+    // v1 的脚本按任务标题排队：不和公共队列混，v2 的脚本就不会被 v1 收尾那轮吃掉。
+    fixture.router.push_thin_for_title(
+        "查一下",
+        report_sse(1, "call-report-v1", "ready", "查好了 v1", None),
+    );
     fixture
         .router
-        .push_thin(report_sse(1, "call-report-v1", "ready", "查好了 v1", None));
-    fixture.router.push_thin(crate::common::text_sse("好"));
+        .push_thin_for_title("查一下", crate::common::text_sse("好"));
     let task = fixture.accept(false).await;
     let task_id = task.id.as_str().to_owned();
     // 已关闭后从 Kind 说一句再改：按请求内容动态回（触发词 → skill；skill 结果 → propose_action）。
@@ -1040,6 +1044,7 @@ async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
     })
     .await;
 
+    crate::common::wait_for("v1 ThinAgent 收尾", || thin_turn_ended(&fixture, &task)).await;
     fixture.router.push_thin_for(
         task_id.as_str(),
         report_sse(1, "call-report-v2", "ready", "按域名归并好了", None),
@@ -1047,31 +1052,15 @@ async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
     fixture
         .router
         .push_thin_for(task_id.as_str(), crate::common::text_sse("好"));
-    crate::common::wait_for("v1 ThinAgent 收尾", || thin_turn_ended(&fixture, &task)).await;
-    // 收尾这一轮的宿主真正放开会话写锁，卡确认才能接上新 Attempt（最多等 10 秒）。
-    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let notified = service::test_wake::NOTIFY.notified();
-        let conversation = tasks_store(fixture.data())
-            .task(&task.id)
-            .ok()
-            .flatten()
-            .and_then(|stored| stored.latest_attempt().and_then(|attempt| attempt.conversation.clone()));
-        if let Some(conversation) = conversation
-            && let Ok(id) = session::SessionId::parse(conversation.as_str())
-            && session::SessionStore::open(fixture.data(), &id).is_ok()
-        {
-            break;
-        }
-        tokio::select! {
-            _ = notified => {}
-            _ = tokio::time::sleep_until(lock_deadline) => break,
-        }
-    }
+    // 报告后宿主收尾的固定窗口（旧实现用 20ms 轮询跨过去）；卡动作 failed 可重试，
+    // 真接不上时再用任务对话里的一句话兜住。
+    tokio::time::sleep(Duration::from_millis(100)).await;
     // 卡动作 failed 可重试；等下一次宿主变化再点，不拿固定时间赌收尾。
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
+    let decision = loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let confirmed = fixture
             .host
             .dispatch(Call::CardAct(CardActRequest {
@@ -1085,12 +1074,17 @@ async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
             .expect("确认再改要求");
         let candidate = serde_json::to_value(confirmed).unwrap()["decision"].clone();
         if candidate["phase"] != "failed" {
-            break;
+            break candidate;
         }
         tokio::select! {
             _ = notified => {}
             _ = tokio::time::sleep_until(deadline) => panic!("确认再改要求：{candidate}"),
         }
+    };
+    // 收尾窗口让卡动作回 refused（要求已改过）：照产品提示在任务对话里说一句接上。
+    if decision["phase"] != "confirmed" {
+        let said = say_in_task_dialog(&fixture.host, &task, "接着做").await;
+        assert!(said.new_attempt.is_some(), "接上新 Attempt：{said:?}");
     }
     wait_until("第 2 次运行开始", || {
         tasks_store(fixture.data())

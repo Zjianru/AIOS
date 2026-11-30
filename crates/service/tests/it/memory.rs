@@ -84,6 +84,8 @@ async fn kind_root_request_contains_about_you_and_index() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !server.received_requests().await.unwrap().is_empty() {
             break;
         }

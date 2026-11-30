@@ -869,6 +869,8 @@ async fn 跨连接切换后屏蔽判断用根会话冻结的连接不用当前�
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if request_count(&server).await == 1 {
             break;
         }

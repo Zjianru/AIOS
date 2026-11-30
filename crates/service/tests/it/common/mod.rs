@@ -16,6 +16,8 @@ pub async fn wait_for(label: &str, mut check: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if check() {
             return;
         }
@@ -35,6 +37,8 @@ where
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if check().await {
             return;
         }
@@ -176,6 +180,8 @@ pub async fn wait_turns(host: &RootHost, data_dir: &Path, turns: usize) -> Vec<s
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(events) = turns_now(host, data_dir, turns).await {
             return events;
         }

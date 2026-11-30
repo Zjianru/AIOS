@@ -722,6 +722,8 @@ async fn resume_from_paused_wakes_a_pump_that_was_sleeping() {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1_500);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if store
             .runs(&due.id)
             .unwrap()

@@ -55,6 +55,8 @@ async fn wait_turn_events(host: &RootHost, data_dir: &Path) -> Vec<session::Even
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(events) = turn_events_now(host, data_dir).await {
             return events;
         }

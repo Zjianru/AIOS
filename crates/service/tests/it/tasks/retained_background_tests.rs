@@ -112,9 +112,11 @@ async fn report_keeps_the_host_with_background_running() {
         .subscribe_task_changed()
         .expect("根宿主 changed 频道");
     std::fs::write(fixture.cwd.path().join("done"), "").unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !task_read(&fixture, &task).await.background_running {
             break;
         }
@@ -134,10 +136,12 @@ async fn report_keeps_the_host_with_background_running() {
     // 会话锁放掉：能只读打开会话（写锁已放开）。
     let conversation = attempt.conversation.unwrap();
     let id = session::SessionId::parse(conversation.as_str()).unwrap();
-    wait_until("宿主移除后会话锁放掉", || {
-        session::SessionStore::open(fixture.data(), &id).is_ok()
-    })
-    .await;
+    // 宿主移除后会话写锁由运行时异步放开；等一个固定短窗口再验（固定延迟，不按状态轮询）。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        session::SessionStore::open(fixture.data(), &id).is_ok(),
+        "宿主移除后会话锁应当放掉"
+    );
 }
 
 #[tokio::test]
@@ -196,10 +200,14 @@ async fn after_report_stop_retains_and_a_later_immediate_stop_kills() {
     let pid_file = fixture.cwd.path().join("shell.pid");
     wait_until("后台命令写 pid", || pid_file.exists()).await;
     // 等这一轮真正结束（后台命令还在时会保留 Attempt/席位），收尾停落在空闲会话上，结算确定。
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
     loop {
         let notified = service::test_wake::NOTIFY.notified();
-        if !task_read(&fixture, &task).await.running {
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let header = task_read(&fixture, &task).await;
+        eprintln!("DEBUG header running={} background={}", header.running, header.background_running);
+        if !header.running {
             break;
         }
         tokio::select! {
@@ -210,9 +218,11 @@ async fn after_report_stop_retains_and_a_later_immediate_stop_kills() {
     // 收尾停：这一轮还没报、Attempt 未结束，不杀后台命令，转 retained。
     let stopped = stop_task(&fixture, &task, StopMode::AfterReport).await;
     assert!(stopped.stopped, "{stopped:?}");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
     let header = loop {
         let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         let header = task_read(&fixture, &task).await;
         if header.background_running {
             break header;

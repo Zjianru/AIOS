@@ -4298,14 +4298,15 @@ impl TaskRuntime {
             loop {
                 match events.recv().await {
                     Ok(AgentEvent::TurnEnded { outcome, .. }) => {
-                        crate::notify_test_waiters();
                         runtime
                             .turn_ended(&task_id, attempt_id, &conversation, outcome)
                             .await;
+                        // 收尾的宿主/会话事实都落完再叫醒，等待者醒来看到的是新状态。
+                        crate::notify_test_waiters();
                     }
                     Ok(AgentEvent::JobCompleted { .. }) => {
-                        crate::notify_test_waiters();
                         runtime.finish_retained_if_idle(conversation.as_str());
+                        crate::notify_test_waiters();
                     }
                     Ok(AgentEvent::CompactionEnded { .. }) => {
                         // 任务书+账本随压缩固定块在同一次 Replace 里重铺，不再单独 Steer。
