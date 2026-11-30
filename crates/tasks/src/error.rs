@@ -65,6 +65,16 @@ pub enum TaskError {
     EmptyQuestion,
     #[error("报告问题超过 1000 字，实际 {0} 字")]
     QuestionTooLong(usize),
+    #[error("outside 最多 20 条，实际 {0} 条")]
+    OutsideTooMany(usize),
+    #[error("outside 第 {0} 条：路径不能为空")]
+    OutsideEmptyPath(usize),
+    #[error("outside 第 {0} 条：路径超过 1024 字，实际 {1} 字")]
+    OutsidePathTooLong(usize, usize),
+    #[error("outside 第 {0} 条：建议不能为空")]
+    OutsideEmptySuggestion(usize),
+    #[error("outside 第 {0} 条：建议超过 500 字，实际 {1} 字")]
+    OutsideSuggestionTooLong(usize, usize),
     #[error("报告不存在: {0}")]
     ReportNotFound(String),
     #[error("Attempt {attempt} 已经报过 {existing:?}，不能再报 {requested:?}")]

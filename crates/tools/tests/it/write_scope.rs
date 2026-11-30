@@ -18,11 +18,8 @@ fn scoped_context(cwd: &Path, scope: &Path) -> ToolContext {
     crate::common::context(cwd).with_write_scope(Some(canonical(scope)))
 }
 
-fn out_of_scope_message(scope: &Path) -> String {
-    format!(
-        "Error: 这个路径不在写入范围里（写入范围：{}）。要改范围外的，调 task_handback。",
-        scope.display()
-    )
+fn out_of_scope_message() -> String {
+    "Error: 写不了：这个路径在任务的世界外面。不用停，把想怎么改写进 task_report 的 outside，交付时用户看。".to_owned()
 }
 
 async fn write(context: &ToolContext, path: &str, content: &str) -> ToolResult {
@@ -45,7 +42,6 @@ async fn a_file_scope_allows_only_that_file() {
     let file = cwd.join("notes.txt");
     fs::write(&file, "old\n").unwrap();
     let context = scoped_context(cwd, &file);
-    let scope = canonical(&file);
 
     let read = read(&context, "notes.txt").await;
     assert!(!read.is_error, "{}", read.content);
@@ -56,7 +52,7 @@ async fn a_file_scope_allows_only_that_file() {
     let outside = write(&context, "other.txt", "x\n").await;
     assert!(outside.is_error, "{}", outside.content);
     assert_eq!(outside.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
-    assert_eq!(outside.content, out_of_scope_message(&scope));
+    assert_eq!(outside.content, out_of_scope_message());
     assert!(!cwd.join("other.txt").exists());
 }
 
@@ -67,7 +63,6 @@ async fn a_directory_scope_allows_new_files_under_it() {
     let work = cwd.join("work");
     fs::create_dir(&work).unwrap();
     let context = scoped_context(cwd, &work);
-    let scope = canonical(&work);
 
     let created = write(&context, "work/notes/first.txt", "hi\n").await;
     assert!(!created.is_error, "{}", created.content);
@@ -79,7 +74,7 @@ async fn a_directory_scope_allows_new_files_under_it() {
     let outside = write(&context, "outside.txt", "x\n").await;
     assert!(outside.is_error, "{}", outside.content);
     assert_eq!(outside.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
-    assert_eq!(outside.content, out_of_scope_message(&scope));
+    assert_eq!(outside.content, out_of_scope_message());
     assert!(!cwd.join("outside.txt").exists());
 }
 
@@ -97,7 +92,7 @@ async fn a_new_file_can_be_written_when_it_is_the_scope() {
     let outside = write(&context, "other.txt", "x\n").await;
     assert!(outside.is_error, "{}", outside.content);
     assert_eq!(outside.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
-    assert_eq!(outside.content, out_of_scope_message(&scope));
+    assert_eq!(outside.content, out_of_scope_message());
     assert!(!cwd.join("other.txt").exists());
 }
 
@@ -112,7 +107,7 @@ async fn parent_traversal_out_of_the_scope_is_rejected() {
     let escaped = write(&context, "work/../escape.txt", "x\n").await;
     assert!(escaped.is_error, "{}", escaped.content);
     assert_eq!(escaped.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
-    assert_eq!(escaped.content, out_of_scope_message(&canonical(&work)));
+    assert_eq!(escaped.content, out_of_scope_message());
     assert!(!cwd.join("escape.txt").exists());
 }
 
@@ -131,7 +126,7 @@ async fn a_symlink_pointing_outside_the_scope_is_rejected() {
     let escaped = write(&context, "work/link/written.txt", "x\n").await;
     assert!(escaped.is_error, "{}", escaped.content);
     assert_eq!(escaped.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
-    assert_eq!(escaped.content, out_of_scope_message(&canonical(&work)));
+    assert_eq!(escaped.content, out_of_scope_message());
     assert!(!outside.path().join("written.txt").exists());
 }
 
@@ -143,12 +138,11 @@ async fn git_metadata_under_the_scope_is_rejected() {
     fs::create_dir_all(repository.join(".git")).unwrap();
     fs::write(repository.join(".git/config"), "old\n").unwrap();
     let context = scoped_context(cwd, &repository);
-    let scope = canonical(&repository);
 
     let result = write(&context, "repo/.git/config", "new\n").await;
     assert!(result.is_error, "{}", result.content);
     assert_eq!(result.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
-    assert_eq!(result.content, out_of_scope_message(&scope));
+    assert_eq!(result.content, out_of_scope_message());
     assert_eq!(
         fs::read_to_string(repository.join(".git/config")).unwrap(),
         "old\n"
@@ -182,10 +176,7 @@ async fn a_sibling_with_the_scope_prefix_is_not_inside_the_scope() {
     let rejected = write(&context, "a/bc/x.txt", "x\n").await;
     assert!(rejected.is_error, "{}", rejected.content);
     assert_eq!(rejected.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
-    assert_eq!(
-        rejected.content,
-        out_of_scope_message(&canonical(&scope_dir))
-    );
+    assert_eq!(rejected.content, out_of_scope_message());
     assert!(!sibling.join("x.txt").exists());
 
     let allowed = write(&context, "a/b/x.txt", "ok\n").await;
@@ -223,7 +214,7 @@ async fn edit_honours_the_scope() {
     .await;
     assert!(rejected.is_error, "{}", rejected.content);
     assert_eq!(rejected.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
-    assert_eq!(rejected.content, out_of_scope_message(&canonical(&work)));
+    assert_eq!(rejected.content, out_of_scope_message());
     assert_eq!(fs::read_to_string(&outside).unwrap(), "old\n");
 }
 
@@ -236,7 +227,6 @@ async fn apply_patch_checks_every_path_before_any_change() {
     let inside = work.join("a.txt");
     fs::write(&inside, "one\n").unwrap();
     let context = scoped_context(cwd, &work);
-    let scope = canonical(&work);
 
     let read = read(&context, "work/a.txt").await;
     assert!(!read.is_error, "{}", read.content);
@@ -247,10 +237,7 @@ async fn apply_patch_checks_every_path_before_any_change() {
     assert!(result.is_error, "{}", result.content);
     assert_eq!(result.error_code.as_deref(), Some("WRITE_OUT_OF_SCOPE"));
     let outside = canonical(cwd).join("outside.txt");
-    let scope_message = format!(
-        "这个路径不在写入范围里（写入范围：{}）。要改范围外的，调 task_handback。",
-        scope.display()
-    );
+    let scope_message = "写不了：这个路径在任务的世界外面。不用停，把想怎么改写进 task_report 的 outside，交付时用户看。";
     assert_eq!(
         result.content,
         format!(

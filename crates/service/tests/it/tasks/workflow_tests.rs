@@ -137,14 +137,10 @@ async fn an_out_of_scope_write_is_refused_unchanged_and_hands_back() {
     let attempt = task_row.latest_attempt().expect("Attempt").clone();
     let events = thin_events(fixture.data(), &attempt);
     let (text, error) = tool_result(&events, "call-write");
-    let scope = std::fs::canonicalize(&target).unwrap();
     assert_eq!(error, Some(true), "{text}");
     assert_eq!(
         text,
-        format!(
-            "Error: 这个路径不在写入范围里（写入范围：{}）。要改范围外的，调 task_handback。",
-            scope.display()
-        ),
+        "Error: 写不了：这个路径在任务的世界外面。不用停，把想怎么改写进 task_report 的 outside，交付时用户看。",
         "拒绝原文固定"
     );
     let code = events.iter().find_map(|event| match &event.kind {
@@ -179,6 +175,48 @@ async fn an_out_of_scope_write_is_refused_unchanged_and_hands_back() {
         Some(AttemptEnd::Reported),
         "交回结束这个 Attempt"
     );
+}
+
+/// task_report 的 outside 逐条落进报告：路径 + 建议，读出的是报告里的原样。
+#[tokio::test]
+async fn task_report_outside_is_stored_with_path_and_suggestion() {
+    let fixture = Fixture::new().await;
+    fixture.router.push_thin(crate::common::tool_use_sse(
+        1,
+        "call-report",
+        "task_report",
+        &serde_json::json!({
+            "state": "ready",
+            "summary": "做完了",
+            "outside": [{
+                "path": "/Users/me/.config/other/app.conf",
+                "suggestion": "把日志级别从 debug 改成 info"
+            }]
+        })
+        .to_string(),
+    ));
+    fixture.router.push_thin(crate::common::text_sse("收到"));
+    let task = fixture.accept_write(false, "target.py").await;
+    wait_until("报告落库", || {
+        tasks_store(fixture.data())
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_report().cloned())
+            .is_some_and(|report| report.state == ReportState::Ready)
+    })
+    .await;
+
+    let report = tasks_store(fixture.data())
+        .task(&task.id)
+        .unwrap()
+        .unwrap()
+        .latest_report()
+        .cloned()
+        .unwrap();
+    assert_eq!(report.outside.len(), 1);
+    assert_eq!(report.outside[0].path, "/Users/me/.config/other/app.conf");
+    assert_eq!(report.outside[0].suggestion, "把日志级别从 debug 改成 info");
 }
 
 /// bash 关着：写任务还是 15 件、没有 bash 和后台任务，结果卡数据里也没有 bash 说明。

@@ -393,6 +393,7 @@ async fn a_restart_report_carries_the_last_report_capped_at_300_characters() {
                 origin: tasks::ReportOrigin::Executor,
                 summary: long.clone(),
                 question: None,
+                outside: Vec::new(),
             },
             1_700_000_000_002,
         )

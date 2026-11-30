@@ -755,6 +755,7 @@ fn seed_ready_task(
                 origin: ReportOrigin::Agent,
                 summary: "查好了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             at + 3,
         )

@@ -1248,6 +1248,7 @@ async fn task_accept_many_call_accepts_the_fresh_one_and_refuses_the_stale_one()
                 origin: ReportOrigin::Agent,
                 summary: "更新的结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_800_000_022_000,
         )

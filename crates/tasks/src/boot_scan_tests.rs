@@ -73,6 +73,7 @@ fn report(
                 origin: ReportOrigin::Agent,
                 summary: "这次 Attempt 的报告".to_owned(),
                 question: question.map(str::to_owned),
+                outside: Vec::new(),
             },
             at,
         )

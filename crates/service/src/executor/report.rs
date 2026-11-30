@@ -769,6 +769,7 @@ impl TaskRuntime {
                 origin: ReportOrigin::Executor,
                 summary,
                 question: None,
+                outside: Vec::new(),
             },
             Self::now(),
         ) {
@@ -955,6 +956,7 @@ impl TaskRuntime {
             origin: ReportOrigin::Agent,
             summary: reason,
             question: Some(HANDBACK_QUESTION.to_owned()),
+            outside: Vec::new(),
         };
         let (id, created) = self
             .store

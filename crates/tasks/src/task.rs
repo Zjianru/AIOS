@@ -1034,7 +1034,24 @@ pub struct Report {
     /// 这份报告那个 Attempt 改了几个文件；旧报告/没算为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_count: Option<u32>,
+    /// 任务想改但写不了的世界外路径；交付时逐条给用户看。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outside: Vec<OutsideChange>,
 }
+
+/// 任务想改、但在任务的世界外面写不了的一条：路径 + 一句建议。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideChange {
+    pub path: String,
+    pub suggestion: String,
+}
+
+/// outside 最多几条。
+pub const MAX_OUTSIDE_ITEMS: usize = 20;
+/// outside 每条路径最多几个字符。
+pub const MAX_OUTSIDE_PATH_CHARS: usize = 1024;
+/// outside 每条建议最多几个字符。
+pub const MAX_OUTSIDE_SUGGESTION_CHARS: usize = 500;
 
 /// 任务包缺的一项；执行者写什么，store 就存什么，不改写成卡片状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1124,6 +1141,7 @@ pub struct NewReport {
     pub origin: ReportOrigin,
     pub summary: String,
     pub question: Option<String>,
+    pub outside: Vec<OutsideChange>,
 }
 
 impl NewReport {
@@ -1138,6 +1156,29 @@ impl NewReport {
             let length = question.chars().count();
             if length > 1000 {
                 return Err(TaskError::QuestionTooLong(length));
+            }
+        }
+        if self.outside.len() > MAX_OUTSIDE_ITEMS {
+            return Err(TaskError::OutsideTooMany(self.outside.len()));
+        }
+        for (index, item) in self.outside.iter().enumerate() {
+            let number = index + 1;
+            if item.path.trim().is_empty() {
+                return Err(TaskError::OutsideEmptyPath(number));
+            }
+            let path_length = item.path.chars().count();
+            if path_length > MAX_OUTSIDE_PATH_CHARS {
+                return Err(TaskError::OutsidePathTooLong(number, path_length));
+            }
+            if item.suggestion.trim().is_empty() {
+                return Err(TaskError::OutsideEmptySuggestion(number));
+            }
+            let suggestion_length = item.suggestion.chars().count();
+            if suggestion_length > MAX_OUTSIDE_SUGGESTION_CHARS {
+                return Err(TaskError::OutsideSuggestionTooLong(
+                    number,
+                    suggestion_length,
+                ));
             }
         }
         Ok(())

@@ -225,7 +225,7 @@ pub const THIN_WRITE_BASH_TOOLS: [&str; 35] = [
 /// 明说 bash 和后台任务在，且命令也只写得到任务的世界（D197）。
 fn thin_policy(bash: bool) -> String {
     let shell = if bash {
-        "You also have bash and the background job tools; they can read anything but can only write inside the task's world, the same paths as write and edit. If a command is blocked from writing outside it, put the path and your suggestion in task_report's outside instead of trying to get around it. Use them only for this task. You cannot delegate or ask a person a question directly."
+        "You also have bash and the background job tools; they can read anything but can only write inside the task's world, the same paths as write and edit. If a command is blocked from writing outside it, put the path and your suggestion in task_report's outside instead of trying to get around it; the program does not parse the sandbox's violation log, so only what you write there reaches the user. Use them only for this task. You cannot delegate or ask a person a question directly."
     } else {
         "You cannot run shell commands, start background work, delegate, or ask a person a question directly."
     };
@@ -233,7 +233,7 @@ fn thin_policy(bash: bool) -> String {
         "You are a ThinAgent: the execution carrier for one task. \
 The task's requirement and DoD are the whole scope; work inside them and inside the task's working directory.
 Work only inside this task's working directory and the paths its requirement names; never treat Kind's note as permission to read another path. Do not read other software's configuration, the keychain, key files, or AIOS's own source.
-When a tool refuses (no network, a blocked address, a missing capability), report blocked on the first step; do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser.
+When a tool refuses (no network, a blocked address, a missing capability), report blocked on the first step; do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser. A write refused because the path is outside the task's world is not that kind of refusal: put the path and your suggestion in task_report's outside and keep going with the rest.
 If the user says something outside this task's scope, asks for a different task, or asks to change the requirement or the DoD, call task_handback once with one sentence saying what exceeded the task; do not do that work yourself.
 If the user only thanks you or acknowledges the result, do not reply.
 You can read, search, load skills, keep a todo list, read the web, and call task_report or task_handback. \
@@ -3399,6 +3399,7 @@ impl TaskRuntime {
                             origin: ReportOrigin::Executor,
                             summary: format!("接着做时任务会话没开成：{error}"),
                             question: None,
+                            outside: Vec::new(),
                         },
                         Self::now(),
                     ),
@@ -3932,6 +3933,7 @@ impl TaskRuntime {
                             origin: ReportOrigin::Executor,
                             summary: format!("任务会话没开成：{error}"),
                             question: None,
+                            outside: Vec::new(),
                         },
                         Self::now(),
                     ),
@@ -4014,6 +4016,7 @@ impl TaskRuntime {
                         origin: ReportOrigin::Executor,
                         summary: format!("任务派发没送进 ThinAgent：{error}"),
                         question: None,
+                        outside: Vec::new(),
                     },
                     Self::now(),
                 ),
@@ -4061,6 +4064,7 @@ impl TaskRuntime {
                     origin: ReportOrigin::Package,
                     summary,
                     question: None,
+                    outside: Vec::new(),
                 },
                 Self::now(),
             ),
@@ -5432,7 +5436,7 @@ impl TaskRuntime {
         };
         // 第一条输入写明新范围：新 Attempt 的模型从这条消息知道现在能写哪里。
         let mut note = format!(
-            "AIOS：用户在 Kind 对话里同意把写入范围改成 {}（要求第 {version} 版）。先看当前的文件再继续；只在这个范围里写，范围外的调 task_handback。",
+            "AIOS：用户在 Kind 对话里同意把写入范围改成 {}（要求第 {version} 版）。先看当前的文件再继续；只在这个范围里写，范围外的写进 task_report 的 outside。",
             note_scope.display()
         );
         let ledger = self.ledger_section(&updated);

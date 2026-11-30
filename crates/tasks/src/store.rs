@@ -1093,6 +1093,7 @@ impl Store {
             version: gate.requirement_version(),
             checks,
             changed_count: None,
+            outside: Vec::new(),
         });
         if let Some(attempt) = gate
             .runs
@@ -1961,6 +1962,7 @@ impl Store {
             version: task.requirement_version(),
             checks: Vec::new(),
             changed_count: None,
+            outside: Vec::new(),
         });
         let attempt = task
             .runs
@@ -2894,6 +2896,7 @@ impl Store {
             version: task.requirement_version(),
             checks,
             changed_count: None,
+            outside: report.outside,
         });
         save_task(Some(self), &transaction, &task)?;
         // T056.2：ready 报告关掉「下一步」叙述条（它意味着这个下一步已经走到了）。

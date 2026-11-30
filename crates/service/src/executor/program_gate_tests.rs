@@ -111,6 +111,7 @@ async fn gate_launch_fixture(commands: Vec<GateCommand>) -> LaunchFixture {
                 origin: ReportOrigin::Agent,
                 summary: "改好了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_700_000_000_003,
         )
@@ -163,6 +164,7 @@ async fn gate_fixture(commands: Vec<GateCommand>) -> GateFixture {
                 origin: ReportOrigin::Agent,
                 summary: "改好了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_700_000_000_003,
         )
@@ -627,6 +629,7 @@ async fn gate_check_again_refuses_four_other_states() {
                 origin: ReportOrigin::Agent,
                 summary: "又改了一版".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_700_000_000_032,
         )
@@ -809,6 +812,7 @@ async fn candidate_changes_while_gate_runs_then_new_candidate_gets_verdict() {
                 origin: ReportOrigin::Agent,
                 summary: "第二份".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_700_000_000_022,
         )

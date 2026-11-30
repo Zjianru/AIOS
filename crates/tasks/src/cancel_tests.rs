@@ -107,6 +107,7 @@ fn cancelled_task_rejects_every_write_entry_with_the_same_sentence() {
         origin: ReportOrigin::Agent,
         summary: "做完了".to_owned(),
         question: None,
+        outside: Vec::new(),
     };
     let _ = report;
     assert_eq!(
@@ -135,6 +136,7 @@ fn late_report_is_kept_in_history_but_does_not_change_cancelled_stage() {
                 origin: ReportOrigin::Agent,
                 summary: "取消后迟到报告".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 20,
         )
@@ -159,6 +161,7 @@ fn group_accept_refuses_a_cancelled_task_without_accepting_others_silently() {
                 origin: ReportOrigin::Agent,
                 summary: "先交结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )
@@ -343,6 +346,7 @@ fn closed_task_cannot_be_cancelled_and_writes_nothing() {
                 origin: ReportOrigin::Agent,
                 summary: "已完成".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )

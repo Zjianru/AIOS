@@ -36,6 +36,7 @@ fn close(store: &Store, task: &Task) {
                 origin: ReportOrigin::Agent,
                 summary: "已完成".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_700_000_000_002,
         )

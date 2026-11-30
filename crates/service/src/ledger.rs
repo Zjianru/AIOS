@@ -440,6 +440,7 @@ mod ledger_tests {
                     origin: ReportOrigin::Agent,
                     summary: "缺一个文件".to_owned(),
                     question: Some("给哪个文件？".to_owned()),
+                    outside: Vec::new(),
                 },
                 T0 + 3,
             )
@@ -480,6 +481,7 @@ mod ledger_tests {
                     origin: ReportOrigin::Agent,
                     summary: "字".repeat(7000),
                     question: None,
+                    outside: Vec::new(),
                 },
                 T0 + 2,
             )

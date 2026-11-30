@@ -767,6 +767,7 @@ async fn task_delivery_reads_the_same_record_and_refuses_unknown_tasks() {
                 origin: ReportOrigin::Agent,
                 summary: "查完了，结论是 3 行".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_700_000_000_002,
         )

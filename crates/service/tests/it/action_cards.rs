@@ -1650,6 +1650,7 @@ fn accept_deliveries_starts_with_the_judgment_and_report() {
                 origin: tasks::ReportOrigin::Agent,
                 summary: "结果如下".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )
@@ -1757,6 +1758,7 @@ async fn accept_deliveries_act_accepts_through_the_same_store_path() {
                 origin: tasks::ReportOrigin::Agent,
                 summary: "结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )
@@ -1794,6 +1796,7 @@ async fn accept_deliveries_does_not_accept_a_report_that_changed_after_the_card(
                 origin: tasks::ReportOrigin::Agent,
                 summary: "R1".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )
@@ -1826,6 +1829,7 @@ async fn accept_deliveries_does_not_accept_a_report_that_changed_after_the_card(
                 origin: tasks::ReportOrigin::Agent,
                 summary: "R2".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 5,
         )

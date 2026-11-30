@@ -88,6 +88,7 @@ fn record(
                 origin,
                 summary: summary.to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             at + 1,
         )
@@ -211,6 +212,7 @@ fn user_gate_unjudged_and_judged_are_separate_lines() {
                 origin: ReportOrigin::Agent,
                 summary: "我看过了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )

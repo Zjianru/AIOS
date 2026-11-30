@@ -88,6 +88,7 @@ fn record_ready(store: &Store, task: &Task, summary: &str) {
                 origin: ReportOrigin::Agent,
                 summary: summary.to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )
@@ -362,6 +363,7 @@ fn failed_report_does_not_release_downstream() {
                 origin: ReportOrigin::Agent,
                 summary: "跑挂了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -452,6 +454,7 @@ fn crash_after_ready_release_keeps_downstream_launch_queued_exactly_once() {
                 origin: ReportOrigin::Agent,
                 summary: "查完了：notes.md 有 3 行".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -511,6 +514,7 @@ fn second_ready_updates_handoff_without_relaunching_or_repeating_released() {
                 origin: ReportOrigin::Agent,
                 summary: "第一次结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -542,6 +546,7 @@ fn second_ready_updates_handoff_without_relaunching_or_repeating_released() {
                 origin: ReportOrigin::Agent,
                 summary: "第二次结果：3 行".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 9,
         )
@@ -591,6 +596,7 @@ fn blocked_report_does_not_release_downstream() {
                 origin: ReportOrigin::Agent,
                 summary: "卡住了".to_owned(),
                 question: Some("怎么办".to_owned()),
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -769,6 +775,7 @@ fn gate_pass_judgement_releases_guarded_downstream_and_stage_moves_to_requiremen
                 origin: ReportOrigin::Agent,
                 summary: "第一次结果：3 行".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -835,6 +842,7 @@ fn gate_pass_judgement_releases_guarded_downstream_and_stage_moves_to_requiremen
                 origin: ReportOrigin::Agent,
                 summary: "核查发现：空标题会漏判".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 7,
         )
@@ -892,6 +900,7 @@ fn gate_pass_judgement_releases_guarded_downstream_and_stage_moves_to_requiremen
                 origin: ReportOrigin::Agent,
                 summary: "估完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 11,
         )
@@ -923,6 +932,7 @@ fn judging_a_package_report_is_refused_and_the_latest_real_report_still_judges()
                 origin: ReportOrigin::Agent,
                 summary: "第一次结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -966,6 +976,7 @@ fn judging_a_package_report_is_refused_and_the_latest_real_report_still_judges()
                 origin: ReportOrigin::Agent,
                 summary: "核查通过".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 7,
         )
@@ -992,6 +1003,7 @@ fn judging_a_package_report_is_refused_and_the_latest_real_report_still_judges()
                 origin: ReportOrigin::Package,
                 summary: "任务包缺：账本超出上限".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 9,
         )
@@ -1055,6 +1067,7 @@ fn second_candidate_reruns_gate_and_old_gate_report_is_already_changed() {
                 origin: ReportOrigin::Agent,
                 summary: "第一次结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -1098,6 +1111,7 @@ fn second_candidate_reruns_gate_and_old_gate_report_is_already_changed() {
                 origin: ReportOrigin::Agent,
                 summary: "第一次核查".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 7,
         )
@@ -1128,6 +1142,7 @@ fn second_candidate_reruns_gate_and_old_gate_report_is_already_changed() {
                 origin: ReportOrigin::Agent,
                 summary: "第二次结果：5 行".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 10,
         )
@@ -1197,6 +1212,7 @@ fn second_candidate_reruns_gate_and_old_gate_report_is_already_changed() {
                 origin: ReportOrigin::Agent,
                 summary: "第二次核查".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 14,
         )
@@ -1297,6 +1313,7 @@ fn new_candidate_while_gate_running_reruns_only_once_with_latest() {
                 origin: ReportOrigin::Agent,
                 summary: "第一次结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -1345,6 +1362,7 @@ fn new_candidate_while_gate_running_reruns_only_once_with_latest() {
                 origin: ReportOrigin::Agent,
                 summary: "第二次结果：5 行".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 9,
         )
@@ -1370,6 +1388,7 @@ fn new_candidate_while_gate_running_reruns_only_once_with_latest() {
                 origin: ReportOrigin::Agent,
                 summary: "核查了第一次结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 10,
         )
@@ -1428,6 +1447,7 @@ fn new_candidate_while_gate_running_reruns_only_once_with_latest() {
                 origin: ReportOrigin::Agent,
                 summary: "核查了第二次结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 13,
         )
@@ -1479,6 +1499,7 @@ fn upstream_new_ready_marks_downstream_reevaluation_and_relays() {
                 origin: ReportOrigin::Agent,
                 summary: "A 第一次结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 3,
         )
@@ -1516,6 +1537,7 @@ fn upstream_new_ready_marks_downstream_reevaluation_and_relays() {
                 origin: ReportOrigin::Agent,
                 summary: "B 第一次结果".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 6,
         )
@@ -1535,6 +1557,7 @@ fn upstream_new_ready_marks_downstream_reevaluation_and_relays() {
                 origin: ReportOrigin::Agent,
                 summary: "A 第二次结果：5 行".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 9,
         )
@@ -1592,6 +1615,7 @@ fn upstream_new_ready_marks_downstream_reevaluation_and_relays() {
                 origin: ReportOrigin::Agent,
                 summary: "B 按新结果核对完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 13,
         )
@@ -1625,6 +1649,7 @@ fn gate_pass_new_candidate_marks_guarded_downstream_reevaluation() {
                 origin: ReportOrigin::Agent,
                 summary: "B 第一版".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -1668,6 +1693,7 @@ fn gate_pass_new_candidate_marks_guarded_downstream_reevaluation() {
                 origin: ReportOrigin::Agent,
                 summary: "第一版核查".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 7,
         )
@@ -1713,6 +1739,7 @@ fn gate_pass_new_candidate_marks_guarded_downstream_reevaluation() {
                 origin: ReportOrigin::Agent,
                 summary: "C 第一版".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 11,
         )
@@ -1732,6 +1759,7 @@ fn gate_pass_new_candidate_marks_guarded_downstream_reevaluation() {
                 origin: ReportOrigin::Agent,
                 summary: "B 第二版：5 行".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 14,
         )
@@ -1774,6 +1802,7 @@ fn gate_pass_new_candidate_marks_guarded_downstream_reevaluation() {
                 origin: ReportOrigin::Agent,
                 summary: "第二版核查".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 17,
         )
@@ -1867,6 +1896,7 @@ fn ready_report() -> NewReport {
         origin: ReportOrigin::Agent,
         summary: "改完了".to_owned(),
         question: None,
+        outside: Vec::new(),
     }
 }
 
@@ -2073,6 +2103,7 @@ fn program_gate_candidate_changes_mid_run_ends_attempt_without_verdict_for_lates
                     origin: ReportOrigin::Agent,
                     summary: text.to_owned(),
                     question: None,
+                    outside: Vec::new(),
                 },
                 at + 1,
             )
