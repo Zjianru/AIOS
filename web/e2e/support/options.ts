@@ -110,6 +110,8 @@ export interface FixtureOptions {
   t014Fetch?: boolean;
  /// ：起一个本地假 Exa；serve 用 --exa-base-url 指过去。
   fakeExa?: boolean;
+  /// 假 Exa 每个搜索都回 429（验证来源冷却与设置页推送）；与 fakeExa 一起用。
+  fakeExaRateLimited?: boolean;
  /// ：把 EXA_API_KEY 放进 serve 的环境变量，用来证明 key 不从环境变量读。
   envExaKey?: string;
  /// ：起服务前先放一条旧格式（v16）的根会话日志，用来验旧日志照读。
