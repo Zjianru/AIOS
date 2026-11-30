@@ -94,6 +94,7 @@ pub(crate) fn snapshot(
     };
     let mut rings = MonitorRings::default();
     let mut project_rings: HashMap<String, MonitorRings> = HashMap::new();
+    let mut personal_rings = MonitorRings::default();
     for task in tasks {
         let Some(summary) = agg.add_task(
             store,
@@ -107,6 +108,7 @@ pub(crate) fn snapshot(
             running_request_at.get(task.id.as_str()).copied(),
             &mut rings,
             &mut project_rings,
+            &mut personal_rings,
         )?
         else {
             continue;
@@ -196,6 +198,11 @@ pub(crate) fn snapshot(
             .saturating_add(ring.tool_ms)
             .saturating_add(ring.command_ms);
     }
+    // 个人任务的环同样算「在忙」（无项目、不含 Kind）。
+    personal_rings.busy_ms = personal_rings
+        .request_ms
+        .saturating_add(personal_rings.tool_ms)
+        .saturating_add(personal_rings.command_ms);
     // 「在忙」= 时间环五段之和里能采到的请求+工具+命令（等首字/没采到由前端按事实算）。
     rings.busy_ms = rings
         .request_ms
@@ -219,6 +226,7 @@ pub(crate) fn snapshot(
         tools,
         commands,
         rings,
+        personal_rings,
         project_rings: {
             let mut rows: Vec<MonitorProjectRings> = project_rings
                 .into_iter()
@@ -293,6 +301,7 @@ impl Agg {
         in_flight_request_at: Option<u64>,
         rings: &mut MonitorRings,
         project_rings: &mut HashMap<String, MonitorRings>,
+        personal_rings: &mut MonitorRings,
     ) -> Result<Option<MonitorTaskSummary>, ServiceError> {
         let selection = session::ModelSelection {
             connection: task.model.connection.clone(),
@@ -380,6 +389,14 @@ impl Agg {
                     _ => {}
                 }
                 project_ring.unpriced |= stats.unpriced;
+            } else {
+                accumulate_rings(&filtered, personal_rings);
+                match (personal_rings.cost_usd, stats.cost_usd) {
+                    (Some(left), Some(right)) => personal_rings.cost_usd = Some(left + right),
+                    (None, Some(right)) => personal_rings.cost_usd = Some(right),
+                    _ => {}
+                }
+                personal_rings.unpriced |= stats.unpriced;
             }
             self.add_events(
                 &filtered,
@@ -992,6 +1009,101 @@ mod tests {
             .to_rfc3339(),
             "2026-11-14T16:00:00+00:00"
         );
+    }
+
+
+    #[test]
+    fn personal_and_project_tasks_get_their_own_rings() {
+        let (data, cwd, store) = temp_store();
+        let now = 1_700_000_000_000_i64;
+        let mut make = |title: &str, project_id: Option<String>| {
+            let task = store
+                .create_task(
+                    tasks::NewTask {
+                        quote: None,
+                        quote_source: None,
+                        kind_note: None,
+                        authorized: Some(Vec::new()),
+                        project_id,
+                        cwd_source: None,
+                        title: title.to_owned(),
+                        requirement: "把事做完".to_owned(),
+                        dod: "做完".to_owned(),
+                        cwd: cwd.path().to_path_buf(),
+                        conversation: tasks::ConversationId::new("kind"),
+                        model: tasks::ModelChoice {
+                            connection: "deepseek".to_owned(),
+                            model: "deepseek-flash".to_owned(),
+                            effort_wanted: "high".to_owned(),
+                        },
+                        tools: Vec::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            let attempt = store.begin_attempt(&task.id, now).unwrap();
+            let mut session = session::SessionStore::create(data.path(), cwd.path()).unwrap();
+            session
+                .append(&[
+                    session::EventKind::TurnStart { turn: 1 },
+                    session::EventKind::StepStart { turn: 1, step: 1 },
+                    session::EventKind::AssistantMessage {
+                        turn: 1,
+                        step: 1,
+                        message: model::Message::assistant(
+                            vec![model::ContentBlock::text("ok")],
+                            "deepseek",
+                            "deepseek-flash",
+                        ),
+                        stream: Vec::new(),
+                        usage: Some(model::Usage {
+                            input_tokens: Some(1_000),
+                            output_tokens: Some(100),
+                            cache_read_input_tokens: Some(0),
+                            cache_creation_input_tokens: Some(0),
+                        }),
+                        interrupted: None,
+                        effort: Some("high".to_owned()),
+                        effort_wanted: Some("high".to_owned()),
+                        request_at: None,
+                        context_parts: None,
+                    },
+                    session::EventKind::TurnEnd {
+                        turn: 1,
+                        reason: session::TurnEndReason::Completed,
+                    },
+                ])
+                .unwrap();
+            store
+                .attach_session(
+                    &task.id,
+                    attempt,
+                    tasks::ConversationId::new(session.id().to_string()),
+                )
+                .unwrap();
+        };
+        make("个人任务", None);
+        make("项目任务", Some("p1".to_owned()));
+        let snapshot = snapshot(
+            &store,
+            data.path(),
+            MonitorRange::Month,
+            "UTC",
+            &HashMap::new(),
+            &[],
+            &HashMap::new(),
+            3,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(snapshot.personal_rings.tokens, 1_100, "个人任务一份环");
+        let project = snapshot
+            .project_rings
+            .iter()
+            .find(|row| row.project_id == "p1")
+            .expect("项目自己一份环");
+        assert_eq!(project.rings.tokens, 1_100, "项目任务不进个人环");
+        assert_eq!(snapshot.rings.tokens, 2_200, "全站环仍合计两份");
     }
 
     #[test]

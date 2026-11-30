@@ -81,6 +81,39 @@ impl RootHost {
                     .map(|connection| stats::actual_effort_of(connection, &actual))
             })
             .unwrap_or_else(|| actual.effort_wanted.clone());
+        // E3（D73）：同一连接换选择后，从对话末尾接一句当前模型 · 思考强度；
+        // 旧消息前缀一字不改，只在末尾追加一条程序消息，下一轮请求看得到。
+        if !cross_connection
+            && (actual.model != current.model
+                || actual.effort_wanted != current.effort_wanted
+                || actual.connection != current.connection)
+        {
+            let guard = self.inner.lock().await;
+            if let Some(host) = guard.as_ref() {
+                let text = format!(
+                    "当前模型换成 {} · 思考强度 {effort_actual}；估花费和时长时按这一份算。",
+                    actual.model
+                );
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_millis())
+                    .unwrap_or(0);
+                let rpc = format!("model-selection:{stamp}");
+                let appended = host
+                    .agent()
+                    .append_event(session::EventKind::UserMessage {
+                        turn: 1,
+                        step: 0,
+                        message: model::UserMessage::text_with_request_id(&text, &rpc)
+                            .as_program("follow-up")
+                            .into_message(),
+                    })
+                    .await;
+                if let Err(error) = appended {
+                    eprintln!("模型选择备注没追加进 Kind 会话：{error}");
+                }
+            }
+        }
         Ok(SessionModelSelectResponse {
             connection: actual.connection,
             model: actual.model,

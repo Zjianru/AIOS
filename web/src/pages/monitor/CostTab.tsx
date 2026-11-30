@@ -16,6 +16,7 @@ import { matchesProject, useProjectName, useProjectStore } from '@/pages/project
 import { monitorSnapshot } from '@/data/service';
 import type { MonitorDay, MonitorTaskSummary, MonitorUsageRow } from '@/data/service';
 import type { MonitorDayGroup } from '@/data/generated/MonitorDayGroup';
+import type { MonitorRings } from '@/data/generated/MonitorRings';
 import { Card, Donut, Kpi, Missing, RankRow, Segmented, fmtClock } from './monitorParts';
 import { commandRankSub, modelRankSub, toolRankSub } from './rankSub';
 
@@ -25,6 +26,17 @@ const CMD_COLOR = 'var(--kf-c3)';
 const KIND_COLOR = 'var(--kf-c5)';
 const PROJECT_COLORS = ['var(--kf-c2)', 'var(--kf-c6)', 'var(--kf-c7)', 'var(--kf-c8)', 'var(--kf-c4)'];
 const PERSONAL_COLOR = 'var(--ink-3)';
+
+/// 选中的范围在快照里没有环时显示的空白环；不回退全站。
+const EMPTY_RINGS: MonitorRings = {
+  costUsd: null,
+  unpriced: false,
+  busyMs: 0,
+  requestMs: 0,
+  toolMs: 0,
+  commandMs: 0,
+  tokens: 0,
+};
 
 export function formatUsd(value: number | null | undefined, partial = false): string {
   if (value == null) return '没采到';
@@ -272,11 +284,14 @@ export function CostTab() {
   const commands = (snapshot?.commands ?? []).filter(
     (row) => matchesProject(row.projectId, projectFilter) && !(projectFilter && row.isKind),
   );
-  // 选了项目时读这个项目自己的时间环（快照按项目各给一份，Kind 对话不算进项目）。
-  const projectRings = projectFilter
-    ? snapshot?.projectRings?.find((row) => row.projectId === projectFilter)?.rings
-    : undefined;
-  const rings = projectRings ?? snapshot?.rings;
+  // E2：选了范围只读那一份环——个人读 personalRings，项目读 projectRings；
+  // 没有就显示空环，不回退全站（全站只在「全部项目」时读）。
+  const scopeRings = projectFilter
+    ? projectFilter === 'personal'
+      ? snapshot?.personalRings
+      : snapshot?.projectRings?.find((row) => row.projectId === projectFilter)?.rings
+    : snapshot?.rings;
+  const rings: MonitorRings = scopeRings ?? EMPTY_RINGS;
 
   const dayGroups = useMemo(() => {
     const groups = new Map<string, { key: string; name: string; color: string; value: number }>();
