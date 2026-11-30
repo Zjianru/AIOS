@@ -69,20 +69,7 @@ async fn send(host: &service::RootHost, id: &str, text: &str) {
 
 /// 等宿主真的不在跑（turn/end 落盘后 phase 可能还没切回 Idle）。
 async fn wait_idle(host: &service::RootHost) {
-    for _ in 0..500 {
-        let status = host
-            .dispatch(Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let Response::Status(status) = status else {
-            panic!("status 响应形状不对")
-        };
-        if !status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("宿主一直没空闲");
+    host.wait_agent_idle().await;
 }
 
 async fn rewind(
@@ -416,19 +403,7 @@ async fn apply_rejects_while_a_turn_is_running() {
     let first = user_seq(&events, "第一句");
     wait_idle(&host).await;
     send(&host, "req-2", "第二句").await;
-    for _ in 0..200 {
-        let status = host
-            .dispatch(Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let Response::Status(status) = status else {
-            panic!("status")
-        };
-        if status.running {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    host.wait_agent_running().await;
     let error = rewind(&host, RewindAction::Restore, Some(first))
         .await
         .expect_err("跑着时拒绝");

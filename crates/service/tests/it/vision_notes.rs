@@ -50,8 +50,9 @@ async fn open(data: &std::path::Path, cwd: &std::path::Path, server: &MockServer
 }
 
 async fn wait_request(server: &MockServer, count: usize) -> Vec<serde_json::Value> {
-    for _ in 0..500 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
         let requests = server.received_requests().await.unwrap_or_default();
         let parsed: Vec<serde_json::Value> = requests
             .iter()
@@ -61,8 +62,11 @@ async fn wait_request(server: &MockServer, count: usize) -> Vec<serde_json::Valu
         if parsed.len() >= count {
             return parsed.into_iter().take(count).collect();
         }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等不到 {count} 次模型请求"),
+        }
     }
-    panic!("等不到 {count} 次模型请求");
 }
 
 #[tokio::test]

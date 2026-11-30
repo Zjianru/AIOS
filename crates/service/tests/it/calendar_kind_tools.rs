@@ -361,15 +361,11 @@ async fn builtin_run_now_triggers_a_dream_run_and_calendar_changed() {
     );
     // 真起了做梦：DreamRun 至少一条（模型端点不可达时也记 failed，不丢记录）。
     let store = memory::MemoryStore::open(data.join("memory.sqlite")).expect("记忆库");
-    for _ in 0..200 {
-        let runs = store.dream_runs(5).unwrap_or_default();
-        if !runs.is_empty() {
-            host.shutdown().await;
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("立即跑一次之后没有 DreamRun 记录");
+    crate::common::wait_for("立即跑一次之后的 DreamRun 记录", || {
+        !store.dream_runs(5).unwrap_or_default().is_empty()
+    })
+    .await;
+    host.shutdown().await;
 }
 
 #[tokio::test]
@@ -522,20 +518,15 @@ async fn card_act_records_the_kind_turn_that_proposed_it() {
     .expect("发一句让根会话开一轮");
     let session_id = host.info().session_id.expect("根会话");
     let id = session::SessionId::parse(&session_id).expect("会话 id");
-    let mut saw_turn = false;
-    for _ in 0..100 {
-        if session::SessionStore::open_read_only(data, &id).is_ok_and(|store| {
+    crate::common::wait_for("根会话开出一轮", || {
+        session::SessionStore::open_read_only(data, &id).is_ok_and(|store| {
             store
                 .events()
                 .iter()
                 .any(|event| matches!(&event.kind, session::EventKind::TurnStart { .. }))
-        }) {
-            saw_turn = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(saw_turn, "根会话没有开出一轮");
+        })
+    })
+    .await;
 
     let registry = ActionRegistry::settings(data.to_path_buf(), None);
     let create = registry.get("create_appointment").expect("create 动作");

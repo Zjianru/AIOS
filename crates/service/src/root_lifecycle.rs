@@ -495,6 +495,7 @@ impl RootHost {
                             clippy::let_underscore_must_use,
                             reason = "下游订阅端已关时继续消费到源关闭；事件已从源广播"
                         )]
+                        crate::notify_test_waiters();
                         let _ = agent_tx.send(event);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -587,6 +588,7 @@ impl RootHost {
                             clippy::let_underscore_must_use,
                             reason = "下游订阅端已关时继续消费到源关闭；事件已从源广播"
                         )]
+                        crate::notify_test_waiters();
                         let _ = tx.send(event);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1231,6 +1233,7 @@ impl RootHost {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or_default();
+        crate::notify_test_waiters();
         if let Err(error) = self.events.send(crate::protocol::ServiceEvent {
             seq: 0,
             time: now,

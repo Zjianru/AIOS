@@ -212,19 +212,8 @@ async fn g1_filling_the_chain_appends_one_static_notice() {
     }))
     .await
     .expect("send");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // 先等前一轮收尾，再填链。
-    for _ in 0..300 {
-        let status = host
-            .dispatch(Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let status = serde_json::to_value(&status).unwrap();
-        if status["object"]["running"] == serde_json::json!(false) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    // 先等前一轮收尾，再填链（agent idle 是事件驱动）。
+    host.wait_agent_idle().await;
     host.dispatch(Call::SettingsUpdate(SettingsUpdateRequest {
         vision_models: Some(vec![VisionModelRefView {
             connection: "v1".to_owned(),

@@ -2412,6 +2412,7 @@ impl TaskRuntime {
     }
 
     pub(crate) fn wake(&self) {
+        crate::notify_test_waiters();
         self.notify.notify_one();
     }
 
@@ -4277,6 +4278,7 @@ impl TaskRuntime {
 
     /// 宿主移除后通知页面重读页头。
     fn notify_changed(&self, task_id: &TaskId) {
+        crate::notify_test_waiters();
         drop(self.changed.send(task_id.as_str().to_owned()));
     }
 

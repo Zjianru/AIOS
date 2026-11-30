@@ -16,13 +16,7 @@ fn now_ms() -> i64 {
 }
 
 async fn wait_until(label: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..240 {
-        if check() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("等不到：{label}");
+    crate::common::wait_for(label, &mut check).await;
 }
 
 fn create_task(data: &std::path::Path) -> tasks::TaskId {

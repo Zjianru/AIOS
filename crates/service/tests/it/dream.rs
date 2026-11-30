@@ -70,56 +70,40 @@ async fn send(root: &service::RootHost, id: &str, text: &str) {
 
 /// 启动那一次做梦检查是异步的：等它收尾再发消息，免得和回合结束的触发抢。
 async fn wait_startup_check(root: &service::RootHost) {
-    for _ in 0..500 {
-        if root.dream_checks_settled() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("等启动的做梦检查收尾超时");
+    let mut settled = false;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        settled = root.dream_checks_settled();
+        settled
+    })
+    .await;
 }
 
 async fn wait_idle(root: &service::RootHost) {
-    for _ in 0..1000 {
-        let response = root
-            .dispatch(service::Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let service::Response::Status(status) = response else {
-            panic!("expected Status");
-        };
-        if !status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("等根会话空闲超时");
+    root.wait_agent_idle().await;
 }
 
 async fn wait_card(data: &Path, kind: &str) -> session::Event {
-    for _ in 0..1000 {
-        if let Some(event) = crate::common::read_root_events(data)
+    let mut found = None;
+    crate::common::wait_for("做梦卡", || {
+        found = crate::common::read_root_events(data)
             .into_iter()
             .find(|event| {
                 matches!(&event.kind, session::EventKind::MemoryCard { kind: got, .. } if got == kind)
-            })
-        {
-            return event;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("等不到 {kind} 卡");
+            });
+        found.is_some()
+    })
+    .await;
+    found.expect("等到了卡")
 }
 
 async fn wait_runs(data: &Path, at_least: usize) -> Vec<memory::types::DreamRun> {
-    for _ in 0..1000 {
-        let runs = dream_store(data).dream_runs(20).unwrap();
-        if runs.len() >= at_least {
-            return runs;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("等不到做梦记录");
+    let mut runs = Vec::new();
+    crate::common::wait_for("做梦记录", || {
+        runs = dream_store(data).dream_runs(20).unwrap();
+        runs.len() >= at_least
+    })
+    .await;
+    runs
 }
 
 fn apply_args(changes: serde_json::Value) -> String {
@@ -247,14 +231,14 @@ async fn dream_rejects_three_invalid_changes_and_keeps_the_previous_version() {
     wait_startup_check(&root).await;
     send(&root, "dream-invalid-user", "今天先这样").await;
     wait_idle(&root).await;
-    let mut runs = wait_runs(data.path(), 1).await;
-    for _ in 0..1000 {
-        if runs[0].outcome != "running" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        runs = dream_store(data.path()).dream_runs(20).unwrap();
-    }
+    wait_runs(data.path(), 1).await;
+    crate::common::wait_for("做梦 run 收尾", || {
+        dream_store(data.path())
+            .dream_runs(20)
+            .is_ok_and(|runs| runs.first().is_some_and(|run| run.outcome != "running"))
+    })
+    .await;
+    let runs = dream_store(data.path()).dream_runs(20).unwrap();
     assert_eq!(runs[0].outcome, "failed", "三次不过保留上一版、run failed");
     assert!(
         runs[0].error.contains("3 次"),
@@ -383,13 +367,12 @@ async fn dream_runs_only_one_at_a_time() {
     wait_startup_check(&root).await;
     send(&root, "dream-once-user", "整理吧").await;
     // 直接等 run 行变成 running（不靠 status/时间窗），再点「马上整理」。
-    for _ in 0..500 {
-        let runs = dream_store(data.path()).dream_runs(5).unwrap();
-        if runs.first().is_some_and(|run| run.outcome == "running") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_for("run 行该是 running", || {
+        dream_store(data.path())
+            .dream_runs(5)
+            .is_ok_and(|runs| runs.first().is_some_and(|run| run.outcome == "running"))
+    })
+    .await;
     let runs = dream_store(data.path()).dream_runs(5).unwrap();
     assert_eq!(
         runs.first().map(|run| run.outcome.as_str()),
@@ -718,12 +701,7 @@ async fn dream_reads_only_after_the_last_window() {
     wait_startup_check(&root).await;
     assert_eq!(root.dream_now().unwrap(), "开始整理");
     wait_runs(data.path(), 1).await;
-    for _ in 0..500 {
-        if root.dream_checks_settled() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_for("做梦检查收尾", || root.dream_checks_settled()).await;
     let requests = server.received_requests().await.unwrap();
     let dream_bodies: Vec<String> = requests
         .iter()
@@ -781,24 +759,19 @@ async fn overlapping_checks_still_settle() {
         })
         .unwrap();
     assert_eq!(root.dream_now().unwrap(), "开始整理");
-    for _ in 0..400 {
-        if !dream_store(data.path()).dream_runs(10).unwrap().is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_for("做梦记录出现", || {
+        dream_store(data.path())
+            .dream_runs(10)
+            .is_ok_and(|runs| !runs.is_empty())
+    })
+    .await;
     assert!(
         !dream_store(data.path()).dream_runs(10).unwrap().is_empty(),
         "做梦该已经开始"
     );
     assert!(!root.dream_checks_settled(), "做梦在跑，检查还没收尾");
     root.dream_check();
-    for _ in 0..1000 {
-        if root.dream_checks_settled() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    crate::common::wait_for("做梦检查收尾", || root.dream_checks_settled()).await;
     assert!(
         root.dream_checks_settled(),
         "重叠触发的检查早退也要记 finished，否则 checks_settled 永远 false"
@@ -889,12 +862,7 @@ async fn undoing_a_correction_and_merge_marks_the_run_revoked() {
     assert_eq!(root.dream_now().unwrap(), "开始整理");
     let runs = wait_runs(data.path(), 1).await;
     let run_id = runs[0].id.clone();
-    for _ in 0..500 {
-        if root.dream_checks_settled() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_for("做梦检查收尾", || root.dream_checks_settled()).await;
     wait_startup_check(&root).await;
 
     let read_page = async |run_id: String| {
@@ -985,12 +953,7 @@ async fn dream_with_no_changes_is_done_not_revoked() {
     assert_eq!(root.dream_now().unwrap(), "开始整理");
     let runs = wait_runs(data.path(), 1).await;
     let run_id = runs[0].id.clone();
-    for _ in 0..500 {
-        if root.dream_checks_settled() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_for("做梦检查收尾", || root.dream_checks_settled()).await;
     let response = root
         .dispatch(service::Call::MemoryRead(service::MemoryReadRequest {
             scope: None,
@@ -1105,12 +1068,7 @@ async fn undoing_a_new_note_run_marks_the_card_revoked() {
     assert_eq!(root.dream_now().unwrap(), "开始整理");
     let runs = wait_runs(data.path(), 1).await;
     let run_id = runs[0].id.clone();
-    for _ in 0..500 {
-        if root.dream_checks_settled() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    crate::common::wait_for("做梦检查收尾", || root.dream_checks_settled()).await;
     let read_page = async |run_id: String| {
         let response = root
             .dispatch(service::Call::MemoryRead(service::MemoryReadRequest {

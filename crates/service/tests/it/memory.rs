@@ -81,11 +81,16 @@ async fn kind_root_request_contains_about_you_and_index() {
     })
     .await
     .unwrap();
-    for _ in 0..100 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
         if !server.received_requests().await.unwrap().is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("应有 Kind 请求"),
+        }
     }
     let requests = server.received_requests().await.unwrap();
     assert!(!requests.is_empty(), "应有 Kind 请求");
@@ -400,19 +405,15 @@ async fn search_tool_end_to_end_finds_indexed_conversation() {
     .unwrap();
     root.agent.idle().await;
     // 索引由转发端异步写：等这条对话真的可搜，再让模型搜。
-    let mut indexed = false;
-    for _ in 0..300 {
-        let hits = memory.store().search("周报格式", 10).unwrap_or_default();
-        if hits
+    crate::common::wait_for("Kind 对话应被索引", || {
+        memory
+            .store()
+            .search("周报格式", 10)
+            .unwrap_or_default()
             .iter()
             .any(|hit| matches!(hit, memory::types::SearchHit::Conversation { .. }))
-        {
-            indexed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(indexed, "Kind 对话应被索引");
+    })
+    .await;
 
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -541,20 +542,7 @@ async fn send_page_turn(root: &service::RootHost, id: &str, text: &str) {
     }))
     .await
     .expect("send");
-    for _ in 0..1000 {
-        let response = root
-            .dispatch(service::Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let service::Response::Status(status) = response else {
-            panic!("expected Status");
-        };
-        if !status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("等根会话空闲超时");
+    root.wait_agent_idle().await;
 }
 
 #[tokio::test]

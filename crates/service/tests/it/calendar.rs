@@ -13,13 +13,7 @@ fn now_ms() -> i64 {
 }
 
 async fn wait_until(label: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..240 {
-        if check() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("等不到：{label}");
+    crate::common::wait_for(label, &mut check).await;
 }
 
 fn appointment(
@@ -725,8 +719,9 @@ async fn resume_from_paused_wakes_a_pump_that_was_sleeping() {
     }))
     .await
     .expect("恢复");
-    let deadline = std::time::Duration::from_millis(1_500);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1_500);
     loop {
+        let notified = service::test_wake::NOTIFY.notified();
         if store
             .runs(&due.id)
             .unwrap()
@@ -735,12 +730,13 @@ async fn resume_from_paused_wakes_a_pump_that_was_sleeping() {
         {
             break;
         }
-        assert!(
-            started.elapsed() < deadline,
-            "恢复没有及时叫醒泵（{:?} 还没送）",
-            started.elapsed()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!(
+                "恢复没有及时叫醒泵（{:?} 还没送）",
+                started.elapsed()
+            ),
+        }
     }
     host.shutdown().await;
 }

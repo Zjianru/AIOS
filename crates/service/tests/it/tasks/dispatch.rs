@@ -2,17 +2,9 @@
 
 use super::*;
 
+/// 等条件完成：宿主/任务/会话有事实变化就重查（common::wait_for），不再按次数轮询。
 pub(super) async fn wait_until(label: &str, mut check: impl FnMut() -> bool) {
-    // 和 common::wait_turns 同一预算：全量默认并发下，第二次 Attempt/重启卡
-    // 的完成能到 20 秒量级；18 秒会把合法完成误判成红，60 秒留同一余量。
-    // 重启/停止两个模块还用 threads-required 占满测试槽（见 .config/nextest.toml）。
-    for _ in 0..3000 {
-        if check() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("等不到：{label}");
+    crate::common::wait_for(label, &mut check).await;
 }
 
 /// 页面「停下这一轮」的调用；测试只关心响应。

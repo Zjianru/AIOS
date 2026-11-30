@@ -1925,9 +1925,11 @@ fn model_row(id: &str, context_window: u64) -> credentials::ModelRow {
     }
 }
 
-/// 轮询 mock 收到至少 n 个请求（D57：不拿固定 sleep 等结果）。
+/// 等 mock 收到至少 n 个请求：请求到达/宿主事件都会叫醒重查，不按时间轮询。
 async fn wait_for_requests(server: &MockServer, n: usize) {
-    for _ in 0..600 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
         let received = server
             .received_requests()
             .await
@@ -1936,9 +1938,11 @@ async fn wait_for_requests(server: &MockServer, n: usize) {
         if received >= n {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等待 mock 收到 {n} 个请求超时"),
+        }
     }
-    panic!("等待 mock 收到 {n} 个请求超时");
 }
 
 /// 等一轮真正结束：等 agent 的 idle（事件驱动，不按时间轮询）。
@@ -1946,15 +1950,19 @@ async fn wait_host_idle(host: &RootHost) {
     host.wait_agent_idle().await;
 }
 
-/// 轮询上下文占用变成期望值（usage 事件由转发任务异步落进 context）。
+/// 等上下文占用变成期望值：宿主事件叫醒重查，不按时间轮询。
 async fn wait_context_used(host: &RootHost, used: u64) {
-    for _ in 0..600 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
         if stats_of(host).await.context_used == used {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等待 context used 变成 {used} 超时"),
+        }
     }
-    panic!("等待 context used 变成 {used} 超时");
 }
 
 async fn stats_of(host: &RootHost) -> service::stats::SessionStats {

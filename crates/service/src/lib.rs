@@ -4,6 +4,25 @@
 //! 本文件只声明模块并 re-export 对外面，载体（web/cli）只从 crate 根取名字。
 
 pub mod actions;
+
+/// 测试/调试构建里的「有事实变化」唤醒：tests 等条件靠它，不按时间轮询。
+#[cfg(any(test, debug_assertions))]
+pub mod test_wake {
+    use std::sync::LazyLock;
+
+    pub static NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+    /// 宿主/任务/会话有变化时叫醒所有等待者；等待者自己重查条件。
+    pub fn poke() {
+        NOTIFY.notify_waiters();
+    }
+}
+
+/// 正式构建里是空的；调用点不用写 cfg。
+pub(crate) fn notify_test_waiters() {
+    #[cfg(any(test, debug_assertions))]
+    test_wake::poke();
+}
 /// 旧 e2e 回放兼容总开关（只由假模型 e2e 进程设置；产品/真 key 不设）。
 /// 编译期隔离：release 里连读取环境变量的代码都不编进来。
 #[cfg(debug_assertions)]

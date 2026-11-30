@@ -1010,9 +1010,8 @@ async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
         )))
         .await
         .expect("发送");
-    let mut card2 = false;
-    for _ in 0..900 {
-        if crate::common::read_root_events(fixture.data())
+    crate::common::wait_for("第二张改要求卡", || {
+        crate::common::read_root_events(fixture.data())
             .iter()
             .any(|event| {
                 matches!(
@@ -1022,13 +1021,8 @@ async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
                             && meta.as_ref().is_some_and(|meta| meta.get("card").is_some())
                 )
             })
-        {
-            card2 = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(card2, "第二张改要求卡");
+    })
+    .await;
 
     fixture.router.push_thin_for(
         task_id.as_str(),
@@ -1209,24 +1203,13 @@ async fn task_accept_constraints_must_be_verbatim_user_words() {
         .await;
     assert_eq!(task.current_constraints(), ["改一下"]);
     // 任务包第一条 assignment 的 ledger 字段带着这条约束（ThinAgent 能看到）。
-    let mut assignment = String::new();
-    for _ in 0..250 {
-        let latest = tasks_store(fixture.data())
-            .task(&task.id)
-            .unwrap()
-            .expect("任务还在");
-        let Some(conversation) = latest
+    let read_assignment = || -> Option<String> {
+        let latest = tasks_store(fixture.data()).task(&task.id).ok().flatten()?;
+        let conversation = latest
             .latest_attempt()
-            .and_then(|attempt| attempt.conversation.clone())
-        else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            continue;
-        };
-        let id = session::SessionId::parse(conversation.as_str()).expect("会话 id");
-        let Ok(log) = session::SessionStore::open_read_only(fixture.data(), &id) else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            continue;
-        };
+            .and_then(|attempt| attempt.conversation.clone())?;
+        let id = session::SessionId::parse(conversation.as_str()).ok()?;
+        let log = session::SessionStore::open_read_only(fixture.data(), &id).ok()?;
         let text_of = |message: &model::Message| -> Option<String> {
             let text = message
                 .content
@@ -1239,18 +1222,14 @@ async fn task_accept_constraints_must_be_verbatim_user_words() {
                 );
             (text.trim_start().starts_with('{') && text.contains("ledger")).then_some(text)
         };
-        let found = log.events().iter().find_map(|event| match &event.kind {
+        log.events().iter().find_map(|event| match &event.kind {
             session::EventKind::UserMessage { message, .. } => text_of(message),
             session::EventKind::InboxSpliced { inserted, .. } => inserted.iter().find_map(&text_of),
             _ => None,
-        });
-        if let Some(text) = found {
-            assignment = text;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!assignment.is_empty(), "没等到 assignment");
+        })
+    };
+    crate::common::wait_for("assignment", || read_assignment().is_some()).await;
+    let assignment = read_assignment().expect("没等到 assignment");
     let package: Value = serde_json::from_str(&assignment).expect("assignment JSON");
     let ledger = package["ledger"].as_str().expect("assignment 带 ledger");
     assert!(ledger.contains("「改一下」"), "{ledger}");

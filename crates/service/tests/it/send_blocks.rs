@@ -60,38 +60,40 @@ fn request(content: &str) -> SendRequest {
 
 /// 等日志里出现 user/message 并返回它的块（send 后 step 开始时写）。
 async fn wait_user_blocks(host: &RootHost, data_dir: &Path) -> Vec<model::ContentBlock> {
-    for _ in 0..200 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let status = host
-            .dispatch(Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let json = serde_json::to_value(&status).unwrap();
-        let Some(session_id) = json["object"]["sessionId"].as_str() else {
-            continue;
-        };
-        let Ok(id) = session::SessionId::parse(session_id) else {
-            continue;
-        };
-        let Ok(store) = session::SessionStore::open_read_only(data_dir, &id) else {
-            continue;
-        };
-        if let Some(message) = store.events().iter().find_map(|event| match &event.kind {
-            session::EventKind::UserMessage { message, .. }
-                if matches!(
-                    &message.source,
-                    model::MessageSource::User { rpc_id: Some(rpc_id) }
-                        if rpc_id.starts_with("req-")
-                ) =>
-            {
-                Some(message.clone())
-            }
-            _ => None,
-        }) {
-            return message.content;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        if let Some(content) = user_blocks_now(host, data_dir).await {
+            return content;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等不到 user/message"),
         }
     }
-    panic!("等不到 user/message");
+}
+
+async fn user_blocks_now(host: &RootHost, data_dir: &Path) -> Option<Vec<model::ContentBlock>> {
+    let status = host
+        .dispatch(Call::Status(service::StatusRequest {}))
+        .await
+        .expect("status");
+    let json = serde_json::to_value(&status).unwrap();
+    let session_id = json["object"]["sessionId"].as_str()?;
+    let id = session::SessionId::parse(session_id).ok()?;
+    let store = session::SessionStore::open_read_only(data_dir, &id).ok()?;
+    store.events().iter().find_map(|event| match &event.kind {
+        session::EventKind::UserMessage { message, .. }
+            if matches!(
+                &message.source,
+                model::MessageSource::User { rpc_id: Some(rpc_id) }
+                    if rpc_id.starts_with("req-")
+            ) =>
+        {
+            Some(message.content.clone())
+        }
+        _ => None,
+    })
 }
 
 #[tokio::test]

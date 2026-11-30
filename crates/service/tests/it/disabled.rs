@@ -688,8 +688,7 @@ async fn 屏蔽正在跑的一轮时以钩子停下并保留已做的和排队�
     set_disabled(&root, vec![]).await;
     drop(root);
     let reopened = host(dir.path(), &server.base_url()).await;
-    let mut queued_completed = false;
-    for _ in 0..600 {
+    let queued_completed = || {
         let snapshot = session::SessionStore::open_read_only(dir.path(), &id).expect("snapshot");
         let mut after_queue = false;
         for event in snapshot.events() {
@@ -707,18 +706,13 @@ async fn 屏蔽正在跑的一轮时以钩子停下并保留已做的和排队�
                 session::EventKind::TurnEnd {
                     reason: session::TurnEndReason::Completed,
                     ..
-                } if after_queue => {
-                    queued_completed = true;
-                }
+                } if after_queue => return true,
                 _ => {}
             }
         }
-        if queued_completed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(queued_completed, "重开会话领取排队的消息并跑完");
+        false
+    };
+    crate::common::wait_for("重开会话领取排队的消息并跑完", queued_completed).await;
     wait_host_idle(&reopened).await;
 }
 
@@ -872,11 +866,16 @@ async fn 跨连接切换后屏蔽判断用根会话冻结的连接不用当前�
 
     send(&root, "r1", "用 A 跑一轮").await;
     wait_host_running(&root).await;
-    for _ in 0..600 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
         if request_count(&server).await == 1 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("A 的一轮已经出站"),
+        }
     }
     let requests = server.received_requests().await.expect("请求记录");
     assert_eq!(requests.len(), 1, "A 的一轮已经出站");

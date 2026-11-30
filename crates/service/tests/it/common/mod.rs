@@ -10,6 +10,41 @@ use model::{DEFAULT_CONTEXT_WINDOW, DeepSeekConfig, Effort};
 use service::{RootHost, RootSessionOptions};
 use wiremock::{Request, Respond, ResponseTemplate};
 
+/// 等一个测试条件：宿主/任务/会话有任何事实变化就叫醒重查，不按时间轮询。
+/// 条件的来源不在这些信号里时由 60 秒兜底报出标签，避免无声挂住。
+pub async fn wait_for(label: &str, mut check: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        if check() {
+            return;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等不到：{label}"),
+        }
+    }
+}
+
+/// 等一个异步检查成立（比如要 dispatch/读 mock 请求），唤醒机制同 wait_for。
+pub async fn wait_for_async<F, Fut>(label: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        if check().await {
+            return;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等不到：{label}"),
+        }
+    }
+}
+
 /// 测试凭证来源：签发固定 test-key；屏蔽判断走产品同一张表。
 pub struct TestCredential {
     data_dir: std::path::PathBuf,
@@ -137,33 +172,35 @@ pub fn read_root_events(data_dir: &Path) -> Vec<session::Event> {
 
 /// 等这一条根会话日志里至少收尾了 turns 轮，返回当时的全部事件。
 pub async fn wait_turns(host: &RootHost, data_dir: &Path, turns: usize) -> Vec<session::Event> {
-    // T054：整套并发跑（工具/进程类用例抢占）时第一轮收尾可能超过 12 秒；给到 60 秒。
-    for _ in 0..3000 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let status = host
-            .dispatch(service::Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let json = serde_json::to_value(&status).expect("status json");
-        let Some(session_id) = json["object"]["sessionId"].as_str() else {
-            continue;
-        };
-        let Ok(id) = session::SessionId::parse(session_id) else {
-            continue;
-        };
-        let Ok(store) = session::SessionStore::open_read_only(data_dir, &id) else {
-            continue;
-        };
-        let events = store.events().to_vec();
-        let ended = events
-            .iter()
-            .filter(|event| matches!(event.kind, session::EventKind::TurnEnd { .. }))
-            .count();
-        if ended >= turns {
+    // 不按时间轮询：每次根会话/任务有事实变化就重查一次会话日志。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        if let Some(events) = turns_now(host, data_dir, turns).await {
             return events;
         }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等不到第 {turns} 轮收尾"),
+        }
     }
-    panic!("等不到第 {turns} 轮收尾");
+}
+
+async fn turns_now(host: &RootHost, data_dir: &Path, turns: usize) -> Option<Vec<session::Event>> {
+    let status = host
+        .dispatch(service::Call::Status(service::StatusRequest {}))
+        .await
+        .expect("status");
+    let json = serde_json::to_value(&status).expect("status json");
+    let session_id = json["object"]["sessionId"].as_str()?;
+    let id = session::SessionId::parse(session_id).ok()?;
+    let store = session::SessionStore::open_read_only(data_dir, &id).ok()?;
+    let events = store.events().to_vec();
+    let ended = events
+        .iter()
+        .filter(|event| matches!(event.kind, session::EventKind::TurnEnd { .. }))
+        .count();
+    (ended >= turns).then_some(events)
 }
 
 /// 按脚本顺序回放（第 N 次请求拿第 N 个响应；耗尽回 500，不静默复用）。

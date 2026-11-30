@@ -2302,7 +2302,8 @@ async fn graph_restart_interrupts_running_child_but_not_root_or_waiting_sibling(
             break;
         }
         drop(host);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // 写锁在旧宿主 Drop 后由运行时释放；让出一拍再试，不睡固定时长。
+        tokio::task::yield_now().await;
     }
     assert!(reopened, "重开根宿主 250 次都没到 RootState::Ok");
 }
@@ -2401,7 +2402,8 @@ async fn task_continue_on_blocked_gate_reruns_with_after_report_cause() {
                 break;
             }
             Err(error) if error.to_string().contains("稍后再试") => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                // 会话写锁收尾是宿主事实；让出一拍再试，不睡固定时长。
+                tokio::task::yield_now().await;
             }
             Err(error) => panic!("门重跑失败：{error}"),
         }
@@ -2528,19 +2530,15 @@ async fn update_gate_commands_act_stops_a_running_gate_then_reruns_the_new_comma
         store.complete_effect(&claim).unwrap();
     }
     runtime.set_pump_paused(false);
-    let mut running = false;
-    for _ in 0..300 {
-        let current = store.task(&gate.id).unwrap().unwrap();
-        if current
+    crate::common::wait_for("门应在跑 sleep 3", || {
+        store
+            .task(&gate.id)
+            .unwrap()
+            .unwrap()
             .latest_attempt()
             .is_some_and(|attempt| attempt.ended_at.is_none())
-        {
-            running = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(running, "门应在跑 sleep 3，方便测先停");
+    })
+    .await;
 
     let actions = ActionRegistry::settings(fixture.data().to_path_buf(), None);
     let action = actions.get("update_gate_commands").expect("动作已登记");
@@ -2556,23 +2554,18 @@ async fn update_gate_commands_act_stops_a_running_gate_then_reruns_the_new_comma
         .expect("改命令要成功");
     assert!(outcome.summary.contains("第 2 版"), "{}", outcome.summary);
 
-    let mut updated = None;
-    for _ in 0..400 {
+    crate::common::wait_for("第 2 版应跑出新报告", || {
         let current = store.task(&gate.id).unwrap().unwrap();
-        if current.commands_version() == 2
+        current.commands_version() == 2
             && current
                 .reports
                 .iter()
                 .filter(|report| report.origin == ReportOrigin::Program)
                 .count()
                 >= 2
-        {
-            updated = Some(current);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let updated = updated.expect("第 2 版应跑出新报告");
+    })
+    .await;
+    let updated = store.task(&gate.id).unwrap().unwrap();
     assert_eq!(
         updated
             .gate_commands()

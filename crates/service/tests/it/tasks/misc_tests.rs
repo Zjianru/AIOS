@@ -93,17 +93,19 @@ async fn task_stream_is_live_while_the_task_is_running() {
     let mut ids = store.task_ids().unwrap();
     let task_id = ids.remove(0);
 
-    let mut opened = None;
-    for _ in 0..200 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let (last, mut live) = loop {
+        let notified = service::test_wake::NOTIFY.notified();
         if let Ok(stream) = host.task_stream(task_id.as_str(), 0).await
             && let Some(live) = stream.live
         {
-            opened = Some((stream.follow.last_seq, live));
-            break;
+            break (stream.follow.last_seq, live);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let (last, mut live) = opened.expect("任务在跑时要能接上 live 订阅");
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("任务在跑时要能接上 live 订阅"),
+        }
+    };
 
     let event = tokio::time::timeout(Duration::from_secs(5), live.events.recv())
         .await
@@ -185,7 +187,8 @@ async fn task_continue_rejects_without_cause_or_while_running() {
                 break;
             }
             Err(error) if error.to_string().contains("没有空位或会话还在收尾") => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // 席位/收尾是宿主事实，有变化会叫醒等待者；让出一拍再试，不睡固定时长。
+                tokio::task::yield_now().await;
             }
             Err(error) => panic!("第一次接着做：{error}"),
         }
@@ -502,9 +505,8 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
         }))
         .await
         .expect("带结果卡发消息");
-    let mut card1 = false;
-    for _ in 0..900 {
-        if crate::common::read_root_events(fixture.data())
+    crate::common::wait_for("Kind 提出改要求卡", || {
+        crate::common::read_root_events(fixture.data())
             .iter()
             .any(|event| {
                 matches!(
@@ -514,13 +516,8 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
                             && meta.as_ref().is_some_and(|meta| meta.get("card").is_some())
                 )
             })
-        {
-            card1 = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(card1, "Kind 提出改要求卡");
+    })
+    .await;
 
     // 模型收到的请求里有那行文字（排在用户文字前面）。
     let expected =

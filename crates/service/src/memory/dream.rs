@@ -200,6 +200,7 @@ impl DreamRuntime {
     }
 
     fn notify_changed(&self) {
+        crate::notify_test_waiters();
         let hook = self
             .changed_hook
             .lock()
@@ -249,11 +250,14 @@ impl DreamRuntime {
         if self.running.swap(true, Ordering::SeqCst) {
             // 早退也是一次检查的结束：不记的话 checks_settled 永远为 false，等启动检查会挂。
             self.checks_finished.fetch_add(1, Ordering::SeqCst);
+            crate::notify_test_waiters();
             return DreamCheck::Running;
         }
         let outcome = self.check_inner(trigger).await;
         self.running.store(false, Ordering::SeqCst);
         self.checks_finished.fetch_add(1, Ordering::SeqCst);
+        // 计数改完再叫醒：等待者看到的是已经收尾的状态，不会醒来又睡死。
+        crate::notify_test_waiters();
         outcome
     }
 
