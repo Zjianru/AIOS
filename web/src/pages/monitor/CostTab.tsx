@@ -272,7 +272,11 @@ export function CostTab() {
   const commands = (snapshot?.commands ?? []).filter(
     (row) => matchesProject(row.projectId, projectFilter) && !(projectFilter && row.isKind),
   );
-  const rings = snapshot?.rings;
+  // 选了项目时读这个项目自己的时间环（快照按项目各给一份，Kind 对话不算进项目）。
+  const projectRings = projectFilter
+    ? snapshot?.projectRings?.find((row) => row.projectId === projectFilter)?.rings
+    : undefined;
+  const rings = projectRings ?? snapshot?.rings;
 
   const dayGroups = useMemo(() => {
     const groups = new Map<string, { key: string; name: string; color: string; value: number }>();
@@ -316,19 +320,17 @@ export function CostTab() {
     ? (priced.length ? priced.reduce((sum, value) => sum + value, 0) : null)
     : (rings?.costUsd ?? null);
   const partial = projectFilter ? tasks.some((task) => task.costUsd == null || task.unpriced) : (rings?.unpriced ?? false);
-  const tokens = projectFilter ? rowStats.input + rowStats.output : (rings?.tokens ?? 0);
+  const tokens = rings?.tokens ?? (projectFilter ? rowStats.input + rowStats.output : 0);
   const cacheHit = formatCacheHitPercent(rowStats.cacheRead, rowStats.input);
-  const busyMs = projectFilter ? null : (rings?.busyMs ?? (rings ? rings.requestMs + rings.toolMs + rings.commandMs : null));
+  const busyMs = rings?.busyMs ?? (rings ? rings.requestMs + rings.toolMs + rings.commandMs : null);
   // 五段照设计稿：等首字/没采到内核没有这个数，画 0 并在名字里照实写；不补假数。
-  const timeParts = projectFilter
-    ? []
-    : [
-        { key: 'ttft', name: '等首字（没采到）', value: 0, color: 'var(--line-2)' },
-        { key: 'gen', name: '模型生成', value: rings?.requestMs ?? 0, color: MODEL_COLOR },
-        { key: 'tool', name: '工具', value: rings?.toolMs ?? 0, color: TOOL_COLOR },
-        { key: 'cmd', name: '命令', value: rings?.commandMs ?? 0, color: CMD_COLOR },
-        { key: 'unknown', name: '没采到', value: 0, color: 'var(--line-3)' },
-      ];
+  const timeParts = [
+    { key: 'ttft', name: '等首字（没采到）', value: 0, color: 'var(--line-2)' },
+    { key: 'gen', name: '模型生成', value: rings?.requestMs ?? 0, color: MODEL_COLOR },
+    { key: 'tool', name: '工具', value: rings?.toolMs ?? 0, color: TOOL_COLOR },
+    { key: 'cmd', name: '命令', value: rings?.commandMs ?? 0, color: CMD_COLOR },
+    { key: 'unknown', name: '没采到', value: 0, color: 'var(--line-3)' },
+  ];
   const durationOf = (task: MonitorTaskSummary) =>
     task.startedAt ? (task.endedAt ?? Date.now()) - task.startedAt : 0;
   const sortedTasks = [...tasks].sort((left, right) => {
@@ -389,7 +391,18 @@ export function CostTab() {
           }
         />
         <Kpi label="Token" value={formatTokens(tokens)} sub={'输入 ' + formatTokens(rowStats.input) + ' · 输出 ' + formatTokens(rowStats.output)} />
-        <Kpi label="缓存命中" value={cacheHit ?? <Missing what="没有输入" />} sub={'读缓存 ' + formatTokens(rowStats.cacheRead)} />
+        <Kpi
+          label="缓存命中"
+          value={
+            cacheHit ??
+            (rowStats.input === 0 ? (
+              <Missing what="没有输入" />
+            ) : (
+              <Missing what="没读到缓存" />
+            ))
+          }
+          sub={'读缓存 ' + formatTokens(rowStats.cacheRead)}
+        />
         <Kpi label="模型请求" value={rowStats.requests.toLocaleString('en-US')} sub={'工具调用 ' + tools.reduce((sum, row) => sum + row.requests, 0).toLocaleString('en-US') + ' 次'} />
         <Kpi
           label="在忙"

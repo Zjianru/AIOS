@@ -2,6 +2,7 @@
 import type { MonitorAnomaly } from "./MonitorAnomaly";
 import type { MonitorDay } from "./MonitorDay";
 import type { MonitorProject } from "./MonitorProject";
+import type { MonitorProjectRings } from "./MonitorProjectRings";
 import type { MonitorRange } from "./MonitorRange";
 import type { MonitorRings } from "./MonitorRings";
 import type { MonitorRunning } from "./MonitorRunning";
@@ -12,4 +13,8 @@ export type MonitorSnapshotResponse = { range: MonitorRange, timezone: string, g
 /**
  * 用户时区下按事件 time 落天的模型/工具/命令事实；范围外的天不出现。
  */
-days: Array<MonitorDay>, tasks: Array<MonitorTaskSummary>, projects: Array<MonitorProject>, models: Array<MonitorUsageRow>, tools: Array<MonitorUsageRow>, commands: Array<MonitorUsageRow>, rings: MonitorRings, anomalies: Array<MonitorAnomaly>, running: MonitorRunning, queue: Array<MonitorTaskSummary>, };
+days: Array<MonitorDay>, tasks: Array<MonitorTaskSummary>, projects: Array<MonitorProject>, models: Array<MonitorUsageRow>, tools: Array<MonitorUsageRow>, commands: Array<MonitorUsageRow>, rings: MonitorRings,
+/**
+ * 每个项目自己的时间环；Kind 对话不算进项目（10 篇 :561）。
+ */
+projectRings?: Array<MonitorProjectRings>, anomalies: Array<MonitorAnomaly>, running: MonitorRunning, queue: Array<MonitorTaskSummary>, };

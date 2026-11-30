@@ -127,7 +127,7 @@ impl RootHost {
                     .get(spec.id)
                     .cloned()
                     .unwrap_or_default();
-                let now = now_seconds();
+                let cooldown = crate::web::search::cooldown_until(&self.options.data_dir, spec.id);
                 WebSearchProviderView {
                     id: spec.id.to_owned(),
                     name: spec.name.to_owned(),
@@ -154,7 +154,7 @@ impl RootHost {
                         .collect(),
                     price_per_search: providers::price_per_search(spec.id).to_owned(),
                     domain_filter: providers::domain_filter(spec.id).is_some(),
-                    cooldown_until: (health.cooldown_until > now).then_some(health.cooldown_until),
+                    cooldown_until: cooldown,
                     last_failure: health.last_failure,
                 }
             })

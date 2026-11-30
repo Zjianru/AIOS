@@ -2876,6 +2876,14 @@ pub struct MonitorTaskSummary {
     pub context_window: u64,
 }
 
+/// 按项目分开的时间环（监控页选了项目时读这一份）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorProjectRings {
+    pub project_id: String,
+    pub rings: MonitorRings,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct MonitorProject {
     #[serde(rename = "projectId")]
@@ -2973,6 +2981,13 @@ pub struct MonitorSnapshotResponse {
     #[serde(default)]
     pub commands: Vec<MonitorUsageRow>,
     pub rings: MonitorRings,
+    /// 每个项目自己的时间环；Kind 对话不算进项目（10 篇 :561）。
+    #[serde(
+        rename = "projectRings",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub project_rings: Vec<MonitorProjectRings>,
     #[serde(default)]
     pub anomalies: Vec<MonitorAnomaly>,
     pub running: MonitorRunning,

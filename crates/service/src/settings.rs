@@ -368,6 +368,19 @@ fn read_file(data_dir: &Path) -> Result<Settings, String> {
     }
 }
 
+/// 进程内唯一的「读、改、写」入口：同一个 settings.json 的并发读改写串行化，
+/// 不会互相覆盖（health 连败计数、各设置写入都走这里）。
+pub fn update<T>(data_dir: &Path, change: impl FnOnce(&mut Settings) -> T) -> Result<T, String> {
+    static WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    let _guard = WRITE_LOCK
+        .lock()
+        .map_err(|_| "settings 写锁被毒化".to_owned())?;
+    let mut settings = load_for_write(data_dir)?;
+    let outcome = change(&mut settings);
+    save(data_dir, &settings)?;
+    Ok(outcome)
+}
+
 /// 原子写设置：临时文件 + fsync + rename + 目录 fsync，失败向上返回（credentials::atomic）。
 pub fn save(data_dir: &Path, settings: &Settings) -> Result<(), String> {
     let mut settings = settings.clone();

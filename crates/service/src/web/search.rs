@@ -157,6 +157,8 @@ struct SearchRun<'a> {
     skipped: Vec<String>,
     failures: Vec<String>,
     succeeded: bool,
+    /// 这一轮有没有改过 settings 里的来源 health（改了就要让宿主发 settings/changed）。
+    health_changed: bool,
 }
 
 impl<'a> SearchRun<'a> {
@@ -172,6 +174,7 @@ impl<'a> SearchRun<'a> {
             skipped: Vec::new(),
             failures: Vec::new(),
             succeeded: false,
+            health_changed: false,
         }
     }
 
@@ -272,9 +275,9 @@ impl<'a> SearchRun<'a> {
         }
         if let Some(error) = first_error.as_ref() {
             self.failures.push(format!("{}: {error:?}", row.spec.id));
-            record_failure(self.data_dir, row.spec.id, error);
+            self.health_changed |= record_failure(self.data_dir, row.spec.id, error);
         } else {
-            record_success(self.data_dir, row.spec.id);
+            self.health_changed |= record_success(self.data_dir, row.spec.id);
         }
         succeeded
     }
@@ -380,9 +383,11 @@ impl<'a> SearchRun<'a> {
             match failed.remove(row.spec.id) {
                 Some(error) => {
                     self.failures.push(format!("{}: {error:?}", row.spec.id));
-                    record_failure(self.data_dir, row.spec.id, &error);
+                    self.health_changed |= record_failure(self.data_dir, row.spec.id, &error);
                 }
-                None => record_success(self.data_dir, row.spec.id),
+                None => {
+                    self.health_changed |= record_success(self.data_dir, row.spec.id);
+                }
             }
         }
     }
@@ -414,6 +419,7 @@ impl<'a> SearchRun<'a> {
                 )),
             );
             result.meta = usage;
+            mark_health_changed(&mut result, self.health_changed);
             return result;
         }
         if !self.succeeded {
@@ -423,6 +429,7 @@ impl<'a> SearchRun<'a> {
             }
             let mut result = ToolResult::error(call_id, ToolFailure::plain(message));
             result.meta = usage;
+            mark_health_changed(&mut result, self.health_changed);
             return result;
         }
         let price = price_text(known_cost, unknown);
@@ -439,6 +446,7 @@ impl<'a> SearchRun<'a> {
         );
         let mut result = ToolResult::success(call_id, content);
         result.meta = usage;
+        mark_health_changed(&mut result, self.health_changed);
         result
     }
 }
@@ -663,6 +671,20 @@ fn now_seconds() -> u64 {
         .unwrap_or(0)
 }
 
+/// 工具改了来源 health 时，把「让宿主发 settings/changed」的旗子挂在结果 meta 上；
+/// 工具里只有 data_dir，宿主收到 tool/result 再发事件（页面开着就当场刷）。
+fn mark_health_changed(result: &mut ToolResult, changed: bool) {
+    if !changed {
+        return;
+    }
+    match &mut result.meta {
+        Some(serde_json::Value::Object(object)) => {
+            object.insert("settingsChanged".to_owned(), serde_json::json!(["web_search"]));
+        }
+        _ => result.meta = Some(serde_json::json!({ "settingsChanged": ["web_search"] })),
+    }
+}
+
 /// 搜之前的来源状态：从设置里读持久化的最近失败/冷却。
 pub(crate) fn provider_status(
     data_dir: &std::path::Path,
@@ -683,8 +705,9 @@ pub(crate) fn provider_status(
         .get(id)
         .cloned()
         .unwrap_or_default();
-    if health.cooldown_until > now_seconds() {
-        return format!("cooldown_until={}", health.cooldown_until);
+    // 「在不在冷却」只认 cooldown_until()，不再各判一次。
+    if let Some(until) = cooldown_until(data_dir, id) {
+        return format!("cooldown_until={until}");
     }
     if let Some(last) = health.last_failure {
         return format!("last_failure={last}");
@@ -712,43 +735,42 @@ pub(crate) fn cooldown_until(data_dir: &std::path::Path, id: &str) -> Option<u64
 }
 
 /// 记一次失败：连续 3 次进 10 分钟冷却；key 被拒只标最近失败，不进冷却。
-pub(crate) fn record_failure(data_dir: &std::path::Path, id: &str, error: &SearchError) {
-    let mut settings = match crate::settings::load_for_write(data_dir) {
-        Ok(settings) => settings,
-        Err(_) => return,
-    };
-    let now = now_seconds();
-    let entry = settings.web_search.health.entry(id.to_owned()).or_default();
-    if entry.cooldown_until != 0 && entry.cooldown_until <= now {
-        entry.cooldown_until = 0;
-        entry.failures = 0;
-    }
-    if !matches!(failure_kind(error), FailureKind::Auth) {
-        entry.failures += 1;
-        if entry.failures >= 3 {
-            entry.cooldown_until = now + 600;
+pub(crate) fn record_failure(data_dir: &std::path::Path, id: &str, error: &SearchError) -> bool {
+    let Ok(()) = crate::settings::update(data_dir, |settings| {
+        let now = now_seconds();
+        let entry = settings.web_search.health.entry(id.to_owned()).or_default();
+        if entry.cooldown_until != 0 && entry.cooldown_until <= now {
+            entry.cooldown_until = 0;
             entry.failures = 0;
         }
-    }
-    entry.last_failure = Some(format!("{error:?}"));
-    crate::settings::save(data_dir, &settings).ok();
+        if !matches!(failure_kind(error), FailureKind::Auth) {
+            entry.failures += 1;
+            if entry.failures >= 3 {
+                entry.cooldown_until = now + 600;
+                entry.failures = 0;
+            }
+        }
+        entry.last_failure = Some(format!("{error:?}"));
+    }) else {
+        return false;
+    };
+    true
 }
 
 /// 成功一次就把连败清零；保留最近一次失败原因供来源清单显示。
-pub(crate) fn record_success(data_dir: &std::path::Path, id: &str) {
-    let mut settings = match crate::settings::load_for_write(data_dir) {
-        Ok(settings) => settings,
-        Err(_) => return,
-    };
-    let now = now_seconds();
-    let Some(entry) = settings.web_search.health.get_mut(id) else {
-        return;
-    };
-    if entry.cooldown_until <= now {
-        entry.cooldown_until = 0;
-    }
-    entry.failures = 0;
-    crate::settings::save(data_dir, &settings).ok();
+pub(crate) fn record_success(data_dir: &std::path::Path, id: &str) -> bool {
+    crate::settings::update(data_dir, |settings| {
+        let now = now_seconds();
+        let Some(entry) = settings.web_search.health.get_mut(id) else {
+            return false;
+        };
+        if entry.cooldown_until <= now {
+            entry.cooldown_until = 0;
+        }
+        entry.failures = 0;
+        true
+    })
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -806,5 +828,32 @@ mod tests {
         record_success(dir.path(), "exa");
         assert_eq!(health(dir.path(), "exa").failures, 0);
         assert_eq!(cooldown_until(dir.path(), "exa"), None);
+    }
+
+    /// 并发写同一份 settings 的 health 不能丢：5 次失败里第 3 次进冷却清零，剩 2。
+    #[test]
+    fn concurrent_health_writes_are_serialized() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().to_path_buf();
+        std::thread::scope(|scope| {
+            for _ in 0..5 {
+                scope.spawn(|| {
+                    record_failure(&path, "exa", &SearchError::Http(500));
+                });
+            }
+        });
+        assert_eq!(health(dir.path(), "exa").failures, 2, "5 次写不能丢成 0/1/3");
+    }
+
+    #[test]
+    fn health_change_marks_tool_result_meta() {
+        let mut result = ToolResult::success("call".to_owned(), "ok".to_owned());
+        mark_health_changed(&mut result, false);
+        assert!(result.meta.is_none(), "没改 health 不挂旗");
+        mark_health_changed(&mut result, true);
+        assert_eq!(
+            result.meta.expect("要有 meta")["settingsChanged"],
+            serde_json::json!(["web_search"])
+        );
     }
 }

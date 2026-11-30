@@ -565,6 +565,24 @@ impl RootHost {
                         {
                             runtime.calendar_on_task_report(task_id);
                         }
+                        // 工具自报「改了 settings」（如联网搜索来源 health）：宿主替它发
+                        // settings/changed，页面开着就当场重读（工具里只有 data_dir）。
+                        if event.event_type == "tool/result"
+                            && let Some(keys) = event
+                                .data
+                                .get("meta")
+                                .and_then(|meta| meta.get("settingsChanged"))
+                                .and_then(serde_json::Value::as_array)
+                            && !keys.is_empty()
+                        {
+                            let _ = tx.send(ServiceEvent {
+                                seq: 0,
+                                time: 0,
+                                event_type: "settings/changed".to_owned(),
+                                data: serde_json::json!({ "keys": keys }),
+                                cause: None,
+                            });
+                        }
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "下游订阅端已关时继续消费到源关闭；事件已从源广播"
@@ -593,6 +611,7 @@ impl RootHost {
     }
 
     /// 测试钩子：模拟根会话里 Kind 说过一个绝对路径。
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub fn remember_local_path_for_test(&self, path: &str) {
         self.local_paths
@@ -669,6 +688,7 @@ impl RootHost {
     }
 
     /// 测试钩子：模拟服务内部发一条程序消息（origin=program，进 Kind 根会话投递队列）。
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub async fn send_program_message_for_test(
         &self,
@@ -688,6 +708,7 @@ impl RootHost {
     }
 
     /// 测试钩子：往根会话追加一条程序消息（origin=program，事实与 service 程序注入同一份）。
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub async fn append_program_message_for_test(
         &self,
