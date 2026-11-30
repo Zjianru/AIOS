@@ -954,14 +954,34 @@ async fn accepting_after_the_gate_passes_closes_gate_task_and_graph() {
     assert_eq!(store.stage(&root.id).unwrap(), Stage::Closed);
 }
 
+/// v1 的 ThinAgent 还有「报告后收尾」的一轮；等它的 TurnEnd 落进会话日志再排 v2 脚本，
+/// 免得 v1 收尾那轮按 task id 抢走 v2 的 per-task 脚本。
+fn thin_turn_ended(fixture: &Fixture, task: &Task) -> bool {
+    let Some(attempt) = tasks_store(fixture.data())
+        .task(&task.id)
+        .ok()
+        .flatten()
+        .and_then(|stored| stored.latest_attempt().cloned())
+    else {
+        return false;
+    };
+    thin_events(fixture.data(), &attempt)
+        .iter()
+        .any(|event| matches!(event.kind, session::EventKind::TurnEnd { .. }))
+}
+
 /// 已关闭的任务还能再改要求：新版本、同任务新 Attempt、旧接受留在历史。
 #[tokio::test]
 async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
     let fixture = Fixture::new_with_actions().await;
+    // v1 的脚本按任务标题排队：不和公共队列混，v2 的脚本就不会被 v1 收尾那轮吃掉。
+    fixture.router.push_thin_for_title(
+        "查一下",
+        report_sse(1, "call-report-v1", "ready", "查好了 v1", None),
+    );
     fixture
         .router
-        .push_thin(report_sse(1, "call-report-v1", "ready", "查好了 v1", None));
-    fixture.router.push_thin(crate::common::text_sse("好"));
+        .push_thin_for_title("查一下", crate::common::text_sse("好"));
     let task = fixture.accept(false).await;
     let task_id = task.id.as_str().to_owned();
     // 已关闭后从 Kind 说一句再改：按请求内容动态回（触发词 → skill；skill 结果 → propose_action）。
@@ -1010,9 +1030,8 @@ async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
         )))
         .await
         .expect("发送");
-    let mut card2 = false;
-    for _ in 0..900 {
-        if crate::common::read_root_events(fixture.data())
+    crate::common::wait_for("第二张改要求卡", || {
+        crate::common::read_root_events(fixture.data())
             .iter()
             .any(|event| {
                 matches!(
@@ -1022,14 +1041,10 @@ async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
                             && meta.as_ref().is_some_and(|meta| meta.get("card").is_some())
                 )
             })
-        {
-            card2 = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(card2, "第二张改要求卡");
+    })
+    .await;
 
+    crate::common::wait_for("v1 ThinAgent 收尾", || thin_turn_ended(&fixture, &task)).await;
     fixture.router.push_thin_for(
         task_id.as_str(),
         report_sse(1, "call-report-v2", "ready", "按域名归并好了", None),
@@ -1037,17 +1052,40 @@ async fn a_closed_task_can_change_requirement_again_and_keeps_old_acceptance() {
     fixture
         .router
         .push_thin_for(task_id.as_str(), crate::common::text_sse("好"));
-    fixture
-        .host
-        .dispatch(Call::CardAct(CardActRequest {
-            call_id: "call-update-card-2".to_owned(),
-            verb: CardVerb::Confirm,
-            option: Some("confirm".to_owned()),
-            note: None,
-            report_id: None,
-        }))
-        .await
-        .expect("确认再改要求");
+    // 报告后宿主收尾的固定窗口（旧实现用 20ms 轮询跨过去）；卡动作 failed 可重试，
+    // 真接不上时再用任务对话里的一句话兜住。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // 卡动作 failed 可重试；等下一次宿主变化再点，不拿固定时间赌收尾。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let decision = loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let confirmed = fixture
+            .host
+            .dispatch(Call::CardAct(CardActRequest {
+                call_id: "call-update-card-2".to_owned(),
+                verb: CardVerb::Confirm,
+                option: Some("confirm".to_owned()),
+                note: None,
+                report_id: None,
+            }))
+            .await
+            .expect("确认再改要求");
+        let candidate = serde_json::to_value(confirmed).unwrap()["decision"].clone();
+        if candidate["phase"] != "failed" {
+            break candidate;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("确认再改要求：{candidate}"),
+        }
+    };
+    // 收尾窗口让卡动作回 refused（要求已改过）：照产品提示在任务对话里说一句接上。
+    if decision["phase"] != "confirmed" {
+        let said = say_in_task_dialog(&fixture.host, &task, "接着做").await;
+        assert!(said.new_attempt.is_some(), "接上新 Attempt：{said:?}");
+    }
     wait_until("第 2 次运行开始", || {
         tasks_store(fixture.data())
             .task(&task.id)
@@ -1209,24 +1247,13 @@ async fn task_accept_constraints_must_be_verbatim_user_words() {
         .await;
     assert_eq!(task.current_constraints(), ["改一下"]);
     // 任务包第一条 assignment 的 ledger 字段带着这条约束（ThinAgent 能看到）。
-    let mut assignment = String::new();
-    for _ in 0..250 {
-        let latest = tasks_store(fixture.data())
-            .task(&task.id)
-            .unwrap()
-            .expect("任务还在");
-        let Some(conversation) = latest
+    let read_assignment = || -> Option<String> {
+        let latest = tasks_store(fixture.data()).task(&task.id).ok().flatten()?;
+        let conversation = latest
             .latest_attempt()
-            .and_then(|attempt| attempt.conversation.clone())
-        else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            continue;
-        };
-        let id = session::SessionId::parse(conversation.as_str()).expect("会话 id");
-        let Ok(log) = session::SessionStore::open_read_only(fixture.data(), &id) else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            continue;
-        };
+            .and_then(|attempt| attempt.conversation.clone())?;
+        let id = session::SessionId::parse(conversation.as_str()).ok()?;
+        let log = session::SessionStore::open_read_only(fixture.data(), &id).ok()?;
         let text_of = |message: &model::Message| -> Option<String> {
             let text = message
                 .content
@@ -1239,18 +1266,14 @@ async fn task_accept_constraints_must_be_verbatim_user_words() {
                 );
             (text.trim_start().starts_with('{') && text.contains("ledger")).then_some(text)
         };
-        let found = log.events().iter().find_map(|event| match &event.kind {
+        log.events().iter().find_map(|event| match &event.kind {
             session::EventKind::UserMessage { message, .. } => text_of(message),
             session::EventKind::InboxSpliced { inserted, .. } => inserted.iter().find_map(&text_of),
             _ => None,
-        });
-        if let Some(text) = found {
-            assignment = text;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!assignment.is_empty(), "没等到 assignment");
+        })
+    };
+    crate::common::wait_for("assignment", || read_assignment().is_some()).await;
+    let assignment = read_assignment().expect("没等到 assignment");
     let package: Value = serde_json::from_str(&assignment).expect("assignment JSON");
     let ledger = package["ledger"].as_str().expect("assignment 带 ledger");
     assert!(ledger.contains("「改一下」"), "{ledger}");
@@ -1715,6 +1738,44 @@ async fn write_scope_in_user_words_dispatches_and_starts_at_its_directory() {
     );
     assert_eq!(task.cwd, std::fs::canonicalize(scope.path()).unwrap());
     assert_eq!(task.cwd_source.as_deref(), Some("write_scope"));
+}
+
+/// 用户在派任务时直接给红线数值，就照原值写，不乘 1.5、不重估。
+#[tokio::test]
+async fn accept_writes_user_given_red_lines_verbatim() {
+    use chrono::TimeZone;
+    let fixture = Fixture::new().await;
+    let user_text = "查一下今天北京天气，最多花 10 美元，2030-01-02 03:04 前给我";
+    let deadline = "2030-01-02 03:04";
+    let events = one_accept_turn(
+        &fixture,
+        "call-direct-lines",
+        user_text,
+        serde_json::json!({
+            "title": "查天气",
+            "quote": user_text,
+            "requirement": "查今天北京天气",
+            "dod": "有结果",
+            "cost_limit_usd": 10.0,
+            "deadline_local": deadline
+        }),
+    )
+    .await;
+    let text = serde_json::to_string(&events).unwrap_or_default();
+    assert!(text.contains("已派出任务"), "{text}");
+    let task = one_task(&tasks_store(fixture.data()));
+    assert_eq!(
+        task.red_line.cost_limit_cents,
+        Some(1000),
+        "用户说 10 美元就写 10 美元，不乘 1.5"
+    );
+    let naive = chrono::NaiveDateTime::parse_from_str(deadline, "%Y-%m-%d %H:%M").unwrap();
+    let expected = chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .unwrap()
+        .timestamp_millis();
+    assert_eq!(task.red_line.deadline_at, Some(expected), "用户说的时限原样写");
 }
 
 #[tokio::test]

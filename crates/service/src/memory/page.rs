@@ -248,7 +248,7 @@ pub fn read(
     let keep_item = |item: &MemoryItem| {
         if let Some(project_id) = project_scope.as_deref() {
             // 项目读口：项目范围的记忆，加上打了这个项目标签的个人笔记（D189）。
-            item.project_id.as_deref() == Some(project_id)
+            item.belongs_to_project(project_id)
         } else if personal_scope {
             item.effective_scope() == memory::types::Scope::Personal
         } else {

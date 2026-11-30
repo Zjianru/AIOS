@@ -52,31 +52,35 @@ fn send_request(content: &str) -> SendRequest {
 
 /// 等到这一轮收尾，返回当时的会话日志。
 async fn wait_turn_events(host: &RootHost, data_dir: &Path) -> Vec<session::Event> {
-    for _ in 0..400 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let status = host
-            .dispatch(Call::Status(StatusRequest {}))
-            .await
-            .expect("status");
-        let json = serde_json::to_value(&status).expect("status json");
-        let Some(session_id) = json["object"]["sessionId"].as_str() else {
-            continue;
-        };
-        let Ok(id) = session::SessionId::parse(session_id) else {
-            continue;
-        };
-        let Ok(store) = session::SessionStore::open_read_only(data_dir, &id) else {
-            continue;
-        };
-        let events = store.events().to_vec();
-        if events
-            .iter()
-            .any(|event| matches!(event.kind, session::EventKind::TurnEnd { .. }))
-        {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(events) = turn_events_now(host, data_dir).await {
             return events;
         }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等不到 turn/end"),
+        }
     }
-    panic!("等不到 turn/end");
+}
+
+async fn turn_events_now(host: &RootHost, data_dir: &Path) -> Option<Vec<session::Event>> {
+    let status = host
+        .dispatch(Call::Status(StatusRequest {}))
+        .await
+        .expect("status");
+    let json = serde_json::to_value(&status).expect("status json");
+    let session_id = json["object"]["sessionId"].as_str()?;
+    let id = session::SessionId::parse(session_id).ok()?;
+    let store = session::SessionStore::open_read_only(data_dir, &id).ok()?;
+    let events = store.events().to_vec();
+    events
+        .iter()
+        .any(|event| matches!(event.kind, session::EventKind::TurnEnd { .. }))
+        .then_some(events)
 }
 
 /// 按调用顺序取 `aios_query` 的工具结果正文。

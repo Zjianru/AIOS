@@ -691,6 +691,7 @@ impl TaskRuntime {
     }
 
     pub(crate) fn emit_calendar_changed(&self, appointment_id: &str) {
+        crate::notify_test_waiters();
         let event = ServiceEvent {
             seq: 0,
             time: 0,

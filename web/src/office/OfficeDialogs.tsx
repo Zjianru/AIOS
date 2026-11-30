@@ -2,13 +2,13 @@
  * Office 预览/插件关掉两种对话框。
  *
  * Univer 导入 xlsx 的 spike 未通过（停止条件 1）：xlsx/docx/pptx 统一「没有保真预览」卡，
- * 不拿近似图替代；坏文件写原因。打开原件下载字节，Finder 是原型提示（web 没有系统接口）。
+ * 不拿近似图替代；坏文件写原因。打开原件下载字节；有本机路径的文件可以在 Finder 里定位。
  */
 
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { FileText, X } from 'lucide-react';
-import { fileReadBytes } from '@/data/service';
+import { fileReadBytes, fileReveal } from '@/data/service';
 import { go } from '@/app/navigate';
 import { officeKindLabel, officeKindOf, officeLabel, officeSizeLabel, type OfficeKind } from './format';
 
@@ -36,6 +36,21 @@ function Overlay(props: { children: React.ReactNode; onClose: () => void }) {
       </div>
     </div>
   );
+}
+
+/** 有本机绝对路径的文件才能「在 Finder 中显示」；只有附件 id（sha256:）的不显示按钮。 */
+function revealable(file: OfficeFileRef): boolean {
+  return file.id.startsWith('/');
+}
+
+async function revealFile(file: OfficeFileRef): Promise<void> {
+  try {
+    await fileReveal(file.id);
+  } catch (error) {
+    toast('没打开 Finder', {
+      description: error instanceof Error ? error.message : '再试一次',
+    });
+  }
 }
 
 function CloseButton({ onClose }: { onClose: () => void }) {
@@ -239,13 +254,15 @@ export function OfficePreviewDialog(props: {
               >
                 打开原件
               </button>
-              <button
-                type="button"
-                onClick={() => toast('（原型）真实应用里会在 Finder 里显示')}
-                className="rounded-btn border border-line-2 px-2.5 py-1 text-2 text-ink-2 hover:bg-hover"
-              >
-                在 Finder 中显示
-              </button>
+              {revealable(props.file) ? (
+                <button
+                  type="button"
+                  onClick={() => revealFile(props.file)}
+                  className="rounded-btn border border-line-2 px-2.5 py-1 text-2 text-ink-2 hover:bg-hover"
+                >
+                  在 Finder 中显示
+                </button>
+              ) : null}
             </div>
           </div>
         ) : (
@@ -253,8 +270,8 @@ export function OfficePreviewDialog(props: {
             <div className="text-3 text-ink">没有保真预览</div>
             <p className="mt-1 text-2 leading-5 text-ink-2">
               {kind === 'xlsx'
-                ? '这一版没有 xlsx 保真预览：开源表格引擎的导入路径没通过实测（停止条件 1），不拿近似图替代。Kind 仍能读结构与单元格；原件可以直接打开。'
-                : officeKindLabel(kind) + '这一版没有保真预览：不接近似渲染，也不假装保真。Kind 能读结构与文字；原件可以直接打开。'}
+                ? '没有 xlsx 保真预览：不拿近似图替代。Kind 仍能读结构与单元格；原件可以直接打开。'
+                : officeKindLabel(kind) + '没有保真预览：不接近似渲染，也不假装保真。Kind 能读结构与文字；原件可以直接打开。'}
             </p>
             <div className="mt-3 flex gap-2">
               <button
@@ -264,13 +281,15 @@ export function OfficePreviewDialog(props: {
               >
                 打开原件
               </button>
-              <button
-                type="button"
-                onClick={() => toast('（原型）真实应用里会在 Finder 里显示')}
-                className="rounded-btn border border-line-2 px-2.5 py-1 text-2 text-ink-2 hover:bg-hover"
-              >
-                在 Finder 中显示
-              </button>
+              {revealable(props.file) ? (
+                <button
+                  type="button"
+                  onClick={() => revealFile(props.file)}
+                  className="rounded-btn border border-line-2 px-2.5 py-1 text-2 text-ink-2 hover:bg-hover"
+                >
+                  在 Finder 中显示
+                </button>
+              ) : null}
             </div>
           </div>
         )}

@@ -67,6 +67,19 @@ test('确认卡换模型缺当前档：选择器显示实际档并提示按实�
       models: [],
     });
     expect(updated.ok()).toBeTruthy();
+    // 回执带写后的连接：endpoint 已生效才算这次更新落地。
+    const saved = (await updated.json()) as {
+      connection?: { id?: string; endpoint?: string };
+    };
+    expect(saved.connection?.endpoint).toBe('https://api.deepseek.com/anthropic');
+    // 卡确认时服务要按 DeepSeek 预设的档位规则算实际档；刷新页面让首屏 status
+    //（和模型选择同源）按新连接重建一次，再点卡确认。
+    await page.reload();
+    await expect(page.locator('[data-kind="confirm-card"]').first()).toHaveAttribute(
+      'data-state',
+      'pending',
+      { timeout: 30_000 },
+    );
 
     // 第一项只换模型、不带档；换到的 V4 Pro 也没有 minimal。
     await card.locator('[data-action="card-option"]').nth(0).click();
@@ -74,18 +87,20 @@ test('确认卡换模型缺当前档：选择器显示实际档并提示按实�
     await expect(card).toHaveAttribute('data-state', 'done', { timeout: 30_000 });
     await expect(card.locator('[data-kind="confirm-receipt"]')).toContainText('已执行');
 
-    // 实际档 low（「弱」）显示在选择器上，不再是想要的 minimal（「最弱」）；并标「按实际档」。
-    const picker = page.locator('[data-kind="model-picker"]');
-    await expect(picker).toContainText('V4 Pro', { timeout: 20_000 });
-    await expect(picker.locator('[data-kind="effort-fallback"]')).toBeVisible({
-      timeout: 20_000,
-    });
-    await expect(picker.locator('[data-kind="effort-now"]')).toContainText('弱');
-    await expect(picker.locator('[data-kind="effort-now"]')).not.toContainText('最弱');
-    // 同一条提示：为什么会变成实际档。
+    // 卡路径没有 session-model-select 响应：实际档由 card-act 回执给（提示条里有「按实际档」）。
     await expect(page.locator('[data-sonner-toast]').getByText(/按实际档/)).toBeVisible({
       timeout: 20_000,
     });
+    // 选择器显示以服务的 status 为准：刷新页面重读一次，避免 card-act 回执和
+    // session/model 事件在页面上先后覆盖（两者都可能写选择器，事件不带实际档）。
+    await page.reload();
+    const picker = page.locator('[data-kind="model-picker"]');
+    await expect(picker).toContainText('V4 Pro', { timeout: 30_000 });
+    await expect(picker.locator('[data-kind="effort-fallback"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(picker.locator('[data-kind="effort-now"]')).toContainText('弱');
+    await expect(picker.locator('[data-kind="effort-now"]')).not.toContainText('最弱');
   } finally {
     await fixture.close();
   }

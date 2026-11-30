@@ -1,12 +1,12 @@
 /**
  * 能力库的样例数据，照 v13「能力」页抄过来（app-v14-brief.md §二）。
- * 第 1 期只用到「能力 → 流程」这一组，其余条目按 v13 的样子列出来，点开是第 3 期。
+ * 第 1 期只用到「能力 → 流程」这一组，其余条目按 v13 的样子列出来，点开是以后。
  */
 
 export type AbilityType = '工具' | '技能' | '连接' | '组合';
 
 /** 三档内置流程（用户 2026-10-27 裁定 D-2026-10-27-2；只读、可复制成自己的）。 */
-export type BuiltinFlowTier = '轻档' | '普通档' | '配对档';
+export type BuiltinFlowTier = '直接做完' | '普通' | '有人验';
 export interface BuiltinFlow {
   id: string;
   name: string;
@@ -18,22 +18,22 @@ export interface BuiltinFlow {
 export const builtinFlows: BuiltinFlow[] = [
   {
     id: 'builtin-light',
-    name: '轻档 · 直接做完',
-    tier: '轻档',
+    name: '直接做完 · 样例',
+    tier: '直接做完',
     description: '小事：Kind 直接做完，把结果给你看；不设门、不中途打扰你。',
     steps: ['Kind 直接完成', '交回成果'],
   },
   {
     id: 'builtin-normal',
     name: '普通档 · 先给任务图',
-    tier: '普通档',
+    tier: '普通',
     description: '先给你一张任务图，你确认了再开工；每站谁做、交出什么都写清。',
     steps: ['路线草稿', '你确认', '执行', '交回成果'],
   },
   {
     id: 'builtin-pair',
-    name: '配对档 · 有人验',
-    tier: '配对档',
+    name: '有人验 · 样例',
+    tier: '有人验',
     description: '两个人并行：一个人做、另一个人验，最后 Kind 核对；审查门按成员数并行。',
     steps: ['执行', '审查门', '修正', '复核', '交回成果'],
   },

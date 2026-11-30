@@ -993,18 +993,7 @@ impl ActionKind for TaskRedLinesAction {
 /// 用户给的硬期限是本地时间（不带时区）；按本机时区解析成毫秒时刻。
 /// 接受「YYYY-MM-DD HH:MM」「YYYY-MM-DD HH:MM:SS」「YYYY-MM-DDTHH:MM」三种写法。
 fn parse_local_deadline(text: &str) -> Result<i64, String> {
-    use chrono::{Local, NaiveDateTime, TimeZone};
-    const FORMATS: [&str; 3] = ["%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"];
-    for format in FORMATS {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(text, format)
-            && let Some(at) = Local.from_local_datetime(&naive).earliest()
-        {
-            return Ok(at.timestamp_millis());
-        }
-    }
-    Err(format!(
-        "deadline_local 要用本地时间「YYYY-MM-DD HH:MM」：{text}"
-    ))
+    crate::red_line::parse_local_deadline(text)
 }
 
 #[cfg(test)]

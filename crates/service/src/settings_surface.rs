@@ -69,10 +69,14 @@ impl RootHost {
         &self,
         selection: &session::ModelSelection,
     ) -> Result<(), ServiceError> {
-        let mut settings = settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        settings.last_selection = Some(selection.clone());
-        settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
+        settings::update_checked(&self.options.data_dir, |settings| {
+            settings.last_selection = Some(selection.clone());
+        }).map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
+            }
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         *self.selection.lock().expect("selection 锁被毒化") = Some(selection.clone());
         Ok(())
     }
@@ -512,10 +516,14 @@ impl RootHost {
     /// 顺序和 remember_selection 一样：写盘失败就不改内存，页面看到错误，不会以为已经生效。
     /// 只挡 launch 准入；relay/notice 照送，排队的效果不取消、不清队。
     pub(crate) fn set_exec_paused(&self, paused: bool) -> Result<(), ServiceError> {
-        let mut settings = settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        settings.exec.paused = paused;
-        settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
+        settings::update_checked(&self.options.data_dir, |settings| {
+            settings.exec.paused = paused;
+        }).map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
+            }
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         if let Some(runtime) = self.task_runtime() {
             runtime.set_exec_paused(paused);
         }
@@ -535,10 +543,14 @@ impl RootHost {
                 settings::MAX_SEATS
             )));
         }
-        let mut settings = settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        settings.exec.seats = seats;
-        settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
+        settings::update_checked(&self.options.data_dir, |settings| {
+            settings.exec.seats = seats;
+        }).map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
+            }
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         if let Some(runtime) = self.task_runtime() {
             runtime.set_exec_seats(seats);
         }
@@ -551,10 +563,14 @@ impl RootHost {
     /// 和 set_exec_seats 一样先写盘再改内存：写不进去就不改运行时，页面能看到错误。
     /// 只影响之后派的任务；已派的任务冻结着自己的值（D85）。
     pub fn set_exec_bash(&self, bash: bool) -> Result<(), ServiceError> {
-        let mut settings = settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        settings.exec.bash = bash;
-        settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
+        settings::update_checked(&self.options.data_dir, |settings| {
+            settings.exec.bash = bash;
+        }).map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
+            }
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         if let Some(runtime) = self.task_runtime() {
             runtime.set_exec_bash(bash);
         }
@@ -615,16 +631,19 @@ impl RootHost {
         };
         let previous_vision_models = settings::load(&self.options.data_dir).vision.models;
         if request.vision_models.is_some() || request.screen_capture.is_some() {
-            let mut settings = settings::load_for_write(&self.options.data_dir)
-                .map_err(ServiceError::SettingsUnreadable)?;
-            if let Some(rows) = vision_models {
-                settings.vision.models = rows;
+            settings::update_checked(&self.options.data_dir, |settings| {
+                if let Some(rows) = vision_models {
+                    settings.vision.models = rows;
+                }
+                if let Some(screen_capture) = request.screen_capture {
+                    settings.vision.screen_capture = screen_capture;
+                }
+            }).map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
             }
-            if let Some(screen_capture) = request.screen_capture {
-                settings.vision.screen_capture = screen_capture;
-            }
-            settings::save(&self.options.data_dir, &settings)
-                .map_err(ServiceError::SettingsInvalid)?;
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         }
         // G1：看图链从空变成有，末尾补一条静态通知；前面的请求字节不动。
         if request.vision_models.is_some()
@@ -732,21 +751,27 @@ impl RootHost {
         &self,
         request: crate::protocol::ExecLinesUpdateRequest,
     ) -> Result<crate::protocol::ExecSettingsView, ServiceError> {
-        let mut settings = settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        if let Some(value) = request.yellow_pct {
-            settings.exec.yellow_pct = value.min(100);
-        }
-        if let Some(value) = request.red_pct {
-            settings.exec.red_pct = value.min(100);
-        }
-        if let Some(value) = request.color {
-            settings.exec.color = value;
-        }
-        if let Some(value) = request.notify {
-            settings.exec.notify = value;
-        }
-        settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
+        let exec = settings::update_checked(&self.options.data_dir, |settings| {
+            if let Some(value) = request.yellow_pct {
+                settings.exec.yellow_pct = value.min(100);
+            }
+            if let Some(value) = request.red_pct {
+                settings.exec.red_pct = value.min(100);
+            }
+            if let Some(value) = request.color {
+                settings.exec.color = value;
+            }
+            if let Some(value) = request.notify {
+                settings.exec.notify = value;
+            }
+            settings.exec.clone()
+        })
+        .map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
+            }
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         // 改了哪些默认项（只有这些键会影响没单独改过的总任务）。
         let mut changed_keys = Vec::new();
         if request.yellow_pct.is_some() {
@@ -772,16 +797,13 @@ impl RootHost {
             runtime.wake();
         }
         Ok(crate::protocol::ExecSettingsView {
-            paused: settings.exec.paused,
-            seats: settings
-                .exec
-                .seats
-                .clamp(settings::MIN_SEATS, settings::MAX_SEATS),
-            bash: settings.exec.bash,
-            yellow_pct: settings.exec.yellow_pct,
-            red_pct: settings.exec.red_pct,
-            color: settings.exec.color,
-            notify: settings.exec.notify,
+            paused: exec.paused,
+            seats: exec.seats.clamp(settings::MIN_SEATS, settings::MAX_SEATS),
+            bash: exec.bash,
+            yellow_pct: exec.yellow_pct,
+            red_pct: exec.red_pct,
+            color: exec.color,
+            notify: exec.notify,
         })
     }
     /// 设置变化通知（seq=0 的合成事件；页面收到后重新拉设置）。

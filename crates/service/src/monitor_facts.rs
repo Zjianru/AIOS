@@ -13,7 +13,8 @@ use tasks::{Stage, Store, Task, TaskId};
 
 use crate::protocol::{
     MonitorAnomaly, MonitorAttempt, MonitorContextParts, MonitorDay, MonitorDayGroup,
-    MonitorProject, MonitorRange, MonitorRings, MonitorRunning, MonitorSnapshotResponse,
+    MonitorProject, MonitorProjectRings, MonitorRange, MonitorRings, MonitorRunning,
+    MonitorSnapshotResponse,
     MonitorTaskInfo, MonitorTaskRequest, MonitorTaskResponse, MonitorTaskSummary, MonitorTodo,
     MonitorUsageRow,
 };
@@ -93,6 +94,7 @@ pub(crate) fn snapshot(
         project_labels: project_labels.clone(),
     };
     let mut rings = MonitorRings::default();
+    let mut project_rings: HashMap<String, MonitorRings> = HashMap::new();
     for task in tasks {
         let Some(summary) = agg.add_task(
             store,
@@ -105,6 +107,7 @@ pub(crate) fn snapshot(
                 .then_some(true),
             running_request_at.get(task.id.as_str()).copied(),
             &mut rings,
+            &mut project_rings,
         )?
         else {
             continue;
@@ -187,6 +190,13 @@ pub(crate) fn snapshot(
             rings.unpriced |= cost.is_none();
         }
     }
+    // 按项目的环同理算「在忙」。
+    for ring in project_rings.values_mut() {
+        ring.busy_ms = ring
+            .request_ms
+            .saturating_add(ring.tool_ms)
+            .saturating_add(ring.command_ms);
+    }
     // 「在忙」= 时间环五段之和里能采到的请求+工具+命令（等首字/没采到由前端按事实算）。
     rings.busy_ms = rings
         .request_ms
@@ -210,6 +220,14 @@ pub(crate) fn snapshot(
         tools,
         commands,
         rings,
+        project_rings: {
+            let mut rows: Vec<MonitorProjectRings> = project_rings
+                .into_iter()
+                .map(|(project_id, rings)| MonitorProjectRings { project_id, rings })
+                .collect();
+            rows.sort_by(|left, right| left.project_id.cmp(&right.project_id));
+            rows
+        },
         anomalies,
         running: MonitorRunning {
             seats,
@@ -220,6 +238,47 @@ pub(crate) fn snapshot(
         },
         queue,
     })
+}
+
+/// 时间环的事实部分（token / 生成 / 工具 / 命令时长），与分组无关；
+/// 全站环和按项目的环用同一份算法，别各算一遍。
+fn accumulate_rings(events: &[session::Event], rings: &mut MonitorRings) {
+    let mut step_at = 0_u64;
+    let mut calls: HashMap<String, (u64, bool)> = HashMap::new();
+    for event in events {
+        match &event.kind {
+            EventKind::StepStart { .. } => step_at = event.time,
+            EventKind::AssistantMessage {
+                usage: Some(usage), ..
+            } => {
+                rings.tokens = rings
+                    .tokens
+                    .saturating_add(usage.input_tokens.unwrap_or(0))
+                    .saturating_add(usage.output_tokens.unwrap_or(0));
+                if step_at > 0 {
+                    rings.request_ms = rings
+                        .request_ms
+                        .saturating_add(event.time.saturating_sub(step_at));
+                }
+            }
+            EventKind::ToolCall { call_id, name, .. } => {
+                calls.insert(call_id.clone(), (event.time, name == "bash"));
+            }
+            EventKind::ToolResult { message, .. } => {
+                if let Some(call_id) = message.tool_call_id.as_deref()
+                    && let Some((started, bash)) = calls.remove(call_id)
+                {
+                    let delta = event.time.saturating_sub(started);
+                    if bash {
+                        rings.command_ms = rings.command_ms.saturating_add(delta);
+                    } else {
+                        rings.tool_ms = rings.tool_ms.saturating_add(delta);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Agg {
@@ -234,6 +293,7 @@ impl Agg {
         running: Option<bool>,
         in_flight_request_at: Option<u64>,
         rings: &mut MonitorRings,
+        project_rings: &mut HashMap<String, MonitorRings>,
     ) -> Result<Option<MonitorTaskSummary>, ServiceError> {
         let selection = session::ModelSelection {
             connection: task.model.connection.clone(),
@@ -312,6 +372,16 @@ impl Agg {
                 _ => {}
             }
             rings.unpriced |= stats.unpriced;
+            if let Some(project_id) = task.project_id.as_deref() {
+                let project_ring = project_rings.entry(project_id.to_owned()).or_default();
+                accumulate_rings(&filtered, project_ring);
+                match (project_ring.cost_usd, stats.cost_usd) {
+                    (Some(left), Some(right)) => project_ring.cost_usd = Some(left + right),
+                    (None, Some(right)) => project_ring.cost_usd = Some(right),
+                    _ => {}
+                }
+                project_ring.unpriced |= stats.unpriced;
+            }
             self.add_events(
                 &filtered,
                 Some(task.id.as_str()),
@@ -352,15 +422,13 @@ impl Agg {
         tz: Tz,
         rings: &mut MonitorRings,
     ) {
-        let mut step_at = 0_u64;
-        let mut calls: HashMap<String, (u64, bool)> = HashMap::new();
         let project_id = group.project_id().map(str::to_owned);
         // 按会话日志切换连接：session/model 到下一个 TurnStart 才生效，和 session_stats 同口径。
         let mut round_connection = selection.connection.clone();
         let mut pending_connection: Option<String> = None;
         for event in events {
             match &event.kind {
-                EventKind::StepStart { .. } => step_at = event.time,
+                EventKind::StepStart { .. } => {}
                 EventKind::TurnStart { .. } => {
                     if let Some(connection) = pending_connection.take() {
                         round_connection = connection;
@@ -381,18 +449,8 @@ impl Agg {
                     let cost = self.price(&round_connection, &model_name, usage);
                     self.add_usage(&model_name, usage, cost, group);
                     self.add_day_usage(tz, event.time, usage, cost, group);
-                    rings.tokens = rings
-                        .tokens
-                        .saturating_add(usage.input_tokens.unwrap_or(0))
-                        .saturating_add(usage.output_tokens.unwrap_or(0));
-                    if step_at > 0 {
-                        rings.request_ms = rings
-                            .request_ms
-                            .saturating_add(event.time.saturating_sub(step_at));
-                    }
                 }
-                EventKind::ToolCall { call_id, name, .. } => {
-                    calls.insert(call_id.clone(), (event.time, name == "bash"));
+                EventKind::ToolCall { name, .. } => {
                     add_tool(
                         &mut self.tools,
                         name,
@@ -401,18 +459,6 @@ impl Agg {
                         event.time,
                     );
                     self.add_day_count(tz, event.time, true);
-                }
-                EventKind::ToolResult { message, .. } => {
-                    if let Some(call_id) = message.tool_call_id.as_deref()
-                        && let Some((started, bash)) = calls.remove(call_id)
-                    {
-                        let delta = event.time.saturating_sub(started);
-                        if bash {
-                            rings.command_ms = rings.command_ms.saturating_add(delta);
-                        } else {
-                            rings.tool_ms = rings.tool_ms.saturating_add(delta);
-                        }
-                    }
                 }
                 _ => {}
             }
@@ -435,6 +481,7 @@ impl Agg {
                 detail: format!("连跑 {} 次，结果一样：{}", repeat.count, repeat.command),
             });
         }
+        accumulate_rings(events, rings);
         rings.unpriced |= self.models.iter().any(|row| row.unpriced);
     }
 

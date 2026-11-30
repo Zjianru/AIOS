@@ -343,7 +343,7 @@ pub async fn open_root_session_with(
         // Kind 只有 office_read；插件关着时 ToolSet 过滤掉，执行入口回 PLUGIN_CLOSED。
         std::sync::Arc::new(office::OfficeReadTool) as std::sync::Arc<dyn tools::Tool>,
     ];
-    extra_tools.extend(web_extra_tools(&options));
+    extra_tools.extend(web_extra_tools(&options, None));
     extra_tools.extend(
         crate::vision_tools::VisionTools::new(
             options.data_dir.clone(),
@@ -564,12 +564,17 @@ fn write_root_state_atomic(path: &Path, record: &RootRecord) -> Result<(), RootE
 }
 
 /// 根会话和 ThinAgent 共用的联网工具（两件都挂 AfterSkillWithKey，构造方式只此一处）。
+///
+/// settings_changed: 任务执行者没有根宿主可挂工具结果 meta，传根事件发送端让工具
+/// 自己发 settings/changed；根会话传 None，仍走 tool/result 的 settingsChanged、由宿主转发。
 pub(crate) fn web_extra_tools(
     options: &RootSessionOptions,
+    settings_changed: Option<tokio::sync::broadcast::Sender<crate::protocol::ServiceEvent>>,
 ) -> Vec<std::sync::Arc<dyn tools::Tool>> {
     let web_search_config = crate::web::WebSearchConfig {
         data_dir: options.data_dir.clone(),
         identity: options.identity.clone(),
+        settings_changed,
     };
     vec![
         std::sync::Arc::new(crate::web::WebSourcesTool::new(web_search_config.clone())),

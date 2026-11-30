@@ -13,13 +13,7 @@ fn now_ms() -> i64 {
 }
 
 async fn wait_until(label: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..240 {
-        if check() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    panic!("等不到：{label}");
+    crate::common::wait_for(label, &mut check).await;
 }
 
 fn appointment(
@@ -99,12 +93,26 @@ async fn nearest_appointment_wakes_and_far_one_waits() {
         "远的没到点，不该提前 wake"
     );
     let session_id = host.info().session_id.expect("根会话");
-    let snapshot = session::SessionStore::open_read_only(
-        data,
-        &session::SessionId::parse(&session_id).expect("会话 id"),
-    )
-    .expect("会话日志");
+    let session = session::SessionId::parse(&session_id).expect("会话 id");
     let prefix = format!("appointment-wake:{}:", near.id);
+    // 运行记 sent 和根会话里的 wake 用户消息是两笔写；等消息真出现再读日志。
+    crate::common::wait_for("根会话日志里要有 appointment-wake 那条用户消息", || {
+        session::SessionStore::open_read_only(data, &session)
+            .ok()
+            .is_some_and(|snapshot| {
+                snapshot.events().iter().any(|event| {
+                    let session::EventKind::UserMessage { message, .. } = &event.kind else {
+                        return false;
+                    };
+                    let model::MessageSource::User { rpc_id } = &message.source else {
+                        return false;
+                    };
+                    rpc_id.as_deref().is_some_and(|rpc| rpc.starts_with(&prefix))
+                })
+            })
+    })
+    .await;
+    let snapshot = session::SessionStore::open_read_only(data, &session).expect("会话日志");
     let near_runs = store.runs(&near.id).unwrap();
     let (sent_turn, wake_text) = snapshot
         .events()
@@ -725,8 +733,11 @@ async fn resume_from_paused_wakes_a_pump_that_was_sleeping() {
     }))
     .await
     .expect("恢复");
-    let deadline = std::time::Duration::from_millis(1_500);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1_500);
     loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if store
             .runs(&due.id)
             .unwrap()
@@ -735,12 +746,13 @@ async fn resume_from_paused_wakes_a_pump_that_was_sleeping() {
         {
             break;
         }
-        assert!(
-            started.elapsed() < deadline,
-            "恢复没有及时叫醒泵（{:?} 还没送）",
-            started.elapsed()
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!(
+                "恢复没有及时叫醒泵（{:?} 还没送）",
+                started.elapsed()
+            ),
+        }
     }
     host.shutdown().await;
 }

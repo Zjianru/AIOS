@@ -250,6 +250,8 @@ impl Respond for Router {
         let thin =
             !body.contains("\"name\":\"task_accept\"") && body.contains("\"name\":\"task_report\"");
         self.state.bodies.lock().unwrap().push((thin, body.clone()));
+        // 等 mock 请求的测试不按时间轮询：请求到达也叫醒等待者重查。
+        service::test_wake::poke();
         // 多任务同时跑：先按 assignment 的 task_id、再按标题取这个任务的脚本；没有就落到公共队列。
         if thin
             && let Some((status, retry_after)) = self.state.thin_errors.lock().unwrap().pop_front()
@@ -664,7 +666,8 @@ pub(super) async fn reopen_actions_host(server: &MockServer, data: &Path, cwd: &
             return host;
         }
         drop(host);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // 旧宿主的写锁在 Drop 后由运行时释放；让出一次调度再试，不睡固定时长。
+        tokio::task::yield_now().await;
     }
     panic!("根会话写锁一直没放开");
 }

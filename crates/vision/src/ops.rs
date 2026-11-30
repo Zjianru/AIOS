@@ -338,13 +338,14 @@ pub fn annotate_numbered(image: &RgbaImage, boxes: &[[i64; 4]]) -> RgbaImage {
     out
 }
 
-/// 抠图：从四边对「接近背景色」的像素做洪泛，连通区域 alpha 置 0；再裁到内容外接框。
+/// 抠图：背景色取四个角的平均（DSH core-primitives.js:1114-1130），从四边对接近
+/// 背景色的像素做洪泛，连通区域 alpha 置 0。输出保持原尺寸，不裁切（DSH 同款）。
 pub fn extract_foreground(image: &RgbaImage, tolerance: u8) -> RgbaImage {
     let (width, height) = image.dimensions();
     if width == 0 || height == 0 {
         return RgbaImage::new(1, 1);
     }
-    let background = *image.get_pixel(0, 0);
+    let background = corner_average(image);
     let mut out = image.clone();
     let mut visited = vec![false; (width * height) as usize];
     let mut queue: std::collections::VecDeque<(u32, u32)> = std::collections::VecDeque::new();
@@ -387,7 +388,24 @@ pub fn extract_foreground(image: &RgbaImage, tolerance: u8) -> RgbaImage {
             push(x, y + 1, &mut queue, &mut visited);
         }
     }
-    trim_transparent(&out)
+    out
+}
+
+/// 四个角的平均色；用来判断「接近背景」而不是只取左上角一个像素。
+fn corner_average(image: &RgbaImage) -> Rgba<u8> {
+    let (width, height) = image.dimensions();
+    let corners = [
+        *image.get_pixel(0, 0),
+        *image.get_pixel(width.saturating_sub(1), 0),
+        *image.get_pixel(0, height.saturating_sub(1)),
+        *image.get_pixel(width.saturating_sub(1), height.saturating_sub(1)),
+    ];
+    let mut average = Rgba([0_u8; 4]);
+    for channel in 0..4 {
+        let sum: u32 = corners.iter().map(|corner| u32::from(corner[channel])).sum();
+        average[channel] = (sum / 4) as u8;
+    }
+    average
 }
 
 fn is_background(pixel: &Rgba<u8>, background: &Rgba<u8>, tolerance: u8) -> bool {
@@ -419,6 +437,82 @@ fn trim_transparent(image: &RgbaImage) -> RgbaImage {
         return RgbaImage::new(1, 1);
     }
     image::imageops::crop_imm(image, min_x, min_y, max_x - min_x + 1, max_y - min_y + 1).to_image()
+}
+
+/// 长截图 OCR 的分片窗口（原创像素，左闭右开），照 DSH boundedOcrTiles：
+/// 单片像素 ≤ max_tile_pixels；超宽时横向也切，读顺序从上到下、从左到右。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileWindow {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+pub fn bounded_ocr_tiles(
+    width: u32,
+    height: u32,
+    chunk_height: u32,
+    overlap: u32,
+    max_tile_pixels: u64,
+) -> Vec<TileWindow> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let requested_height = chunk_height.max(1).min(height);
+    let pixel_limit = max_tile_pixels.max(1);
+    let tile_width = width.min((pixel_limit / u64::from(requested_height)).max(1) as u32);
+    let tile_height = requested_height
+        .min((pixel_limit / u64::from(tile_width)).max(1) as u32)
+        .max(1);
+    let vertical_overlap = overlap.min(tile_height / 2);
+    let vertical_step = (tile_height - vertical_overlap).max(1);
+    let mut tiles = Vec::new();
+    let mut top = 0;
+    while top < height {
+        let bottom = (top + tile_height).min(height);
+        let mut left = 0;
+        while left < width {
+            let right = (left + tile_width).min(width);
+            tiles.push(TileWindow {
+                left,
+                right,
+                top,
+                bottom,
+            });
+            left += tile_width;
+        }
+        if bottom >= height {
+            break;
+        }
+        top += vertical_step;
+    }
+    tiles
+}
+
+/// 按 bounded_ocr_tiles 切出 PNG 分片；返回 (PNG, 窗口) 按阅读顺序。
+pub fn slice_ocr_tiles(
+    image: &RgbaImage,
+    chunk_height: u32,
+    overlap: u32,
+    max_tile_pixels: u64,
+) -> Result<Vec<(Vec<u8>, TileWindow)>, String> {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return Err("图片宽或高为 0".to_owned());
+    }
+    let mut out = Vec::new();
+    for window in bounded_ocr_tiles(width, height, chunk_height, overlap, max_tile_pixels) {
+        let tile = image::imageops::crop_imm(
+            image,
+            window.left,
+            window.top,
+            window.right - window.left,
+            window.bottom - window.top,
+        )
+        .to_image();
+        out.push((encode_png(&tile)?, window));
+    }
+    Ok(out)
 }
 
 /// 矢量化成 SVG（vtracer 0.6.4）；color=false 用黑白二值预设，否则保留颜色。
@@ -460,6 +554,23 @@ mod tests {
             assert_eq!(tile.width(), 20);
             assert_eq!(tile.height(), *bottom - *top);
         }
+    }
+
+    #[test]
+    fn bounded_ocr_tiles_stay_under_the_pixel_cap_and_cover_the_image() {
+        // 2000×900：单片 ≤800_000 像素时，宽 2000、高 900 会超，必须横切。
+        let tiles = bounded_ocr_tiles(2000, 900, 1200, 120, 800_000);
+        for tile in &tiles {
+            let pixels = u64::from(tile.right - tile.left) * u64::from(tile.bottom - tile.top);
+            assert!(pixels <= 800_000, "{tile:?}");
+        }
+        assert_eq!(tiles.first().map(|tile| (tile.left, tile.top)), Some((0, 0)));
+        assert_eq!(tiles.last().map(|tile| tile.bottom), Some(900));
+        // 普通窄长图仍是一张整宽条：1500×2000，chunk 1200。
+        let narrow = bounded_ocr_tiles(1500, 2000, 1200, 120, 4_000_000);
+        assert!(narrow.iter().all(|tile| tile.left == 0 && tile.right == 1500));
+        assert_eq!(narrow.len(), 2);
+        assert_eq!(narrow[1].top, 1080);
     }
 
     #[test]
@@ -519,8 +630,9 @@ mod tests {
             }
         }
         let cutout = extract_foreground(&image, 40);
-        assert_eq!(cutout.dimensions(), (4, 4));
-        assert_eq!(cutout.get_pixel(0, 0)[3], 255);
+        assert_eq!(cutout.dimensions(), (20, 20), "按原尺寸输出，不裁切");
+        assert_eq!(cutout.get_pixel(0, 0)[3], 0, "背景透明");
+        assert_eq!(cutout.get_pixel(10, 10)[3], 255, "前景还在");
     }
 
     #[test]

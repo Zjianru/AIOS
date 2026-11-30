@@ -183,32 +183,26 @@ async fn root_user_turn_end_appends_local_now_message() {
     )
     .unwrap();
     let session_id = session::SessionId::parse(root["sessionId"].as_str().unwrap()).unwrap();
-    let mut found = None;
-    for _ in 0..100 {
+    let find_now = || {
         let snapshot = session::SessionStore::open_read_only(fixture.data(), &session_id).unwrap();
-        for event in snapshot.events() {
+        snapshot.events().iter().find_map(|event| {
             if let session::EventKind::UserMessage { message, .. } = &event.kind
                 && let model::MessageSource::User {
                     rpc_id: Some(rpc_id),
                 } = &message.source
                 && rpc_id.starts_with("date-now:")
             {
-                let text = message.content.iter().find_map(|block| match block {
+                message.content.iter().find_map(|block| match block {
                     model::ContentBlock::Text { text, .. } => Some(text.clone()),
                     _ => None,
-                });
-                if let Some(text) = text {
-                    found = Some(text);
-                    break;
-                }
+                })
+            } else {
+                None
             }
-        }
-        if found.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-    }
-    let text = found.expect("用户回合结束后要有「现在」程序消息");
+        })
+    };
+    crate::common::wait_for("用户回合结束后要有「现在」程序消息", || find_now().is_some()).await;
+    let text = find_now().expect("用户回合结束后要有「现在」程序消息");
     assert!(
         text.starts_with(
             "<system-reminder>

@@ -110,6 +110,8 @@ pub enum Call {
     DiagnosticsExport(DiagnosticsExportRequest),
     /// 在 Finder 里打开诊断包位置。
     DiagnosticsOpen(DiagnosticsOpenRequest),
+    /// 在 Finder 里显示一个有本机路径的文件（只定位，不打开内容）。
+    FileReveal(FileRevealRequest),
     /// 读规则（含版本与冲突）。
     RulesRead(RulesReadRequest),
     /// 新建/修改一条规则。
@@ -240,6 +242,7 @@ pub enum Response {
     NotificationPermissionCheck(NotificationSettingsResponse),
     DiagnosticsExport(DiagnosticsExportResponse),
     DiagnosticsOpen(DiagnosticsExportResponse),
+    FileReveal(FileRevealResponse),
     RulesRead(RulesReadResponse),
     RuleSave(RulesReadResponse),
     RuleDelete(RulesReadResponse),
@@ -1703,6 +1706,19 @@ pub struct DiagnosticsOpenRequest {
     pub path: String,
 }
 
+/// 「在 Finder 中显示」：只接受有本机路径的文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRevealRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRevealResponse {
+    pub path: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticsExportResponse {
@@ -2508,7 +2524,7 @@ pub struct ActionActResponse {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 56;
+pub const PROTOCOL_VERSION: u64 = 57;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2860,6 +2876,14 @@ pub struct MonitorTaskSummary {
     pub context_window: u64,
 }
 
+/// 按项目分开的时间环（监控页选了项目时读这一份）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorProjectRings {
+    pub project_id: String,
+    pub rings: MonitorRings,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct MonitorProject {
     #[serde(rename = "projectId")]
@@ -2957,6 +2981,13 @@ pub struct MonitorSnapshotResponse {
     #[serde(default)]
     pub commands: Vec<MonitorUsageRow>,
     pub rings: MonitorRings,
+    /// 每个项目自己的时间环；Kind 对话不算进项目（10 篇 :561）。
+    #[serde(
+        rename = "projectRings",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub project_rings: Vec<MonitorProjectRings>,
     #[serde(default)]
     pub anomalies: Vec<MonitorAnomaly>,
     pub running: MonitorRunning,

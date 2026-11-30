@@ -189,10 +189,14 @@ impl RootHost {
         request: DisabledModelsSetRequest,
     ) -> Result<DisabledModelsSetResponse, ServiceError> {
         let models = normalize(&request.models);
-        let mut settings = settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        settings.disabled_models = models.clone();
-        settings::save(&self.options.data_dir, &settings).map_err(ServiceError::SettingsInvalid)?;
+        settings::update_checked(&self.options.data_dir, |settings| {
+            settings.disabled_models = models.clone();
+        }).map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
+            }
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         // 立即生效：页面不用刷新；订阅端收到后重拉设置/屏蔽表。
         self.emit_settings_changed(&["model.disabled"]);
         // 存好之后，正在跑的那一轮如果命中了刚存的表，就用钩子取消它（队列保留）。

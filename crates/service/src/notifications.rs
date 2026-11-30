@@ -19,19 +19,22 @@ impl RootHost {
         &self,
         request: crate::protocol::NotificationSettingsUpdateRequest,
     ) -> Result<crate::protocol::NotificationSettingsResponse, ServiceError> {
-        let mut settings = crate::settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        if let Some(system) = request.system {
-            settings.notifications.system = system;
-        }
-        if let Some(decide) = request.decide {
-            settings.notifications.decide = decide;
-        }
-        if let Some(know) = request.know {
-            settings.notifications.know = know;
-        }
-        crate::settings::save(&self.options.data_dir, &settings)
-            .map_err(ServiceError::SettingsInvalid)?;
+        crate::settings::update_checked(&self.options.data_dir, |settings| {
+            if let Some(system) = request.system {
+                settings.notifications.system = system;
+            }
+            if let Some(decide) = request.decide {
+                settings.notifications.decide = decide;
+            }
+            if let Some(know) = request.know {
+                settings.notifications.know = know;
+            }
+        }).map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
+            }
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         self.emit_settings_changed(&["notifications"]);
         Ok(self.notification_read())
     }

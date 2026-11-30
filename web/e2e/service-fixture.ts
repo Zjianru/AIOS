@@ -460,6 +460,14 @@ export async function startKernelFixture(
       request.on('end', () => {
         const authorization = String(request.headers.authorization ?? '');
         exaRequests.push(authorization);
+        if (options.fakeExaRateLimited) {
+          response.writeHead(429, {
+            'content-type': 'application/json',
+            'retry-after': '60',
+          });
+          response.end(JSON.stringify({ error: 'rate limited' }));
+          return;
+        }
         if (authorization.includes('bad')) {
           response.writeHead(401, { 'content-type': 'application/json' });
           response.end(JSON.stringify({ error: 'invalid api key' }));

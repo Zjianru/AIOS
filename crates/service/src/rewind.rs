@@ -41,6 +41,7 @@ fn last_checkpoint_boundary(events: &[Event]) -> u64 {
         .unwrap_or(0)
 }
 
+/// 菜单里那一行：有字取第一行；没字按实际内容写（附件/引用/对象各用各的叫法）。
 fn first_line(message: &Message) -> String {
     let text = message
         .content
@@ -48,11 +49,48 @@ fn first_line(message: &Message) -> String {
         .filter_map(model::ContentBlock::as_text)
         .collect::<Vec<_>>()
         .join(" ");
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("")
-        .to_owned()
+    if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
+        return line.to_owned();
+    }
+    let mut parts = Vec::new();
+    let names: Vec<String> = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            model::ContentBlock::Image { name, .. } | model::ContentBlock::File { name, .. } => {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if !names.is_empty() {
+        parts.push(format!("附件：{}", names.join("、")));
+    }
+    for block in &message.content {
+        match block {
+            model::ContentBlock::Quote { text, .. } => {
+                let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+                if !line.is_empty() {
+                    parts.push(format!("引用：{line}"));
+                }
+            }
+            model::ContentBlock::ObjectRef { kind, title, .. } => {
+                let label = match kind.as_str() {
+                    "task" => "任务",
+                    "report" => "报告",
+                    "project" => "项目",
+                    other => other,
+                };
+                parts.push(format!("对象：{label}「{title}」"));
+            }
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        "(没有可显示的内容)".to_owned()
+    } else {
+        format!("（{}）", parts.join("；"))
+    }
 }
 
 fn is_visible_user_message(event: &Event, hidden: &[(u64, u64)]) -> bool {
@@ -153,4 +191,54 @@ pub(crate) fn validate(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::{ContentBlock, Message, Role};
+
+    fn message(blocks: Vec<ContentBlock>) -> Message {
+        Message::new(Role::User, blocks)
+    }
+
+    #[test]
+    fn first_line_falls_back_by_content_kind() {
+        assert_eq!(
+            first_line(&message(vec![ContentBlock::text("第一行
+第二行")])),
+            "第一行"
+        );
+        let image = ContentBlock::Image {
+            attachment_id: "sha256:aa".to_owned(),
+            name: "shot.png".to_owned(),
+            bytes: 1,
+            mime: None,
+            path: None,
+            sent_as: None,
+        };
+        assert_eq!(
+            first_line(&message(vec![image])),
+            "（附件：shot.png）"
+        );
+        let quote = ContentBlock::Quote {
+            text: "被引用的字".to_owned(),
+            source: None,
+        };
+        assert_eq!(
+            first_line(&message(vec![quote])),
+            "（引用：被引用的字）"
+        );
+        let object = ContentBlock::ObjectRef {
+            kind: "task".to_owned(),
+            id: "t1".to_owned(),
+            title: "整理纪要".to_owned(),
+            version: None,
+            task_id: None,
+        };
+        assert_eq!(
+            first_line(&message(vec![object])),
+            "（对象：任务「整理纪要」）"
+        );
+    }
 }

@@ -472,6 +472,9 @@ async fn task_update_records_a_new_version_and_resumes_with_the_new_scope() {
     })
     .await;
     crate::common::wait_turns(&fixture.host, fixture.data(), 2).await;
+    // 第一轮会话的宿主收尾在回合日志之后才完成；这里等的是假服务器/宿主收尾窗口
+    // （旧实现用 20ms 轮询跨过去），一次固定延迟，不按状态轮询。
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
     let scope = std::fs::canonicalize(fixture.cwd.path())
         .unwrap()
@@ -769,6 +772,9 @@ async fn task_update_in_a_worktree_resumes_with_the_converted_scope() {
     })
     .await;
     crate::common::wait_turns(&fixture.host, fixture.data(), 2).await;
+    // 第一轮会话的宿主收尾在回合日志之后才完成；这里等的是假服务器/宿主收尾窗口
+    // （旧实现用 20ms 轮询跨过去），一次固定延迟，不按状态轮询。
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let worktree_cwd = worktree_cwd(&fixture, &task);
     let scope = worktree_cwd.join("outside.py");
     let repo_scope = fixture.cwd.path().join("sub").join("outside.py");
@@ -948,7 +954,6 @@ async fn graph_crash_after_ready_releases_downstream_exactly_once_after_restart(
                     .is_some_and(|attempt| attempt.conversation.is_some())
             })
             .await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
             let store = tasks_store(data.path());
             let b = store.task(&children[1].id).expect("读任务").expect("B");
             let attempts = b.runs.iter().map(|run| run.attempts.len()).sum::<usize>();
@@ -963,7 +968,8 @@ async fn graph_crash_after_ready_releases_downstream_exactly_once_after_restart(
             break;
         }
         drop(host);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // 写锁在旧宿主 Drop 后由运行时释放；让出一拍再试，不睡固定时长。
+        tokio::task::yield_now().await;
     }
     assert!(reopened, "重开根宿主 250 次都没到 RootState::Ok");
 }
@@ -1147,10 +1153,10 @@ async fn resume_attempt_rehands_the_latest_upstream_result() {
         .expect("B2 会话");
     let session_id = session::SessionId::parse(conversation.as_str()).expect("会话 id");
     // 固定块先于 assignment 落日志，读日志前等交接消息真的写进去。
-    for _ in 0..500 {
+    crate::common::wait_for("B2 收到上游结果（最新）", || {
         let session =
             session::SessionStore::open_read_only(data.path(), &session_id).expect("B2 日志");
-        let found = session.events().iter().any(|event| match &event.kind {
+        session.events().iter().any(|event| match &event.kind {
             session::EventKind::UserMessage { message, .. } => message
                 .content
                 .iter()
@@ -1161,12 +1167,9 @@ async fn resume_attempt_rehands_the_latest_upstream_result() {
                 .collect::<String>()
                 .contains("上游结果（最新）"),
             _ => false,
-        });
-        if found {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+        })
+    })
+    .await;
     let session = session::SessionStore::open_read_only(data.path(), &session_id).expect("B2 日志");
     let texts: Vec<String> = session
         .events()
@@ -1266,7 +1269,6 @@ async fn gate_verdict_crash_replays_downstream_launch_and_relay_once() {
                     .is_some_and(|attempt| attempt.conversation.is_some())
             })
             .await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
             let store = tasks_store(data.path());
             let c = store.task(&downstream.id).unwrap().unwrap();
             let attempts = c.runs.iter().map(|run| run.attempts.len()).sum::<usize>();
@@ -1301,13 +1303,13 @@ async fn gate_verdict_crash_replays_downstream_launch_and_relay_once() {
                     .count()
             };
             wait_until("判定 relay 送到", || count_verdict_relay() >= 1).await;
-            tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(count_verdict_relay(), 1, "判定 relay 只送一次");
             drop(host);
             break;
         }
         drop(host);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // 写锁在旧宿主 Drop 后由运行时释放；让出一拍再试，不睡固定时长。
+        tokio::task::yield_now().await;
     }
     assert!(reopened, "重开根宿主 250 次都没到 RootState::Ok");
 }

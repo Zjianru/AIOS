@@ -107,6 +107,7 @@ impl ServiceHost {
             | Call::NotificationPermissionCheck(_)
             | Call::DiagnosticsExport(_)
             | Call::DiagnosticsOpen(_)
+            | Call::FileReveal(_)
             | Call::RulesRead(_)
             | Call::RuleSave(_)
             | Call::RuleDelete(_)
@@ -281,10 +282,14 @@ impl ServiceHost {
 
     /// 程序往会话日志追加一条事件（记忆小卡等）；不投给模型，只落日志并经广播推给页面。
     pub async fn append_event(&self, kind: session::EventKind) -> Result<(), ServiceError> {
-        self.agent
+        let result = self
+            .agent
             .append_event(kind)
             .await
-            .map_err(ServiceError::from)
+            .map_err(ServiceError::from);
+        // 落完再叫醒等待者：醒来看到的是已经追加过的事实。
+        crate::notify_test_waiters();
+        result
     }
 
     /// 取消当前轮（只清用户自己排队的消息；程序消息留在队列，照旧送到；再中止正在跑的轮）。

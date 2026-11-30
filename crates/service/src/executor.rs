@@ -243,16 +243,9 @@ Do not report progress, and do not claim work you did not do."
     )
 }
 
-/// 写检查 Attempt 的工具名单（只读 + 写检查；没有 bash/write/web，读不到候选路径）。
-const CHECK_WRITER_TOOLS: [&str; 7] = [
-    "read",
-    "glob",
-    "grep",
-    "skill",
-    "todo_write",
-    "task_report",
-    "gate_checks_write",
-];
+/// 写检查 Attempt 的工具名单（D183：只给写检查本身和载入技能；没有读文件、搜索、
+/// 跑命令，也读不到候选路径）。
+const CHECK_WRITER_TOOLS: [&str; 3] = ["skill", "task_report", "gate_checks_write"];
 
 /// 写检查 Attempt 的固定说明（D183：候选与候选产物不载入）。
 const CHECK_WRITER_POLICY: &str = "You are AIOS's check-writer for one milestone gate. The guarded task's requirement and DoD are the whole scope; write the checks that will judge future candidates against them. The candidate and everything it produced are NOT loaded in this attempt and you must not look for them or reconstruct them. For each check: if a command can test it, make it executable and give the command the program will run; otherwise write a criteria text a separate read-only reviewer will check. Copy the checks from the requirement and DoD exactly: do not weaken them, do not add requirements the user did not ask for, and do not infer hidden tests. Call gate_checks_write exactly once with the full list. After it succeeds, stop immediately: do not call other tools, do not report, do not continue working.";
@@ -333,6 +326,10 @@ pub(crate) struct TaskAcceptArgs {
     estimate_cost_usd: Option<f64>,
     /// Kind 估的正常时长（分钟）；程序 ×1.5 折算成硬期限（本地时刻）。
     estimate_minutes: Option<f64>,
+    /// 用户直给的花费上限（分）：原样写，不乘 1.5。
+    cost_limit_cents: Option<i64>,
+    /// 用户直给的硬期限（Unix 毫秒）：原样写，不乘 1.5。
+    deadline_at: Option<i64>,
 }
 
 /// T052：task_graph_propose 的一个子任务参数。
@@ -366,6 +363,9 @@ struct TaskGraphArgs {
     /// Kind 对整张图估的正常花费（美元）和时长（分钟）；程序按 50% 规则给总任务填线。
     estimate_cost_usd: Option<f64>,
     estimate_minutes: Option<f64>,
+    /// 用户直给的花费上限（分）/硬期限（Unix 毫秒）：原样写，不乘 1.5。
+    cost_limit_cents: Option<i64>,
+    deadline_at: Option<i64>,
 }
 
 /// 任务没在跑时接着开一次的方式：普通说话，或重启打断后的接续。
@@ -2412,6 +2412,7 @@ impl TaskRuntime {
     }
 
     pub(crate) fn wake(&self) {
+        crate::notify_test_waiters();
         self.notify.notify_one();
     }
 
@@ -2660,6 +2661,8 @@ impl TaskRuntime {
                 }
             }
             self.pump_wakes.fetch_add(1, Ordering::SeqCst);
+            // 计数改完再叫醒：等泵次数的测试醒来看到的是已经加过的数。
+            crate::notify_test_waiters();
         }
     }
 
@@ -4044,7 +4047,8 @@ impl TaskRuntime {
         (model_config, credentials): (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
         resume: Option<SessionId>,
     ) -> Result<ServiceHost, String> {
-        let mut extra_tools = crate::root::web_extra_tools(&self.options);
+        let mut extra_tools =
+            crate::root::web_extra_tools(&self.options, self.calendar_events.clone());
         extra_tools.push(std::sync::Arc::new(office::OfficeReadTool));
         extra_tools.push(std::sync::Arc::new(office::OfficeCreateTool::new(
             self.data_dir.clone(),
@@ -4213,6 +4217,8 @@ impl TaskRuntime {
             .expect("thinagent 表锁被毒化")
             .remove(conversation);
         self.session_relinquished.notify_waiters();
+        // 宿主移除是测试等的「会话写锁放开」事实：等完再叫醒，避免醒来又睡死。
+        crate::notify_test_waiters();
     }
 
     /// 报告/交回后若还有后台命令，把宿主标 retained（不移除、不占席位）。
@@ -4276,6 +4282,7 @@ impl TaskRuntime {
 
     /// 宿主移除后通知页面重读页头。
     fn notify_changed(&self, task_id: &TaskId) {
+        crate::notify_test_waiters();
         drop(self.changed.send(task_id.as_str().to_owned()));
     }
 
@@ -4294,18 +4301,49 @@ impl TaskRuntime {
                         runtime
                             .turn_ended(&task_id, attempt_id, &conversation, outcome)
                             .await;
+                        // 收尾的宿主/会话事实都落完再叫醒，等待者醒来看到的是新状态。
+                        crate::notify_test_waiters();
+                        runtime.watch_turn_settles(conversation.as_str());
                     }
                     Ok(AgentEvent::JobCompleted { .. }) => {
                         runtime.finish_retained_if_idle(conversation.as_str());
+                        crate::notify_test_waiters();
                     }
                     Ok(AgentEvent::CompactionEnded { .. }) => {
                         // 任务书+账本随压缩固定块在同一次 Replace 里重铺，不再单独 Steer。
+                        crate::notify_test_waiters();
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // ThinAgent 会话变了对测试也是「有变化」：等 assignment/会话事件的
+                        // 测试靠它唤醒重查（根宿主转发只覆盖 Kind 会话）。
+                        crate::notify_test_waiters();
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
             }
+        });
+    }
+
+    /// 回合结束后宿主相位可能比 TurnEnded 事件晚一拍落定；测试里的「不在跑」等待
+    /// 靠这个补一次叫醒（只影响测试/调试构建，release 不排这个任务）。
+    #[cfg(any(test, debug_assertions))]
+    fn watch_turn_settles(&self, conversation: &str) {
+        let host = {
+            let running = self.running.lock().expect("thinagent 表锁被毒化");
+            running.get(conversation).map(|entry| Arc::clone(&entry.host))
+        };
+        let Some(host) = host else {
+            return;
+        };
+        tokio::spawn(async move {
+            for _ in 0..100_000 {
+                if !host.agent().is_running() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            crate::notify_test_waiters();
         });
     }
 
@@ -4501,6 +4539,8 @@ impl TaskRuntime {
             constraints,
             estimate_cost_usd,
             estimate_minutes,
+            cost_limit_cents,
+            deadline_at,
         } = args;
         let conversation = context
             .session_id()
@@ -4585,7 +4625,13 @@ impl TaskRuntime {
             self.notify_projects_changed();
         }
         self.mark_dispatched(&conversation, &task);
-        self.fill_red_line(&task, estimate_cost_usd, estimate_minutes);
+        self.fill_red_line(
+            &task,
+            estimate_cost_usd,
+            estimate_minutes,
+            cost_limit_cents,
+            deadline_at,
+        );
         self.wake();
         Ok((task, created))
     }
@@ -4598,12 +4644,26 @@ impl TaskRuntime {
         task: &Task,
         estimate_cost_usd: Option<f64>,
         estimate_minutes: Option<f64>,
+        direct_cost_cents: Option<i64>,
+        direct_deadline: Option<i64>,
     ) {
-        if estimate_cost_usd.is_none() && estimate_minutes.is_none() {
+        if estimate_cost_usd.is_none()
+            && estimate_minutes.is_none()
+            && direct_cost_cents.is_none()
+            && direct_deadline.is_none()
+        {
             return;
         }
         let applied = std::cell::Cell::new(false);
         if let Err(error) = self.store.update_red_line(&task.id, |line| {
+            if let Some(cents) = direct_cost_cents {
+                line.cost_limit_cents = Some(cents);
+                applied.set(true);
+            }
+            if let Some(at) = direct_deadline {
+                line.deadline_at = Some(at);
+                applied.set(true);
+            }
             if let Some(usd) = estimate_cost_usd {
                 let cents = (usd * 1.5 * 100.0).round() as i64;
                 if cents > 0 {
@@ -4665,6 +4725,8 @@ impl TaskRuntime {
             constraints,
             estimate_cost_usd,
             estimate_minutes,
+            cost_limit_cents,
+            deadline_at,
         } = args;
         let conversation = context
             .session_id()
@@ -4814,7 +4876,13 @@ impl TaskRuntime {
             self.notify_projects_changed();
         }
         self.mark_dispatched(&conversation, &root);
-        self.fill_red_line(&root, estimate_cost_usd, estimate_minutes);
+        self.fill_red_line(
+            &root,
+            estimate_cost_usd,
+            estimate_minutes,
+            cost_limit_cents,
+            deadline_at,
+        );
         self.wake();
         Ok((root, count))
     }

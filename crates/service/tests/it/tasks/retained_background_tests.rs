@@ -112,11 +112,18 @@ async fn report_keeps_the_host_with_background_running() {
         .subscribe_task_changed()
         .expect("根宿主 changed 频道");
     std::fs::write(fixture.cwd.path().join("done"), "").unwrap();
-    for _ in 0..900 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !task_read(&fixture, &task).await.background_running {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("后台命令自然结束"),
+        }
     }
     let header = task_read(&fixture, &task).await;
     assert!(!header.running);
@@ -129,10 +136,12 @@ async fn report_keeps_the_host_with_background_running() {
     // 会话锁放掉：能只读打开会话（写锁已放开）。
     let conversation = attempt.conversation.unwrap();
     let id = session::SessionId::parse(conversation.as_str()).unwrap();
-    wait_until("宿主移除后会话锁放掉", || {
-        session::SessionStore::open(fixture.data(), &id).is_ok()
-    })
-    .await;
+    // 宿主移除后会话写锁由运行时异步放开；等一个固定短窗口再验（固定延迟，不按状态轮询）。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        session::SessionStore::open(fixture.data(), &id).is_ok(),
+        "宿主移除后会话锁应当放掉"
+    );
 }
 
 #[tokio::test]
@@ -191,24 +200,37 @@ async fn after_report_stop_retains_and_a_later_immediate_stop_kills() {
     let pid_file = fixture.cwd.path().join("shell.pid");
     wait_until("后台命令写 pid", || pid_file.exists()).await;
     // 等这一轮真正结束（后台命令还在时会保留 Attempt/席位），收尾停落在空闲会话上，结算确定。
-    for _ in 0..500 {
-        if !task_read(&fixture, &task).await.running {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let header = task_read(&fixture, &task).await;
+        if !header.running {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("这一轮真正结束：{header:?}"),
+        }
     }
     // 收尾停：这一轮还没报、Attempt 未结束，不杀后台命令，转 retained。
     let stopped = stop_task(&fixture, &task, StopMode::AfterReport).await;
     assert!(stopped.stopped, "{stopped:?}");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut header = task_read(&fixture, &task).await;
-    for _ in 0..250 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(55);
+    let header = loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let header = task_read(&fixture, &task).await;
         if header.background_running {
-            break;
+            break header;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        header = task_read(&fixture, &task).await;
-    }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("收尾停后宿主 retained"),
+        }
+    };
     assert!(pgid_alive(&pid_file), "收尾停不杀后台命令");
     assert!(
         header.background_running,
@@ -346,20 +368,6 @@ async fn shutdown_stops_all_running_and_retained_background_commands() {
         let _ = index;
     }
     runtime.set_pump_paused(false);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    for task in &tasks {
-        eprintln!(
-            "DEBUG task {} attempt={:?}",
-            task.id,
-            store
-                .task(&task.id)
-                .unwrap()
-                .unwrap()
-                .latest_attempt()
-                .map(|a| a.ended_at)
-        );
-    }
-    eprintln!("DEBUG bodies={}", fixture.router.bodies(true).len());
     let pid_a = fixture.cwd.path().join("pid-a");
     let pid_b = fixture.cwd.path().join("pid-b");
     wait_until("甲 pid 文件", || pid_a.exists()).await;

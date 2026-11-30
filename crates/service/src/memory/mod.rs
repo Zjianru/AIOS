@@ -131,7 +131,7 @@ impl MemoryRuntime {
                 && item.status == "active"
                 && (item.scope == Scope::Personal
                     || (item.scope == Scope::Project
-                        && project_id.is_some_and(|id| item.project_id.as_deref() == Some(id))))
+                        && project_id.is_some_and(|id| item.belongs_to_project(id))))
             {
                 parts.push(format!("- {}", item_text(item)));
             }
@@ -148,8 +148,7 @@ impl MemoryRuntime {
                         && item.status == "active"
                         && (item.scope == Scope::Personal
                             || (item.scope == Scope::Project
-                                && project_id
-                                    .is_some_and(|id| item.project_id.as_deref() == Some(id))))
+                                && project_id.is_some_and(|id| item.belongs_to_project(id))))
                 })
                 .map(|item| item.id.clone())
                 .collect();

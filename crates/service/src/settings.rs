@@ -368,6 +368,34 @@ fn read_file(data_dir: &Path) -> Result<Settings, String> {
     }
 }
 
+/// 持锁读改写的错误：读不出来和写不进去分开，调用方照原来的错误码映射。
+pub enum UpdateError {
+    Unreadable(String),
+    Invalid(String),
+}
+
+/// 进程内唯一的「读、改、写」入口：同一个 settings.json 的并发读改写串行化，
+/// 不会互相覆盖（health 连败计数、各设置写入都走这里）。
+pub fn update_checked<T>(
+    data_dir: &Path,
+    change: impl FnOnce(&mut Settings) -> T,
+) -> Result<T, UpdateError> {
+    static WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    let _guard = WRITE_LOCK
+        .lock()
+        .map_err(|reason| UpdateError::Invalid(format!("settings 写锁被毒化：{reason}")))?;
+    let mut settings = load_for_write(data_dir).map_err(UpdateError::Unreadable)?;
+    let outcome = change(&mut settings);
+    save(data_dir, &settings).map_err(UpdateError::Invalid)?;
+    Ok(outcome)
+}
+
+pub fn update<T>(data_dir: &Path, change: impl FnOnce(&mut Settings) -> T) -> Result<T, String> {
+    update_checked(data_dir, change).map_err(|error| match error {
+        UpdateError::Unreadable(reason) | UpdateError::Invalid(reason) => reason,
+    })
+}
+
 /// 原子写设置：临时文件 + fsync + rename + 目录 fsync，失败向上返回（credentials::atomic）。
 pub fn save(data_dir: &Path, settings: &Settings) -> Result<(), String> {
     let mut settings = settings.clone();

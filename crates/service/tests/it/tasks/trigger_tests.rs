@@ -86,13 +86,7 @@ async fn read_range(fixture: &Fixture) -> service::CalendarReadResponse {
 }
 
 async fn wait(label: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..900 {
-        if check() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("等不到：{label}");
+    crate::common::wait_for(label, &mut check).await;
 }
 
 #[tokio::test]

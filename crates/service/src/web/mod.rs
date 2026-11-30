@@ -11,7 +11,7 @@
 mod fetch;
 pub(crate) mod providers;
 mod resolver;
-mod search;
+pub(crate) mod search;
 mod sources;
 mod url_policy;
 

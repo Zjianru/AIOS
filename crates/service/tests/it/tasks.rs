@@ -703,20 +703,7 @@ async fn reach_gate_ready(
 /// 等 Kind 根会话真正空闲（没有在跑的轮）再发下一条；
 /// 回放脚本按请求顺序消费，忙时发会跟 relay 轮抢脚本。
 async fn wait_kind_idle(host: &service::RootHost) {
-    for _ in 0..900 {
-        let service::Response::Status(status) = host
-            .dispatch(Call::Status(service::StatusRequest::default()))
-            .await
-            .expect("status")
-        else {
-            panic!("status 响应")
-        };
-        if !status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("Kind 根会话一直不空闲");
+    host.wait_agent_idle().await;
 }
 
 /// 直接造一个 ready 任务（组接受用例的输入；调用面本身才是被测的接缝）。

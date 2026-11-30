@@ -127,7 +127,7 @@ impl RootHost {
                     .get(spec.id)
                     .cloned()
                     .unwrap_or_default();
-                let now = now_seconds();
+                let cooldown = crate::web::search::cooldown_until(&self.options.data_dir, spec.id);
                 WebSearchProviderView {
                     id: spec.id.to_owned(),
                     name: spec.name.to_owned(),
@@ -154,7 +154,7 @@ impl RootHost {
                         .collect(),
                     price_per_search: providers::price_per_search(spec.id).to_owned(),
                     domain_filter: providers::domain_filter(spec.id).is_some(),
-                    cooldown_until: (health.cooldown_until > now).then_some(health.cooldown_until),
+                    cooldown_until: cooldown,
                     last_failure: health.last_failure,
                 }
             })
@@ -173,15 +173,24 @@ impl RootHost {
         Ok(())
     }
 
+    /// 搜索设置走 settings 的持锁读改写入口，和 health 写入串行化。
+    fn update_web_settings<T>(
+        &self,
+        change: impl FnOnce(&mut crate::settings::WebSearchSettings) -> T,
+    ) -> Result<T, ServiceError> {
+        crate::settings::update(&self.options.data_dir, |settings| {
+            let outcome = change(&mut settings.web_search);
+            settings.web_search.normalize();
+            outcome
+        })
+        .map_err(ServiceError::SettingsInvalid)
+    }
+
     fn write_web_settings(
         &self,
         change: impl FnOnce(&mut crate::settings::WebSearchSettings),
     ) -> Result<(), ServiceError> {
-        let mut settings = crate::settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        change(&mut settings.web_search);
-        settings.web_search.normalize();
-        self.save_web_settings(&settings)
+        self.update_web_settings(change)
     }
 
     pub(crate) async fn web_search_open(
@@ -279,14 +288,13 @@ impl RootHost {
     ) -> Result<WebSearchReadResponse, ServiceError> {
         let spec = self.spec(&request.id)?;
         let host = request.host.trim().trim_end_matches('/').to_owned();
-        let mut settings = crate::settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        if host.is_empty() || host == spec.host {
-            settings.web_search.hosts.remove(spec.id);
-        } else {
-            settings.web_search.hosts.insert(spec.id.to_owned(), host);
-        }
-        self.save_web_settings(&settings)?;
+        self.update_web_settings(|web| {
+            if host.is_empty() || host == spec.host {
+                web.hosts.remove(spec.id);
+            } else {
+                web.hosts.insert(spec.id.to_owned(), host);
+            }
+        })?;
         self.after_web_change().await?;
         self.web_search_read().await
     }
@@ -301,21 +309,15 @@ impl RootHost {
                 "这家服务商不支持 Basic 认证".to_owned(),
             ));
         }
-        let mut settings = crate::settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        let mut auth = settings
-            .web_search
-            .auth
-            .get(spec.id)
-            .cloned()
-            .unwrap_or_default();
-        auth.user = request.user.trim().to_owned();
-        if auth.user.is_empty() {
-            settings.web_search.auth.remove(spec.id);
-        } else {
-            settings.web_search.auth.insert(spec.id.to_owned(), auth);
-        }
-        self.save_web_settings(&settings)?;
+        self.update_web_settings(|web| {
+            let mut auth = web.auth.get(spec.id).cloned().unwrap_or_default();
+            auth.user = request.user.trim().to_owned();
+            if auth.user.is_empty() {
+                web.auth.remove(spec.id);
+            } else {
+                web.auth.insert(spec.id.to_owned(), auth);
+            }
+        })?;
         if let Some(password) = request.password {
             if password.trim().is_empty() {
                 self.keyring()?.delete_search_basic()?;

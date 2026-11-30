@@ -317,6 +317,49 @@ impl RootHost {
         guard.as_ref().is_none_or(|host| !host.agent().is_running())
     }
 
+    /// 测试/调试同步：等根 Kind 真正空闲（agent 的 idle 是事件驱动的，不按时间轮询）。
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub async fn wait_agent_idle(&self) {
+        let agent = {
+            let guard = self.inner.lock().await;
+            guard.as_ref().map(|host| host.agent().clone())
+        };
+        if let Some(agent) = agent {
+            agent.idle().await;
+        }
+    }
+
+    /// 测试/调试同步：等根 Kind 开跑（等 agent 事件，不按时间轮询）。
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub async fn wait_agent_running(&self) {
+        let Some((agent, mut events)) = ({
+            let guard = self.inner.lock().await;
+            guard
+                .as_ref()
+                .map(|host| (host.agent().clone(), host.agent().subscribe()))
+        }) else {
+            return;
+        };
+        if agent.is_running() {
+            return;
+        }
+        loop {
+            match events.recv().await {
+                Ok(agent::AgentEvent::TurnEnded { .. }) => {
+                    panic!("这一轮结束了，也没等到开跑事件");
+                }
+                Ok(_) => {
+                    if agent.is_running() {
+                        return;
+                    }
+                }
+                Err(error) => panic!("agent 事件通道关闭：{error}"),
+            }
+        }
+    }
+
     /// 当前 Kind 根会话的轮号（确认卡 act 记来源轮用）。
     /// 发起会话里包含这段文字的最近一条用户消息全文（建约定原话用）。
     pub(crate) fn user_words_containing(&self, wanted: &str) -> Option<String> {
@@ -452,6 +495,7 @@ impl RootHost {
                             clippy::let_underscore_must_use,
                             reason = "下游订阅端已关时继续消费到源关闭；事件已从源广播"
                         )]
+                        crate::notify_test_waiters();
                         let _ = agent_tx.send(event);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -522,10 +566,29 @@ impl RootHost {
                         {
                             runtime.calendar_on_task_report(task_id);
                         }
+                        // 工具自报「改了 settings」（如联网搜索来源 health）：宿主替它发
+                        // settings/changed，页面开着就当场重读（工具里只有 data_dir）。
+                        if event.event_type == "tool/result"
+                            && let Some(keys) = event
+                                .data
+                                .get("meta")
+                                .and_then(|meta| meta.get("settingsChanged"))
+                                .and_then(serde_json::Value::as_array)
+                            && !keys.is_empty()
+                        {
+                            let _ = tx.send(ServiceEvent {
+                                seq: 0,
+                                time: 0,
+                                event_type: "settings/changed".to_owned(),
+                                data: serde_json::json!({ "keys": keys }),
+                                cause: None,
+                            });
+                        }
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "下游订阅端已关时继续消费到源关闭；事件已从源广播"
                         )]
+                        crate::notify_test_waiters();
                         let _ = tx.send(event);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -550,6 +613,7 @@ impl RootHost {
     }
 
     /// 测试钩子：模拟根会话里 Kind 说过一个绝对路径。
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub fn remember_local_path_for_test(&self, path: &str) {
         self.local_paths
@@ -626,6 +690,7 @@ impl RootHost {
     }
 
     /// 测试钩子：模拟服务内部发一条程序消息（origin=program，进 Kind 根会话投递队列）。
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub async fn send_program_message_for_test(
         &self,
@@ -645,6 +710,7 @@ impl RootHost {
     }
 
     /// 测试钩子：往根会话追加一条程序消息（origin=program，事实与 service 程序注入同一份）。
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
     pub async fn append_program_message_for_test(
         &self,
@@ -1167,6 +1233,7 @@ impl RootHost {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or_default();
+        crate::notify_test_waiters();
         if let Err(error) = self.events.send(crate::protocol::ServiceEvent {
             seq: 0,
             time: now,

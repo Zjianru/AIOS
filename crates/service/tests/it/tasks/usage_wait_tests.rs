@@ -7,13 +7,7 @@ use service::{StopMode, TaskContinueRequest, TaskSayRequest, TaskStopRequest};
 use tasks::{AttemptTrigger, ReportState};
 
 async fn wait_until(label: &str, mut check: impl FnMut() -> bool) {
-    for _ in 0..250 {
-        if check() {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("等不到：{label}");
+    crate::common::wait_for(label, &mut check).await;
 }
 
 async fn waiting_fixture() -> (Fixture, Task, tasks::Store) {

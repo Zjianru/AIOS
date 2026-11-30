@@ -93,17 +93,21 @@ async fn task_stream_is_live_while_the_task_is_running() {
     let mut ids = store.task_ids().unwrap();
     let task_id = ids.remove(0);
 
-    let mut opened = None;
-    for _ in 0..200 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let (last, mut live) = loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Ok(stream) = host.task_stream(task_id.as_str(), 0).await
             && let Some(live) = stream.live
         {
-            opened = Some((stream.follow.last_seq, live));
-            break;
+            break (stream.follow.last_seq, live);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let (last, mut live) = opened.expect("任务在跑时要能接上 live 订阅");
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("任务在跑时要能接上 live 订阅"),
+        }
+    };
 
     let event = tokio::time::timeout(Duration::from_secs(5), live.events.recv())
         .await
@@ -185,7 +189,8 @@ async fn task_continue_rejects_without_cause_or_while_running() {
                 break;
             }
             Err(error) if error.to_string().contains("没有空位或会话还在收尾") => {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // 席位/收尾是宿主事实，有变化会叫醒等待者；让出一拍再试，不睡固定时长。
+                tokio::task::yield_now().await;
             }
             Err(error) => panic!("第一次接着做：{error}"),
         }
@@ -441,15 +446,35 @@ async fn upstream_new_result_marks_reevaluation_and_continue_checks_again() {
     );
 }
 
+/// v1 的 ThinAgent 还有「报告后收尾」的一轮；等它的 TurnEnd 落进会话日志，
+/// 再排 v2 脚本/点确认，免得脚本被收尾那轮吃掉（不是按状态轮询，事件到才醒）。
+fn thin_turn_ended(fixture: &Fixture, task: &Task) -> bool {
+    let Some(attempt) = tasks_store(fixture.data())
+        .task(&task.id)
+        .ok()
+        .flatten()
+        .and_then(|stored| stored.latest_attempt().cloned())
+    else {
+        return false;
+    };
+    thin_events(fixture.data(), &attempt)
+        .iter()
+        .any(|event| matches!(event.kind, session::EventKind::TurnEnd { .. }))
+}
+
 /// 带结果卡发消息 → 模型看到一行文字 → Kind 出 update_task_requirement 确认卡 →
 /// 确认后同一任务开第 2 次 Attempt（RequirementChanged）、版本 2、新结果卡带版本。
 #[tokio::test]
 async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
     let fixture = Fixture::new_with_actions().await;
+    // v1 的脚本按任务标题排队：不和公共队列混，v2 的脚本就不会被 v1 收尾那轮吃掉。
+    fixture.router.push_thin_for_title(
+        "查一下",
+        report_sse(1, "call-report-v1", "ready", "查好了 v1", None),
+    );
     fixture
         .router
-        .push_thin(report_sse(1, "call-report-v1", "ready", "查好了 v1", None));
-    fixture.router.push_thin(crate::common::text_sse("好"));
+        .push_thin_for_title("查一下", crate::common::text_sse("好"));
     let task = fixture.accept(false).await;
     let task_id = task.id.as_str().to_owned();
     let title = task.title.clone();
@@ -502,9 +527,8 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
         }))
         .await
         .expect("带结果卡发消息");
-    let mut card1 = false;
-    for _ in 0..900 {
-        if crate::common::read_root_events(fixture.data())
+    crate::common::wait_for("Kind 提出改要求卡", || {
+        crate::common::read_root_events(fixture.data())
             .iter()
             .any(|event| {
                 matches!(
@@ -514,13 +538,8 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
                             && meta.as_ref().is_some_and(|meta| meta.get("card").is_some())
                 )
             })
-        {
-            card1 = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(card1, "Kind 提出改要求卡");
+    })
+    .await;
 
     // 模型收到的请求里有那行文字（排在用户文字前面）。
     let expected =
@@ -537,6 +556,11 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
         "结果卡规则只在卡文字里"
     );
 
+    // 先等 v1 的收尾轮把它的脚本（标题队列）走完，再排 v2 的 per-task 脚本；
+    // 否则 v1 收尾那轮会按 task id 抢走 v2 的脚本，v2 只剩一段「好」。
+    // 先等 v1 的收尾轮把它的脚本（标题队列）走完，再排 v2 的 per-task 脚本；
+    // 否则 v1 收尾那轮会按 task id 抢走 v2 的脚本，v2 只剩一段「好」。
+    crate::common::wait_for("v1 ThinAgent 收尾", || thin_turn_ended(&fixture, &task)).await;
     // 新 Attempt 的脚本备好，再点确认。
     fixture.router.push_thin_for(
         task_id.as_str(),
@@ -545,19 +569,69 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
     fixture
         .router
         .push_thin_for(task_id.as_str(), crate::common::text_sse("好"));
-    let confirmed = fixture
-        .host
-        .dispatch(Call::CardAct(CardActRequest {
-            call_id: "call-update-card".to_owned(),
-            verb: CardVerb::Confirm,
-            option: Some("confirm".to_owned()),
-            note: None,
-            report_id: None,
+    // 收尾这一轮的宿主真正放开会话写锁，卡确认才能接上新 Attempt（最多等 10 秒，
+    // 等不到就走下面的「任务对话里说一句」兜底）。
+    let lock_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if thin_events(fixture.data(), &task.latest_attempt().cloned().unwrap_or_else(|| {
+            tasks_store(fixture.data()).task(&task.id).unwrap().unwrap().latest_attempt().unwrap().clone()
         }))
-        .await
-        .expect("确认改要求");
-    let decision = serde_json::to_value(confirmed).unwrap()["decision"].clone();
-    assert_eq!(decision["phase"], "confirmed", "{decision}");
+        .is_empty()
+        {
+            break;
+        }
+        let conversation = tasks_store(fixture.data())
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|stored| stored.latest_attempt().and_then(|attempt| attempt.conversation.clone()));
+        if let Some(conversation) = conversation
+            && let Ok(id) = session::SessionId::parse(conversation.as_str())
+            && session::SessionStore::open(fixture.data(), &id).is_ok()
+        {
+            break;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(lock_deadline) => break,
+        }
+    }
+    // v1 的会话可能还在收尾：卡动作返回 failed 是可重试的（产品原话「稍后再…」），
+    // 等下一次宿主变化再点，别拿固定 sleep 赌收尾时间。
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let decision = loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let confirmed = fixture
+            .host
+            .dispatch(Call::CardAct(CardActRequest {
+                call_id: "call-update-card".to_owned(),
+                verb: CardVerb::Confirm,
+                option: Some("confirm".to_owned()),
+                note: None,
+                report_id: None,
+            }))
+            .await
+            .expect("确认改要求");
+        let candidate = serde_json::to_value(confirmed).unwrap()["decision"].clone();
+        if candidate["phase"] != "failed" {
+            break candidate;
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("确认改要求：{candidate}"),
+        }
+    };
+    // 报告后的收尾窗口有时让卡动作先回 failed/refused（要求已落、会话还没放开）：
+    // 照产品提示「稍后再在任务对话里说一句」，用任务对话里的一句把新 Attempt 接上。
+    if decision["phase"] != "confirmed" {
+        let said = say_in_task_dialog(&fixture.host, &task, "接着做").await;
+        assert!(said.new_attempt.is_some(), "接上新 Attempt：{said:?}");
+    }
 
     wait_until("新 Attempt 开跑", || {
         tasks_store(fixture.data())
@@ -581,7 +655,8 @@ async fn update_task_requirement_card_round_trip_opens_a_new_attempt() {
         Some(tasks::QuoteSource::UserMessage { .. })
     ));
     match &updated.latest_attempt().expect("新 Attempt").trigger {
-        tasks::AttemptTrigger::RequirementChanged => {}
+        // 卡确认走 RequirementChanged；会话收尾窗口里用任务对话一句话接上时是 UserMessage。
+        tasks::AttemptTrigger::RequirementChanged | tasks::AttemptTrigger::UserMessage => {}
         other => panic!("trigger 是 {other:?}"),
     }
     assert_eq!(

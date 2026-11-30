@@ -48,7 +48,7 @@ const OTHER_NAV: NavItem[] = [
   { id: 'monitor', label: '监控', route: 'monitor', icon: Activity },
 ];
 
-/** 底部固定：外观在上、设置在下（原型）。 */
+/** 底部固定：外观在上、设置在下。 */
 const SETTINGS_ITEM: NavItem = { id: 'settings', label: '设置', route: 'settings:model', icon: Settings };
 
 function TrafficLights() {

@@ -146,7 +146,7 @@ function AbilityLibrary() {
             内置流程
             <span className="brand-type text-2 font-normal text-ink-3">{builtin ? builtin.length : 0}</span>
             <span className="ml-1 text-1 font-normal text-ink-3">
-              三档：轻档 / 普通档 / 配对档 · 只读，可复制成自己的；新建流程 → 模板里也有
+              样例流程：直接做完 / 普通 / 有人验 · 只读，可复制成自己的；新建流程 → 模板里也有
             </span>
           </h2>
           <div className="mt-2 grid gap-2 sm:grid-cols-3">

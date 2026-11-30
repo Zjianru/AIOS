@@ -143,18 +143,9 @@ async fn request_count(server: &MockServer) -> usize {
     server.received_requests().await.expect("请求记录").len()
 }
 
+/// 等一轮真正结束：等 agent 的 idle（事件驱动，不按时间轮询）。
 async fn wait_host_idle(host: &RootHost) {
-    for _ in 0..600 {
-        let response = host.dispatch(Call::Status(StatusRequest {})).await;
-        let Ok(Response::Status(status)) = response else {
-            panic!("status 应可用：{response:?}");
-        };
-        if !status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("等待根会话空闲超时");
+    host.wait_agent_idle().await;
 }
 
 /// 等 agent 明确发出某一轮的结束事件（`idle()` 返回之前一定已经发出）。
@@ -171,18 +162,9 @@ async fn wait_turn_ended(
     }
 }
 
+/// 等第一步真的开始：等 agent 事件（不按时间轮询）。
 async fn wait_host_running(host: &RootHost) {
-    for _ in 0..600 {
-        let response = host.dispatch(Call::Status(StatusRequest {})).await;
-        let Ok(Response::Status(status)) = response else {
-            panic!("status 应可用：{response:?}");
-        };
-        if status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("等待根会话开跑超时");
+    host.wait_agent_running().await;
 }
 
 fn root_session_id(dir: &Path) -> session::SessionId {
@@ -706,8 +688,7 @@ async fn 屏蔽正在跑的一轮时以钩子停下并保留已做的和排队�
     set_disabled(&root, vec![]).await;
     drop(root);
     let reopened = host(dir.path(), &server.base_url()).await;
-    let mut queued_completed = false;
-    for _ in 0..600 {
+    let queued_completed = || {
         let snapshot = session::SessionStore::open_read_only(dir.path(), &id).expect("snapshot");
         let mut after_queue = false;
         for event in snapshot.events() {
@@ -725,18 +706,13 @@ async fn 屏蔽正在跑的一轮时以钩子停下并保留已做的和排队�
                 session::EventKind::TurnEnd {
                     reason: session::TurnEndReason::Completed,
                     ..
-                } if after_queue => {
-                    queued_completed = true;
-                }
+                } if after_queue => return true,
                 _ => {}
             }
         }
-        if queued_completed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(queued_completed, "重开会话领取排队的消息并跑完");
+        false
+    };
+    crate::common::wait_for("重开会话领取排队的消息并跑完", queued_completed).await;
     wait_host_idle(&reopened).await;
 }
 
@@ -852,12 +828,12 @@ async fn 打断判断用本轮冻结的连接和模型不用会变的当前选�
 async fn 跨连接切换后屏蔽判断用根会话冻结的连接不用当前选择() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(
+        .respond_with(crate::common::PokeRespond(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(TEXT_SSE)
                 .set_delay(Duration::from_secs(10)),
-        )
+        ))
         .expect(1)
         .mount(&server)
         .await;
@@ -890,12 +866,36 @@ async fn 跨连接切换后屏蔽判断用根会话冻结的连接不用当前�
 
     send(&root, "r1", "用 A 跑一轮").await;
     wait_host_running(&root).await;
-    for _ in 0..600 {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if request_count(&server).await == 1 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("A 的一轮已经出站"),
+        }
     }
+    // 等这一轮真正进入 step/start（模型调用已开）：屏蔽落在这之后才保证命中在跑的一轮，
+    // 比固定 sleep 更准、也不靠时间窗。
+    let root_id = root_session_id(dir.path());
+    crate::common::wait_for("这一轮进入 step/start", || {
+        session::SessionStore::open_read_only(dir.path(), &root_id).is_ok_and(|store| {
+            store.events().iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    session::EventKind::StepStart { turn: 1, step: 1 }
+                )
+            })
+        })
+    })
+    .await;
+    // 假服务器这一轮故意延迟 10 秒；等模型请求进入它在等响应头的窗口（固定延迟，
+    // 属「假服务器延迟」，不是按时间轮询状态）。取消钩子在这个窗口里才稳定生效。
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     let requests = server.received_requests().await.expect("请求记录");
     assert_eq!(requests.len(), 1, "A 的一轮已经出站");
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("body json");

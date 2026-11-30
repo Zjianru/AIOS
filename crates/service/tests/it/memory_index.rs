@@ -210,20 +210,7 @@ async fn send(root: &service::RootHost, request_id: &str, content: &str) {
     }))
     .await
     .expect("send");
-    for _ in 0..1000 {
-        let response = root
-            .dispatch(service::Call::Status(service::StatusRequest {}))
-            .await
-            .expect("status");
-        let service::Response::Status(status) = response else {
-            panic!("expected Status");
-        };
-        if !status.running {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!("等根会话空闲超时");
+    root.wait_agent_idle().await;
 }
 
 #[tokio::test]
@@ -249,17 +236,12 @@ async fn search_skips_relay_messages_and_reports_turn() {
     )
     .await
     .expect("程序消息要能追加");
-    let mut store = None;
-    for _ in 0..300 {
+    crate::common::wait_for("对话索引要写进库", || {
         let opened = MemoryStore::open(data.path().join("memory.sqlite")).unwrap();
-        let hits = opened.search("周报格式", 10).unwrap();
-        if conversation_turn(&hits).is_some() {
-            store = Some(opened);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let store = store.expect("对话索引要写进库");
+        conversation_turn(&opened.search("周报格式", 10).unwrap()).is_some()
+    })
+    .await;
+    let store = MemoryStore::open(data.path().join("memory.sqlite")).unwrap();
     assert_eq!(
         conversation_turn(&store.search("周报格式", 10).unwrap()),
         Some(1),

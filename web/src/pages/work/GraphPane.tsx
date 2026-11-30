@@ -238,9 +238,9 @@ function Detail({ graph, id, onClose }: { graph: TaskGraph; id: string; onClose:
       </div>
       <footer className="shrink-0 border-t border-line px-4 py-2">
         <button type="button" data-kind="graph-open-task" onClick={() => go('taskchat:' + task.id)} className="flex h-7 items-center gap-1 rounded-btn border border-line px-2.5 text-2 text-ink-2 hover:bg-hover hover:text-ink">
-          打开任务页 <ArrowUpRight className="size-3.5" />
+          打开任务对话 <ArrowUpRight className="size-3.5" />
         </button>
-        <p className="mt-1.5 text-1 leading-4 text-ink-3">要求、结果、判定、交付记录都在任务页。这里只看关系，不改。</p>
+        <p className="mt-1.5 text-1 leading-4 text-ink-3">要求、结果、判定、交付记录都在任务对话里。这里只看关系，不改。</p>
       </footer>
     </aside>
   );

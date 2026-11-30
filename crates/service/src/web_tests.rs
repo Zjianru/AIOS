@@ -25,6 +25,7 @@ fn config(dir: &Path, base_url: String) -> WebSearchConfig {
     WebSearchConfig {
         data_dir: dir.to_path_buf(),
         identity: Some(dir.join("identity.txt")),
+        settings_changed: None,
     }
 }
 
@@ -447,6 +448,7 @@ async fn unnamed_search_uses_the_first_priority_provider() {
     let tool = WebSearchTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
     assert!(!result.is_error, "{}", result.content);
@@ -487,6 +489,7 @@ async fn unnamed_search_skips_a_cooled_provider() {
     let tool = WebSearchTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
     assert!(!result.is_error, "{}", result.content);
@@ -527,6 +530,7 @@ async fn unnamed_search_switches_after_a_rate_limit_and_records_the_failure() {
     let tool = WebSearchTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
     assert!(!result.is_error, "{}", result.content);
@@ -573,6 +577,7 @@ async fn three_failures_cool_the_provider_and_the_next_search_skips_it() {
     let tool = WebSearchTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     for _ in 0..3 {
         let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
@@ -589,6 +594,7 @@ async fn three_failures_cool_the_provider_and_the_next_search_skips_it() {
     let sources_tool = crate::web::WebSourcesTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     let sources = sources_tool
         .execute(
@@ -636,6 +642,7 @@ async fn named_search_skips_a_cooled_provider_without_substitution() {
     let tool = WebSearchTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     let result = run(
         &tool,
@@ -689,6 +696,7 @@ async fn all_search_providers_failing_returns_a_clear_error() {
     let tool = WebSearchTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
     assert!(result.is_error, "{}", result.content);
@@ -738,6 +746,7 @@ async fn search_decisions_count_duplicates_and_distinct_contributors() {
     let tool = WebSearchTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     let result = run(
         &tool,
@@ -784,6 +793,7 @@ async fn search_usage_records_a_known_free_price() {
     let tool = WebSearchTool::new(crate::web::WebSearchConfig {
         data_dir: data.to_path_buf(),
         identity: Some(data.join("identity.txt")),
+        settings_changed: None,
     });
     let result = run(&tool, data, json!({"queries": ["alpha"]})).await;
     assert!(!result.is_error, "{}", result.content);
@@ -793,4 +803,42 @@ async fn search_usage_records_a_known_free_price() {
     assert_eq!(usage["providers"], json!(["searxng"]));
     assert_eq!(usage["knownCostUsd"], json!(0.0));
     assert!(usage.get("unknownProviders").is_none());
+}
+
+/// 任务执行者没有根宿主可挂 meta：写权换成直接发 settings/changed；
+/// 设置页开着时不用刷新就能看到来源冷却（与 Kind 侧 meta 转发同一件事）。
+#[tokio::test]
+async fn task_side_health_change_sends_settings_changed() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data = dir.path();
+    save_search_key(data, "exa", EXA_KEY);
+    let exa = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/search"))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&exa)
+        .await;
+    let exa_url = exa.uri();
+    configure(data, &[("exa", exa_url.as_str())]);
+
+    let (sender, mut receiver) = tokio::sync::broadcast::channel(8);
+    let tool = WebSearchTool::new(crate::web::WebSearchConfig {
+        data_dir: data.to_path_buf(),
+        identity: Some(data.join("identity.txt")),
+        settings_changed: Some(sender),
+    });
+    for _ in 0..3 {
+        let _ = run(&tool, data, json!({"queries": ["alpha"]})).await;
+    }
+    let mut pushed = 0;
+    while let Ok(event) = receiver.try_recv() {
+        if event.event_type == "settings/changed"
+            && event.data.get("keys") == Some(&json!(["web_search"]))
+        {
+            pushed += 1;
+        }
+    }
+    assert!(pushed >= 3, "每次写 health 都要推一次：{pushed}");
+    let until = crate::web::search::cooldown_until(data, "exa").expect("三次后进冷却");
+    assert!(until > crate::settings_surface::now_seconds(), "冷却生效");
 }
