@@ -545,7 +545,7 @@ test('只发图片不打字：回退菜单也有这一条，显示（只有附�
   await openMenu(page);
   const row = menu(page)
     .locator('[data-kind="rewind-row"]')
-    .filter({ hasText: '（只有附件）' });
+    .filter({ hasText: '（附件：only.png）' });
   await expect(row).toHaveCount(1);
   await row.click();
   await expect(menu(page)).toHaveAttribute('data-phase', 'actions');

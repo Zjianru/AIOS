@@ -545,7 +545,7 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     await expect(page.locator('[data-kind="rank-row"]').filter({ hasText: 'Kind 对话 · Kind 模型' })).toHaveCount(1);
     await page.locator('[data-kind="monitor-project-tag"][data-project="' + projectA + '"]').click();
     await expect(page.locator('[data-kind="project-scope-note"]')).toHaveText(
-      '选了项目时，每天的花费和排行只算这个项目；在忙和时间环拆不开项目，选了项目时不显示。',
+      '选了项目时，每天的花费、排行、在忙和时间环都只算这个项目。',
     );
     await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '花费' })).toContainText('项目甲');
     await expect(page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '花费' })).not.toContainText('不混全量');
@@ -643,13 +643,14 @@ test('监控排行副行与项目筛选：模型 tokens、工具最近一次、�
     await expect(kpis.filter({ hasText: 'Token' })).toHaveText(/Token\s*65\s*输入 50 · 输出 15/);
     await expect(kpis.filter({ hasText: '模型请求' })).toHaveText(/模型请求\s*5\s*工具调用 4 次/);
     const busyKpi = kpis.filter({ hasText: '在忙' });
-    await expect(busyKpi).toContainText('无法按项目拆');
+    // 现在按项目给时间环：选了项目，在忙和时间环读这个项目的那一份。
+    await expect(busyKpi).not.toContainText('无法按项目拆');
     await expect(busyKpi).not.toContainText('模型 ');
     await expect(page.locator('[data-kind="project-scope-note"]')).toHaveText(
-      '选了项目时，每天的花费和排行只算这个项目；在忙和时间环拆不开项目，选了项目时不显示。',
+      '选了项目时，每天的花费、排行、在忙和时间环都只算这个项目。',
     );
     await expect(page.locator('[data-kind="time-ring-missing"]')).toHaveText(
-      '在忙和时间环拆不开项目，选了项目时不显示。',
+      '等首字 / 没采到：内核没给分段，照实不画。',
     );
 
     // 全站筛选：同一项目行的 token 不随筛选变形，在忙重新显示。
@@ -660,6 +661,7 @@ test('监控排行副行与项目筛选：模型 tokens、工具最近一次、�
       .first();
     await expect(allProjectRow.locator('[data-kind="rank-sub"]')).toHaveText('输入 50 · 输出 15');
     await expect(kpis.filter({ hasText: '在忙' })).not.toContainText('无法按项目拆');
+    await expect(kpis.filter({ hasText: '在忙' })).toContainText('模型 ');
   } finally {
     await fixture.close();
   }

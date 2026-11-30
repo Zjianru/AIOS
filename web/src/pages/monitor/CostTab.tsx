@@ -368,7 +368,7 @@ export function CostTab() {
         {loading ? <span className="text-1 text-ink-3">刷新中…</span> : null}
         {projectFilter ? (
           <span className="text-1 text-ink-3" data-kind="project-scope-note">
-            选了项目时，每天的花费和排行只算这个项目；在忙和时间环拆不开项目，选了项目时不显示。
+            选了项目时，每天的花费、排行、在忙和时间环都只算这个项目。
           </span>
         ) : null}
       </div>
@@ -406,7 +406,7 @@ export function CostTab() {
         <Kpi label="模型请求" value={rowStats.requests.toLocaleString('en-US')} sub={'工具调用 ' + tools.reduce((sum, row) => sum + row.requests, 0).toLocaleString('en-US') + ' 次'} />
         <Kpi
           label="在忙"
-          value={busyMs == null ? <Missing what="无法按项目拆" /> : fmtClock(busyMs / 1000)}
+          value={busyMs == null ? <Missing what="没采到" /> : fmtClock(busyMs / 1000)}
           sub={projectFilter ? undefined : '模型 ' + fmtClock((rings?.requestMs ?? 0) / 1000) + ' · 工具 ' + fmtClock((rings?.toolMs ?? 0) / 1000)}
         />
       </div>
@@ -426,13 +426,11 @@ export function CostTab() {
           <Donut
             title="时间花在哪"
             parts={timeParts}
-            center={busyMs == null ? <Missing what="无法按项目拆" /> : fmtClock(busyMs / 1000)}
-            missing={projectFilter ? <Missing what="无法按项目拆开" /> : <Missing what="时长没采到" />}
+            center={busyMs == null ? <Missing what="没采到" /> : fmtClock(busyMs / 1000)}
+            missing={<Missing what="时长没采到" />}
           />
           <p className="mt-1 text-1 text-ink-3" data-kind="time-ring-missing">
-            {projectFilter
-              ? '在忙和时间环拆不开项目，选了项目时不显示。'
-              : '等首字 / 没采到：内核没给分段，照实不画。'}
+            等首字 / 没采到：内核没给分段，照实不画。
           </p>
         </div>
       </div>
