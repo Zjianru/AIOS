@@ -39,11 +39,16 @@ impl RootHost {
                 request.id
             )));
         }
-        let mut current = settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        let was_enabled = current.plugins.office;
-        current.plugins.office = request.enabled;
-        settings::save(&self.options.data_dir, &current).map_err(ServiceError::SettingsInvalid)?;
+        let was_enabled = settings::update_checked(&self.options.data_dir, |settings| {
+            let was = settings.plugins.office;
+            settings.plugins.office = request.enabled;
+            was
+        }).map_err(|error| match error {
+            crate::settings::UpdateError::Unreadable(reason) => {
+                ServiceError::SettingsUnreadable(reason)
+            }
+            crate::settings::UpdateError::Invalid(reason) => ServiceError::SettingsInvalid(reason),
+        })?;
         // 共享开关：根会话与所有 ThinAgent 的下一 step 按它过滤工具表/skill 目录。
         let switches = tools::plugins::switches_for(&self.options.data_dir);
         if request.enabled {

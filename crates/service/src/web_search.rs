@@ -173,15 +173,24 @@ impl RootHost {
         Ok(())
     }
 
+    /// 搜索设置走 settings 的持锁读改写入口，和 health 写入串行化。
+    fn update_web_settings<T>(
+        &self,
+        change: impl FnOnce(&mut crate::settings::WebSearchSettings) -> T,
+    ) -> Result<T, ServiceError> {
+        crate::settings::update(&self.options.data_dir, |settings| {
+            let outcome = change(&mut settings.web_search);
+            settings.web_search.normalize();
+            outcome
+        })
+        .map_err(ServiceError::SettingsInvalid)
+    }
+
     fn write_web_settings(
         &self,
         change: impl FnOnce(&mut crate::settings::WebSearchSettings),
     ) -> Result<(), ServiceError> {
-        let mut settings = crate::settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        change(&mut settings.web_search);
-        settings.web_search.normalize();
-        self.save_web_settings(&settings)
+        self.update_web_settings(change)
     }
 
     pub(crate) async fn web_search_open(
@@ -279,14 +288,13 @@ impl RootHost {
     ) -> Result<WebSearchReadResponse, ServiceError> {
         let spec = self.spec(&request.id)?;
         let host = request.host.trim().trim_end_matches('/').to_owned();
-        let mut settings = crate::settings::load_for_write(&self.options.data_dir)
-            .map_err(ServiceError::SettingsUnreadable)?;
-        if host.is_empty() || host == spec.host {
-            settings.web_search.hosts.remove(spec.id);
-        } else {
-            settings.web_search.hosts.insert(spec.id.to_owned(), host);
-        }
-        self.save_web_settings(&settings)?;
+        self.update_web_settings(|web| {
+            if host.is_empty() || host == spec.host {
+                web.hosts.remove(spec.id);
+            } else {
+                web.hosts.insert(spec.id.to_owned(), host);
+            }
+        })?;
         self.after_web_change().await?;
         self.web_search_read().await
     }
