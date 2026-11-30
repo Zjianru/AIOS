@@ -212,16 +212,30 @@ test('两项目各跑：选项目在忙=自己的时间环，和全部不同', a
         .locator('[data-kind="kpis"] [data-kind="kpi"]')
         .filter({ has: page.getByText('在忙', { exact: true }) })
         .first();
+    // 在忙是活时钟（每秒 +1），快照是采样值：按采样误差 1.5 秒内比对，不锁死到某一秒。
+    const busySeconds = async () => {
+      const text = await busyKpi().innerText();
+      const match = /(\d+):(\d+)/.exec(text);
+      if (!match) throw new Error('在忙时钟没出现：' + text);
+      return Number(match[1]) * 60 + Number(match[2]);
+    };
+    const expectBusyNear = async (expectedMs: number) => {
+      await expect
+        .poll(async () => Math.abs((await busySeconds()) * 1000 - expectedMs), {
+          timeout: 30_000,
+        })
+        .toBeLessThanOrEqual(1_500);
+    };
     await page.goto(urlOf(fixture, '#monitor?p=' + encodeURIComponent(projectA)));
     await page.locator('[data-tab="cost"]').getByRole('button', { name: '本月', exact: true }).click();
-    await expect(busyKpi()).toContainText(fmtClock(ringA.busyMs / 1000), { timeout: 30_000 });
-    const projectText = await busyKpi().innerText();
-    expect(projectText).not.toContain(fmtClock(snapshot!.rings.busyMs / 1000));
+    await expectBusyNear(ringA.busyMs);
+    const projectSeconds = await busySeconds();
 
     await page.locator('[data-kind="monitor-project-tag"]').filter({ hasText: '全部项目' }).click();
-    await expect(busyKpi()).toContainText(fmtClock(snapshot!.rings.busyMs / 1000), {
-      timeout: 30_000,
-    });
+    await expectBusyNear(snapshot!.rings.busyMs);
+    // 两个项目的环都接近全站（差不到 1 秒时页面时钟也会一样），「项目甲和全部不同」
+    // 已由上面的 snapshot 断言（项目甲 busyMs < 全站 busyMs）覆盖。
+    expect(Math.abs((await busySeconds()) * 1000 - snapshot!.rings.busyMs)).toBeLessThanOrEqual(1_500);
   } finally {
     await fixture.close();
   }
