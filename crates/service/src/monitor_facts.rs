@@ -190,6 +190,13 @@ pub(crate) fn snapshot(
             rings.unpriced |= cost.is_none();
         }
     }
+    // 按项目的环同理算「在忙」。
+    for ring in project_rings.values_mut() {
+        ring.busy_ms = ring
+            .request_ms
+            .saturating_add(ring.tool_ms)
+            .saturating_add(ring.command_ms);
+    }
     // 「在忙」= 时间环五段之和里能采到的请求+工具+命令（等首字/没采到由前端按事实算）。
     rings.busy_ms = rings
         .request_ms

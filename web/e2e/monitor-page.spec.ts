@@ -615,6 +615,10 @@ test('监控排行副行与项目筛选：模型 tokens、工具最近一次、�
       models: { key: string; projectId?: string | null; inputTokens: number; outputTokens: number; cacheReadTokens: number }[];
       tools: { key: string; projectId?: string | null; lastUsedAt?: number | null }[];
       commands: { key: string; projectId?: string | null; failed?: number | null; durationMs?: number | null }[];
+      projectRings?: {
+        projectId: string;
+        rings: { busyMs: number; requestMs: number; toolMs: number; commandMs: number };
+      }[];
     };
     const projectModels = snapshot.models.filter((row) => row.projectId === projectId);
     const projectTools = snapshot.tools.filter((row) => row.projectId === projectId);
@@ -637,6 +641,14 @@ test('监控排行副行与项目筛选：模型 tokens、工具最近一次、�
       '失败 ' + printfRow!.failed + ' · 总时长',
     );
     await expect(rankRow('deepseek-flash').locator('[data-kind="rank-sub"]')).not.toContainText('读缓存');
+
+    // 项目时间环：这个项目自己的在忙 = 生成 + 工具 + 命令，不是全站数。
+    const projectRing = snapshot.projectRings?.find((row) => row.projectId === projectId)?.rings;
+    expect(projectRing, '快照要按项目给时间环').toBeTruthy();
+    expect(projectRing!.busyMs).toBe(
+      projectRing!.requestMs + projectRing!.toolMs + projectRing!.commandMs,
+    );
+    expect(projectRing!.busyMs, '这个项目真跑过').toBeGreaterThan(0);
 
     // 数字跟筛选：Token/模型请求用项目行合计，不拿全站数冒充。
     const kpis = page.locator('[data-kind="kpis"] [data-kind="kpi"]');
