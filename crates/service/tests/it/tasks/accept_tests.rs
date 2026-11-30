@@ -460,8 +460,10 @@ async fn the_kind_system_prompt_is_neutral_with_only_routing() {
         );
         let cwd = cwd_description(name);
         assert!(
-            cwd.contains("The starting path the user pointed at") && cwd.contains("then $HOME"),
-            "{name} 的 cwd 要写用户点的起点和只读 HOME 回落：{cwd}"
+            cwd.contains("The starting path the user pointed at")
+                && cwd.contains("then the task's own empty directory")
+                && cwd.contains("never pass the home directory"),
+            "{name} 的 cwd 要写用户点的起点和任务自己的空目录：{cwd}"
         );
     }
 }

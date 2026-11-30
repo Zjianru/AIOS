@@ -5362,6 +5362,26 @@ Kind 的补充（不算用户要求）：{note_text}"
         })
     }
 
+    /// 这件任务授权了、但还没就绪的能力；回执里提醒 Kind 去设置页说清楚。
+    pub(crate) fn unready_capabilities(&self, task: &tasks::Task) -> Vec<String> {
+        let Some(capabilities) = task.authorized.as_deref() else {
+            return Vec::new();
+        };
+        capabilities
+            .iter()
+            .filter(|capability| {
+                if capability.as_str() == tools::capabilities::WEB {
+                    return !crate::web_search::ready_for(
+                        &self.data_dir,
+                        self.options.identity.as_deref(),
+                    );
+                }
+                true
+            })
+            .cloned()
+            .collect()
+    }
+
     /// 这件任务当前能用的工具（授权 ∩ 就绪）：授权看任务记录，就绪看 key/插件。
     /// 任务卡和 task_status 读同一份，不另开读口（D181）。
     pub(crate) fn effective_tool_names(&self, task: &tasks::Task) -> Vec<String> {

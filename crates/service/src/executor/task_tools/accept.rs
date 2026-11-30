@@ -151,7 +151,7 @@ impl TaskAcceptTool {
                     "kind_note": {"type": "string", "description": "Optional note from Kind: assumptions or additions that are not the user's own words. Keep it out of quote and requirement."},
                     "requirement": {"type": "string", "description": "Kind's understanding of what the task must do, not a copy of the user's words."},
                     "dod": {"type": "string", "description": "How the result will be judged complete."},
-                    "cwd": {"type": "string", "description": "The starting path the user pointed at (a file or directory). Omit for a read-only task to use the project's default directory, then $HOME; write-task placement is settled by its write scope. A path you pass must already exist; only pass a path the user actually pointed at, never infer one."},
+                    "cwd": {"type": "string", "description": "The starting path the user pointed at (a file or directory). Omit for a read-only task to use the project's default directory, then the task's own empty directory; never pass the home directory unless the user pointed at it. Write-task placement is settled by its write scope. A path you pass must already exist; only pass a path the user actually pointed at, never infer one."},
                     "project": {"type": "string", "description": "Project id from the fixed block's project list that this task belongs to. Decide it from what the user is talking about: which client or matter, and whether they named a project. If the user did not mention a project in this conversation, do not fill project at all; never infer it from cwd, and a sole project is not a reason. Never invent a project. If it is genuinely unclear, ask one short question (including the personal choice) before dispatching. If the project's default directory does not exist, tell the user and ask what to do. Any directory you pass must be one the user pointed at."},
                     "write_scope": {"type": "string", "description": "One path this task may write: a file, or a directory and everything under it. Write it in full, starting with / or ~/; copy it exactly from the user's message, including a leading ~/. If the user named a path, pass that exact raw path. If the user wants a file written but did not name a path, do not dispatch and do not call ask_user_question: first load skill aios-tasks, then propose_action once with action confirm_write_scope, write_scope set to one concrete / or ~/ path you propose, and task set to the full task_accept arguments; let the user confirm where to write. If the user named a path but did not say what to write, ask what to write instead of dispatching. Omit for a read-only investigation."},
                     "worktree": {"type": "boolean", "description": "Run the task in a new git worktree under the data directory. Only when the user explicitly asks for a worktree. Defaults to false."},
@@ -205,13 +205,24 @@ impl Tool for TaskAcceptTool {
                 Err(failure) => return ToolResult::error(call.id, failure),
             };
             match self.runtime.accept(context, &call.id, args, false) {
-                Ok((task, true)) => ToolResult::success(
-                    call.id,
-                    format!(
-                        "已派出任务 {}。结果会作为 task_report 消息送来；用户已经看到卡片，只按需回答。",
-                        task.id
-                    ),
-                ),
+                Ok((task, true)) => {
+                    let unready = self.runtime.unready_capabilities(&task);
+                    let note = if unready.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "这件任务授权了还没就绪的能力（{}）：回答里要告诉用户去设置 › 模型与连接 › 联网搜索打开，并问用户要不要先派出去做不依赖它的部分、还是等配好再派。\n",
+                            unready.join(", ")
+                        )
+                    };
+                    ToolResult::success(
+                        call.id,
+                        format!(
+                            "已派出任务 {}。{}结果会作为 task_report 消息送来；用户已经看到卡片，只按需回答。",
+                            task.id, note
+                        ),
+                    )
+                }
                 Ok((task, false)) => ToolResult::success(
                     call.id,
                     format!(

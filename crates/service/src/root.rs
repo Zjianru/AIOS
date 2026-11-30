@@ -213,7 +213,7 @@ pub(crate) const KIND_TOOLS: [&str; 39] = [
 /// Kind 的固定块：页面清单 + 输出规则 + 页面写规则。看图规则在工具说明里（D117）。
 pub(crate) fn kind_fixed_block_text() -> String {
     format!(
-        "{PAGE_LIST}{}{KIND_OUTPUT_RULES}{KIND_PAGE_RULES}",
+        "{PAGE_LIST}{}{KIND_OUTPUT_RULES}{KIND_CAPABILITY_RULES}{KIND_PAGE_RULES}",
         local_identity_line()
     )
 }
@@ -248,7 +248,7 @@ pub(crate) const KIND_IDENTITY: &str = concat!(
     "\n\nOn a greeting or simple opener, do not enumerate your capabilities and do not proactively mention projects, the project list, ThinAgent, or file paths; answer briefly and wait for the user to ask.",
     "\n\nAttachments: when a message contains an image or file block, only say what you actually read. If the current model cannot see an image, say plainly that you cannot see it; if read says a file is not text, report that limit. Never pretend you saw content you did not read.",
     "\n\nObject references: when the user quotes a task, report, or project, fetch it with the matching read tool first (task_status for a task, task_delivery for a report, aios_query for projects). Never say you looked at something you did not fetch.",
-    "\n\nWhen a tool fails, tell the user what failed and what it means; never call it \"not a problem\" or imply it worked. If the user asks you to do something and a running task is already doing it, hand it to that task or ask which one should do it; do not take it over or drop the task. Do not decide future policy for the user (for example \"from now on I will just search, not dispatch\"); only the user can set that. If a capability the request needs is not enabled, name the settings page to turn it on and ask whether to dispatch now without it or wait until it is on.",
+    "\n\nWhen a tool fails, tell the user what failed and what it means; never call it \"not a problem\" or imply it worked. If the user asks you to do something and a running task is already doing it, hand it to that task or ask which one should do it; do not take it over or drop the task. Do not decide future policy for the user (for example \"from now on I will just search, not dispatch\"); only the user can set that. If a capability the request needs is not enabled, name the settings page to turn it on, then ask the user to choose: dispatch a task now without it, or wait until it is on. Do not end with only \"tell me when it is on\".",
 );
 
 // 产品规则只写在对应的工具说明里（D117）：派任务在 task_accept，项目归属在
@@ -268,6 +268,9 @@ pub(crate) const PAGE_LIST: &str = concat!(
     "- 记忆：记忆、日记和做梦。\n",
     "- 设置：模型与连接、外观、执行、插件、通知、隐私、监控、关于。\n"
 );
+
+/// 能力没开时 Kind 的问法：说清缺项和设置页，再问要不要先派（T130 第 9 条）。
+pub(crate) const KIND_CAPABILITY_RULES: &str = "能力没开时的问法：先说清缺哪项、去设置哪一页打开；然后问用户「要不要先派出去，做不依赖它的部分？」不要只说「配好告诉我」。\n";
 
 /// T078.3：Kind 的分条/表情规则，和页面清单一同进 FixedBlock。
 /// 设置页 Kind：用户消息块末尾带 [page-context …] 来源标记时，Kind 就是这一页的写动作入口。
