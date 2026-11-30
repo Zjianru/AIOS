@@ -985,4 +985,36 @@ mod tests {
         assert!(text.contains("\"before\""), "旧文件内容：{text:?}");
         monitor.shutdown();
     }
+
+    #[test]
+    fn compression_failure_records_one_ops_error_and_leaves_source() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("2026-11-30-1-1.jsonl");
+        std::fs::write(&path, "{\"a\":1}\n").expect("写源文件");
+        // 临时文件位置被目录占住：压缩必然失败。
+        std::fs::create_dir(PathBuf::from(format!("{}.zst.tmp", path.display())))
+            .expect("占位目录");
+        let (tx, rx) = sync_channel(8);
+        let (request_tx, request_rx) = channel();
+        let handle = std::thread::spawn(move || {
+            run_compressor(request_rx, tx, Redactor::new(Vec::new()));
+        });
+        request_tx
+            .send(CompressRequest::Paths(vec![path.clone()]))
+            .expect("排压缩");
+        request_tx.send(CompressRequest::Stop).expect("停");
+        handle.join().expect("压缩线程");
+        let mut errors = 0;
+        while let Ok(message) = rx.try_recv() {
+            if let Message::Record(record) = message {
+                assert_eq!(
+                    record.attributes["telemetry.op"],
+                    "aios.monitor.compress_failed"
+                );
+                errors += 1;
+            }
+        }
+        assert_eq!(errors, 1, "失败只记一条 ops 错误");
+        assert!(path.exists(), "源文件保留，写入不受影响");
+    }
 }
