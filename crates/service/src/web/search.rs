@@ -25,6 +25,9 @@ const CITE_INSTRUCTION: &str = "Cite the relevant URLs above as markdown links i
 pub(crate) struct WebSearchConfig {
     pub(crate) data_dir: PathBuf,
     pub(crate) identity: Option<PathBuf>,
+    /// 任务执行者的工具没有根宿主可挂 meta：写权交给这里的根事件发送端，
+    /// 跑了 provider health 就直接发 settings/changed（Kind 侧仍走工具结果 meta）。
+    pub(crate) settings_changed: Option<tokio::sync::broadcast::Sender<crate::protocol::ServiceEvent>>,
 }
 
 /// 联网搜索工具。
@@ -100,6 +103,18 @@ impl WebSearchTool {
             run.unnamed(&rows).await;
         } else {
             run.named(&rows).await;
+        }
+        // 任务执行者里工具只有 data_dir：health 变了就直接请宿主发 settings/changed。
+        if run.health_changed
+            && let Some(sender) = &self.config.settings_changed
+        {
+            let _ = sender.send(crate::protocol::ServiceEvent {
+                seq: 0,
+                time: 0,
+                event_type: "settings/changed".to_owned(),
+                data: json!({ "keys": ["web_search"] }),
+                cause: None,
+            });
         }
         run.finish(call_id)
     }

@@ -4044,7 +4044,8 @@ impl TaskRuntime {
         (model_config, credentials): (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
         resume: Option<SessionId>,
     ) -> Result<ServiceHost, String> {
-        let mut extra_tools = crate::root::web_extra_tools(&self.options);
+        let mut extra_tools =
+            crate::root::web_extra_tools(&self.options, self.calendar_events.clone());
         extra_tools.push(std::sync::Arc::new(office::OfficeReadTool));
         extra_tools.push(std::sync::Arc::new(office::OfficeCreateTool::new(
             self.data_dir.clone(),
