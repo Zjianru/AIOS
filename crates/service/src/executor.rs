@@ -4616,6 +4616,20 @@ impl TaskRuntime {
             cost_limit_cents,
             deadline_at,
         } = args;
+        let unready: Vec<&String> = capabilities
+            .iter()
+            .filter(|capability| !self.capability_ready(capability))
+            .collect();
+        if !unready.is_empty() {
+            let names = unready
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(ToolFailure::plain(format!(
+                "这些能力还没就绪：{names}。先告诉用户缺哪项、去设置 › 模型与连接 › 联网搜索 打开，并问用户要不要先派出去（这一件先不授权它）；用户同意后再派时不要把没就绪的能力写进 capabilities，等配好再用加能力卡加。"
+            )));
+        }
         let conversation = context
             .session_id()
             .ok_or_else(|| ToolFailure::plain("没有会话 id，不能受理任务"))?
@@ -5360,6 +5374,14 @@ Kind 的补充（不算用户要求）：{note_text}"
             let text = value.as_str()?.trim();
             (!text.is_empty()).then(|| text.chars().take(120).collect())
         })
+    }
+
+    /// 一项能力现在是否就绪；不认识的按没就绪。
+    fn capability_ready(&self, capability: &str) -> bool {
+        if capability == tools::capabilities::WEB {
+            return crate::web_search::ready_for(&self.data_dir, self.options.identity.as_deref());
+        }
+        false
     }
 
     /// 这件任务授权了、但还没就绪的能力；回执里提醒 Kind 去设置页说清楚。
