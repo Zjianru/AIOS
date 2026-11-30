@@ -1,0 +1,304 @@
+//! T132.4：任务的影子 git 快照与交付差异。
+//!
+//! GIT_DIR 放在任务自己的 AIOS 数据目录下（data/tasks/<id>/snapshot/<root hash>.git），
+//! 工作树指向任务的世界的各个根；不碰项目自己的 .git。任务开始时拍一次；交付时拿开始
+//! 快照和当前工作树比，命令改的也算。被 git 忽略的文件不进快照；Office 这类文件只记
+//! 「改了」（不逐行比）。`changed_files` 从写类工具事件取改动的旧路径由这里取代。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tasks::Task;
+
+/// 一个根的影子仓库。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootSnapshot {
+    pub root: PathBuf,
+    pub git_dir: PathBuf,
+    pub start: String,
+}
+
+/// 一个文件的差异；Office 这类只记改了，没有行数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileDiff {
+    pub path: String,
+    pub additions: i64,
+    pub deletions: i64,
+    pub binary: bool,
+}
+
+/// 开始快照和当前工作树的差异汇总。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiffSummary {
+    pub files: Vec<FileDiff>,
+}
+
+impl DiffSummary {
+    pub fn total_additions(&self) -> i64 {
+        self.files.iter().map(|file| file.additions).sum()
+    }
+
+    pub fn total_deletions(&self) -> i64 {
+        self.files.iter().map(|file| file.deletions).sum()
+    }
+
+    /// 交付记录/结果卡那一行：「改了 N 个文件 +a −b」；没有改动时给 None。
+    pub fn changed_line(&self) -> Option<String> {
+        if self.files.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "改了 {} 个文件 +{} −{}",
+            self.files.len(),
+            self.total_additions(),
+            self.total_deletions()
+        ))
+    }
+}
+
+/// Office 这类二进制文件：只记改了，不比内容/行数。
+fn office_like(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref(),
+        Some("docx" | "xlsx" | "pptx" | "pdf" | "odt" | "ods" | "odp" | "pages" | "numbers" | "key")
+    )
+}
+
+fn git_command(git_dir: &Path, root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(root)
+        .env("GIT_DIR", git_dir)
+        .env("GIT_WORK_TREE", root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "AIOS")
+        .env("GIT_AUTHOR_EMAIL", "aios@localhost")
+        .env("GIT_COMMITTER_NAME", "AIOS")
+        .env("GIT_COMMITTER_EMAIL", "aios@localhost");
+    command
+}
+
+fn run(command: &mut Command) -> Result<String, String> {
+    let output = command.output().map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// 世界的各个根：写任务 = cwd + 写集 + Office 第二个根；只读任务没有根（没有快照）。
+pub fn roots(data_dir: &Path, task: &Task) -> Vec<PathBuf> {
+    let Some(scope) = task.effective_write_scope() else {
+        return Vec::new();
+    };
+    let mut roots = vec![task.effective_cwd().to_path_buf(), scope];
+    let office = data_dir
+        .join("library")
+        .join("office")
+        .join(task.id.as_str());
+    roots.push(office);
+    roots
+}
+
+fn root_hash(root: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+fn snapshot_dir(data_dir: &Path, task: &Task) -> PathBuf {
+    data_dir.join("tasks").join(task.id.as_str()).join("snapshot")
+}
+
+fn manifest_path(data_dir: &Path, task: &Task) -> PathBuf {
+    snapshot_dir(data_dir, task).join("roots.json")
+}
+
+fn start_snapshot(root: &Path, git_dir: &Path) -> Result<String, String> {
+    if !git_dir.exists() {
+        std::fs::create_dir_all(git_dir).map_err(|error| error.to_string())?;
+        // --bare 与 GIT_WORK_TREE 同时给会被 git 拒；init 只给 GIT_DIR。
+        let mut init = Command::new("git");
+        init.env("GIT_DIR", git_dir).args(["init", "--bare", "--quiet"]);
+        run(&mut init)?;
+    }
+    let index = git_dir.join("index");
+    let mut add = git_command(git_dir, root);
+    add.env("GIT_INDEX_FILE", &index)
+        .args(["add", "-A", "--", "."]);
+    run(&mut add)?;
+    let mut commit = git_command(git_dir, root);
+    commit
+        .env("GIT_INDEX_FILE", &index)
+        .args(["commit", "--allow-empty", "--quiet", "-m", "task start snapshot"]);
+    // 没有改动的根：允许空提交，保证 start 一定是一个 commit。
+    run(&mut commit)?;
+    let mut rev = git_command(git_dir, root);
+    rev.args(["rev-parse", "HEAD"]);
+    run(&mut rev)
+}
+
+/// 任务开始：每个根拍一次快照，把 start commit 记进 manifest。
+pub fn begin(data_dir: &Path, task: &Task) -> Result<Vec<RootSnapshot>, String> {
+    let roots = roots(data_dir, task);
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dir = snapshot_dir(data_dir, task);
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let mut snapshots = Vec::new();
+    for root in roots {
+        if !root.exists() {
+            continue;
+        }
+        let git_dir = dir.join(format!("{}.git", root_hash(&root)));
+        let start = start_snapshot(&root, &git_dir)?;
+        snapshots.push(RootSnapshot {
+            root,
+            git_dir,
+            start,
+        });
+    }
+    let manifest = serde_json::to_string_pretty(&serde_json::json!({
+        "roots": snapshots.iter().map(|snapshot| serde_json::json!({
+            "root": snapshot.root,
+            "gitDir": snapshot.git_dir,
+            "start": snapshot.start,
+        })).collect::<Vec<_>>(),
+    }))
+    .map_err(|error| error.to_string())?;
+    std::fs::write(manifest_path(data_dir, task), manifest).map_err(|error| error.to_string())?;
+    Ok(snapshots)
+}
+
+/// 读 manifest：没有开始快照（只读任务、旧任务、快照失败）返回空。
+pub fn load_manifest(data_dir: &Path, task: &Task) -> Vec<RootSnapshot> {
+    let Ok(text) = std::fs::read_to_string(manifest_path(data_dir, task)) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    value["roots"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(RootSnapshot {
+                        root: PathBuf::from(row["root"].as_str()?),
+                        git_dir: PathBuf::from(row["gitDir"].as_str()?),
+                        start: row["start"].as_str()?.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 交付时：开始快照 vs 当前工作树；每个文件一行 +/−，Office 只标改了。
+pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
+    let mut summary = DiffSummary::default();
+    for snapshot in load_manifest(data_dir, task) {
+        if !snapshot.root.exists() || !snapshot.git_dir.exists() {
+            continue;
+        }
+        let mut command = git_command(&snapshot.git_dir, &snapshot.root);
+        command.args(["diff", "--numstat", &snapshot.start, "--"]);
+        let Ok(output) = run(&mut command) else {
+            continue;
+        };
+        for line in output.lines() {
+            let mut parts = line.split('\t');
+            let Some(additions) = parts.next() else { continue };
+            let Some(deletions) = parts.next() else { continue };
+            let Some(path) = parts.next() else { continue };
+            let path = Path::new(path);
+            let binary = additions == "-" || deletions == "-";
+            let office = office_like(path);
+            summary.files.push(FileDiff {
+                path: path.to_string_lossy().into_owned(),
+                additions: if binary || office {
+                    0
+                } else {
+                    additions.parse().unwrap_or(0)
+                },
+                deletions: if binary || office {
+                    0
+                } else {
+                    deletions.parse().unwrap_or(0)
+                },
+                binary: binary || office,
+            });
+        }
+    }
+    summary.files.sort_by(|left, right| left.path.cmp(&right.path));
+    summary
+}
+
+/// 写类工具/bash/后台 job 之前补拍一次（当前根的增量快照）。
+/// 返回值只是给调用方记账；交付差异仍以开始快照为准。
+pub fn touch(data_dir: &Path, task: &Task) -> Result<(), String> {
+    for snapshot in load_manifest(data_dir, task) {
+        if !snapshot.root.exists() || !snapshot.git_dir.exists() {
+            continue;
+        }
+        start_snapshot(&snapshot.root, &snapshot.git_dir)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_summary_formats_the_delivery_line_and_counts_office_as_changed_only() {
+        let summary = DiffSummary {
+            files: vec![
+                FileDiff {
+                    path: "a.txt".to_owned(),
+                    additions: 2,
+                    deletions: 1,
+                    binary: false,
+                },
+                FileDiff {
+                    path: "book.xlsx".to_owned(),
+                    additions: 0,
+                    deletions: 0,
+                    binary: true,
+                },
+            ],
+        };
+        assert_eq!(summary.changed_line().as_deref(), Some("改了 2 个文件 +2 −1"));
+        assert!(office_like(Path::new("book.xlsx")));
+        assert!(!office_like(Path::new("a.txt")));
+        assert!(DiffSummary::default().changed_line().is_none());
+    }
+
+    #[test]
+    fn start_snapshot_uses_a_shadow_git_dir_and_mentions_command_edits() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "one
+").unwrap();
+        std::fs::write(root.path().join(".gitignore"), "ignored.txt
+").unwrap();
+        let git_dir = data.path().join("shadow.git");
+        let start = start_snapshot(root.path(), &git_dir).expect("开始快照");
+        // 命令改的（echo >>）和写工具改的都从工作树差异里来。
+        std::fs::write(root.path().join("a.txt"), "one
+two
+").unwrap();
+        std::fs::write(root.path().join("ignored.txt"), "not tracked
+").unwrap();
+        let mut command = git_command(&git_dir, root.path());
+        command.args(["diff", "--numstat", &start, "--"]);
+        let diff = run(&mut command).expect("差异");
+        assert!(diff.contains("a.txt"), "{diff}");
+        assert!(!diff.contains("ignored.txt"), "被 git 忽略的文件不进快照：{diff}");
+        assert!(git_dir.exists(), "影子 git 在任务数据目录下");
+        assert!(!root.path().join(".git").exists(), "不碰工作树自己的 .git");
+    }
+}

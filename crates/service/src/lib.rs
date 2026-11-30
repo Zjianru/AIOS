@@ -92,6 +92,7 @@ pub(crate) mod calendar_trigger;
 mod cards;
 mod date_facts;
 mod delivery;
+pub(crate) mod snapshot;
 pub mod disabled;
 mod error;
 mod events;

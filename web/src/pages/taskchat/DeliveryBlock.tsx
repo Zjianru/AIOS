@@ -107,29 +107,15 @@ export function DeliveryBlock({ delivery }: { delivery: DeliveryRecord | null })
             <div className="text-ink-3">
               第 {what.attempt} 次结果 · {clockOf(what.at)}
             </div>
-            {what.changed === null ? (
+            {what.changedLine ? (
+              <div className="mt-0.5" data-kind="delivery-changed">
+                <span>{what.changedLine}</span>
+              </div>
+            ) : what.changed === null ? (
               <div className="text-ink-3">调查任务：没有改动清单</div>
             ) : (
-              <div className="mt-0.5" data-kind="delivery-changed">
-                {what.changed.length ? (
-                  <span>
-                    改了 {what.changed.length} 个文件：
-                    {what.changed.map((path) =>
-                      officeKindOf(path) ? (
-                        <OfficeDeliverable key={path} path={path} />
-                      ) : (
-                        <span key={path} className="process-path mr-2">
-                          {path}
-                        </span>
-                      ),
-                    )}
-                  </span>
-                ) : (
-                  <span className="text-ink-3">没有记录到改过的文件</span>
-                )}
-                {what.bash ? (
-                  <div className="text-wait">开了 bash：清单只含写、改工具做的改动</div>
-                ) : null}
+              <div className="mt-0.5 text-ink-3" data-kind="delivery-changed">
+                没有记录到改动的快照
               </div>
             )}
             <div className="text-ink-3">用途：没有记录</div>

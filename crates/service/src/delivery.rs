@@ -13,7 +13,6 @@ use tasks::{
 use ts_rs::TS;
 
 use crate::protocol::TaskReadGateCheck;
-use crate::result_cards;
 
 /// 一条有颜色的事实行；颜色由程序定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -34,8 +33,11 @@ pub struct DeliveryWhat {
     pub at: i64,
     pub attempt: u64,
     pub version: u32,
-    /// None = 只读调查任务；Some(空数组) = 写任务但没记录到改动。
+    /// None = 只读调查任务；Some(空数组) = 写任务但没记录到改动（旧字段，保留兼容）。
     pub changed: Option<Vec<String>>,
+    /// T132.4：交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
+    #[serde(rename = "changedLine", default, skip_serializing_if = "Option::is_none")]
+    pub changed_line: Option<String>,
     pub bash: bool,
 }
 
@@ -112,18 +114,12 @@ impl DeliveryRecord {
             self.what.attempt,
             clock(self.what.at)
         ));
-        match &self.what.changed {
-            Some(changed) if changed.is_empty() => {
-                out.push("没有记录到改过的文件".to_owned());
+        match &self.what.changed_line {
+            Some(line) => out.push(line.clone()),
+            None if self.what.changed.is_none() => {
+                out.push("调查任务：没有改动清单".to_owned());
             }
-            Some(changed) => {
-                out.push(format!(
-                    "改了 {} 个文件：{}",
-                    changed.len(),
-                    changed.join("、")
-                ));
-            }
-            None => out.push("调查任务：没有改动清单".to_owned()),
+            None => out.push("没有记录到改动的快照".to_owned()),
         }
         if self.what.bash {
             out.push("开了 bash：清单只含写、改工具做的改动".to_owned());
@@ -225,10 +221,17 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
     } else {
         line("等你接受", "wait")
     };
+    // T132.4：交付差异按开始快照和当前工作树比（命令改的也算）；
+    // 旧的「从写类工具事件取 changed_files」不再作为来源。
+    let diff = crate::snapshot::diff_from_start(data_dir, task);
     let changed = task
         .write_scope
         .as_ref()
-        .map(|_| result_cards::changed_files(data_dir, task));
+        .map(|_| diff.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>());
+    let changed_line = task
+        .write_scope
+        .as_ref()
+        .map(|_| diff.changed_line().unwrap_or_else(|| "没有记录到改动的快照".to_owned()));
     let history = history_for(task, gate, anchor);
     Some(DeliveryRecord {
         attempt,
@@ -240,6 +243,7 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
             attempt,
             version,
             changed,
+            changed_line,
             bash: task.bash,
         },
         basis: DeliveryBasis {

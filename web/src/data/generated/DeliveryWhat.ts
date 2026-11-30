@@ -5,6 +5,10 @@
  */
 export type DeliveryWhat = { summary: string, at: number, attempt: number, version: number,
 /**
- * None = 只读调查任务；Some(空数组) = 写任务但没记录到改动。
+ * None = 只读调查任务；Some(空数组) = 写任务但没记录到改动（旧字段，保留兼容）。
  */
-changed: Array<string> | null, bash: boolean, };
+changed: Array<string> | null,
+/**
+ * T132.4：交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
+ */
+changedLine?: string | null, bash: boolean, };

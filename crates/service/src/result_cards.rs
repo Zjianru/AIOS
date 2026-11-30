@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 
 use model::{ContentBlock, MessageSource};
 use serde_json::Value;
-use session::{Event, EventKind, SessionId, SessionStore};
+use session::{Event, EventKind};
 use tasks::Task;
 
 /// 写类工具的名字（ThinAgent 只开 write/edit；apply_patch 留给日志里已有的结果）。
@@ -53,30 +53,6 @@ pub(crate) fn relay_card(events: &[Event], call_id: &str, task_id: &str) -> Opti
         }
         Some(body)
     })
-}
-
-/// 任务所有 Attempt 里写类工具的改动：只认成功结果，按出现顺序去重、相对 cwd。
-pub(crate) fn changed_files(data_dir: &Path, task: &Task) -> Vec<String> {
-    let cwd = task.effective_cwd();
-    let mut seen = HashSet::new();
-    let mut changed = Vec::new();
-    for attempt in task.runs.iter().flat_map(|run| run.attempts.iter()) {
-        let Some(conversation) = &attempt.conversation else {
-            continue;
-        };
-        let Ok(session_id) = SessionId::parse(conversation.as_str()) else {
-            continue;
-        };
-        let Ok(snapshot) = SessionStore::open_read_only(data_dir, &session_id) else {
-            continue;
-        };
-        for path in changed_paths(snapshot.events(), cwd) {
-            if seen.insert(path.clone()) {
-                changed.push(path);
-            }
-        }
-    }
-    changed
 }
 
 /// 从一次 Attempt 的日志里取改动路径：写类工具的成功结果才要，diffs 里每个 path 算一个。

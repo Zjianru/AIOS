@@ -261,10 +261,16 @@ impl TaskRuntime {
                 // 写任务的结果卡：写入范围、改动清单和固定一行。只有当前版本的 ready 报告
                 // 才给「待你核」的卡状态（阶段仍由 task.stage 报待检查）。
                 if let Some(scope) = crate::result_cards::write_scope_display(&task) {
-                    let changed = crate::result_cards::changed_files(&self.data_dir, &task);
-                    body["changed_line"] =
-                        json!(crate::result_cards::changed_line(changed.len(), &scope));
-                    body["changed"] = json!(changed);
+                    // T132.4：交付差异按开始快照和当前工作树比；命令改的也算。
+                    let diff = crate::snapshot::diff_from_start(&self.data_dir, &task);
+                    body["changed_line"] = json!(diff
+                        .changed_line()
+                        .unwrap_or_else(|| "没有记录到改动的快照".to_owned()));
+                    body["changed"] = json!(diff
+                        .files
+                        .iter()
+                        .map(|file| file.path.clone())
+                        .collect::<Vec<_>>());
                     body["write_scope"] = json!(scope);
                     if is_review_report(&task, report) {
                         body["card_state"] = json!("review");

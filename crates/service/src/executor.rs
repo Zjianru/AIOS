@@ -3901,6 +3901,10 @@ impl TaskRuntime {
             };
         self.record_attempt_trace(&task, attempt_id, &trigger);
         self.record_attempt_rules(&task.id, attempt_id);
+        // T132.4：任务开始拍一次影子快照（只读任务没有根，返回空）；失败照实记，不挡开跑。
+        if let Err(error) = crate::snapshot::begin(&self.data_dir, &task) {
+            eprintln!("任务 {} 的开始快照没拍成：{error}", task.id);
+        }
         let assignment = self.assignment_text(&task, false);
         let opened = self
             .open_attempt(&task, attempt_id, prepared, assignment)
