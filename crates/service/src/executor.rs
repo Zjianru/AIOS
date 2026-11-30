@@ -4294,12 +4294,14 @@ impl TaskRuntime {
                 .join(task.id.as_str()),
         );
         // 命令沙箱的世界 = 任务自己的工作目录 + 写集 + Office 第二个根（D197）。
-        let mut sandbox_roots = vec![task.effective_cwd().to_path_buf()];
+        // 只读任务没有写根：命令也没有写的地方（这些任务本来就没有 bash）。
+        let mut sandbox_roots = Vec::new();
         if let Some(scope) = agent_config.write_scope.clone() {
+            sandbox_roots.push(task.effective_cwd().to_path_buf());
             sandbox_roots.push(scope);
-        }
-        if let Some(extra) = agent_config.extra_write_scope.clone() {
-            sandbox_roots.push(extra);
+            if let Some(extra) = agent_config.extra_write_scope.clone() {
+                sandbox_roots.push(extra);
+            }
         }
         agent_config.command_sandbox = Some(tools::CommandSandbox::new(sandbox_roots));
         agent_config.identity_prompt = Some(
