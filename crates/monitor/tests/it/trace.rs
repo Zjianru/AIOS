@@ -1,0 +1,416 @@
+//! T131.1/T131.3/T131.4：trace 父子树、GenAI/工具/命令字段、AIOS 判断事件。
+
+use model::{Message, ToolSchema, Usage};
+use session::{EventKind, LlmFailure, RetryId, RetryMode, SessionStore, ToolError, TurnEndReason};
+
+use crate::common::wire_ledger;
+
+fn read_monitor(data_dir: &std::path::Path) -> Vec<serde_json::Value> {
+    let dir = data_dir.join("monitor");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("monitor 目录")
+        .map(|entry| entry.expect("目录项").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    files.sort();
+    let mut records = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(file).expect("读监控文件");
+        for line in text.lines() {
+            records.push(serde_json::from_str(line).expect("监控行 JSON"));
+        }
+    }
+    records
+}
+
+fn ledger(records: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+    records
+        .iter()
+        .filter(|record| record["channel"] == "ledger")
+        .collect()
+}
+
+fn ops<'a>(records: &'a [serde_json::Value], op: &str) -> Vec<&'a serde_json::Value> {
+    records
+        .iter()
+        .filter(|record| record["channel"] == "ops" && record["attributes"]["telemetry.op"] == op)
+        .collect()
+}
+
+fn assistant(turn: u64, step: u64, usage: Option<Usage>, request_at: Option<u64>) -> EventKind {
+    EventKind::AssistantMessage {
+        turn,
+        step,
+        message: Message::assistant(
+            vec![model::ContentBlock::text("好")],
+            "minimax",
+            "MiniMax-M2",
+        ),
+        stream: Vec::new(),
+        usage,
+        interrupted: None,
+        effort: Some("high".to_owned()),
+        effort_wanted: Some("high".to_owned()),
+        request_at,
+        context_parts: None,
+    }
+}
+
+fn tool_call(call_id: &str, name: &str, arguments: serde_json::Value) -> EventKind {
+    EventKind::ToolCall {
+        turn: 1,
+        step: 1,
+        call_id: call_id.to_owned(),
+        name: name.to_owned(),
+        arguments: arguments.to_string(),
+    }
+}
+
+fn tool_result(call_id: &str, text: &str, error: Option<ToolError>) -> EventKind {
+    EventKind::ToolResult {
+        turn: 1,
+        step: 1,
+        message: Message::tool_result(call_id, text, error.is_some()),
+        error,
+        meta: None,
+    }
+}
+
+fn kind_session(data_dir: &std::path::Path, cwd: &std::path::Path) -> (SessionStore, String) {
+    let store = SessionStore::create(data_dir, cwd).expect("建会话");
+    let id = store.id().as_str().to_owned();
+    (store, id)
+}
+
+#[test]
+fn kind_turn_trace_tree_links_tools_back_to_user_message() {
+    let data = tempfile::tempdir().expect("数据目录");
+    let cwd = tempfile::tempdir().expect("工作目录");
+    let (mut store, session_id) = kind_session(data.path(), cwd.path());
+    let monitor = monitor::Monitor::open_with_capacity(data.path(), 1024).expect("监控");
+    wire_ledger(&monitor, &mut store);
+    store
+        .append(&[
+            EventKind::TurnStart { turn: 1 },
+            EventKind::UserMessage {
+                turn: 1,
+                step: 0,
+                message: Message::user_text("跑一下 echo"),
+            },
+            EventKind::StepStart { turn: 1, step: 1 },
+            assistant(1, 1, None, Some(1_000)),
+            tool_call(
+                "call-1",
+                "bash",
+                serde_json::json!({"command": "printf hi", "description": "x"}),
+            ),
+            tool_result("call-1", "hi", None),
+            EventKind::StepEnd { turn: 1, step: 1 },
+            EventKind::TurnEnd {
+                turn: 1,
+                reason: TurnEndReason::Completed,
+            },
+        ])
+        .expect("第一轮");
+    store
+        .append(&[
+            EventKind::TurnStart { turn: 2 },
+            EventKind::UserMessage {
+                turn: 2,
+                step: 0,
+                message: Message::user_text("第二句"),
+            },
+            EventKind::TurnEnd {
+                turn: 2,
+                reason: TurnEndReason::Completed,
+            },
+        ])
+        .expect("第二轮");
+    drop(store);
+    monitor.shutdown();
+
+    let records = read_monitor(data.path());
+    let ledgers = ledger(&records);
+    let turn1: Vec<&&serde_json::Value> = ledgers
+        .iter()
+        .filter(|record| record["attributes"]["trace_id"] == ledgers[0]["attributes"]["trace_id"])
+        .collect();
+    assert_eq!(turn1.len(), 8, "第一轮 8 条都在同一条 trace：{ledgers:?}");
+    let turn2: Vec<&&serde_json::Value> = ledgers
+        .iter()
+        .filter(|record| record["attributes"]["trace_id"] != ledgers[0]["attributes"]["trace_id"])
+        .collect();
+    assert_eq!(turn2.len(), 3, "第二轮另一条 trace，不串线");
+    for record in &turn2 {
+        assert_eq!(&record["attributes"]["session.id"], &session_id);
+    }
+
+    let by_type = |kind: &str| {
+        ledgers
+            .iter()
+            .find(|record| {
+                record["attributes"]["event.type"] == kind
+                    && record["attributes"]["trace_id"] == ledgers[0]["attributes"]["trace_id"]
+            })
+            .expect(kind)
+    };
+    let user = by_type("user/message");
+    let turn = by_type("turn/start");
+    let chat = by_type("assistant/message");
+    let call = by_type("tool/call");
+    let result = by_type("tool/result");
+
+    assert_eq!(
+        user["attributes"]["trace_id"],
+        turn["attributes"]["trace_id"]
+    );
+    assert_eq!(
+        user["attributes"]["span_id"], turn["attributes"]["span_id"],
+        "用户消息就是这一轮的根 span"
+    );
+    assert_eq!(
+        turn["attributes"]["parent_span_id"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        chat["attributes"]["parent_span_id"], turn["attributes"]["span_id"],
+        "chat 挂在 turn 下"
+    );
+    assert_eq!(
+        call["attributes"]["parent_span_id"], turn["attributes"]["span_id"],
+        "execute_tool 与 chat 并列"
+    );
+    assert_eq!(
+        call["attributes"]["span_id"], result["attributes"]["span_id"],
+        "同一次调用的 call/result 同 span"
+    );
+    assert_ne!(call["attributes"]["span_id"], chat["attributes"]["span_id"]);
+    assert_eq!(
+        call["attributes"]["span_id"],
+        monitor::span_id_for_call("call-1")
+    );
+    assert_eq!(call["attributes"]["gen_ai.tool.name"], "bash");
+    assert_eq!(call["attributes"]["gen_ai.tool.call.id"], "call-1");
+}
+
+#[test]
+fn model_and_tool_records_carry_otel_fields_and_exit_codes() {
+    let data = tempfile::tempdir().expect("数据目录");
+    let cwd = tempfile::tempdir().expect("工作目录");
+    let (mut store, _) = kind_session(data.path(), cwd.path());
+    let monitor = monitor::Monitor::open_with_capacity(data.path(), 1024).expect("监控");
+    wire_ledger(&monitor, &mut store);
+    let usage = Usage {
+        input_tokens: Some(10),
+        output_tokens: Some(5),
+        cache_read_input_tokens: Some(3),
+        cache_creation_input_tokens: Some(2),
+    };
+    store
+        .append_with_time(
+            &[
+                EventKind::SessionModel {
+                    connection: "minimax".to_owned(),
+                    model: "MiniMax-M2".to_owned(),
+                    effort_wanted: "high".to_owned(),
+                },
+                EventKind::TurnStart { turn: 1 },
+                assistant(1, 1, Some(usage), Some(1_000)),
+            ],
+            2_000,
+        )
+        .expect("模型记录");
+    store
+        .append_with_time(
+            &[
+                tool_call(
+                    "call-ok",
+                    "bash",
+                    serde_json::json!({"command": "printf hi", "description": "x"}),
+                ),
+                tool_result("call-ok", "hi", None),
+                tool_call(
+                    "call-fail",
+                    "bash",
+                    serde_json::json!({"command": "false", "description": "x"}),
+                ),
+                tool_result("call-fail", "出错了\n[exit code: 7]", None),
+                tool_call(
+                    "call-url",
+                    "web_fetch",
+                    serde_json::json!({"url": "https://example.com/a"}),
+                ),
+                tool_result("call-url", "网页正文", None),
+                tool_call(
+                    "call-read",
+                    "read",
+                    serde_json::json!({"path": "/tmp/notes.txt"}),
+                ),
+                tool_result("call-read", "文件内容", None),
+            ],
+            2_000,
+        )
+        .expect("工具记录");
+    drop(store);
+    monitor.shutdown();
+
+    let records = read_monitor(data.path());
+    let ledgers = ledger(&records);
+    let chat = ledgers
+        .iter()
+        .find(|record| record["attributes"]["event.type"] == "assistant/message")
+        .expect("模型请求");
+    assert_eq!(chat["attributes"]["gen_ai.operation.name"], "chat");
+    assert_eq!(chat["attributes"]["gen_ai.provider.name"], "minimax");
+    assert_eq!(chat["attributes"]["gen_ai.request.model"], "MiniMax-M2");
+    assert_eq!(chat["attributes"]["gen_ai.response.model"], "MiniMax-M2");
+    assert_eq!(chat["attributes"]["gen_ai.usage.input_tokens"], 10);
+    assert_eq!(chat["attributes"]["gen_ai.usage.output_tokens"], 5);
+    assert_eq!(
+        chat["attributes"]["gen_ai.usage.cache_read.input_tokens"],
+        3
+    );
+    assert_eq!(
+        chat["attributes"]["gen_ai.usage.cache_creation.input_tokens"],
+        2
+    );
+    assert_eq!(chat["attributes"]["requestAt"], 1_000);
+    assert_eq!(chat["attributes"]["gen_ai.request.duration_ms"], 1_000);
+
+    let find_result = |call_id: &str| {
+        ledgers
+            .iter()
+            .find(|record| {
+                record["attributes"]["event.type"] == "tool/result"
+                    && record["attributes"]["gen_ai.tool.call.id"] == call_id
+            })
+            .expect(call_id)
+    };
+    let ok = find_result("call-ok");
+    assert_eq!(ok["attributes"]["process.executable.name"], "printf");
+    assert_eq!(ok["attributes"]["process.exit.code"], 0);
+    assert!(ok["attributes"].get("gen_ai.tool.duration_ms").is_some());
+    let failed = find_result("call-fail");
+    assert_eq!(failed["attributes"]["process.executable.name"], "false");
+    assert_eq!(failed["attributes"]["process.exit.code"], 7);
+    let url = find_result("call-url");
+    assert_eq!(url["attributes"]["url.full"], "https://example.com/a");
+    assert!(url["attributes"].get("file.path").is_none());
+    let read = find_result("call-read");
+    assert_eq!(read["attributes"]["file.path"], "/tmp/notes.txt");
+    // 新字段只带路径/URL：网页正文和文件内容不出现。
+    for record in [url, read] {
+        let attributes = record["attributes"].to_string();
+        assert!(!attributes.contains("网页正文"), "不记网页正文");
+        assert!(!attributes.contains("文件内容"), "不记文件内容");
+    }
+}
+
+#[test]
+fn judgement_events_have_stable_names_and_trace_context() {
+    let data = tempfile::tempdir().expect("数据目录");
+    let cwd = tempfile::tempdir().expect("工作目录");
+    let (mut store, _) = kind_session(data.path(), cwd.path());
+    let monitor = monitor::Monitor::open_with_capacity(data.path(), 1024).expect("监控");
+    wire_ledger(&monitor, &mut store);
+    store
+        .append(&[
+            EventKind::TurnStart { turn: 1 },
+            EventKind::ToolRegistry {
+                turn: 1,
+                step: 1,
+                additions: vec![ToolSchema {
+                    name: "web_fetch".to_owned(),
+                    description: "取网页".to_owned(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    defer_loading: false,
+                }],
+            },
+            EventKind::LlmRetry {
+                retry_id: RetryId::from("retry-1"),
+                turn: 1,
+                step: 1,
+                provider: "minimax".to_owned(),
+                mode: RetryMode::Normal,
+                policy_key: "default".to_owned(),
+                retry: 2,
+                max_retries: Some(3),
+                delay_ms: 500,
+                failure: LlmFailure {
+                    message: "连接断了".to_owned(),
+                    code: "network".to_owned(),
+                    resume_at_ms: None,
+                },
+            },
+            tool_call("call-err", "read", serde_json::json!({"path": "/tmp/a"})),
+            tool_result(
+                "call-err",
+                "读失败",
+                Some(ToolError {
+                    name: "read".to_owned(),
+                    code: "E_READ".to_owned(),
+                }),
+            ),
+        ])
+        .expect("判断事件");
+    drop(store);
+    monitor.shutdown();
+
+    let records = read_monitor(data.path());
+    let model = ops(&records, "aios.model.select");
+    assert_eq!(model.len(), 0, "本轮没有 SessionModel 事件就不硬塞");
+    let tools = ops(&records, "aios.tool_table.changed");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(
+        tools[0]["attributes"]["aios.tools.added"],
+        serde_json::json!(["web_fetch"])
+    );
+    assert!(
+        !tools[0]["attributes"]["trace_id"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    let retries = ops(&records, "aios.retry");
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0]["attributes"]["aios.retry.attempt"], 2);
+    assert_eq!(retries[0]["body"]["cause"]["code"], "network");
+    let errors = ops(&records, "aios.error");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["attributes"]["aios.error.code"], "E_READ");
+    assert_eq!(
+        errors[0]["attributes"]["span_id"],
+        monitor::span_id_for_call("call-err")
+    );
+    assert_eq!(
+        errors[0]["attributes"]["trace_id"],
+        tools[0]["attributes"]["trace_id"]
+    );
+}
+
+#[test]
+fn repeated_session_model_emits_model_select_event() {
+    let data = tempfile::tempdir().expect("数据目录");
+    let cwd = tempfile::tempdir().expect("工作目录");
+    let (mut store, _) = kind_session(data.path(), cwd.path());
+    let monitor = monitor::Monitor::open_with_capacity(data.path(), 1024).expect("监控");
+    wire_ledger(&monitor, &mut store);
+    store
+        .append(&[EventKind::SessionModel {
+            connection: "minimax".to_owned(),
+            model: "MiniMax-M2".to_owned(),
+            effort_wanted: "max".to_owned(),
+        }])
+        .expect("模型选择");
+    drop(store);
+    monitor.shutdown();
+    let records = read_monitor(data.path());
+    let model = ops(&records, "aios.model.select");
+    assert_eq!(model.len(), 1);
+    assert_eq!(model[0]["attributes"]["aios.model.connection"], "minimax");
+    assert_eq!(model[0]["attributes"]["aios.model.effort"], "max");
+    assert_eq!(
+        model[0]["body"]["cause"].as_str().unwrap().contains("模型"),
+        true
+    );
+}
