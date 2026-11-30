@@ -107,6 +107,7 @@ impl ServiceHost {
             | Call::NotificationPermissionCheck(_)
             | Call::DiagnosticsExport(_)
             | Call::DiagnosticsOpen(_)
+            | Call::FileReveal(_)
             | Call::RulesRead(_)
             | Call::RuleSave(_)
             | Call::RuleDelete(_)

@@ -267,6 +267,11 @@ export async function fileReferences(
   return { references: response.references ?? [], objects: response.objects ?? [] };
 }
 
+/** T129.5：在 Finder 里显示一个有本机路径的文件（内核只定位，不打开内容）。 */
+export async function fileReveal(path: string): Promise<{ path: string }> {
+  return post({ method: 'file-reveal', path });
+}
+
 export async function sendMessage(
   content: string,
   requestId: string,

@@ -179,6 +179,7 @@ impl RootHost {
                 .diagnostics_export(request)
                 .await
                 .map(Response::DiagnosticsExport),
+            Call::FileReveal(request) => self.file_reveal(request).map(Response::FileReveal),
             Call::DiagnosticsOpen(request) => self
                 .diagnostics_open(request)
                 .await

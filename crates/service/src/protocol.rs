@@ -110,6 +110,8 @@ pub enum Call {
     DiagnosticsExport(DiagnosticsExportRequest),
     /// 在 Finder 里打开诊断包位置。
     DiagnosticsOpen(DiagnosticsOpenRequest),
+    /// 在 Finder 里显示一个有本机路径的文件（只定位，不打开内容）。
+    FileReveal(FileRevealRequest),
     /// 读规则（含版本与冲突）。
     RulesRead(RulesReadRequest),
     /// 新建/修改一条规则。
@@ -240,6 +242,7 @@ pub enum Response {
     NotificationPermissionCheck(NotificationSettingsResponse),
     DiagnosticsExport(DiagnosticsExportResponse),
     DiagnosticsOpen(DiagnosticsExportResponse),
+    FileReveal(FileRevealResponse),
     RulesRead(RulesReadResponse),
     RuleSave(RulesReadResponse),
     RuleDelete(RulesReadResponse),
@@ -1700,6 +1703,19 @@ pub struct DiagnosticsExportRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DiagnosticsOpenRequest {
+    pub path: String,
+}
+
+/// 「在 Finder 中显示」：只接受有本机路径的文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRevealRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRevealResponse {
     pub path: String,
 }
 

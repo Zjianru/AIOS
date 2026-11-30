@@ -144,21 +144,63 @@ impl RootHost {
                 "只能打开 ~/Downloads 里的诊断包".to_owned(),
             ));
         }
-        #[cfg(target_os = "macos")]
-        {
-            use std::process::Command;
-            Command::new("open")
-                .arg("-R")
-                .arg(&path)
-                .spawn()
-                .map_err(|error| ServiceError::SettingsInvalid(format!("打开位置失败：{error}")))?;
-        }
+        Self::reveal_in_finder(&path)?;
         Ok(crate::protocol::DiagnosticsExportResponse {
             path: path.display().to_string(),
             files: Vec::new(),
             bytes: std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0),
         })
     }
+
+    /// 「在 Finder 中显示」：只定位用户给的本机文件；相对路径/不存在/不是文件一律拒。
+    pub(crate) fn file_reveal(
+        &self,
+        request: crate::protocol::FileRevealRequest,
+    ) -> Result<crate::protocol::FileRevealResponse, ServiceError> {
+        let path = validated_reveal_path(&request.path)?;
+        Self::reveal_in_finder(&path)?;
+        Ok(crate::protocol::FileRevealResponse {
+            path: path.display().to_string(),
+        })
+    }
+
+    /// 打开 Finder 并选中这个文件；macOS 用系统 open -R，其它平台明确拒绝。
+    fn reveal_in_finder(path: &Path) -> Result<(), ServiceError> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::Command;
+            Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn()
+                .map_err(|error| ServiceError::SettingsInvalid(format!("打开位置失败：{error}")))?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            Err(ServiceError::SettingsInvalid(
+                "这个系统没有 Finder".to_owned(),
+            ))
+        }
+    }
+}
+
+/// 「在 Finder 中显示」只接受本机绝对路径上的真实文件；返回原路径。
+fn validated_reveal_path(raw: &str) -> Result<PathBuf, ServiceError> {
+    let path = PathBuf::from(raw.trim());
+    if !path.is_absolute() {
+        return Err(ServiceError::SettingsInvalid(
+            "在 Finder 中显示需要一个本机绝对路径".to_owned(),
+        ));
+    }
+    if !path.is_file() {
+        return Err(ServiceError::SettingsInvalid(format!(
+            "这个路径不是文件：{}",
+            path.display()
+        )));
+    }
+    Ok(path)
 }
 
 impl RootHost {
@@ -169,5 +211,24 @@ impl RootHost {
             logs_dir: self.options.data_dir.join("monitor").display().to_string(),
             license: "AIOS 及其开源组件许可原文随应用提供".to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    #[test]
+    fn reveal_path_must_be_absolute_and_a_real_file() {
+        assert!(validated_reveal_path("relative/file.md").is_err());
+        assert!(validated_reveal_path("").is_err());
+        let directory = tempfile::tempdir().unwrap();
+        assert!(
+            validated_reveal_path(directory.path().to_str().unwrap()).is_err(),
+            "目录不是文件"
+        );
+        let file = directory.path().join("deliverable.md");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(validated_reveal_path(file.to_str().unwrap()).unwrap(), file);
     }
 }
