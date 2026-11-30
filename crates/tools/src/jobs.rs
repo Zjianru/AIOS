@@ -15,6 +15,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::CommandSandbox;
 use crate::ToolContext;
 use crate::ToolFailure;
 use crate::session::SpillStore;
@@ -124,6 +125,8 @@ pub struct JobSpec {
     pub tool_call: Option<JobToolCall>,
     /// 这条命令是哪一轮起的；停止时按轮杀。
     pub turn: u64,
+    /// 命令沙箱（D197）；None = 不套（Kind、CLI、测试）。
+    pub sandbox: Option<CommandSandbox>,
 }
 
 /// job 注册时刻的生命周期记录（DSH job/registered 的 data）。
@@ -449,7 +452,10 @@ impl TaskRegistry {
         let id = format!("bash-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
         let stdout_path = root.join(format!("{id}.out"));
         let stderr_path = root.join(format!("{id}.err"));
-        let mut process = Command::new("bash");
+        let mut process = match &spec.sandbox {
+            Some(sandbox) => sandbox.command("/bin/bash"),
+            None => Command::new("bash"),
+        };
         process
             .arg("-c")
             .arg(&spec.command)

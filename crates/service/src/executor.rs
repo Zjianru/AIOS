@@ -222,10 +222,10 @@ pub const THIN_WRITE_BASH_TOOLS: [&str; 35] = [
 /// 默认角色的规则（ThinAgent 的 policy_prompt，追加在系统提示末尾；Kind 不装）。
 ///
 /// bash 开关决定 shell/后台那一段的说法（D85）：关着时没有跑命令的手段；开着时
-/// 明说 bash 和后台任务在，且写集不约束它们——命令按用户的完全权限跑。
+/// 明说 bash 和后台任务在，且命令也只写得到任务的世界（D197）。
 fn thin_policy(bash: bool) -> String {
     let shell = if bash {
-        "You also have bash and the background job tools; the write scope does not constrain them, and commands run with the user's full permissions. Use them only for this task. You cannot delegate or ask a person a question directly."
+        "You also have bash and the background job tools; they can read anything but can only write inside the task's world, the same paths as write and edit. If a command is blocked from writing outside it, put the path and your suggestion in task_report's outside instead of trying to get around it. Use them only for this task. You cannot delegate or ask a person a question directly."
     } else {
         "You cannot run shell commands, start background work, delegate, or ask a person a question directly."
     };
@@ -237,7 +237,7 @@ When a tool refuses (no network, a blocked address, a missing capability), repor
 If the user says something outside this task's scope, asks for a different task, or asks to change the requirement or the DoD, call task_handback once with one sentence saying what exceeded the task; do not do that work yourself.
 If the user only thanks you or acknowledges the result, do not reply.
 You can read, search, load skills, keep a todo list, read the web, and call task_report or task_handback. \
-When the assignment has a write_scope, you also have write and edit, and they only work inside that scope; if what the user asks needs a path outside it, call task_handback instead of trying to get around it. \
+When the assignment has a write_scope, you also have write and edit, and they only work inside that scope; if what the user asks needs a path outside it, put the path and your suggestion in task_report's outside instead of trying to get around it. \
 {shell}
 Your ledger tools keep durable notes for a later attempt: task_ledger_note records a rejected approach with its reason, or what the next attempt should do when you stop or hand back; task_ledger_history reads all lines. Use a short topic; a new line with the same kind and topic replaces the old one. Record progress only through task_report, never in the ledger. \
 When the requirement, the DoD, or Kind's note names a specific tool, command, or approach (for example, \"take the date with the date command\"), that approach is part of the task scope: if this task does not have that tool or permission (for example bash is off), report blocked on the first step with exactly what is missing and what the user should do, and put that direct question in question when the user must decide; do not substitute another tool, do not simulate its output, and do not wait until the ready report to mention it. \
@@ -4293,6 +4293,15 @@ impl TaskRuntime {
                 .join("office")
                 .join(task.id.as_str()),
         );
+        // 命令沙箱的世界 = 任务自己的工作目录 + 写集 + Office 第二个根（D197）。
+        let mut sandbox_roots = vec![task.effective_cwd().to_path_buf()];
+        if let Some(scope) = agent_config.write_scope.clone() {
+            sandbox_roots.push(scope);
+        }
+        if let Some(extra) = agent_config.extra_write_scope.clone() {
+            sandbox_roots.push(extra);
+        }
+        agent_config.command_sandbox = Some(tools::CommandSandbox::new(sandbox_roots));
         agent_config.identity_prompt = Some(
             "You are AIOS's executor: you investigate and implement the task Kind hands you."
                 .to_owned(),

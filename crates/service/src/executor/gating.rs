@@ -181,6 +181,7 @@ pub(crate) async fn run_gate_commands(
                 .to_owned(),
             tool_call: None,
             turn: 0,
+            sandbox: None,
         };
         let job_id = match registry.start(spec, true) {
             Ok(id) => id,

@@ -214,6 +214,8 @@ pub struct AgentConfig {
     pub write_scope: Option<PathBuf>,
     /// 第二个受控写入根（Office library）；None = 没有。
     pub extra_write_scope: Option<PathBuf>,
+    /// 命令沙箱（D197）：Some = 这个会话起的命令只写这些根；None = 不套（Kind、CLI）。
+    pub command_sandbox: Option<tools::CommandSandbox>,
     /// 每步向服务要记忆上下文；None = 这个会话不注入。
     pub memory_context: Option<MemoryContextProvider>,
     /// 记忆送达落账回调；None = 不记（CLI/测试）。
@@ -297,6 +299,7 @@ impl Default for AgentConfig {
             dynamic_block: None,
             write_scope: None,
             extra_write_scope: None,
+            command_sandbox: None,
             memory_context: None,
             memory_delivery: None,
             memory_flashback: None,

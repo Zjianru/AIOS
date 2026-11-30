@@ -808,6 +808,7 @@ pub(super) async fn run_step(
         .observing_session(events_reader)
         .with_write_scope(inner.write_scope.clone())
         .with_extra_write_scope(inner.extra_write_scope.clone())
+        .with_command_sandbox(inner.command_sandbox.clone())
         .with_turn(turn);
     let mut outcome = execute_batch(
         &inner.tools,

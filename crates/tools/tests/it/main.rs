@@ -10,6 +10,7 @@ mod file_references;
 mod fs_tools;
 mod jobs;
 mod plugins;
+mod sandbox;
 mod skills;
 mod spill;
 mod todo;
