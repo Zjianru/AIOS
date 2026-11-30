@@ -498,7 +498,7 @@ pub struct TaskRuntime {
     red_line_checked_at: AtomicI64,
 }
 
-/// T131.2：会话开出来后，把 Attempt 的 trace 登记给监控写线程。
+/// 任务 trace：会话开出来后，把 Attempt 的 trace 登记给监控写线程。
 fn register_attempt_session(
     store: &tasks::Store,
     task: &Task,
@@ -557,7 +557,7 @@ impl TaskRuntime {
         }
     }
 
-    /// T131.2：一次 Attempt 的 trace。Kind 直接派出的第一次 Attempt 沿用派工那条 trace，
+    /// 任务 trace：一次 Attempt 的 trace。Kind 直接派出的第一次 Attempt 沿用派工那条 trace，
     /// 父 span 是派工 callId；其余（续跑/门/任务对话）开新 trace，并指回任务原 trace。
     fn record_attempt_trace(
         &self,
@@ -599,7 +599,7 @@ impl TaskRuntime {
         link
     }
 
-    /// T131.4：调度事实（派出/排队/续跑/门触发）一个类名 aios.schedule。
+    /// 判断事件：调度事实（派出/排队/续跑/门触发）一个类名 aios.schedule。
     fn emit_schedule(
         &self,
         action: &str,
@@ -1784,7 +1784,7 @@ impl TaskRuntime {
         crate::monitor_facts::task(&self.store, &self.data_dir, request, running)
     }
 
-    /// T131.6：ops state 的任务段——只读现有内存状态，不新加追踪。
+    /// ops state：ops state 的任务段——只读现有内存状态，不新加追踪。
     pub(crate) fn ops_state(&self) -> serde_json::Value {
         let mut running_tasks = Vec::new();
         let mut processes = Vec::new();
@@ -4895,7 +4895,7 @@ impl TaskRuntime {
         }
         self.mark_dispatched(&conversation, &task);
         if created {
-            // T131.2：任务记下发起 trace 和派工 callId；派工那条 execute_tool 在 ledger 里
+            // 任务 trace：任务记下发起 trace 和派工 callId；派工那条 execute_tool 在 ledger 里
             // 带 gen_ai.transfer.mode=pass_control（monitor 按工具名补）。
             let trace_id = monitor::trace_id_for_turn(&conversation, context.turn());
             let link = tasks::TraceLink {
@@ -4930,7 +4930,7 @@ impl TaskRuntime {
                 ],
                 serde_json::json!({"cause": "Kind 的 task_accept", "result": "dispatch"}),
             );
-            // T131.4：Kind 派工时冻结的模型和档，来源记 kind。
+            // 判断事件：Kind 派工时冻结的模型和档，来源记 kind。
             monitor::emit_ops(
                 "aios.model.select",
                 monitor::Severity::Info,
@@ -5227,7 +5227,7 @@ impl TaskRuntime {
         }
         self.mark_dispatched(&conversation, &root);
         if created {
-            // T131.2：图根和每个子任务都记下同一个派工 trace/callId（同一次 execute_tool）。
+            // 任务 trace：图根和每个子任务都记下同一个派工 trace/callId（同一次 execute_tool）。
             let trace_id = monitor::trace_id_for_turn(&conversation, context.turn());
             let link = tasks::TraceLink {
                 trace_id: trace_id.clone(),

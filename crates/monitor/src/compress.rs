@@ -1,4 +1,4 @@
-//! T131.5：冷 JSONL 压成 .jsonl.zst（level 3）。
+//! 日志轮转压缩：冷 JSONL 压成 .jsonl.zst（level 3）。
 //!
 //! 步骤照 Codex rollout/src/compression.rs:960-1005：写临时文件 → 复查源文件没变 →
 //! 改名发布（不覆盖已有目标）→ 最后删源文件；中途源文件变了就丢掉临时文件、不发布。

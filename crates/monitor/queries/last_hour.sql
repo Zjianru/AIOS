@@ -1,4 +1,4 @@
--- T131.7 查询 2：近一小时的事件。
+-- SQL 查询 2：近一小时的事件。
 -- 用法：AIOS_MONITOR_DIR=<数据目录>/monitor duckdb < last_hour.sql
 WITH events AS (
   SELECT *

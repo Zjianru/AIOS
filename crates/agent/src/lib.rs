@@ -879,7 +879,7 @@ impl Agent {
         self.inner.in_flight_request_at()
     }
 
-    /// T131.6：ops state 用的最近一轮/一步（只读会话日志里已有的事件）。
+    /// ops state：ops state 用的最近一轮/一步（只读会话日志里已有的事件）。
     pub fn current_step(&self) -> Option<(u64, u64)> {
         let store = self.inner.store.lock().ok()?;
         let mut turn = 0;
@@ -894,7 +894,7 @@ impl Agent {
         (turn > 0).then_some((turn, step))
     }
 
-    /// T131.6：这个会话现在还在跑的子进程（ops state 只读快照）。
+    /// ops state：这个会话现在还在跑的子进程（ops state 只读快照）。
     pub fn running_jobs(&self) -> Vec<tools::RunningJob> {
         self.inner.job_session().tasks().running_jobs()
     }

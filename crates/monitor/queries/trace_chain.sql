@@ -1,4 +1,4 @@
--- T131.7 查询 1：按 trace_id 拉整条链（WITH RECURSIVE）。
+-- SQL 查询 1：按 trace_id 拉整条链（WITH RECURSIVE）。
 -- 用法：AIOS_MONITOR_DIR=<数据目录>/monitor AIOS_TRACE_ID=<id> duckdb < trace_chain.sql
 -- 直接读 <dir>/*.jsonl*（明文和 .zst 混在一起，compression=auto_detect）。
 WITH RECURSIVE events AS (

@@ -1,4 +1,4 @@
-//! T131.2：Kind 派工到任务命令的 trace 跨进程连接；续跑 Attempt 开新 trace 指回原 trace。
+//! 任务 trace：Kind 派工到任务命令的 trace 跨进程连接；续跑 Attempt 开新 trace 指回原 trace。
 
 use super::*;
 

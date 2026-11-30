@@ -59,7 +59,7 @@ const CREATE_TABLES: &str = "
         task_id TEXT NOT NULL,
         at INTEGER NOT NULL
     );
-    -- T131.2：派工/Attempt 的 trace 连接；Task 行的 JSON 形状不动。
+    -- 任务 trace：派工/Attempt 的 trace 连接；Task 行的 JSON 形状不动。
     CREATE TABLE IF NOT EXISTS task_trace (
         task_id TEXT PRIMARY KEY,
         trace_id TEXT NOT NULL,
@@ -76,7 +76,7 @@ const CREATE_TABLES: &str = "
     );
 ";
 
-/// T131.2：一次派工/Attempt 的 trace 连接。任务库单独存，不改 Task 行的 JSON 形状。
+/// 任务 trace：一次派工/Attempt 的 trace 连接。任务库单独存，不改 Task 行的 JSON 形状。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TraceLink {
     pub trace_id: String,
@@ -2321,7 +2321,7 @@ impl Store {
         Ok(attempt_id)
     }
 
-    /// T131.2：记下一次派工的 trace 和 callId（幂等覆盖）。
+    /// 任务 trace：记下一次派工的 trace 和 callId（幂等覆盖）。
     pub fn set_task_trace(&self, id: &TaskId, trace: &TraceLink) -> Result<(), TaskError> {
         let conn = self.lock()?;
         conn.execute(
@@ -2359,7 +2359,7 @@ impl Store {
             .optional()?)
     }
 
-    /// T131.2：记下一次 Attempt 用的 trace（启动/续跑时写）。
+    /// 任务 trace：记下一次 Attempt 用的 trace（启动/续跑时写）。
     pub fn set_attempt_trace(
         &self,
         task: &TaskId,

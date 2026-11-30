@@ -1,10 +1,10 @@
-//! T131.1–T131.4：OTel 日志数据模型的 trace 字段、GenAI/工具/命令字段、AIOS 判断事件。
+//! trace/GenAI/判断事件：OTel 日志数据模型的 trace 字段、GenAI/工具/命令字段、AIOS 判断事件。
 //!
 //! 字段名照 OTel（trace_id/span_id/parent_span_id、gen_ai.*、process.*、url.full），
 //! 值用已有 id 拼接（会话 id + turn/step、callId），不落额外映射文件。
 //! 进程内的会话 trace 上下文只在这里的内存表里；任务 Attempt 由服务在开会话后登记。
 //!
-//! 授权判定字段留给 T132：前缀是 aios.authz.*；本票只记工具碰到的路径/URL 和 AIOS 判断，
+//! 授权判定字段留给 授权判定票：前缀是 aios.authz.*；本票只记工具碰到的路径/URL 和 AIOS 判断，
 //! 不产出授权判定事件（D196/D197 与 claude-reply-20261130n 第 11 行）。
 
 use std::collections::HashMap;

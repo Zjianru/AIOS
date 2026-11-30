@@ -33,7 +33,7 @@ enum Command {
     Serve(ServeArgs),
     /// 配置 Keyring（key 只从标准输入读；命令行给 key 会被 clap 拒绝）
     Keyring(KeyringArgs),
-    /// 向在跑的进程要一份当下状态（T131.6）
+    /// 向在跑的进程要一份当下状态（ops state）
     Ops(OpsArgs),
 }
 
@@ -749,7 +749,7 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
         handle.addr.port(),
         handle.token
     );
-    // T131.6：把端点写给同机的 aios-dev ops state（同一启动令牌，只落本机用户可读的 0600 文件）。
+    // ops state：把端点写给同机的 aios-dev ops state（同一启动令牌，只落本机用户可读的 0600 文件）。
     let endpoint_path =
         match write_ops_endpoint(monitor.dir(), &args.host, handle.addr.port(), &handle.token) {
             Ok(path) => Some(path),
@@ -783,7 +783,7 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
     Ok(0)
 }
 
-/// T131.6：serve 的 ops 端点文件（0600，退出删掉）。内容是同一进程的启动令牌。
+/// ops state：serve 的 ops 端点文件（0600，退出删掉）。内容是同一进程的启动令牌。
 fn write_ops_endpoint(
     monitor_dir: &std::path::Path,
     host: &str,
@@ -812,7 +812,7 @@ fn write_ops_endpoint(
     Ok(path)
 }
 
-/// T131.6：aios-dev ops state——找在跑的 serve，用同一启动令牌换 cookie，再读 /ops/state。
+/// ops state：aios-dev ops state——找在跑的 serve，用同一启动令牌换 cookie，再读 /ops/state。
 async fn ops(args: OpsArgs) -> Result<u8, CliError> {
     let data_dir = match &args.data_dir {
         Some(path) => path.clone(),

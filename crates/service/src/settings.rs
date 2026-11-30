@@ -416,7 +416,7 @@ fn log_settings_change(data_dir: &Path, before: &Settings, after: &Settings) {
     {
         let _ = writeln!(file, "{line}");
     }
-    // T131.4：同一处进 ops 频道；只记键名，不记值（T130 E1 的口径）。
+    // 判断事件：同一处进 ops 频道；只记键名，不记值（设置写入口 的口径）。
     monitor::emit_ops(
         "aios.settings.changed",
         monitor::Severity::Info,
@@ -527,7 +527,7 @@ mod tests {
         assert!(!line.contains("\"5\""), "不写值：{line}");
         assert!(!line.contains(":5"), "不写值：{line}");
 
-        // T131.4：同一个写入口进 ops 频道，事件只有键名、没有值。
+        // 判断事件：同一个写入口进 ops 频道，事件只有键名、没有值。
         let mut ops_line = None;
         for entry in std::fs::read_dir(dir.path().join("monitor")).expect("监控目录") {
             let path = entry.expect("项").path();

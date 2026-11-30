@@ -30,7 +30,7 @@ impl WorkerSlots {
         Self::default()
     }
 
-    /// T131.6：还没释放的起跑预约键（ops state 的排队段）。
+    /// ops state：还没释放的起跑预约键（ops state 的排队段）。
     pub fn starting(&self) -> Vec<String> {
         self.starting.keys().cloned().collect()
     }

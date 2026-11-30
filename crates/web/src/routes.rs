@@ -365,7 +365,7 @@ pub(crate) fn trust_error_response(error: TrustError) -> Response {
     error_response(status, error.to_string().as_str())
 }
 
-/// GET /ops/state：根会话、任务执行者、子进程、定时器的只读快照（T131.6）。
+/// GET /ops/state：根会话、任务执行者、子进程、定时器的只读快照（ops state）。
 async fn ops_state_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -612,7 +612,7 @@ pub(crate) fn router_with_state(state: Arc<AppState>) -> Router {
         .route("/", get(root_handler))
         .route("/connect", get(connect_handler))
         .route("/api", post(api_handler))
-        // T131.6：只在跑的进程给的当下状态（只读；同一套 cookie 认证）。
+        // ops state：只在跑的进程给的当下状态（只读；同一套 cookie 认证）。
         .route("/ops/state", get(ops_state_handler))
         .route("/ws", get(ws_handler))
         .route("/canvas-frame", get(canvas_frame_handler))

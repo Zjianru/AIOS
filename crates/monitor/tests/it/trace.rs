@@ -1,4 +1,4 @@
-//! T131.1/T131.3/T131.4：trace 父子树、GenAI/工具/命令字段、AIOS 判断事件。
+//! trace/GenAI/判断事件：trace 父子树、GenAI/工具/命令字段、AIOS 判断事件。
 
 use model::{Message, ToolSchema, Usage};
 use session::{EventKind, LlmFailure, RetryId, RetryMode, SessionStore, ToolError, TurnEndReason};

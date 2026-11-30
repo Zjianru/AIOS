@@ -1,4 +1,4 @@
--- T131.7 查询 3：按模型和工具汇总耗时与花费。
+-- SQL 查询 3：按模型和工具汇总耗时与花费。
 -- 用法：AIOS_MONITOR_DIR=<数据目录>/monitor AIOS_CATALOG=crates/model/src/catalog/snapshot.json duckdb < model_tool_summary.sql
 -- 价来自 crates/model/src/catalog/snapshot.json（models.dev 快照；美元/百万 token）。
 -- catalog 没有这个模型的价格、或工具行（工具没有价格）时，花费列写「未知」，不补 0。

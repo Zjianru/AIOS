@@ -80,7 +80,7 @@ pub struct JobView {
     pub detail: Option<String>,
 }
 
-/// T131.6：ops state 用的在跑子进程（只读内存快照）。
+/// ops state：ops state 用的在跑子进程（只读内存快照）。
 #[derive(Debug, Clone)]
 pub struct RunningJob {
     pub id: String,
@@ -326,7 +326,7 @@ impl TaskRegistry {
         self.root.is_some()
     }
 
-    /// T131.6：现在还在跑的子进程（只读，不新加追踪）。
+    /// ops state：现在还在跑的子进程（只读，不新加追踪）。
     pub fn running_jobs(&self) -> Vec<RunningJob> {
         let jobs = self.jobs.lock().expect("jobs 表锁被毒化");
         let mut running = Vec::new();
