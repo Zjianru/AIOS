@@ -64,7 +64,7 @@ pub(crate) fn red_line_params(properties: &mut Value) {
     };
     object.insert(
         "estimate_cost_usd".to_owned(),
-        json!({"type": "number", "description": "Your estimate of the normal (not worst-case) spend in USD, e.g. 0.05 for a single task or 0.15 for a whole graph. Pass it only when the user left the number to you: the program multiplies it by 1.5 to set the spend red line (50% rule). Do not multiply by 1.5 yourself and do not copy it into quote or requirement. When the user named an exact spend cap, pass cost_limit_usd instead and do not pass this. The task runs on your current model and effort; estimate from that."}),
+        json!({"type": "number", "description": "Your estimate of the normal (not worst-case) spend in USD, e.g. 0.05 for a single task or 0.15 for a whole graph. Pass it only when the user left the number to you: the program multiplies it by 1.5 to set the spend red line (50% rule). Do not multiply by 1.5 yourself and do not copy it into quote or requirement. When the user named an exact spend cap, pass cost_limit_usd instead and do not pass this. The task runs on the model and thinking effort of the current Kind conversation (the same selection it is dispatched with); estimate from that."}),
     );
     object.insert(
         "estimate_minutes".to_owned(),
@@ -480,8 +480,8 @@ mod red_line_required_tests {
             .as_str()
             .expect("estimate_cost_usd 说明");
         assert!(
-            cost.contains("current model and effort"),
-            "estimate_cost_usd 要写按当前模型和思考强度估：{cost}"
+            cost.contains("Kind conversation") && cost.contains("thinking effort"),
+            "estimate_cost_usd 要写按 Kind 对话当前模型和思考强度估：{cost}"
         );
         assert!(
             cost.contains("cost_limit_usd"),

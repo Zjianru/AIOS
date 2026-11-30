@@ -192,6 +192,61 @@ async fn accept_freezes_the_task_and_the_launch_uses_it() {
 }
 
 /// Kind 的身份只说一次，系统提示无工作目录、无编程助手底座；任务规则只留非重复项。
+/// 第 8 条：任务模型/档用派活那一刻 Kind 对话当前的选择（D74、10.2）；
+/// 受理时冻结它，之后 Kind 再改也不影响这一件。
+#[tokio::test]
+async fn dispatched_task_freezes_the_kind_conversations_current_selection() {
+    let server = MockServer::start().await;
+    let router = Router::new();
+    mount(&server, &router).await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open_host(&server, data.path(), cwd.path()).await;
+    let selected = host
+        .dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+            connection: Some("deepseek".to_owned()),
+            model: Some("deepseek-pro".to_owned()),
+            effort_wanted: Some("low".to_owned()),
+        }))
+        .await
+        .expect("选模型");
+    let selection = match selected {
+        service::Response::SessionModelSelect(selection) => selection,
+        other => panic!("期望 SessionModelSelect，实际 {other:?}"),
+    };
+    assert_eq!(selection.model, "deepseek-pro");
+    assert_eq!(selection.effort_wanted, "low");
+
+    let args = serde_json::json!({
+        "title": "按当前选择派",
+        "quote": "查一下当前模型",
+        "requirement": "读一下当前模型",
+        "dod": "报回",
+        "cwd": cwd.path().to_string_lossy()
+    })
+    .to_string();
+    router.push_kind(crate::common::tool_use_sse(
+        0,
+        "call-accept-selection",
+        "task_accept",
+        &args,
+    ));
+    router.push_kind(crate::common::text_sse("已派出"));
+    host.dispatch(Call::Send(send(&host, "kind-1", "查一下当前模型")))
+        .await
+        .expect("发送");
+    crate::common::wait_turns(&host, data.path(), 1).await;
+
+    let store = tasks_store(data.path());
+    let task = one_task(&store);
+    assert_eq!(task.model.connection, selection.connection);
+    assert_eq!(task.model.model, selection.model, "任务模型 = Kind 当前选择");
+    assert_eq!(
+        task.model.effort_wanted, selection.effort_wanted,
+        "任务档 = Kind 当前选择"
+    );
+}
+
 #[tokio::test]
 async fn the_kind_system_prompt_is_neutral_with_only_routing() {
     let fixture = Fixture::new().await;
