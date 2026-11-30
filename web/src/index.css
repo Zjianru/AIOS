@@ -326,7 +326,7 @@
   display: none;
 }
 
-/* 场景面板固定，不提供关闭按钮（关面板是第 3 期的 Dock 功能） */
+/* 场景面板固定，不提供关闭按钮（关面板是以后的 Dock 功能） */
 .dv-theme .dv-tab .dv-default-tab-action {
   display: none;
 }

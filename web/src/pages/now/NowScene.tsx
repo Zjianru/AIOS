@@ -483,7 +483,7 @@ export function NowScene() {
             <span className="ml-auto shrink-0 text-1 text-ink-3">查看 ›</span>
           </button>
           <p className="mt-1 text-1 leading-4 text-ink-3">
-            AIOS 概念 · 现在：你不在时发生的事汇总在这里；问题默认由 Kind 先处理，只有要你拍板的才冒成「等你决定」。
+            现在：你不在时发生的事汇总在这里；问题默认由 Kind 先处理，只有要你拍板的才冒成「等你决定」。
           </p>
         </section>
       </div>

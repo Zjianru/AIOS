@@ -18,7 +18,7 @@ The user decides on the card; you only propose it. Load this skill first, then c
 - `gate_judge`: `{ "gate_task": "<id>", "gate_report": "<candidate report id>", "conclusion": "pass" | "needs_fix", "note": "<user's words when fixing>" }`. Use this only for a user-judged milestone, never a program gate; the first fact is 「这是你的判断：判…通过/不通过」.
 - `task_red_lines`: `{ "task_id": "<root task id>", "cost_limit_usd"?: <USD the user named>, "deadline_local"?: "<YYYY-MM-DD HH:MM local time the user named>", "estimate_cost_usd"?: <normal-case USD>, "estimate_minutes"?: <normal-case minutes>, "yellow_pct"?: 1-100, "red_pct"?: 1-100, "color"?: bool, "notify"?: bool }`. Use only when the user asks to change the spend cap, hard deadline, yellow/red points, or the color/notify switches of a root task (a graph root or a single dispatched task; child tasks carry no lines).
   - The user named a concrete number ("上限 10 美元", "周六晚上 6 点前") → pass `cost_limit_usd` / `deadline_local` and the program writes the value exactly as given (no ×1.5).
-  - The user only says the line should be wider/tighter and leaves the number to you → re-estimate the normal case yourself and pass `estimate_cost_usd` / `estimate_minutes`; the program multiplies by 1.5 (D160 50% rule). Never pass both a user value and an estimate for the same line.
+  - The user only says the line should be wider/tighter and leaves the number to you → estimate the normal case again yourself and pass `estimate_cost_usd` / `estimate_minutes`; the program multiplies by 1.5 (D160 50% rule). Never pass both a user value and an estimate for the same line.
   - The card's first fact is the whole line row: 花费上限 · 硬期限 · 变黄 · 变红 · 效果.
 
 ## 两条红线（D155/D160/D175）
@@ -32,7 +32,7 @@ Every root task (a single dispatched task, or a graph root) carries two red line
 - The hard deadline is only for the program: never tell the ThinAgent about it, and do not put it in the task package fields.
 - The card header shows the effective line: 花费上限 $X · 硬期限 <local time> · 变黄 Y% · 变红 Z% · 效果（跟设置里的默认 or which overrides this task has）.
 - Yellow/red points and the color/notify switches follow the settings › 执行 defaults unless this task overrides them; changing the defaults changes every task that has not overridden them (including running ones) immediately. Lines themselves never follow the defaults.
-- To change a line: if the user named a concrete number, pass it verbatim as `cost_limit_usd` / `deadline_local`; if the user only said the line should be wider/tighter and left the number to you, re-estimate the normal case and pass `estimate_*`; never pass both forms for one line. Never edit line values directly and never invent a line the user did not ask for.
+- To change a line: if the user named a concrete number, pass it verbatim as `cost_limit_usd` / `deadline_local`; if the user only said the line should be wider/tighter and left the number to you, estimate the normal case again and pass `estimate_*`; never pass both forms for one line. Never edit line values directly and never invent a line the user did not ask for.
 
 ## Writing tasks and the write scope
 

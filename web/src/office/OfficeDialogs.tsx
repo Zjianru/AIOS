@@ -241,7 +241,7 @@ export function OfficePreviewDialog(props: {
               </button>
               <button
                 type="button"
-                onClick={() => toast('（原型）真实应用里会在 Finder 里显示')}
+                onClick={() => toast('会在 Finder 里显示')}
                 className="rounded-btn border border-line-2 px-2.5 py-1 text-2 text-ink-2 hover:bg-hover"
               >
                 在 Finder 中显示
@@ -266,7 +266,7 @@ export function OfficePreviewDialog(props: {
               </button>
               <button
                 type="button"
-                onClick={() => toast('（原型）真实应用里会在 Finder 里显示')}
+                onClick={() => toast('会在 Finder 里显示')}
                 className="rounded-btn border border-line-2 px-2.5 py-1 text-2 text-ink-2 hover:bg-hover"
               >
                 在 Finder 中显示

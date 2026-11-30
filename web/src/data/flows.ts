@@ -1243,7 +1243,7 @@ export const NEW_FLOW_DRAFTS: Record<'blank' | 'say' | 'weekly' | 'writing' | 'p
   podcast: podcastFlow,
 };
 
-/** 三档内置流程的最小模板：站就是这几步（谁做/门槛第 3 期再补，先给结构）。 */
+/** 三档内置流程的最小模板：站就是这几步（谁做/门槛以后补，先给结构）。 */
 function builtinTemplateFlow(id: string, name: string, steps: string[]): Flow {
   const nodes: FlowNode[] = [
     { id: id + '-start', kind: 'start', name: '起点', lines: ['s1'], position: { x: 0, y: 40 }, start: 'manual' },
@@ -1274,9 +1274,9 @@ function builtinTemplateFlow(id: string, name: string, steps: string[]): Flow {
 export const TEMPLATE_OPTIONS: NewFlowTemplate[] = [
   {
     key: 'builtin-light',
-    title: '轻档 · 直接做完',
+    title: '直接做完 · 样例',
     description: '内置流程（只读） 小事：Kind 直接完成 → 交回成果，不设门',
-    flow: builtinTemplateFlow('tpl-light', '轻档 · 直接做完', ['Kind 直接完成', '交回成果']),
+    flow: builtinTemplateFlow('tpl-light', '直接做完 · 样例', ['Kind 直接完成', '交回成果']),
   },
   {
     key: 'builtin-normal',
@@ -1286,9 +1286,9 @@ export const TEMPLATE_OPTIONS: NewFlowTemplate[] = [
   },
   {
     key: 'builtin-pair',
-    title: '配对档 · 有人验',
+    title: '有人验 · 样例',
     description: '内置流程（只读） 执行 → 审查门 → 修正 → 复核 → 交回成果',
-    flow: builtinTemplateFlow('tpl-pair', '配对档 · 有人验', ['执行', '审查门', '修正', '复核', '交回成果']),
+    flow: builtinTemplateFlow('tpl-pair', '有人验 · 样例', ['执行', '审查门', '修正', '复核', '交回成果']),
   },
   {
     key: 'content',

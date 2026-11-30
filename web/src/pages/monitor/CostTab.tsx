@@ -319,7 +319,7 @@ export function CostTab() {
   const tokens = projectFilter ? rowStats.input + rowStats.output : (rings?.tokens ?? 0);
   const cacheHit = formatCacheHitPercent(rowStats.cacheRead, rowStats.input);
   const busyMs = projectFilter ? null : (rings?.busyMs ?? (rings ? rings.requestMs + rings.toolMs + rings.commandMs : null));
-  // 五段照原型：等首字/没采到内核没有这个数，画 0 并在名字里照实写；不补假数。
+  // 五段照设计稿：等首字/没采到内核没有这个数，画 0 并在名字里照实写；不补假数。
   const timeParts = projectFilter
     ? []
     : [
