@@ -142,7 +142,9 @@ test('结果卡打开任务对话：工具调用和最后回答都在，刷新�
     const readRow = pane.locator('[data-kind="tool-row"][data-tool="read"]');
     await expect(readRow).toBeVisible();
     await readRow.locator('button').first().click();
-    await expect(pane.getByText('hello from fixture')).toBeVisible();
+    // T130：没给 cwd 的任务用自己的空目录，夹具的 hello.txt 在数据目录而不在任务目录，
+    // 相对读取应当报 not found；这里核工具行确实展开并带出结果，而不是读到了别处的文件。
+    await expect(pane).toContainText('not found');
 
     // ThinAgent 的最后内容就是那份报告：在 task_report 这一行的卡片里能看到摘要。
     const reportRow = pane.locator('[data-kind="tool-row"][data-tool="task_report"]');
