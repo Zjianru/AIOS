@@ -69,11 +69,7 @@ fn first_line(message: &Message) -> String {
     for block in &message.content {
         match block {
             model::ContentBlock::Quote { text, .. } => {
-                let line = text
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .unwrap_or("");
+                let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
                 if !line.is_empty() {
                     parts.push(format!("引用：{line}"));
                 }
@@ -209,10 +205,8 @@ mod tests {
     #[test]
     fn first_line_falls_back_by_content_kind() {
         assert_eq!(
-            first_line(&message(vec![ContentBlock::text(
-                "第一行
-第二行"
-            )])),
+            first_line(&message(vec![ContentBlock::text("第一行
+第二行")])),
             "第一行"
         );
         let image = ContentBlock::Image {
@@ -223,12 +217,18 @@ mod tests {
             path: None,
             sent_as: None,
         };
-        assert_eq!(first_line(&message(vec![image])), "（附件：shot.png）");
+        assert_eq!(
+            first_line(&message(vec![image])),
+            "（附件：shot.png）"
+        );
         let quote = ContentBlock::Quote {
             text: "被引用的字".to_owned(),
             source: None,
         };
-        assert_eq!(first_line(&message(vec![quote])), "（引用：被引用的字）");
+        assert_eq!(
+            first_line(&message(vec![quote])),
+            "（引用：被引用的字）"
+        );
         let object = ContentBlock::ObjectRef {
             kind: "task".to_owned(),
             id: "t1".to_owned(),

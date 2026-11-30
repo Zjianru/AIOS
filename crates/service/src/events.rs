@@ -82,9 +82,7 @@ fn fill_legacy_origins(kind: &session::EventKind, data: &mut serde_json::Value) 
             .map(|value| vec![(message, value)])
             .unwrap_or_default(),
         session::EventKind::InboxSpliced { inserted, .. } => {
-            let Some(array) = data
-                .get_mut("inserted")
-                .and_then(|value| value.as_array_mut())
+            let Some(array) = data.get_mut("inserted").and_then(|value| value.as_array_mut())
             else {
                 return;
             };

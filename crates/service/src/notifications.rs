@@ -29,8 +29,7 @@ impl RootHost {
             if let Some(know) = request.know {
                 settings.notifications.know = know;
             }
-        })
-        .map_err(|error| match error {
+        }).map_err(|error| match error {
             crate::settings::UpdateError::Unreadable(reason) => {
                 ServiceError::SettingsUnreadable(reason)
             }

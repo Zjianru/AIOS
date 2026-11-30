@@ -108,8 +108,7 @@ impl UsageSource for DiskUsage {
             let Ok(session_id) = session::SessionId::parse(conversation.as_str()) else {
                 continue;
             };
-            let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, &session_id)
-            else {
+            let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, &session_id) else {
                 continue;
             };
             let events = store.events().to_vec();
@@ -247,7 +246,10 @@ pub(crate) fn graph_progress(all: &[Task], root_id: &str) -> Option<GraphProgres
         return None;
     }
     // 程序门和里程碑不算一步（D155：最底层子任务；门是把关的）。
-    let counted: Vec<&&&Task> = leaves.iter().filter(|task| !task.is_gate()).collect();
+    let counted: Vec<&&&Task> = leaves
+        .iter()
+        .filter(|task| !task.is_gate())
+        .collect();
     if counted.is_empty() {
         return None;
     }
@@ -280,13 +282,12 @@ fn task_stage_closed(task: &Task) -> bool {
     if task.cancelled.is_some() {
         return true;
     }
-    let Some(latest) = task
-        .latest_report()
-        .filter(|report| report.state == tasks::ReportState::Ready)
+    let Some(latest) = task.latest_report().filter(|report| report.state == tasks::ReportState::Ready)
     else {
         return false;
     };
-    latest.version == task.requirement_version() && task.acceptance_for(&latest.id).is_some()
+    latest.version == task.requirement_version()
+        && task.acceptance_for(&latest.id).is_some()
 }
 
 /// 斜线分区：做到 done（0–1）时两个变色点往后挪。
@@ -450,7 +451,10 @@ fn drag_fact(members: &[&Task], usage: &dyn UsageSource, now: i64) -> Option<Dra
             Some((*task, attempt.started_at))
         })
         .collect();
-    let (first, since) = leaves.iter().copied().min_by_key(|(_, since)| *since)?;
+    let (first, since) = leaves
+        .iter()
+        .copied()
+        .min_by_key(|(_, since)| *since)?;
     // 一样久取花得多的。
     let chosen = leaves
         .iter()

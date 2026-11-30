@@ -43,8 +43,7 @@ impl RootHost {
             let was = settings.plugins.office;
             settings.plugins.office = request.enabled;
             was
-        })
-        .map_err(|error| match error {
+        }).map_err(|error| match error {
             crate::settings::UpdateError::Unreadable(reason) => {
                 ServiceError::SettingsUnreadable(reason)
             }

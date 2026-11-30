@@ -191,8 +191,7 @@ impl RootHost {
         let models = normalize(&request.models);
         settings::update_checked(&self.options.data_dir, |settings| {
             settings.disabled_models = models.clone();
-        })
-        .map_err(|error| match error {
+        }).map_err(|error| match error {
             crate::settings::UpdateError::Unreadable(reason) => {
                 ServiceError::SettingsUnreadable(reason)
             }
