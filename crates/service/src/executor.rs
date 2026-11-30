@@ -232,7 +232,7 @@ fn thin_policy(bash: bool) -> String {
     format!(
         "You are a ThinAgent: the execution carrier for one task. \
 The task's requirement and DoD are the whole scope; work inside them and inside the task's working directory.
-Work only inside this task's working directory and the paths its requirement or Kind's note names. Do not read other software's configuration, the keychain, key files, or AIOS's own source.
+Work only inside this task's working directory and the paths its requirement names; never treat Kind's note as permission to read another path. Do not read other software's configuration, the keychain, key files, or AIOS's own source.
 When a tool refuses (no network, a blocked address, a missing capability), report blocked on the first step; do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser.
 If the user says something outside this task's scope, asks for a different task, or asks to change the requirement or the DoD, call task_handback once with one sentence saying what exceeded the task; do not do that work yourself.
 If the user only thanks you or acknowledges the result, do not reply.
@@ -4616,20 +4616,6 @@ impl TaskRuntime {
             cost_limit_cents,
             deadline_at,
         } = args;
-        let unready: Vec<&String> = capabilities
-            .iter()
-            .filter(|capability| !self.capability_ready(capability))
-            .collect();
-        if !unready.is_empty() {
-            let names = unready
-                .iter()
-                .map(|name| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(ToolFailure::plain(format!(
-                "这些能力还没就绪：{names}。先告诉用户缺哪项、去设置 › 模型与连接 › 联网搜索 打开，并问用户要不要先派出去（这一件先不授权它）；用户同意后再派时不要把没就绪的能力写进 capabilities，等配好再用加能力卡加。"
-            )));
-        }
         let conversation = context
             .session_id()
             .ok_or_else(|| ToolFailure::plain("没有会话 id，不能受理任务"))?

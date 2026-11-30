@@ -34,7 +34,7 @@ fn bash_on_policy_states_the_same_rule_for_other_missing_tools() {
 fn thin_policy_states_the_task_directory_and_refusal_boundaries() {
     let policy = thin_policy(false);
     for needle in [
-        "Work only inside this task's working directory and the paths its requirement or Kind's note names",
+        "Work only inside this task's working directory and the paths its requirement names",
         "Do not read other software's configuration, the keychain, key files, or AIOS's own source",
         "When a tool refuses (no network, a blocked address, a missing capability)",
         "do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser",
