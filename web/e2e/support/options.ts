@@ -197,6 +197,8 @@ export interface FixtureOptions {
   skillUpstream?: boolean;
   /// 上游与复制版：Kind 出 skill_copy_pin 卡（第一行「这是你的判断」），点了才钉旧版。
   skillPinCard?: boolean;
+  /// 混合选择：个人份替换、项目份这次不更新；先 needs_pin，钉旧版后原件才换。
+  skillUpstreamMixed?: boolean;
   /// T132.8：任务对话双 Esc 恢复文件（Kind 派写任务，ThinAgent 删掉 sub 后报 ready）。
   t132Rewind?: boolean;
   /// T132.6：交付里世界外一条 +「去做」（Kind 的下一轮按回放派一件写集为该路径的任务）。

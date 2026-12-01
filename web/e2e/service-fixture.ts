@@ -528,6 +528,80 @@ export async function startKernelFixture(
       rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
     );
   }
+
+  if (options.skillUpstreamMixed) {
+    const demo = path.join(dataDir, 'skills', 'demo');
+    await mkdir(demo, { recursive: true });
+    await writeFile(
+      path.join(demo, 'SKILL.md'),
+      '---\nname: demo\ndescription: 演示混合选择\n---\n\n# Demo\n\n原文。\n',
+    );
+    const pkg = path.join(dataDir, 'demo-v2');
+    await mkdir(pkg, { recursive: true });
+    await writeFile(
+      path.join(pkg, 'SKILL.md'),
+      '---\nname: demo\ndescription: 演示混合选择 v2\n---\n\n# Demo\n\n新版正文。\n',
+    );
+    const startedAt = Date.now();
+    const copyCard = (seq: number, turn: number, id: string, place: string, text: string) =>
+      replayToolCall(seq, turn, 2, id, 'propose_action', JSON.stringify({
+        title: '给 demo 的 ' + place + ' 加一条笔记',
+        brief: '确认后给这一处建复制版。',
+        options: [{
+          id: 'change',
+          action: 'skill_copy_change',
+          label: '加这条笔记',
+          details: {
+            skillId: 'demo',
+            place,
+            path: 'notes.md',
+            text,
+            what: '加一条笔记',
+            why: '用户要求',
+          },
+        }],
+      }), startedAt + seq);
+    const rows = [
+      { type: 'session', version: 18, id: randomUUID(), createdAt: startedAt, cwd: await realpath(dataDir) },
+      replayToolCall(1, 1, 1, 'call-load-1', 'skill', JSON.stringify({ name: 'aios-skills' }), startedAt + 1),
+      copyCard(2, 1, 'call-copy-personal', 'personal', '个人份的笔记。\n'),
+      replayText(3, 1, 3, '卡在下面。', startedAt + 3),
+      replayToolCall(4, 2, 1, 'call-load-2', 'skill', JSON.stringify({ name: 'aios-skills' }), startedAt + 4),
+      copyCard(5, 2, 'call-copy-project', 'project:p1', '项目份的笔记。\n'),
+      replayText(6, 2, 3, '卡在下面。', startedAt + 6),
+      replayToolCall(7, 3, 1, 'call-mixed-fetch', 'skill_import_fetch', JSON.stringify({ path: pkg }), startedAt + 7),
+      replayToolCall(8, 3, 2, 'call-mixed-draft', 'skill_import_draft', JSON.stringify({
+        importId: 1,
+        skillId: 1,
+        name: 'demo',
+        when: '演示混合选择',
+      }), startedAt + 8),
+      replayText(9, 3, 3, '取好了同名新版。', startedAt + 9),
+      replayToolCall(10, 4, 1, 'call-load-3', 'skill', JSON.stringify({ name: 'aios-skills' }), startedAt + 10),
+      replayToolCall(11, 4, 2, 'call-pin-mixed', 'propose_action', JSON.stringify({
+        title: '把 demo 的项目份钉在 v1',
+        brief: '确认后这一处留在旧版；原件换新版。',
+        options: [{
+          id: 'pin',
+          action: 'skill_copy_pin',
+          label: '钉在 v1',
+          details: {
+            skillId: 'demo',
+            place: 'project:p1',
+            version: 1,
+            reason: '项目这份先不跟新版',
+            upstreamId: 1,
+          },
+        }],
+      }), startedAt + 11),
+      replayText(12, 4, 3, '卡在下面。', startedAt + 12),
+    ];
+    replayFile = path.join(dataDir, 'replay-skill-mixed.jsonl');
+    await writeFile(
+      replayFile,
+      rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
+    );
+  }
   const replay = startReplay(options, replayFile);
   const replayUrl = await replay.url;
   // T029.3：换路由时再起一个回放进程；老进程继续服务在跑的任务，收尾时一起杀。
