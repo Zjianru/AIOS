@@ -4,7 +4,7 @@ import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
 import { listBuiltinFlows, listFlowIndex } from '@/data/api';
 import { setPendingDraft } from '@/lib/pendingDraft';
-import { skillFileRead, skillList, skillRead } from '@/data/service';
+import { skillFileRead, skillList, skillRead, skillUpstreamDecide } from '@/data/service';
 import type { SkillFileReadView } from '@/data/generated/SkillFileReadView';
 import type { SkillReadView } from '@/data/generated/SkillReadView';
 import type { SkillRowView } from '@/data/generated/SkillRowView';
@@ -13,6 +13,17 @@ import { FlowEditor } from './FlowEditor';
 import { cn } from '@/lib/utils';
 
 type SkillTab = 'overview' | 'files' | 'versions';
+
+const UPSTREAM_CHOICES = [
+  ['update_keep', '更新保留改动'],
+  ['replace', '替换'],
+  ['skip', '这次不更新'],
+  ['never', '不再问'],
+] as const;
+
+function choiceLabel(choice: string): string {
+  return UPSTREAM_CHOICES.find(([value]) => value === choice)?.[1] ?? choice;
+}
 
 const TAB_LABEL: Record<SkillTab, string> = {
   overview: '概况',
@@ -227,7 +238,39 @@ function Bytes(size: number): string {
   return (size / 1024 / 1024).toFixed(1) + ' MiB';
 }
 
-function SkillOverview({ skill }: { skill: SkillReadView }) {
+function SkillOverview({
+  skill,
+  onRefresh,
+}: {
+  skill: SkillReadView;
+  onRefresh: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  async function decide(place: string, choice: string) {
+    const upstream = skill.upstream;
+    if (!upstream || busy) return;
+    setBusy(true);
+    try {
+      const response = await skillUpstreamDecide(upstream.id, place, choice);
+      setNotice(
+        response.outcome === 'waiting'
+          ? '记下了；其它地方都选完才会动'
+          : response.outcome === 'needs_merge'
+            ? '这处要合并，等 Kind 给合并稿'
+            : response.outcome === 'skipped'
+              ? '这次不更新；原件没动'
+              : '已按新版更新',
+      );
+      onRefresh();
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-4" data-kind="skill-overview">
       <p className="text-3 leading-5 text-ink-2">{skill.when || '还没写什么时候用。'}</p>
@@ -292,13 +335,42 @@ function SkillOverview({ skill }: { skill: SkillReadView }) {
             {skill.upstream.files.length} 个文件变了 · {skill.upstream.risky} 个要留意 ·{' '}
             {skill.upstream.touches.length} 处复制版也改过
           </div>
-          <button
-            type="button"
-            onClick={() => go('now')}
-            className="mt-2 rounded-btn border border-line-2 px-2 py-[2px] text-2 text-ink-2 hover:bg-hover"
-          >
-            去决定
-          </button>
+          {skill.upstreamDecision ? (
+            <div className="mt-3 space-y-2 border-t border-line pt-2" data-kind="skill-upstream-decisions">
+              {skill.upstreamDecision.places.map((place) => (
+                <div key={place.place} data-skill-place={place.place}>
+                  <div className="text-2 text-ink-2">
+                    {place.label}
+                    {place.choice ? ' · 已选 ' + choiceLabel(place.choice) : ''}
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {UPSTREAM_CHOICES.map(([choice, label]) => (
+                      <button
+                        key={choice}
+                        type="button"
+                        data-skill-choice={choice}
+                        disabled={busy || (place.place === 'origin' && choice === 'update_keep')}
+                        onClick={() => void decide(place.place, choice)}
+                        className={cn(
+                          'rounded-btn border px-2 py-[2px] text-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                          place.choice === choice
+                            ? 'border-ink text-ink'
+                            : 'border-line text-ink-2 hover:bg-hover',
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+              {notice ? (
+                <div className="text-1 text-ink-3" data-kind="skill-decision-notice">
+                  {notice}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       ) : null}
       <div className="rounded-card border border-line bg-pane/30 p-3" data-kind="skill-acts">
@@ -493,13 +565,17 @@ function SkillDetail({ skillId }: { skillId: string }) {
   const [skill, setSkill] = useState<SkillReadView | null>(null);
   const [tab, setTab] = useState<SkillTab>('overview');
   const [error, setError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let alive = true;
     void (async () => {
       try {
         const response = await skillRead(skillId);
-        if (alive) setSkill(response.skill);
+        if (alive) {
+          setSkill(response.skill);
+          setError(null);
+        }
       } catch (cause) {
         if (alive) setError(cause instanceof Error ? cause.message : String(cause));
       }
@@ -507,7 +583,7 @@ function SkillDetail({ skillId }: { skillId: string }) {
     return () => {
       alive = false;
     };
-  }, [skillId]);
+  }, [skillId, reloadKey]);
 
   return (
     <div className="h-full overflow-y-auto" data-kind="skill-detail">
@@ -550,7 +626,9 @@ function SkillDetail({ skillId }: { skillId: string }) {
               ))}
             </div>
             <div className="mt-4">
-              {tab === 'overview' ? <SkillOverview skill={skill} /> : null}
+              {tab === 'overview' ? (
+                <SkillOverview skill={skill} onRefresh={() => setReloadKey((value) => value + 1)} />
+              ) : null}
               {tab === 'files' ? <SkillFiles skill={skill} /> : null}
               {tab === 'versions' ? <SkillVersions skill={skill} /> : null}
             </div>

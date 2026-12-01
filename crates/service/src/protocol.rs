@@ -183,6 +183,8 @@ pub enum Call {
     SkillRead(SkillReadRequest),
     /// 能力页：一个文件的正文/元数据。
     SkillFileRead(SkillFileReadRequest),
+    /// 能力页：上游新版的一处选择。
+    SkillUpstreamDecide(SkillUpstreamDecideRequest),
     /// 记忆页读取（M02/M05/M11）：关于你/条目/日记/隔离区/做梦/搜索/小卡状态。
     MemoryRead(MemoryReadRequest),
     /// 记忆变更（M01/M03/M04/M10/M12/M13/M14；一次只改一个对象/一处动作）。
@@ -269,6 +271,7 @@ pub enum Response {
     SkillList(SkillListResponse),
     SkillRead(SkillReadResponse),
     SkillFileRead(SkillFileReadResponse),
+    SkillUpstreamDecide(SkillUpstreamDecisionResponse),
     VisionTest(VisionTestResponse),
     ScreenPermission(ScreenPermissionResponse),
     PackageStatus(PackageStatusResponse),
@@ -2571,6 +2574,8 @@ pub struct SkillReadView {
     pub origin_versions: Vec<SkillVersionUsageView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<SkillUpstreamView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_decision: Option<SkillUpstreamDecisionView>,
     pub acts: Vec<SkillActView>,
     pub rejected_acts: u64,
     pub recent_uses: Vec<SkillUseView>,
@@ -2714,6 +2719,44 @@ pub struct SkillActView {
     pub stale: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpstreamDecisionView {
+    pub upstream_id: i64,
+    pub origin_id: String,
+    pub places: Vec<SkillUpstreamPlaceView>,
+    pub never: Vec<String>,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpstreamPlaceView {
+    pub place: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpstreamDecideRequest {
+    pub upstream_id: i64,
+    pub place: String,
+    pub choice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpstreamDecisionResponse {
+    pub state: SkillUpstreamDecisionView,
+    /// waiting / applied / skipped / needs_merge。
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_version: Option<u32>,
+    pub needs_merge: Vec<String>,
+}
+
 /// 能力页：按一版读一个文件；place 同 SkillReadRequest。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -2785,10 +2828,11 @@ pub struct SkillFileReadView {
 /// - 60：RewindRequest 加 taskId（任务对话的双 Esc 恢复连文件一起退；只增可选字段，
 ///   旧页忽略，根会话不带它）。
 /// - 61：能力页读口——skill-list / skill-read / skill-file-read；只增，旧页忽略。
+/// - 62：能力页上游决定——skill-upstream-decide；只增，旧页忽略。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 61;
+pub const PROTOCOL_VERSION: u64 = 62;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

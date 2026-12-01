@@ -66,6 +66,7 @@ import type { WorkResponse } from './generated/WorkResponse';
 import type { SkillListResponse } from './generated/SkillListResponse';
 import type { SkillReadResponse } from './generated/SkillReadResponse';
 import type { SkillFileReadResponse } from './generated/SkillFileReadResponse';
+import type { SkillUpstreamDecisionResponse } from './generated/SkillUpstreamDecisionResponse';
 import type { WebSearchReadResponse } from './generated/WebSearchReadResponse';
 
 // 页面从这里按名字取线上类型；类型本体只有 Rust 一份。
@@ -763,6 +764,14 @@ export async function skillRead(
 }
 
 /** 能力页：按一版读一个文件；大文件/二进制只回元数据。 */
+export async function skillUpstreamDecide(
+  upstreamId: number,
+  place: string,
+  choice: string,
+): Promise<SkillUpstreamDecisionResponse> {
+  return post({ method: 'skill-upstream-decide', upstreamId, place, choice });
+}
+
 export async function skillFileRead(
   skillId: string,
   path: string,

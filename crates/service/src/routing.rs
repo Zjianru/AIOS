@@ -434,6 +434,9 @@ impl RootHost {
             Call::SkillFileRead(request) => {
                 self.skill_file_read(request).map(Response::SkillFileRead)
             }
+            Call::SkillUpstreamDecide(request) => self
+                .skill_upstream_decide(request)
+                .map(Response::SkillUpstreamDecide),
             other => {
                 let guard = self.inner.lock().await;
                 match guard.as_ref() {

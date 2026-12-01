@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use skillstore::{
     ActOwner, Copy, LocalRoot, Origin, Place, SKILL_FILE, SKILL_RECORDS_DIR, SkillStore,
-    UsageTarget, project_folder, tree,
+    UpstreamApply, UpstreamChoice, UpstreamDecisionState, UpstreamPlace, UsageTarget,
+    project_folder, tree,
 };
 
 use crate::error::ServiceError;
@@ -15,8 +16,9 @@ use crate::protocol::{
     ObjectNoteView, SkillActView, SkillChangeView, SkillCopyVersionUsageView, SkillCopyView,
     SkillFileEntryView, SkillFileReadRequest, SkillFileReadResponse, SkillFileReadView,
     SkillListRequest, SkillListResponse, SkillReadRequest, SkillReadResponse, SkillReadView,
-    SkillRowView, SkillStatsView, SkillUpstreamFileView, SkillUpstreamTouchView, SkillUpstreamView,
-    SkillUseView, SkillVersionUsageView,
+    SkillRowView, SkillStatsView, SkillUpstreamDecideRequest, SkillUpstreamDecisionResponse,
+    SkillUpstreamDecisionView, SkillUpstreamFileView, SkillUpstreamPlaceView,
+    SkillUpstreamTouchView, SkillUpstreamView, SkillUseView, SkillVersionUsageView,
 };
 use crate::root_lifecycle::RootHost;
 
@@ -82,42 +84,45 @@ impl RootHost {
                 })
             })
             .collect::<Result<Vec<_>, ServiceError>>()?;
-        let upstream = store
-            .pending_upstream(&origin.id)?
-            .map(|record| SkillUpstreamView {
-                id: record.id,
-                from_version: record.from_version,
-                to_version: record.to_version,
-                from_commit: record.from_commit.clone(),
-                to_commit: record.to_commit.clone(),
-                version_label: record.version_label.clone(),
-                release: record.release.clone(),
-                tag: record.tag.clone(),
-                title: record.title.clone(),
-                notes: record.notes.clone(),
-                to_hash: record.to_hash.clone(),
-                risky: record.risky,
-                files: record
-                    .files
-                    .iter()
-                    .map(|file| SkillUpstreamFileView {
-                        path: file.path.display().to_string(),
-                        action: file.action.as_str().to_owned(),
-                        before_hash: file.before.as_ref().map(|meta| meta.digest.clone()),
-                        after_hash: file.after.as_ref().map(|meta| meta.digest.clone()),
-                        risky: file.risky,
-                    })
-                    .collect(),
-                touches: record
-                    .touches
-                    .iter()
-                    .map(|touch| SkillUpstreamTouchView {
-                        copy_id: touch.copy_id.clone(),
-                        place: place_label(&touch.place),
-                        path: touch.path.display().to_string(),
-                    })
-                    .collect(),
-            });
+        let upstream_record = store.pending_upstream(&origin.id)?;
+        let upstream_decision = match &upstream_record {
+            Some(record) => Some(decision_view(&store.upstream_decisions(record.id)?)),
+            None => None,
+        };
+        let upstream = upstream_record.map(|record| SkillUpstreamView {
+            id: record.id,
+            from_version: record.from_version,
+            to_version: record.to_version,
+            from_commit: record.from_commit.clone(),
+            to_commit: record.to_commit.clone(),
+            version_label: record.version_label.clone(),
+            release: record.release.clone(),
+            tag: record.tag.clone(),
+            title: record.title.clone(),
+            notes: record.notes.clone(),
+            to_hash: record.to_hash.clone(),
+            risky: record.risky,
+            files: record
+                .files
+                .iter()
+                .map(|file| SkillUpstreamFileView {
+                    path: file.path.display().to_string(),
+                    action: file.action.as_str().to_owned(),
+                    before_hash: file.before.as_ref().map(|meta| meta.digest.clone()),
+                    after_hash: file.after.as_ref().map(|meta| meta.digest.clone()),
+                    risky: file.risky,
+                })
+                .collect(),
+            touches: record
+                .touches
+                .iter()
+                .map(|touch| SkillUpstreamTouchView {
+                    copy_id: touch.copy_id.clone(),
+                    place: place_label(&touch.place),
+                    path: touch.path.display().to_string(),
+                })
+                .collect(),
+        });
         let acts = store.acts(&owner, version)?;
         let recent_uses = store
             .recent_uses(&origin.id, 8)?
@@ -166,6 +171,7 @@ impl RootHost {
                 copies: copy_views,
                 origin_versions: original_versions,
                 upstream,
+                upstream_decision,
                 acts: acts
                     .acts
                     .iter()
@@ -263,6 +269,43 @@ impl RootHost {
         })
     }
 
+    pub(crate) fn skill_upstream_decide(
+        &self,
+        request: SkillUpstreamDecideRequest,
+    ) -> Result<SkillUpstreamDecisionResponse, ServiceError> {
+        let store = self.skill_store()?;
+        let place = parse_upstream_place(&request.place)?;
+        let choice = UpstreamChoice::parse(&request.choice).ok_or_else(|| {
+            ServiceError::SkillUnavailable(format!("不认识的选项: {}", request.choice))
+        })?;
+        let state = store.decide_upstream(request.upstream_id, place, choice, now_ms())?;
+        let mut outcome = "waiting".to_owned();
+        let mut origin_version = None;
+        let mut needs_merge = Vec::new();
+        if state.resolved {
+            match store.apply_upstream(request.upstream_id, now_ms())? {
+                UpstreamApply::Applied(applied) => {
+                    outcome = if applied.replaced.is_empty() {
+                        "skipped".to_owned()
+                    } else {
+                        "applied".to_owned()
+                    };
+                    origin_version = Some(applied.origin_version);
+                }
+                UpstreamApply::NeedsMerge(places) => {
+                    outcome = "needs_merge".to_owned();
+                    needs_merge = places.iter().map(upstream_place_text).collect();
+                }
+            }
+        }
+        Ok(SkillUpstreamDecisionResponse {
+            state: decision_view(&state),
+            outcome,
+            origin_version,
+            needs_merge,
+        })
+    }
+
     fn skill_store(&self) -> Result<SkillStore, ServiceError> {
         let store = SkillStore::open(&self.options.data_dir)
             .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
@@ -333,6 +376,59 @@ fn now_ms() -> i64 {
 
 fn skill_error(error: skillstore::SkillStoreError) -> ServiceError {
     ServiceError::SkillUnavailable(error.to_string())
+}
+
+fn decision_view(state: &UpstreamDecisionState) -> SkillUpstreamDecisionView {
+    let places = state
+        .places
+        .iter()
+        .map(|place| {
+            let choice = state
+                .decisions
+                .iter()
+                .find(|decision| &decision.place == place)
+                .map(|decision| decision.choice.as_str().to_owned())
+                .or_else(|| state.never.contains(place).then(|| "never".to_owned()));
+            SkillUpstreamPlaceView {
+                place: upstream_place_text(place),
+                label: place.label(),
+                choice,
+            }
+        })
+        .collect();
+    SkillUpstreamDecisionView {
+        upstream_id: state.upstream_id,
+        origin_id: state.origin_id.clone(),
+        places,
+        never: state.never.iter().map(upstream_place_text).collect(),
+        resolved: state.resolved,
+    }
+}
+
+fn parse_upstream_place(text: &str) -> Result<UpstreamPlace, ServiceError> {
+    match text {
+        "origin" => Ok(UpstreamPlace::Origin),
+        "personal" => Ok(UpstreamPlace::Personal),
+        value if value.starts_with("project:") => {
+            let project = value.trim_start_matches("project:");
+            if project.is_empty() {
+                Err(ServiceError::SkillUnavailable("项目 id 是空的".to_owned()))
+            } else {
+                Ok(UpstreamPlace::Project(project.to_owned()))
+            }
+        }
+        _ => Err(ServiceError::SkillUnavailable(format!(
+            "不认识的地方: {text}"
+        ))),
+    }
+}
+
+fn upstream_place_text(place: &UpstreamPlace) -> String {
+    match place {
+        UpstreamPlace::Origin => "origin".to_owned(),
+        UpstreamPlace::Personal => "personal".to_owned(),
+        UpstreamPlace::Project(project) => format!("project:{project}"),
+    }
 }
 
 fn place_label(place: &Place) -> String {
