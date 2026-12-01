@@ -6,7 +6,7 @@ import type { DeliveryAttention } from "./DeliveryAttention";
  */
 export type DeliveryWhat = { summary: string, at: number, attempt: number, version: number,
 /**
- * 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件（世界外那条在 T132.6 接）。
+ * 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件；世界外那条另行追加。
  */
 attention: Array<DeliveryAttention>,
 /**

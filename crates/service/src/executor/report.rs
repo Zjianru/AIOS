@@ -916,7 +916,7 @@ impl TaskRuntime {
             self.store
                 .set_report_leftover_processes(task_id, report_id, processes),
         );
-        // 同一个扫描结果进运维日志（T132.9）：挂在这份报告那次 Attempt 的 trace 上。
+        // 同一个扫描结果进运维日志：挂在这份报告那次 Attempt 的 trace 上。
         let attempt_id = self.store.task(task_id).ok().flatten().and_then(|task| {
             task.reports
                 .iter()

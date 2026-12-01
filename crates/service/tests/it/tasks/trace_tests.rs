@@ -225,7 +225,7 @@ async fn kind_dispatch_and_task_command_share_one_trace_and_resume_opens_a_new_o
     );
 }
 
-/// T132.9 ①：进程内写工具被拒 → aios.sandbox.write_denied（带 trace，不带文件内容）。
+/// 进程内写工具被拒 → aios.sandbox.write_denied（带 trace，不带文件内容）。
 #[tokio::test]
 async fn a_refused_write_records_write_denied_with_trace() {
     let fixture = Fixture::new().await;
@@ -301,7 +301,7 @@ async fn a_refused_write_records_write_denied_with_trace() {
     assert!(!outside.exists(), "被拒的写不能落盘");
 }
 
-/// T132.9 ②：开始快照失败（数据目录不可写）→ aios.sandbox.snapshot_failed（phase=begin）。
+/// 开始快照失败（数据目录不可写）→ aios.sandbox.snapshot_failed（phase=begin）。
 #[tokio::test]
 async fn a_failed_start_snapshot_records_snapshot_failed() {
     use std::os::unix::fs::PermissionsExt;

@@ -45,7 +45,7 @@ pub struct DeliveryWhat {
     pub at: i64,
     pub attempt: u64,
     pub version: u32,
-    /// 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件（世界外那条在 T132.6 接）。
+    /// 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件；世界外那条另行追加。
     pub attention: Vec<DeliveryAttention>,
     /// None = 只读调查任务；Some(空数组) = 写任务但没记录到改动（旧字段，保留兼容）。
     pub changed: Option<Vec<String>>,

@@ -1,6 +1,6 @@
-//! `aios.sandbox.*` 运维事件（T132.9）：写被拒（进程内）、快照失败、收不掉的进程。
+//! `aios.sandbox.*` 运维事件：写被拒（进程内）、快照失败、收不掉的进程。
 //!
-//! 三条都带 T131 的 trace 上下文（trace_id、span_id、parent_span_id）和 aios.task.id；
+//! 三条都带 trace 上下文（trace_id、span_id、parent_span_id）和 aios.task.id；
 //! 只记路径、原因、结果、进程 pid + 命令，不记文件正文、命令输出或差异内容。
 
 use std::path::Path;
@@ -119,7 +119,7 @@ pub(crate) fn snapshot_failed_for_turn(
     snapshot_failed(task_id, &fields, phase, error);
 }
 
-/// 收不掉的进程：和 T132.7 的交付事实同一份（pid + 命令）；不带文件内容。
+/// 收不掉的进程：和交付事实同一份（pid + 命令）；不带文件内容。
 pub(crate) fn orphans_left(task_id: &str, fields: &TraceFields, sweep: &OrphanSweep) {
     if sweep.leftovers.is_empty() {
         return;
@@ -251,7 +251,7 @@ mod tests {
 
         monitor.shutdown();
         let rows = records(dir.path());
-        // 证据出口（只测试用）：把这次写的监控行留一份给 T132.9 的查询证据。
+        // 证据出口（只测试用）：把这次写的监控行留一份给查询证据。
         if let Ok(target) = std::env::var("AIOS_SANDBOX_OPS_EVIDENCE") {
             let text = rows
                 .iter()

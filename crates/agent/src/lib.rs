@@ -147,7 +147,7 @@ pub type PreCompactionHook =
 /// 每步求值的授权工具名单；`None` = 这个会话不按能力授权收紧。
 pub type AuthorizedTools = Arc<dyn Fn() -> Option<BTreeSet<String>> + Send + Sync>;
 
-/// 一次工具结果交给服务记运维事件（T132.9 的写被拒）：会话 id、轮号、调用、结果。
+/// 一次工具结果交给服务记运维事件（写被拒）：会话 id、轮号、调用、结果。
 pub type ToolResultHook =
     Arc<dyn Fn(&str, u64, &tools::ToolCall, &tools::ToolResult) + Send + Sync>;
 

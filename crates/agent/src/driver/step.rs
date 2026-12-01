@@ -834,7 +834,7 @@ pub(super) async fn run_step(
         .into_iter()
         .map(|result| result.expect("每个调用都有结果（执行或 override）"))
         .collect();
-    // 服务关心工具结果里的固定错误码（T132.9 的写被拒）；回调只观察，不改结果。
+    // 服务关心工具结果里的固定错误码（写被拒）；回调只观察，不改结果。
     if let Some(hook) = inner.tool_result_hook.as_ref() {
         for (call, result) in calls.iter().zip(outcome.results.iter()) {
             hook(inner.id().as_str(), turn, call, result);

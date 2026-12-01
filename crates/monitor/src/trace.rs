@@ -327,7 +327,7 @@ fn is_tool_event(kind: &session::EventKind) -> bool {
 /// 一轮里一次工具调用/一个程序动作的 trace 字段：span 挂在这一轮的 turn span 下。
 ///
 /// 服务在没有会话事件的入口（写被拒、快照失败、收进程结果）用它拼上下文，
-/// 和 T131 的会话记录同一棵树：trace 取登记的会话 trace，父是 turn span。
+/// 和会话记录同一棵树：trace 取登记的会话 trace，父是 turn span。
 pub fn tool_fields(session_id: &str, turn: u64, span: &str) -> TraceFields {
     let registered = with_view(session_id, |view| view.trace.clone());
     TraceFields {
