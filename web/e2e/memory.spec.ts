@@ -58,7 +58,11 @@ test('记忆页：固定头五节、条目两栏、做梦可改、隔离区、�
     const expand = noteGroup.locator('[data-kind="memory-expand"]').first();
     await expect(expand).toBeVisible({ timeout: 30_000 });
     await expand.click();
-    await expect(noteGroup.getByText(/来源 .* · 第 \d+ 版/)).toBeVisible();
+    const sourceLine = noteGroup.getByText(/ · 第 \d+ 版/).first();
+    await expect(sourceLine).toBeVisible();
+    const sourceText = (await sourceLine.textContent()) ?? '';
+    expect(sourceText).not.toContain('sourceKind');
+    expect(sourceText).toMatch(/^(你说的|读来的 · .+|Kind 记的，可错) · 第 \d+ 版/);
 
     // 做梦：开关、间隔可改、马上整理一次；上次/下次。
     const dream = page.locator('[data-kind="memory-dream"]');
