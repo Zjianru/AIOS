@@ -1,0 +1,739 @@
+//! 查新版：解析一步在 'crate::upstream'，这里把结果落库并算改动/touches。
+//!
+//! 节奏由调用方决定：服务启动时调一次 'check_all'，Kind 按需调 'check_origin'；
+//! 这里没有定时器，也没有自定的 24 小时间隔。
+
+use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::SkillStoreError;
+use crate::model::{ChangeAction, Origin, Place, SourceKind};
+use crate::tree::{self, FileMeta};
+use crate::upstream::{
+    CheckReport, ResolvedUpstream, SourceSpec, StoredSource, UpstreamCheck, UpstreamFile,
+    UpstreamRecord, UpstreamSource, UpstreamStatus, UpstreamTouch,
+};
+
+use super::{
+    SkillStore, conversion_error, file_meta, path_from_blob, place_from_row, size_to_db, u32_column,
+};
+
+impl SkillStore {
+    /// 给原件配来源；查新版只认这里配过的来源。
+    pub fn set_source(
+        &self,
+        origin_id: &str,
+        spec: SourceSpec,
+        at: i64,
+    ) -> Result<StoredSource, SkillStoreError> {
+        validate_source(&spec)?;
+        let conn = self.lock();
+        let updated = conn.execute(
+            "UPDATE skill_origin SET source_kind = ?1 WHERE id = ?2",
+            params![spec.kind.as_str(), origin_id],
+        )?;
+        if updated == 0 {
+            return Err(SkillStoreError::OriginNotFound(origin_id.to_owned()));
+        }
+        let seen_commit = spec.commit.clone();
+        conn.execute(
+            "INSERT INTO skill_source \
+             (origin_id, kind, repo, path, git_ref, commit_sha, license, seen_commit, checked_at, last_error) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL) \
+             ON CONFLICT(origin_id) DO UPDATE SET \
+             kind = excluded.kind, repo = excluded.repo, path = excluded.path, \
+             git_ref = excluded.git_ref, commit_sha = excluded.commit_sha, license = excluded.license, \
+             seen_commit = excluded.seen_commit, checked_at = excluded.checked_at, last_error = NULL",
+            params![
+                origin_id,
+                spec.kind.as_str(),
+                spec.repo.as_deref(),
+                spec.path.as_deref(),
+                spec.git_ref.as_deref(),
+                spec.commit.as_deref(),
+                spec.license.as_deref(),
+                seen_commit.as_deref(),
+                at
+            ],
+        )?;
+        Ok(StoredSource {
+            spec,
+            seen_commit,
+            checked_at: Some(at),
+            last_error: None,
+        })
+    }
+
+    /// 一个原件配过的来源。
+    pub fn source(&self, origin_id: &str) -> Result<Option<StoredSource>, SkillStoreError> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT kind, repo, path, git_ref, commit_sha, license, seen_commit, checked_at, last_error \
+                 FROM skill_source WHERE origin_id = ?1",
+                params![origin_id],
+                decode_source,
+            )
+            .optional()?)
+    }
+
+    /// 查一个原件的新版。失败也只在库里记一行，不把错误抛给页面。
+    pub fn check_origin(
+        &self,
+        source: &dyn UpstreamSource,
+        origin_id: &str,
+        at: i64,
+    ) -> Result<CheckReport, SkillStoreError> {
+        let origin = self
+            .origin(origin_id)?
+            .ok_or_else(|| SkillStoreError::OriginNotFound(origin_id.to_owned()))?;
+        let Some(stored) = self.source(origin_id)? else {
+            return Ok(CheckReport::Skipped);
+        };
+        if !stored.spec.kind.needs_upstream_check() {
+            return Ok(CheckReport::Skipped);
+        }
+        let resolved = match source.resolve(&stored) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.record_failure(origin_id, &error, at)?;
+                return Ok(CheckReport::Failed(error));
+            }
+        };
+        if stored.spec.kind.is_github()
+            && let (Some(commit), Some(seen)) =
+                (resolved.commit.as_deref(), stored.seen_commit.as_deref())
+            && commit == seen
+        {
+            self.record_unchanged(origin_id, at)?;
+            return Ok(CheckReport::Unchanged);
+        }
+        let fetched = match source.fetch(&stored, &resolved) {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                self.record_failure(origin_id, &error, at)?;
+                return Ok(CheckReport::Failed(error));
+            }
+        };
+        let whole_hash = match tree::tree_hash(fetched.path()) {
+            Ok(hash) => hash,
+            Err(error) => {
+                let message = error.to_string();
+                self.record_failure(origin_id, &message, at)?;
+                return Ok(CheckReport::Failed(message));
+            }
+        };
+        if whole_hash == origin.whole_hash {
+            self.record_same_content(origin_id, &stored, &resolved, at)?;
+            return Ok(CheckReport::SameContent);
+        }
+        let record =
+            self.record_new_upstream(&origin, &stored, &resolved, fetched.path(), &whole_hash, at)?;
+        Ok(CheckReport::NewVersion(Box::new(record)))
+    }
+
+    /// 本次启动要查的来源都查一遍；本地/Kind 写的不进。
+    pub fn check_all(
+        &self,
+        source: &dyn UpstreamSource,
+        at: i64,
+    ) -> Result<Vec<(String, CheckReport)>, SkillStoreError> {
+        let mut reports = Vec::new();
+        for origin in self.list_origins()? {
+            if self.source(&origin.id)?.is_none() {
+                continue;
+            }
+            let report = self.check_origin(source, &origin.id, at)?;
+            if !matches!(report, CheckReport::Skipped) {
+                reports.push((origin.id, report));
+            }
+        }
+        Ok(reports)
+    }
+
+    /// 一个原件的上游记录，新的在前。
+    pub fn upstreams(&self, origin_id: &str) -> Result<Vec<UpstreamRecord>, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT id, origin_id, from_version, to_version, from_commit, to_commit, \
+             version_label, release_label, tag, title, notes, to_hash, risky, status, checked_at \
+             FROM skill_upstream WHERE origin_id = ?1 ORDER BY id DESC",
+        )?;
+        let rows = statement.query_map(params![origin_id], decode_upstream_head)?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(with_upstream_parts(&conn, row?)?);
+        }
+        Ok(records)
+    }
+
+    /// 当前等着用户决定的那一条（最多一条）；没有就是 None。
+    pub fn pending_upstream(
+        &self,
+        origin_id: &str,
+    ) -> Result<Option<UpstreamRecord>, SkillStoreError> {
+        let conn = self.lock();
+        let head = conn
+            .query_row(
+                "SELECT id, origin_id, from_version, to_version, from_commit, to_commit, \
+                 version_label, release_label, tag, title, notes, to_hash, risky, status, checked_at \
+                 FROM skill_upstream WHERE origin_id = ?1 AND status = 'pending' \
+                 ORDER BY id DESC LIMIT 1",
+                params![origin_id],
+                decode_upstream_head,
+            )
+            .optional()?;
+        match head {
+            Some(record) => Ok(Some(with_upstream_parts(&conn, record)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 一个原件的检查流水，旧到新。
+    pub fn upstream_checks(&self, origin_id: &str) -> Result<Vec<UpstreamCheck>, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT id, origin_id, checked_at, ok, outcome, error, seen_commit \
+             FROM skill_upstream_check WHERE origin_id = ?1 ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![origin_id], |row| {
+            Ok(UpstreamCheck {
+                id: row.get(0)?,
+                origin_id: row.get(1)?,
+                checked_at: row.get(2)?,
+                ok: row.get::<_, i64>(3)? != 0,
+                outcome: row.get(4)?,
+                error: row.get(5)?,
+                seen_commit: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn record_failure(&self, origin_id: &str, error: &str, at: i64) -> Result<(), SkillStoreError> {
+        let conn = self.lock();
+        let transaction = conn.unchecked_transaction()?;
+        transaction.execute(
+            "UPDATE skill_source SET checked_at = ?1, last_error = ?2 WHERE origin_id = ?3",
+            params![at, error, origin_id],
+        )?;
+        insert_check(
+            &transaction,
+            origin_id,
+            at,
+            false,
+            "failed",
+            Some(error),
+            None,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn record_unchanged(&self, origin_id: &str, at: i64) -> Result<(), SkillStoreError> {
+        let conn = self.lock();
+        let transaction = conn.unchecked_transaction()?;
+        transaction.execute(
+            "UPDATE skill_source SET checked_at = ?1, last_error = NULL WHERE origin_id = ?2",
+            params![at, origin_id],
+        )?;
+        insert_check(&transaction, origin_id, at, true, "unchanged", None, None)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn record_same_content(
+        &self,
+        origin_id: &str,
+        stored: &StoredSource,
+        resolved: &ResolvedUpstream,
+        at: i64,
+    ) -> Result<(), SkillStoreError> {
+        let seen_commit = resolved
+            .commit
+            .clone()
+            .or_else(|| stored.seen_commit.clone());
+        let mut conn = self.lock();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let superseded = supersede_pending_in(&transaction, origin_id)?;
+        transaction.execute(
+            "UPDATE skill_source SET seen_commit = ?1, checked_at = ?2, last_error = NULL \
+             WHERE origin_id = ?3",
+            params![seen_commit.as_deref(), at, origin_id],
+        )?;
+        insert_check(
+            &transaction,
+            origin_id,
+            at,
+            true,
+            "same_content",
+            None,
+            seen_commit.as_deref(),
+        )?;
+        transaction.commit()?;
+        drop(conn);
+        for (_, version) in superseded {
+            tree::remove_path(&self.origin_snapshot_path(origin_id, version))?;
+        }
+        Ok(())
+    }
+
+    fn record_new_upstream(
+        &self,
+        origin: &Origin,
+        stored: &StoredSource,
+        resolved: &ResolvedUpstream,
+        content: &Path,
+        to_hash: &str,
+        at: i64,
+    ) -> Result<UpstreamRecord, SkillStoreError> {
+        let current_snapshot = self.ensure_origin_snapshot(origin)?;
+        let files = upstream_files(&current_snapshot, content)?;
+        let risky =
+            u32::try_from(files.iter().filter(|file| file.risky).count()).unwrap_or(u32::MAX);
+        let touches = self.touches_for(&origin.id, &files)?;
+        let to_version = origin
+            .version
+            .checked_add(1)
+            .ok_or_else(|| SkillStoreError::CorruptData("原件版本号溢出".to_owned()))?;
+        let to_snapshot = self.origin_snapshot_path(&origin.id, to_version);
+        let superseded = self.supersede_pending(&origin.id)?;
+        for (_, version) in superseded {
+            tree::remove_path(&self.origin_snapshot_path(&origin.id, version))?;
+        }
+        tree::snapshot_tree(content, &to_snapshot)?;
+        let seen_commit = resolved
+            .commit
+            .clone()
+            .or_else(|| stored.seen_commit.clone());
+        let result = self.insert_upstream(
+            origin,
+            stored,
+            resolved,
+            to_version,
+            to_hash,
+            risky,
+            &files,
+            &touches,
+            seen_commit.as_deref(),
+            at,
+        );
+        match result {
+            Ok(record) => Ok(record),
+            Err(error) => {
+                tree::remove_path(&to_snapshot)?;
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_upstream(
+        &self,
+        origin: &Origin,
+        stored: &StoredSource,
+        resolved: &ResolvedUpstream,
+        to_version: u32,
+        to_hash: &str,
+        risky: u32,
+        files: &[UpstreamFile],
+        touches: &[UpstreamTouch],
+        seen_commit: Option<&str>,
+        at: i64,
+    ) -> Result<UpstreamRecord, SkillStoreError> {
+        let mut conn = self.lock();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT INTO skill_upstream \
+             (origin_id, from_version, to_version, from_commit, to_commit, version_label, \
+              release_label, tag, title, notes, to_hash, risky, status, checked_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending', ?13)",
+            params![
+                origin.id,
+                i64::from(origin.version),
+                i64::from(to_version),
+                stored.spec.commit.as_deref(),
+                resolved.commit.as_deref(),
+                resolved.version_label.as_str(),
+                resolved.release.as_deref(),
+                resolved.tag.as_deref(),
+                resolved.title.as_str(),
+                resolved.notes.as_str(),
+                to_hash,
+                i64::from(risky),
+                at
+            ],
+        )?;
+        let upstream_id = transaction.last_insert_rowid();
+        for file in files {
+            insert_upstream_file(&transaction, upstream_id, file)?;
+        }
+        for touch in touches {
+            insert_upstream_touch(&transaction, upstream_id, touch)?;
+        }
+        transaction.execute(
+            "UPDATE skill_source SET seen_commit = ?1, checked_at = ?2, last_error = NULL \
+             WHERE origin_id = ?3",
+            params![seen_commit, at, origin.id],
+        )?;
+        insert_check(
+            &transaction,
+            &origin.id,
+            at,
+            true,
+            "new_version",
+            None,
+            seen_commit,
+        )?;
+        transaction.commit()?;
+        Ok(UpstreamRecord {
+            id: upstream_id,
+            origin_id: origin.id.clone(),
+            from_version: origin.version,
+            to_version,
+            from_commit: stored.spec.commit.clone(),
+            to_commit: resolved.commit.clone(),
+            version_label: resolved.version_label.clone(),
+            release: resolved.release.clone(),
+            tag: resolved.tag.clone(),
+            title: resolved.title.clone(),
+            notes: resolved.notes.clone(),
+            to_hash: to_hash.to_owned(),
+            risky,
+            status: UpstreamStatus::Pending,
+            checked_at: at,
+            files: files.to_vec(),
+            touches: touches.to_vec(),
+        })
+    }
+
+    fn supersede_pending(&self, origin_id: &str) -> Result<Vec<(i64, u32)>, SkillStoreError> {
+        let mut conn = self.lock();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let superseded = supersede_pending_in(&transaction, origin_id)?;
+        transaction.commit()?;
+        Ok(superseded)
+    }
+
+    fn touches_for(
+        &self,
+        origin_id: &str,
+        files: &[UpstreamFile],
+    ) -> Result<Vec<UpstreamTouch>, SkillStoreError> {
+        let changed: BTreeSet<Vec<u8>> = files
+            .iter()
+            .map(|file| file.path.as_os_str().as_bytes().to_vec())
+            .collect();
+        let mut touches = Vec::new();
+        for copy in self.list_copies(origin_id)? {
+            let changed_by_copy = self.change_paths(&copy.id)?;
+            for path in changed
+                .iter()
+                .filter(|path| changed_by_copy.contains(*path))
+            {
+                touches.push(UpstreamTouch {
+                    copy_id: copy.id.clone(),
+                    place: copy.place.clone(),
+                    path: path_from_blob(path.clone()),
+                });
+            }
+        }
+        Ok(touches)
+    }
+
+    fn change_paths(&self, copy_id: &str) -> Result<BTreeSet<Vec<u8>>, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT file.path FROM skill_change_file file \
+             JOIN skill_change change ON change.id = file.change_id \
+             WHERE change.copy_id = ?1",
+        )?;
+        let rows = statement.query_map(params![copy_id], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut paths = BTreeSet::new();
+        for row in rows {
+            paths.insert(row?);
+        }
+        Ok(paths)
+    }
+}
+
+fn validate_source(spec: &SourceSpec) -> Result<(), SkillStoreError> {
+    match spec.kind {
+        SourceKind::GithubRelease | SourceKind::Tag | SourceKind::Branch | SourceKind::Commit => {
+            let repo = spec
+                .repo
+                .as_deref()
+                .map(str::trim)
+                .filter(|repo| !repo.is_empty());
+            if repo.is_none() {
+                return Err(SkillStoreError::InvalidSource(
+                    "GitHub 来源缺 repo".to_owned(),
+                ));
+            }
+            if matches!(spec.kind, SourceKind::Tag | SourceKind::Commit)
+                && spec.git_ref.is_none()
+                && spec.commit.is_none()
+            {
+                return Err(SkillStoreError::InvalidSource(
+                    "标签/固定提交来源缺 ref 或 commit".to_owned(),
+                ));
+            }
+        }
+        SourceKind::Bundled | SourceKind::Plugin | SourceKind::Local | SourceKind::KindWritten => {}
+    }
+    Ok(())
+}
+
+fn decode_source(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSource> {
+    let kind_text: String = row.get(0)?;
+    let kind =
+        SourceKind::parse(&kind_text).ok_or_else(|| conversion_error(0, kind_text.clone()))?;
+    Ok(StoredSource {
+        spec: SourceSpec {
+            kind,
+            repo: row.get(1)?,
+            path: row.get(2)?,
+            git_ref: row.get(3)?,
+            commit: row.get(4)?,
+            license: row.get(5)?,
+        },
+        seen_commit: row.get(6)?,
+        checked_at: row.get(7)?,
+        last_error: row.get(8)?,
+    })
+}
+
+fn upstream_files(
+    before_root: &Path,
+    after_root: &Path,
+) -> Result<Vec<UpstreamFile>, SkillStoreError> {
+    let changes = tree::diff_trees(before_root, after_root)?;
+    Ok(changes
+        .into_iter()
+        .map(|change| {
+            let risky = is_risky(
+                &change.path,
+                change.after.as_ref().or(change.before.as_ref()),
+            );
+            UpstreamFile {
+                path: change.path,
+                action: change.action,
+                before: change.before,
+                after: change.after,
+                risky,
+            }
+        })
+        .collect())
+}
+
+fn is_risky(path: &Path, meta: Option<&FileMeta>) -> bool {
+    if meta.is_some_and(|meta| meta.executable) {
+        return true;
+    }
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "py"
+            | "rb"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "ps1"
+            | "bat"
+            | "cmd"
+            | "applescript"
+            | "scpt"
+    )
+}
+
+fn insert_upstream_file(
+    transaction: &rusqlite::Transaction<'_>,
+    upstream_id: i64,
+    file: &UpstreamFile,
+) -> Result<(), SkillStoreError> {
+    let path = file.path.as_os_str().as_bytes().to_vec();
+    transaction.execute(
+        "INSERT INTO skill_upstream_file \
+         (upstream_id, path, action, before_hash, after_hash, before_size, after_size, \
+          before_executable, after_executable, before_target, after_target, risky) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            upstream_id,
+            path,
+            file.action.as_str(),
+            file.before.as_ref().map(|meta| meta.digest.clone()),
+            file.after.as_ref().map(|meta| meta.digest.clone()),
+            file.before
+                .as_ref()
+                .map(|meta| size_to_db(meta.size))
+                .transpose()?,
+            file.after
+                .as_ref()
+                .map(|meta| size_to_db(meta.size))
+                .transpose()?,
+            file.before
+                .as_ref()
+                .map(|meta| i64::from(u8::from(meta.executable))),
+            file.after
+                .as_ref()
+                .map(|meta| i64::from(u8::from(meta.executable))),
+            file.before
+                .as_ref()
+                .and_then(|meta| meta.target.as_ref())
+                .map(|target| target.as_os_str().as_bytes().to_vec()),
+            file.after
+                .as_ref()
+                .and_then(|meta| meta.target.as_ref())
+                .map(|target| target.as_os_str().as_bytes().to_vec()),
+            i64::from(u8::from(file.risky)),
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_upstream_touch(
+    transaction: &rusqlite::Transaction<'_>,
+    upstream_id: i64,
+    touch: &UpstreamTouch,
+) -> Result<(), SkillStoreError> {
+    let (place_kind, project_id) = match &touch.place {
+        Place::Personal => ("personal", String::new()),
+        Place::Project(project_id) => ("project", project_id.clone()),
+    };
+    transaction.execute(
+        "INSERT INTO skill_upstream_touch \
+         (upstream_id, copy_id, place_kind, project_id, path) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            upstream_id,
+            touch.copy_id.as_str(),
+            place_kind,
+            project_id,
+            touch.path.as_os_str().as_bytes().to_vec()
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_check(
+    connection: &Connection,
+    origin_id: &str,
+    at: i64,
+    ok: bool,
+    outcome: &str,
+    error: Option<&str>,
+    seen_commit: Option<&str>,
+) -> Result<(), SkillStoreError> {
+    connection.execute(
+        "INSERT INTO skill_upstream_check \
+         (origin_id, checked_at, ok, outcome, error, seen_commit) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            origin_id,
+            at,
+            i64::from(u8::from(ok)),
+            outcome,
+            error,
+            seen_commit
+        ],
+    )?;
+    Ok(())
+}
+
+fn supersede_pending_in(
+    connection: &Connection,
+    origin_id: &str,
+) -> Result<Vec<(i64, u32)>, SkillStoreError> {
+    let pending: Vec<(i64, u32)> = {
+        let mut statement = connection.prepare(
+            "SELECT id, to_version FROM skill_upstream \
+             WHERE origin_id = ?1 AND status = 'pending'",
+        )?;
+        let rows = statement.query_map(params![origin_id], |row| {
+            Ok((row.get::<_, i64>(0)?, u32_column(row.get(1)?, 1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, _) in &pending {
+        connection.execute(
+            "DELETE FROM skill_upstream_file WHERE upstream_id = ?1",
+            params![id],
+        )?;
+        connection.execute(
+            "DELETE FROM skill_upstream_touch WHERE upstream_id = ?1",
+            params![id],
+        )?;
+        connection.execute("DELETE FROM skill_upstream WHERE id = ?1", params![id])?;
+    }
+    Ok(pending)
+}
+
+fn decode_upstream_head(row: &rusqlite::Row<'_>) -> rusqlite::Result<UpstreamRecord> {
+    let status_text: String = row.get(13)?;
+    let status = UpstreamStatus::parse(&status_text)
+        .ok_or_else(|| conversion_error(13, status_text.clone()))?;
+    Ok(UpstreamRecord {
+        id: row.get(0)?,
+        origin_id: row.get(1)?,
+        from_version: u32_column(row.get(2)?, 2)?,
+        to_version: u32_column(row.get(3)?, 3)?,
+        from_commit: row.get(4)?,
+        to_commit: row.get(5)?,
+        version_label: row.get(6)?,
+        release: row.get(7)?,
+        tag: row.get(8)?,
+        title: row.get(9)?,
+        notes: row.get(10)?,
+        to_hash: row.get(11)?,
+        risky: u32::try_from(row.get::<_, i64>(12)?)
+            .map_err(|_| conversion_error(12, "risky 是负数".to_owned()))?,
+        status,
+        checked_at: row.get(14)?,
+        files: Vec::new(),
+        touches: Vec::new(),
+    })
+}
+
+fn with_upstream_parts(
+    connection: &Connection,
+    mut record: UpstreamRecord,
+) -> Result<UpstreamRecord, SkillStoreError> {
+    let mut statement = connection.prepare(
+        "SELECT path, action, before_hash, after_hash, before_size, after_size, \
+         before_executable, after_executable, before_target, after_target, risky \
+         FROM skill_upstream_file WHERE upstream_id = ?1 ORDER BY path",
+    )?;
+    let rows = statement.query_map(params![record.id], |row| {
+        let action_text: String = row.get(1)?;
+        let action = ChangeAction::parse(&action_text)
+            .ok_or_else(|| conversion_error(1, action_text.clone()))?;
+        Ok(UpstreamFile {
+            path: path_from_blob(row.get::<_, Vec<u8>>(0)?),
+            action,
+            before: file_meta(row.get(2)?, row.get(4)?, row.get(6)?, row.get(8)?)?,
+            after: file_meta(row.get(3)?, row.get(5)?, row.get(7)?, row.get(9)?)?,
+            risky: row.get::<_, i64>(10)? != 0,
+        })
+    })?;
+    record.files = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut statement = connection.prepare(
+        "SELECT copy_id, place_kind, project_id, path FROM skill_upstream_touch \
+         WHERE upstream_id = ?1 ORDER BY copy_id, path",
+    )?;
+    let rows = statement.query_map(params![record.id], |row| {
+        Ok(UpstreamTouch {
+            copy_id: row.get(0)?,
+            place: place_from_row(&row.get::<_, String>(1)?, &row.get::<_, String>(2)?)?,
+            path: path_from_blob(row.get::<_, Vec<u8>>(3)?),
+        })
+    })?;
+    record.touches = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(record)
+}

@@ -51,6 +51,19 @@ pub enum SourceKind {
 }
 
 impl SourceKind {
+    /// 需要定期看上游的来源；固定提交、本地登记和 Kind 自己写的没有「新版」。
+    pub const fn needs_upstream_check(self) -> bool {
+        matches!(
+            self,
+            Self::GithubRelease | Self::Tag | Self::Branch | Self::Bundled | Self::Plugin
+        )
+    }
+
+    /// GitHub 的三种来源，查新版走 release/tag/branch 的解析。
+    pub const fn is_github(self) -> bool {
+        matches!(self, Self::GithubRelease | Self::Tag | Self::Branch)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GithubRelease => "github_release",

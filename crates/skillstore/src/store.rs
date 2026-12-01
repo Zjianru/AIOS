@@ -20,6 +20,8 @@ use crate::model::{
 };
 use crate::tree::{self, FileMeta};
 
+mod upstream;
+
 /// 元数据文件名，放在数据目录根。
 pub const SKILLS_DB_FILE: &str = "skills.sqlite";
 /// 原件文件夹的名字（数据目录下）。
@@ -35,7 +37,7 @@ pub const COPY_RECORDS_DIR: &str = "copy";
 /// 技能入口文件名。
 pub const SKILL_FILE: &str = "SKILL.md";
 /// 库结构版本；只增，旧程序不打开新库。
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 const CREATE_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS skill_origin (
@@ -130,6 +132,69 @@ CREATE TABLE IF NOT EXISTS skill_use (
     UNIQUE (attempt_id, target_kind, target_id, version, event)
 );
 CREATE INDEX IF NOT EXISTS skill_use_target ON skill_use(target_kind, target_id, version, event);
+CREATE TABLE IF NOT EXISTS skill_source (
+    origin_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    repo TEXT,
+    path TEXT,
+    git_ref TEXT,
+    commit_sha TEXT,
+    license TEXT,
+    seen_commit TEXT,
+    checked_at INTEGER,
+    last_error TEXT
+);
+CREATE TABLE IF NOT EXISTS skill_upstream (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_id TEXT NOT NULL,
+    from_version INTEGER NOT NULL,
+    to_version INTEGER NOT NULL,
+    from_commit TEXT,
+    to_commit TEXT,
+    version_label TEXT NOT NULL,
+    release_label TEXT,
+    tag TEXT,
+    title TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    to_hash TEXT NOT NULL,
+    risky INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending','superseded','accepted','rejected')),
+    checked_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS skill_upstream_pending ON skill_upstream(origin_id, status);
+CREATE TABLE IF NOT EXISTS skill_upstream_file (
+    upstream_id INTEGER NOT NULL,
+    path BLOB NOT NULL,
+    action TEXT NOT NULL,
+    before_hash TEXT,
+    after_hash TEXT,
+    before_size INTEGER,
+    after_size INTEGER,
+    before_executable INTEGER,
+    after_executable INTEGER,
+    before_target BLOB,
+    after_target BLOB,
+    risky INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS skill_upstream_file_by_upstream ON skill_upstream_file(upstream_id);
+CREATE TABLE IF NOT EXISTS skill_upstream_touch (
+    upstream_id INTEGER NOT NULL,
+    copy_id TEXT NOT NULL,
+    place_kind TEXT NOT NULL,
+    project_id TEXT NOT NULL DEFAULT '',
+    path BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS skill_upstream_touch_by_upstream ON skill_upstream_touch(upstream_id);
+CREATE TABLE IF NOT EXISTS skill_upstream_check (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_id TEXT NOT NULL,
+    checked_at INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    error TEXT,
+    seen_commit TEXT
+);
+CREATE INDEX IF NOT EXISTS skill_upstream_check_by_origin ON skill_upstream_check(origin_id);
 ";
 
 const SELECT_ORIGIN: &str = "SELECT id, content_path, source_kind, version, version_label, \
@@ -316,10 +381,7 @@ impl SkillStore {
                 place: place.label(),
             });
         }
-        let origin_snapshot = self.origin_snapshot_path(origin_id, origin.version);
-        if fs::symlink_metadata(&origin_snapshot).is_err() {
-            tree::snapshot_tree(&origin.content_path, &origin_snapshot)?;
-        }
+        self.ensure_origin_snapshot(&origin)?;
         if let Err(error) = tree::copy_tree(&origin.content_path, &content_path) {
             tree::remove_path(&content_path)?;
             return Err(error);
@@ -641,6 +703,15 @@ impl SkillStore {
             Some(change) => Ok(Some(with_files(&conn, change)?)),
             None => Ok(None),
         }
+    }
+
+    /// 当前原件版本的内容快照；没有就按磁盘内容存一份（三路合并的 base 和改动比较都用它）。
+    fn ensure_origin_snapshot(&self, origin: &Origin) -> Result<PathBuf, SkillStoreError> {
+        let path = self.origin_snapshot_path(&origin.id, origin.version);
+        if !path.is_dir() {
+            tree::snapshot_tree(&origin.content_path, &path)?;
+        }
+        Ok(path)
     }
 
     fn origin_snapshot_path(&self, origin_id: &str, version: u32) -> PathBuf {
@@ -1033,16 +1104,7 @@ fn decode_origin(row: &rusqlite::Row<'_>) -> rusqlite::Result<Origin> {
 fn decode_copy(row: &rusqlite::Row<'_>) -> rusqlite::Result<Copy> {
     let place_kind: String = row.get(3)?;
     let project_id: String = row.get(4)?;
-    let place = match (place_kind.as_str(), project_id.as_str()) {
-        ("personal", "") => Place::Personal,
-        ("project", value) if !value.is_empty() => Place::Project(value.to_owned()),
-        _ => {
-            return Err(conversion_error(
-                3,
-                format!("place_kind={place_kind}, project_id={project_id}"),
-            ));
-        }
-    };
+    let place = place_from_row(&place_kind, &project_id)?;
     Ok(Copy {
         id: row.get(0)?,
         origin_id: row.get(1)?,
@@ -1166,6 +1228,17 @@ fn ensure_usage_target(conn: &Connection, target: &UsageTarget) -> Result<(), Sk
             }
             Ok(())
         }
+    }
+}
+
+fn place_from_row(place_kind: &str, project_id: &str) -> rusqlite::Result<Place> {
+    match (place_kind, project_id) {
+        ("personal", "") => Ok(Place::Personal),
+        ("project", value) if !value.is_empty() => Ok(Place::Project(value.to_owned())),
+        _ => Err(conversion_error(
+            3,
+            format!("place_kind={place_kind}, project_id={project_id}"),
+        )),
     }
 }
 

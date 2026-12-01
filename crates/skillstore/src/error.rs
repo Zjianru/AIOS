@@ -38,6 +38,8 @@ pub enum SkillStoreError {
     NotDirectory(PathBuf),
     #[error("技能路径不是合法 UTF-8: {0}")]
     NonUtf8Path(PathBuf),
+    #[error("技能来源配置不对: {0}")]
+    InvalidSource(String),
     #[error("技能原件版本不存在: {origin} v{version}")]
     OriginVersionNotFound { origin: String, version: u32 },
     #[error("复制版版本不存在: {copy} v{version}")]

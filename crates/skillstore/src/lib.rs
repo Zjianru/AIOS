@@ -18,6 +18,7 @@ mod model;
 mod store;
 
 pub mod tree;
+pub mod upstream;
 
 pub use error::SkillStoreError;
 pub use model::{
@@ -29,4 +30,9 @@ pub use store::{
     COPY_RECORDS_DIR, ORIGIN_RECORDS_DIR, SCHEMA_VERSION, SKILL_COPIES_DIR, SKILL_FILE,
     SKILL_RECORDS_DIR, SKILLS_DB_FILE, SKILLS_DIR, SkillStore, copy_root, is_skill_slug,
     origins_root, personal_copies_root, project_copies_root, project_folder,
+};
+pub use upstream::{
+    CheckReport, FetchedContent, FixtureSource, GitHubApi, GitHubCommit, GitHubRelease,
+    GitHubRepository, GitHubSource, GitHubTag, ResolvedUpstream, SourceSpec, StoredSource,
+    UpstreamCheck, UpstreamFile, UpstreamRecord, UpstreamSource, UpstreamStatus, UpstreamTouch,
 };

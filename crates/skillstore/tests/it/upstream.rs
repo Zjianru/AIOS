@@ -1,0 +1,450 @@
+use std::any::Any;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use skillstore::{
+    CheckReport, FetchedContent, FixtureSource, LocalRoot, Place, ResolvedUpstream, SkillStore,
+    SkillStoreError, SourceKind, SourceSpec, StoredSource, UpstreamSource, UpstreamStatus, tree,
+};
+
+fn write(path: &Path, bytes: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+fn write_skill(root: &Path, id: &str, body: &str) {
+    write(
+        &root.join(id).join("SKILL.md"),
+        &format!("---\nname: {id}\ndescription: {body}\n---\n{body}\n"),
+    );
+}
+
+fn open_data() -> (tempfile::TempDir, SkillStore) {
+    let data = tempfile::tempdir().unwrap();
+    let store = SkillStore::open(data.path()).unwrap();
+    (data, store)
+}
+
+fn setup() -> (tempfile::TempDir, SkillStore) {
+    let (data, store) = open_data();
+    let skills = data.path().join("skills");
+    write_skill(&skills, "foo", "v1");
+    write(&skills.join("foo/run.sh"), "#!/bin/sh\necho v1\n");
+    store
+        .register_local_origins(&[LocalRoot::new(skills, true)], 1_000)
+        .unwrap();
+    (data, store)
+}
+
+fn set_github(store: &SkillStore, commit: &str) {
+    store
+        .set_source(
+            "foo",
+            SourceSpec {
+                kind: SourceKind::GithubRelease,
+                repo: Some("owner/repo".to_owned()),
+                path: None,
+                git_ref: None,
+                commit: Some(commit.to_owned()),
+                license: Some("MIT".to_owned()),
+            },
+            1_100,
+        )
+        .unwrap();
+}
+
+fn release(commit: &str) -> ResolvedUpstream {
+    ResolvedUpstream {
+        version_label: "release".to_owned(),
+        release: Some("v1.1.0".to_owned()),
+        tag: Some("v1.1.0".to_owned()),
+        title: "Version 1.1".to_owned(),
+        notes: "release notes".to_owned(),
+        commit: Some(commit.to_owned()),
+    }
+}
+
+fn content(body: &str) -> Arc<tempfile::TempDir> {
+    let root = Arc::new(tempfile::tempdir().unwrap());
+    write(
+        &root.path().join("SKILL.md"),
+        &format!("---\nname: foo\ndescription: {body}\n---\n{body}\n"),
+    );
+    write(&root.path().join("run.sh"), "#!/bin/sh\necho v2\n");
+    let mut permissions = fs::metadata(root.path().join("run.sh"))
+        .unwrap()
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(root.path().join("run.sh"), permissions).unwrap();
+    write(&root.path().join("tool.py"), "print('hi')\n");
+    root
+}
+
+fn fetched(root: &Arc<tempfile::TempDir>) -> FetchedContent {
+    FetchedContent::new(
+        root.path().to_path_buf(),
+        Some(root.clone() as Arc<dyn Any + Send + Sync>),
+    )
+}
+
+fn record_copy_change(copy: &skillstore::Copy, store: &SkillStore) {
+    write(&copy.content_path.join("run.sh"), "#!/bin/sh\necho copy\n");
+    store
+        .record_change(
+            &copy.id,
+            skillstore::ChangeInput {
+                what: "改脚本".to_owned(),
+                why: "用户要求".to_owned(),
+                from: skillstore::ChangeFrom::UserSaid,
+                reference: None,
+            },
+            1_300,
+        )
+        .unwrap();
+}
+
+struct CountingSource {
+    inner: FixtureSource,
+    resolves: AtomicUsize,
+    fetches: AtomicUsize,
+}
+
+impl CountingSource {
+    fn new(inner: FixtureSource) -> Self {
+        Self {
+            inner,
+            resolves: AtomicUsize::new(0),
+            fetches: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl UpstreamSource for CountingSource {
+    fn resolve(&self, source: &StoredSource) -> Result<ResolvedUpstream, String> {
+        self.resolves.fetch_add(1, Ordering::SeqCst);
+        self.inner.resolve(source)
+    }
+
+    fn fetch(
+        &self,
+        source: &StoredSource,
+        resolved: &ResolvedUpstream,
+    ) -> Result<FetchedContent, String> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        self.inner.fetch(source, resolved)
+    }
+}
+
+struct FailingSource;
+
+impl UpstreamSource for FailingSource {
+    fn resolve(&self, _source: &StoredSource) -> Result<ResolvedUpstream, String> {
+        Err("network down".to_owned())
+    }
+
+    fn fetch(
+        &self,
+        _source: &StoredSource,
+        _resolved: &ResolvedUpstream,
+    ) -> Result<FetchedContent, String> {
+        Err("network down".to_owned())
+    }
+}
+
+#[test]
+fn a_new_release_records_files_touches_and_risky() {
+    let (data, store) = setup();
+    set_github(&store, "c1");
+    let origin_before = store.origin("foo").unwrap().unwrap();
+    let copy = store.create_copy("foo", Place::Personal, 1_200).unwrap();
+    record_copy_change(&copy, &store);
+
+    let new_content = content("v2");
+    let fixture = FixtureSource::new(release("c2"), fetched(&new_content));
+    let report = store.check_origin(&fixture, "foo", 2_000).unwrap();
+    let CheckReport::NewVersion(record) = report else {
+        panic!("应该记一条新版本: {report:?}");
+    };
+    assert_eq!(record.from_version, 1);
+    assert_eq!(record.to_version, 2);
+    assert_eq!(record.from_commit.as_deref(), Some("c1"));
+    assert_eq!(record.to_commit.as_deref(), Some("c2"));
+    assert_eq!(record.version_label, "release");
+    assert_eq!(record.release.as_deref(), Some("v1.1.0"));
+    assert_eq!(record.title, "Version 1.1");
+    assert_eq!(record.notes, "release notes");
+    assert_eq!(record.to_hash, tree::tree_hash(new_content.path()).unwrap());
+    assert_eq!(record.status, UpstreamStatus::Pending);
+    assert_eq!(record.risky, 2, "run.sh 和 tool.py 都算风险动作");
+
+    let actions: Vec<(String, skillstore::ChangeAction)> = record
+        .files
+        .iter()
+        .map(|file| (file.path.display().to_string(), file.action))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            ("SKILL.md".to_owned(), skillstore::ChangeAction::Modified),
+            ("run.sh".to_owned(), skillstore::ChangeAction::Modified),
+            ("tool.py".to_owned(), skillstore::ChangeAction::Added),
+        ]
+    );
+    assert_eq!(record.touches.len(), 1, "只有 run.sh 是复制版也改过的");
+    assert_eq!(record.touches[0].copy_id, "personal:foo");
+    assert_eq!(record.touches[0].place, Place::Personal);
+    assert_eq!(record.touches[0].path, Path::new("run.sh"));
+
+    let pending = store.pending_upstream("foo").unwrap().unwrap();
+    assert_eq!(pending.id, record.id);
+    let origin_after = store.origin("foo").unwrap().unwrap();
+    assert_eq!(origin_after.version, 1, "新版本待决定，原件不换");
+    assert_eq!(origin_after.whole_hash, origin_before.whole_hash);
+    assert!(
+        data.path().join("skill-records/origin/foo/2").is_dir(),
+        "新版本内容留了快照"
+    );
+    let source = store.source("foo").unwrap().unwrap();
+    assert_eq!(source.seen_commit.as_deref(), Some("c2"));
+    assert!(source.last_error.is_none());
+    let checks = store.upstream_checks("foo").unwrap();
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].ok);
+    assert_eq!(checks[0].outcome, "new_version");
+}
+
+#[test]
+fn same_commit_is_not_fetched_again() {
+    let (_data, store) = setup();
+    set_github(&store, "c1");
+    let archive = content("v2");
+    let first = FixtureSource::new(release("c2"), fetched(&archive));
+    assert!(matches!(
+        store.check_origin(&first, "foo", 2_000).unwrap(),
+        CheckReport::NewVersion(_)
+    ));
+
+    let again = content("v3");
+    let counting = CountingSource::new(FixtureSource::new(release("c2"), fetched(&again)));
+    assert_eq!(
+        store.check_origin(&counting, "foo", 2_100).unwrap(),
+        CheckReport::Unchanged
+    );
+    assert_eq!(counting.resolves.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        counting.fetches.load(Ordering::SeqCst),
+        0,
+        "commit 没变就不取包"
+    );
+    assert_eq!(store.upstreams("foo").unwrap().len(), 1);
+}
+
+#[test]
+fn same_content_only_updates_seen_commit_and_clears_the_pending_one() {
+    let (_data, store) = setup();
+    set_github(&store, "c1");
+    let archive = content("v2");
+    let first = FixtureSource::new(release("c2"), fetched(&archive));
+    assert!(matches!(
+        store.check_origin(&first, "foo", 2_000).unwrap(),
+        CheckReport::NewVersion(_)
+    ));
+
+    let origin_path = store.origin("foo").unwrap().unwrap().content_path;
+    let same = FixtureSource::new(release("c3"), FetchedContent::new(origin_path, None));
+    assert_eq!(
+        store.check_origin(&same, "foo", 2_100).unwrap(),
+        CheckReport::SameContent
+    );
+    assert!(store.pending_upstream("foo").unwrap().is_none());
+    assert!(store.upstreams("foo").unwrap().is_empty());
+    let source = store.source("foo").unwrap().unwrap();
+    assert_eq!(source.seen_commit.as_deref(), Some("c3"));
+    let checks = store.upstream_checks("foo").unwrap();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[1].outcome, "same_content");
+}
+
+#[test]
+fn a_newer_upstream_replaces_the_pending_one() {
+    let (_data, store) = setup();
+    set_github(&store, "c1");
+    let v2 = content("v2");
+    let first = FixtureSource::new(release("c2"), fetched(&v2));
+    let first_record = match store.check_origin(&first, "foo", 2_000).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("第一条应该是新版本: {other:?}"),
+    };
+
+    let v3 = content("v3");
+    let second = FixtureSource::new(release("c3"), fetched(&v3));
+    let second_record = match store.check_origin(&second, "foo", 2_100).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("第二条应该是新版本: {other:?}"),
+    };
+    assert_ne!(first_record.id, second_record.id);
+    assert_eq!(store.upstreams("foo").unwrap().len(), 1, "旧未决作废");
+    assert_eq!(
+        store.pending_upstream("foo").unwrap().unwrap().id,
+        second_record.id
+    );
+    let snapshot = store.data_dir().join("skill-records/origin/foo/2");
+    assert_eq!(tree::tree_hash(&snapshot).unwrap(), second_record.to_hash);
+    let checks = store.upstream_checks("foo").unwrap();
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[1].outcome, "new_version");
+}
+
+#[test]
+fn a_failure_is_one_row_and_does_not_block_the_next_check() {
+    let (_data, store) = setup();
+    set_github(&store, "c1");
+    let report = store.check_origin(&FailingSource, "foo", 2_000).unwrap();
+    assert_eq!(report, CheckReport::Failed("network down".to_owned()));
+    let source = store.source("foo").unwrap().unwrap();
+    assert_eq!(source.last_error.as_deref(), Some("network down"));
+    let checks = store.upstream_checks("foo").unwrap();
+    assert_eq!(checks.len(), 1);
+    assert!(!checks[0].ok);
+    assert_eq!(checks[0].error.as_deref(), Some("network down"));
+
+    let archive = content("v2");
+    let success = FixtureSource::new(release("c2"), fetched(&archive));
+    assert!(matches!(
+        store.check_origin(&success, "foo", 2_100).unwrap(),
+        CheckReport::NewVersion(_)
+    ));
+    let source = store.source("foo").unwrap().unwrap();
+    assert!(source.last_error.is_none());
+}
+
+#[test]
+fn check_all_only_checks_origins_with_a_source() {
+    let (data, store) = setup();
+    let skills = data.path().join("skills");
+    write_skill(&skills, "bar", "bar");
+    store
+        .register_local_origins(&[LocalRoot::new(skills, true)], 1_001)
+        .unwrap();
+    set_github(&store, "c1");
+    let archive = content("v2");
+    let fixture = FixtureSource::new(release("c2"), fetched(&archive));
+    let reports = store.check_all(&fixture, 2_000).unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, "foo");
+    assert!(matches!(reports[0].1, CheckReport::NewVersion(_)));
+}
+
+#[test]
+fn a_package_source_compares_content_without_a_commit() {
+    let (_data, store) = setup();
+    store
+        .set_source(
+            "foo",
+            SourceSpec {
+                kind: SourceKind::Bundled,
+                repo: None,
+                path: None,
+                git_ref: None,
+                commit: None,
+                license: None,
+            },
+            1_100,
+        )
+        .unwrap();
+    let archive = content("v2");
+    let resolved = ResolvedUpstream {
+        version_label: "bundled".to_owned(),
+        release: None,
+        tag: None,
+        title: "内置包".to_owned(),
+        notes: String::new(),
+        commit: None,
+    };
+    let fixture = FixtureSource::new(resolved, fetched(&archive));
+    let report = store.check_origin(&fixture, "foo", 2_000).unwrap();
+    let CheckReport::NewVersion(record) = report else {
+        panic!("包内容变了应该记新版本: {report:?}");
+    };
+    assert_eq!(record.version_label, "bundled");
+    assert!(record.to_commit.is_none());
+    assert_eq!(
+        store.origin("foo").unwrap().unwrap().source_kind,
+        SourceKind::Bundled
+    );
+}
+
+#[test]
+fn source_specs_are_validated() {
+    let (_data, store) = setup();
+    assert!(matches!(
+        store.set_source(
+            "foo",
+            SourceSpec {
+                kind: SourceKind::GithubRelease,
+                repo: None,
+                path: None,
+                git_ref: None,
+                commit: Some("c1".to_owned()),
+                license: None,
+            },
+            1_100,
+        ),
+        Err(SkillStoreError::InvalidSource(_))
+    ));
+    assert!(matches!(
+        store.set_source(
+            "foo",
+            SourceSpec {
+                kind: SourceKind::Tag,
+                repo: Some("owner/repo".to_owned()),
+                path: None,
+                git_ref: None,
+                commit: None,
+                license: None,
+            },
+            1_100,
+        ),
+        Err(SkillStoreError::InvalidSource(_))
+    ));
+    assert!(store.source("foo").unwrap().is_none());
+}
+
+#[test]
+fn a_v1_database_gains_the_upstream_tables_on_open() {
+    let (data, store) = setup();
+    set_github(&store, "c1");
+    let source_before = store.source("foo").unwrap().unwrap();
+    drop(store);
+    {
+        let connection = rusqlite::Connection::open(data.path().join("skills.sqlite")).unwrap();
+        connection
+            .pragma_update(None, "user_version", 1_i64)
+            .unwrap();
+    }
+    let reopened = SkillStore::open(data.path()).unwrap();
+    assert_eq!(
+        reopened.source("foo").unwrap().unwrap().spec.repo,
+        source_before.spec.repo
+    );
+    assert!(reopened.upstreams("foo").unwrap().is_empty());
+    reopened
+        .set_source(
+            "foo",
+            SourceSpec {
+                kind: SourceKind::Branch,
+                repo: Some("owner/repo".to_owned()),
+                path: None,
+                git_ref: Some("main".to_owned()),
+                commit: Some("c1".to_owned()),
+                license: None,
+            },
+            1_200,
+        )
+        .unwrap();
+}
