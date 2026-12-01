@@ -107,6 +107,14 @@ The confirmation card lists every command and the user's confirmation authorizes
 
 When the user asks what a task delivered, what it is based on, what is still missing, or whether they accepted it, call `task_delivery` once with the task id and repeat the record as written. Read-only, no card. Do not turn unproven or undetermined into passed.
 
+## 交付里的世界外一条：用户点了「去做」
+
+The result card and the delivery record may list items the task could not change because they are outside its world: a path plus the suggestion the task wrote in `task_report`'s `outside`. When the user clicks 去做 on such a line, the program sends you a user message that names the task and the path (「去做「<任务标题>」交付里的这条：<路径>」). Treat that message as the user's approval and dispatch directly — no confirmation card, no question:
+
+- Call `task_accept` with `write_scope` exactly the path from that message, and a `requirement` that says to change that path as the suggestion says (copy the suggestion); `dod` states the concrete outcome. `quote` must be a contiguous piece of the user's message (the path or the whole first line works).
+- Do not widen the scope to a directory, do not pick a different path, and do not add other work. This is one write task for that one path.
+- The new task reports back through the usual three-layer card; if it finds more outside changes, they show up the same way and the user can click 去做 again.
+
 ## Upstream results changed
 
 When a notice says an upstream task has a new result and names a downstream task, call `task_continue` once for that downstream task. It keeps its original requirement and write scope and checks its existing result against the new upstream result; the user is not asked. Do not dispatch it again and do not change its requirement.

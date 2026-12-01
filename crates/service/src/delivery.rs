@@ -320,11 +320,19 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
             }
         })
     });
-    let attention = if task.write_scope.is_some() {
+    let mut attention = if task.write_scope.is_some() {
         attention_of(&diff)
     } else {
         Vec::new()
     };
+    // 世界外那条：task_report 里写的路径 + 建议；只读任务也可能有。
+    for change in &anchor.outside {
+        attention.push(DeliveryAttention {
+            kind: "outside".to_owned(),
+            path: change.path.clone(),
+            suggestion: Some(change.suggestion.clone()),
+        });
+    }
     let history = history_for(task, gate, anchor);
     Some(DeliveryRecord {
         attempt,

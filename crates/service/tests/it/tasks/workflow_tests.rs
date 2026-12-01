@@ -217,6 +217,48 @@ async fn task_report_outside_is_stored_with_path_and_suggestion() {
     assert_eq!(report.outside.len(), 1);
     assert_eq!(report.outside[0].path, "/Users/me/.config/other/app.conf");
     assert_eq!(report.outside[0].suggestion, "把日志级别从 debug 改成 info");
+
+    // 结果卡数据第二层：世界外那条带路径和建议（前端据此出「去做」）。
+    let relays = relay_messages(&crate::common::read_root_events(fixture.data()));
+    let (_, body) = relays
+        .iter()
+        .find(|(_, body)| body["state"] == "ready")
+        .expect("ready relay");
+    assert_eq!(
+        body["attention"],
+        serde_json::json!([{
+            "kind": "outside",
+            "path": "/Users/me/.config/other/app.conf",
+            "suggestion": "把日志级别从 debug 改成 info"
+        }]),
+        "{body}"
+    );
+
+    // 交付记录同一份事实（Kind 读的文本也照实说）。
+    let response = fixture
+        .host
+        .dispatch(Call::TaskDelivery(TaskDeliveryRequest {
+            task_id: task.id.as_str().to_owned(),
+        }))
+        .await
+        .expect("task-delivery");
+    let Response::TaskDelivery(response) = response else {
+        panic!("不是 task-delivery");
+    };
+    let delivery = response.delivery.expect("交付记录");
+    assert_eq!(delivery.what.attention.len(), 1);
+    assert_eq!(delivery.what.attention[0].kind, "outside");
+    assert_eq!(
+        delivery.what.attention[0].path,
+        "/Users/me/.config/other/app.conf"
+    );
+    assert!(
+        delivery.text().contains(
+            "/Users/me/.config/other/app.conf 在任务的世界外面，没改。它建议：把日志级别从 debug 改成 info"
+        ),
+        "{}",
+        delivery.text()
+    );
 }
 
 /// bash 关着：写任务还是 15 件、没有 bash 和后台任务，结果卡数据里也没有 bash 说明。

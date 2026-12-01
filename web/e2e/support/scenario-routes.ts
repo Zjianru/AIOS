@@ -161,6 +161,12 @@ export function t132RouteFile(options: FixtureOptions): string | null {
   return 't132-routes-rewind.json';
 }
 
+/** T132.6：交付里世界外一条 +「去做」的回放路由。 */
+export function t132OutsideRouteFile(options: FixtureOptions): string | null {
+  if (!options.t132Outside) return null;
+  return 't132-routes-outside.json';
+}
+
 
 /** 修复：写任务 ThinAgent 的合法生产回放（write/edit/bash + task_report）。 */
 export function t013RouteFile(options: FixtureOptions): string | null {

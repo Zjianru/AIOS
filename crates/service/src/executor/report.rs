@@ -281,15 +281,29 @@ impl TaskRuntime {
                             .map(|file| file.path.clone())
                             .collect::<Vec<_>>()
                     );
-                    // 第二层提醒行：只有「删掉/整个覆盖了开始快照里就有的文件」才出；
-                    // 世界外那条在 T132.6 接。卡上不列文件清单，就这一行和改动行。
-                    body["attention"] = json!(crate::delivery::attention_of(&diff));
                     body["write_scope"] = json!(scope);
                     if is_review_report(&task, report) {
                         body["card_state"] = json!("review");
                     }
                 }
-                // 开了 bash 的写任务：卡上照实标明 bash 的改动不在写集清单里（D85）。
+                // 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件（D197 ④），
+                // 加 task_report 的 outside（世界外没改、带建议）。卡上不列文件清单。
+                let mut attention = Vec::new();
+                if task.write_scope.is_some() {
+                    let diff = crate::snapshot::diff_from_start(&self.data_dir, &task);
+                    attention.extend(crate::delivery::attention_of(&diff));
+                }
+                for change in &report.outside {
+                    attention.push(crate::delivery::DeliveryAttention {
+                        kind: "outside".to_owned(),
+                        path: change.path.clone(),
+                        suggestion: Some(change.suggestion.clone()),
+                    });
+                }
+                if task.write_scope.is_some() || !attention.is_empty() {
+                    body["attention"] = json!(attention);
+                }
+                // 开了 bash 的写任务：卡上照实标明 bash 的改动也算在差异里（D85）。
                 if task.bash {
                     body["bash_note"] = json!(BASH_NOTE);
                 }

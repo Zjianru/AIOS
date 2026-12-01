@@ -32,10 +32,12 @@ import type {
   GateCheckItemFact,
   GateCheckResultFact,
   GateChecksFact,
+  TaskAttentionFact,
   TaskCardState,
   TaskResultSlots,
 } from '@/data/taskResult';
 import { gateChecksDiff } from '@/data/taskResult';
+import { doOutside } from '@/pages/kind/doOutside';
 import type { CardViewProps } from './model';
 import { RichBody } from '@/components/RichBody';
 import { cn } from '@/lib/utils';
@@ -64,9 +66,71 @@ function timeOf(seconds: number): string {
   return String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
 }
 
+/** 第二层的一条；世界外那条带「去做」，派成功后原地变「已交给 Kind」。 */
+function AttentionRow({
+  item,
+  taskId,
+  title,
+}: {
+  item: TaskAttentionFact;
+  taskId: string;
+  title: string;
+}) {
+  const [sent, setSent] = useState(false);
+  const [sending, setSending] = useState(false);
+  return (
+    <li
+      className="flex min-w-0 items-start gap-1.5 border-l-2 border-wait/60 pl-2"
+      data-kind={'task-attention-' + item.kind}
+    >
+      <div className="min-w-0 flex-1">
+        {item.kind === 'outside' ? (
+          <>
+            <span className="process-path text-ink">{item.path}</span>
+            <span className="text-ink-3"> 在任务的世界外面，没改。它建议：</span>
+            <span className="text-ink-2">{item.suggestion ?? ''}</span>
+          </>
+        ) : (
+          <>
+            <span className="text-ink-3">
+              {item.kind === 'overwritten' ? '整个覆盖了 ' : '删掉了 '}
+            </span>
+            <span className="process-path text-ink">{item.path}</span>
+            <span className="text-ink-3">（不是这个任务建的）</span>
+          </>
+        )}
+      </div>
+      {item.kind === 'outside' ? (
+        sent ? (
+          <span className="shrink-0 text-1 text-ink-3" data-kind="task-attention-sent">
+            已交给 Kind
+          </span>
+        ) : (
+          <button
+            type="button"
+            data-kind="task-attention-do"
+            disabled={sending}
+            onClick={async () => {
+              setSending(true);
+              try {
+                if (await doOutside(taskId, title, item)) setSent(true);
+              } finally {
+                setSending(false);
+              }
+            }}
+            className="shrink-0 rounded-btn border border-line-2 px-2 py-0.5 text-1 text-ink-2 transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
+          >
+            去做
+          </button>
+        )
+      ) : null}
+    </li>
+  );
+}
+
 /**
  * 写任务交了什么（D197 ④，照 app-v14 5b53163）：第二层提醒行只在有事时出
- * （删掉/整个覆盖了不是这个任务建的文件；世界外那条在 T132.6 接「去做」），
+ * （删掉/整个覆盖了不是这个任务建的文件；世界外那条带「去做」），
  * 第三层一行「改了 N 个文件 +a −b」。卡上不列文件清单、不弹浮框（spec v2.1）；
  * Office 只记「改了」，不比行数。
  */
@@ -76,29 +140,12 @@ function Changed({ slots }: { slots: TaskResultSlots }) {
       {slots.attention.length > 0 ? (
         <ul className="mb-1.5 space-y-1" data-kind="task-attention">
           {slots.attention.map((item) => (
-            <li
+            <AttentionRow
               key={item.kind + item.path}
-              className="flex min-w-0 items-start gap-1.5 border-l-2 border-wait/60 pl-2"
-              data-kind={'task-attention-' + item.kind}
-            >
-              <div className="min-w-0 flex-1">
-                {item.kind === 'outside' ? (
-                  <>
-                    <span className="process-path text-ink">{item.path}</span>
-                    <span className="text-ink-3"> 在任务的世界外面，没改。它建议：</span>
-                    <span className="text-ink-2">{item.suggestion ?? ''}</span>
-                  </>
-                ) : (
-                  <>
-                    <span className="text-ink-3">
-                      {item.kind === 'overwritten' ? '整个覆盖了 ' : '删掉了 '}
-                    </span>
-                    <span className="process-path text-ink">{item.path}</span>
-                    <span className="text-ink-3">（不是这个任务建的）</span>
-                  </>
-                )}
-              </div>
-            </li>
+              item={item}
+              taskId={slots.taskId}
+              title={slots.title}
+            />
           ))}
         </ul>
       ) : null}
