@@ -43,6 +43,10 @@ test('能力页：列表、三标签、文件正文、缺文件和夹外引用',
     await expect(page.locator('[data-kind="skill-versions"]')).toContainText('原件');
     await expect(page.locator('[data-kind="skill-versions"]')).toContainText('还没有复制版');
 
+    // 切到版本再回来，文件选择不丢。
+    await page.locator('[data-skill-tab="files"]').click();
+    await expect(page.locator('[data-skill-file="notes.md"]')).toHaveAttribute('data-selected', 'true');
+
     await page.locator('[data-action="skill-back"]').click();
     await expect(page.locator('[data-kind="skill-row"]').first()).toBeVisible();
     expect(errors).toEqual([]);

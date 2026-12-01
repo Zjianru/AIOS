@@ -407,8 +407,15 @@ function SkillOverview({
   );
 }
 
-function SkillFiles({ skill }: { skill: SkillReadView }) {
-  const [selected, setSelected] = useState<string | null>(null);
+function SkillFiles({
+  skill,
+  selected,
+  onSelect,
+}: {
+  skill: SkillReadView;
+  selected: string | null;
+  onSelect: (path: string) => void;
+}) {
   const [file, setFile] = useState<SkillFileReadView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const ordered = [...skill.files].sort((left, right) => {
@@ -422,8 +429,8 @@ function SkillFiles({ skill }: { skill: SkillReadView }) {
   useEffect(() => {
     if (selected !== null) return;
     const first = ordered.find((entry) => entry.path === 'SKILL.md') ?? ordered[0];
-    if (first) setSelected(first.path);
-  }, [ordered, selected]);
+    if (first) onSelect(first.path);
+  }, [ordered, selected, onSelect]);
 
   useEffect(() => {
     if (selected === null) return;
@@ -450,7 +457,8 @@ function SkillFiles({ skill }: { skill: SkillReadView }) {
             key={entry.path}
             type="button"
             data-skill-file={entry.path}
-            onClick={() => setSelected(entry.path)}
+            data-selected={selected === entry.path}
+            onClick={() => onSelect(entry.path)}
             className={cn(
               'flex w-full items-center justify-between gap-2 border-b border-line px-3 py-2 text-left text-2 last:border-b-0 hover:bg-hover',
               selected === entry.path ? 'bg-hover text-ink' : 'text-ink-2',
@@ -579,6 +587,7 @@ function SkillVersions({ skill }: { skill: SkillReadView }) {
 function SkillDetail({ skillId }: { skillId: string }) {
   const [skill, setSkill] = useState<SkillReadView | null>(null);
   const [tab, setTab] = useState<SkillTab>('overview');
+  const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -654,7 +663,13 @@ function SkillDetail({ skillId }: { skillId: string }) {
               {tab === 'overview' ? (
                 <SkillOverview skill={skill} onRefresh={() => setReloadKey((value) => value + 1)} />
               ) : null}
-              {tab === 'files' ? <SkillFiles skill={skill} /> : null}
+              {tab === 'files' ? (
+                <SkillFiles
+                  skill={skill}
+                  selected={selectedFile}
+                  onSelect={setSelectedFile}
+                />
+              ) : null}
               {tab === 'versions' ? <SkillVersions skill={skill} /> : null}
             </div>
           </>
