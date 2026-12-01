@@ -575,6 +575,11 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
     let cwd = default_home_dir()?;
     // T011.4：本进程的监控记录（process-start 先写；文件在 <数据目录>/monitor/ 下）。
     let monitor = Monitor::open(&data_dir).map_err(|error| CliError::Message(error.to_string()))?;
+    // 花费由内核算好写进记录（监控只求和，不再自己读价目）。
+    monitor::set_usage_cost_fn(Some(service::stats::usage_cost_fn(
+        data_dir.clone(),
+        args.common.identity.clone(),
+    )));
     // T012.5：目录先用缓存/内置快照（不等网络），后台刷新 models.dev。
     let catalog_source = model::catalog::bootstrap_global(&data_dir);
     record_ops(
@@ -750,14 +755,18 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
         handle.token
     );
     // ops state：把端点写给同机的 aios-dev ops state（同一启动令牌，只落本机用户可读的 0600 文件）。
-    let endpoint_path =
-        match write_ops_endpoint(monitor.dir(), &args.host, handle.addr.port(), &handle.token) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                eprintln!("aios-dev: ops 端点没写成：{error}");
-                None
-            }
-        };
+    let endpoint_path = match write_ops_endpoint(
+        &ops_runtime_dir()?,
+        &args.host,
+        handle.addr.port(),
+        &handle.token,
+    ) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            eprintln!("aios-dev: ops 端点没写成：{error}");
+            None
+        }
+    };
     // 正常退出/Ctrl-C/SIGTERM 走同一个收尾顺序。
     #[cfg(unix)]
     {
@@ -781,6 +790,26 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
     record_ops(&monitor, "shutdown", Severity::Info, vec![]);
     monitor.shutdown();
     Ok(0)
+}
+
+/// 运行时目录（照 Jupyter 的 runtime）：不放数据目录/监控目录，诊断包打不到。
+/// 可用 AIOS_RUNTIME_DIR 覆盖（测试用）；否则放系统临时目录下按用户区分的私有目录。
+fn ops_runtime_dir() -> Result<PathBuf, CliError> {
+    let dir = match std::env::var_os("AIOS_RUNTIME_DIR") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let user = std::env::var("USER").unwrap_or_else(|_| "aios".to_owned());
+            std::env::temp_dir().join(format!("aios-runtime-{user}"))
+        }
+    };
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| CliError::Message(format!("建运行时目录失败：{error}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
 }
 
 /// ops state：serve 的 ops 端点文件（0600，退出删掉）。内容是同一进程的启动令牌。
@@ -847,11 +876,11 @@ async fn ops(args: OpsArgs) -> Result<u8, CliError> {
 
 /// 找最新的、进程还活着的 ops 端点；没有就报清怎么起。
 fn find_ops_endpoint(data_dir: &std::path::Path) -> Result<(String, String), CliError> {
-    let dir = data_dir.join("monitor");
+    let dir = ops_runtime_dir()?;
     let mut endpoints: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&dir)
         .map_err(|error| {
             CliError::Message(format!(
-                "没有监控目录 {}：{error}；先起 aios-dev serve",
+                "没有运行时目录 {}：{error}；先起 aios-dev serve",
                 dir.display()
             ))
         })?

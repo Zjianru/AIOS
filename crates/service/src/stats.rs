@@ -966,3 +966,26 @@ mod tests {
         assert!(stats.unpriced);
     }
 }
+
+/// 监控用的内核花费钩子——连接 id + 模型 + 用量，按生效价格算一次；
+/// 未知价格返回 None（记录不带 aios.cost.usd）。
+pub fn usage_cost_fn(
+    data_dir: std::path::PathBuf,
+    identity: Option<std::path::PathBuf>,
+) -> monitor::UsageCostFn {
+    std::sync::Arc::new(
+        move |connection_id: &str, model: &str, usage: &serde_json::Value| {
+            let keyring =
+                credentials::Keyring::open_read_only(&data_dir, identity.as_deref()).ok()?;
+            let view = keyring.view();
+            let connection = view
+                .connections
+                .iter()
+                .find(|connection| connection.id == connection_id)?;
+            let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+            let price = effective_price(connection, &catalog, model)?;
+            let usage: Usage = serde_json::from_value(usage.clone()).ok()?;
+            usage_cost_usd(&usage, &price)
+        },
+    )
+}

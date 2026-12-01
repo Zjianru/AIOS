@@ -12,6 +12,28 @@ pub(crate) fn build(
     include_records: bool,
     confirmed: bool,
 ) -> Result<(PathBuf, Vec<String>, u64), ServiceError> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
+        ServiceError::SettingsInvalid("找不到 HOME，不能写 ~/Downloads".to_owned())
+    })?;
+    build_with_home(
+        data_dir,
+        &home,
+        range,
+        include_logs,
+        include_records,
+        confirmed,
+    )
+}
+
+/// 测试可指定 HOME 的版本；生产只从环境读。
+fn build_with_home(
+    data_dir: &Path,
+    home: &Path,
+    range: &str,
+    include_logs: bool,
+    include_records: bool,
+    confirmed: bool,
+) -> Result<(PathBuf, Vec<String>, u64), ServiceError> {
     if !confirmed {
         return Err(ServiceError::SettingsInvalid(
             "导出前请确认「分享前请确认」".to_owned(),
@@ -27,9 +49,6 @@ pub(crate) fn build(
             ));
         }
     };
-    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| {
-        ServiceError::SettingsInvalid("找不到 HOME，不能写 ~/Downloads".to_owned())
-    })?;
     let downloads = home.join("Downloads");
     std::fs::create_dir_all(&downloads)
         .map_err(|error| ServiceError::SettingsInvalid(format!("建不了 ~/Downloads：{error}")))?;
@@ -59,7 +78,7 @@ pub(crate) fn build(
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_file() {
+                if !packable_log(&path) {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else { continue };
@@ -106,6 +125,16 @@ fn add(
     zip.write_all(&bytes).map_err(zip_error)?;
     files.push(entry);
     Ok(())
+}
+
+/// 能进诊断包的监控文件——端点令牌文件一律不进（正常已挪出 monitor，
+/// 旧版本留下的也挡一层）。
+fn packable_log(path: &Path) -> bool {
+    path.is_file()
+        && !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("endpoint-"))
 }
 
 fn zip_error(error: impl std::fmt::Display) -> ServiceError {
@@ -230,5 +259,66 @@ mod reveal_tests {
         let file = directory.path().join("deliverable.md");
         std::fs::write(&file, b"x").unwrap();
         assert_eq!(validated_reveal_path(file.to_str().unwrap()).unwrap(), file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_packing_skips_the_ops_endpoint_token_file() {
+        let data = tempfile::tempdir().unwrap();
+        let logs = data.path().join("monitor");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("2026-12-01-1.jsonl");
+        std::fs::write(&log, "{}\n").unwrap();
+        let endpoint = logs.join("endpoint-123.json");
+        std::fs::write(&endpoint, "{\"token\":\"secret\"}").unwrap();
+        assert!(packable_log(&log), "普通监控日志进包");
+        assert!(!packable_log(&endpoint), "端点令牌文件不进包");
+        assert!(!packable_log(&logs), "目录不当文件");
+    }
+
+    #[test]
+    fn diagnostics_zip_has_no_endpoint_token_file() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let monitor = data.path().join("monitor");
+        std::fs::create_dir_all(&monitor).unwrap();
+        let log = monitor.join("2026-12-01-1.jsonl");
+        std::fs::write(&log, "{\"a\":1}\n").unwrap();
+        let endpoint = monitor.join(format!("endpoint-{}.json", std::process::id()));
+        std::fs::write(&endpoint, "{\"token\":\"secret\"}").unwrap();
+        let (path, files, _bytes) =
+            build_with_home(data.path(), home.path(), "24h", true, false, true).expect("诊断包");
+        assert!(
+            !files.iter().any(|file| file.contains("endpoint-")),
+            "诊断包文件清单不能有端点令牌：{files:?}"
+        );
+        assert!(
+            files.iter().any(|file| file.ends_with(".jsonl")),
+            "普通监控日志要进包：{files:?}"
+        );
+        let file = std::fs::File::open(&path).expect("打开诊断 zip");
+        let mut zip = zip::ZipArchive::new(file).expect("诊断 zip");
+        let names: Vec<String> = (0..zip.len())
+            .map(|index| {
+                zip.by_index(index)
+                    .expect("zip 项")
+                    .name()
+                    .expect("zip 名称")
+                    .to_string()
+            })
+            .collect();
+        assert!(
+            names.iter().any(|name| name.ends_with(".jsonl")),
+            "zip 里有普通日志：{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.contains("endpoint-")),
+            "zip 里不能有端点令牌文件：{names:?}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

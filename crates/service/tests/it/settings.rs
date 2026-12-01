@@ -1306,13 +1306,12 @@ async fn 换模型在会话末尾追加当前模型和强度且旧前缀不变()
     assert!(after.len() > before.len(), "换选择要在会话末尾追加");
     assert_eq!(&after[..before.len()], before.as_slice(), "旧消息前缀不动");
     let last = after.last().expect("最后一条");
-    let session::EventKind::UserMessage { message, .. } = &last.kind else {
-        panic!("末条应是程序消息，实际 {:?}", last.kind);
+    // 走真实发送路径后，日志里是 InboxSpliced（投递由 agent 按真实轮次记账），
+    // 不再是手填 turn=1 的 UserMessage。消息带本次请求的 rpcId，投递方式是 inject（不唤醒）。
+    let session::EventKind::InboxSpliced { inserted, .. } = &last.kind else {
+        panic!("末条应是发送路径的 inbox 事件，实际 {:?}", last.kind);
     };
-    assert!(
-        agent::is_program_message(message),
-        "备注是程序消息，不画成用户气泡"
-    );
+    let message = inserted.first().expect("一条消息");
     let text = message
         .content
         .iter()
@@ -1322,6 +1321,20 @@ async fn 换模型在会话末尾追加当前模型和强度且旧前缀不变()
     assert!(
         text.contains("low") || text.contains("低"),
         "带实际档：{text}"
+    );
+    let model::MessageSource::User { rpc_id } = &message.source else {
+        panic!("发送路径的消息来源是 user，实际 {:?}", message.source);
+    };
+    assert!(
+        rpc_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("model-selection:")),
+        "rpcId 是模型选择的请求 id：{rpc_id:?}"
+    );
+    assert!(
+        matches!(&message.origin, model::MessageOrigin::Program { delivery } if delivery == "inject"),
+        "投递方式是 inject，不触发回复：{:?}",
+        message.origin
     );
 }
 
@@ -1627,6 +1640,154 @@ async fn 空闲时跨连接切换重建根agent并走新连接() {
             .map(|selection| selection.connection),
         Some("minimax-cn".to_owned()),
         "settings 的上次选择同步"
+    );
+}
+
+/// 补审 F1：第 N 轮后换选择，备注走发送路径投递时 turn 取真实轮次（不是 1），
+/// trace 父 span 是当轮。这里构造两轮后再换选择，第三轮把备注投递出去。
+#[tokio::test]
+async fn 换模型备注投递用真实轮次且trace父是当轮() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(USAGE_SSE),
+        )
+        .expect(3)
+        .mount(&server)
+        .await;
+    let dir = tempdir().unwrap();
+    let identity = dir.path().join("identity.txt");
+    let keyring = credentials::Keyring::open(dir.path(), Some(&identity)).unwrap();
+    keyring
+        .save_connection(credentials::NewConnection {
+            id: "deepseek".to_owned(),
+            name: "DeepSeek".to_owned(),
+            model: "model-a".to_owned(),
+            endpoint: server.uri(),
+            api_key: TEST_KEY.to_owned(),
+            preset: Some("deepseek".to_owned()),
+            models: Some(vec![
+                model_row("model-a", 1_000_000),
+                model_row("model-b", 204_800),
+            ]),
+            ..credentials::NewConnection::default()
+        })
+        .expect("save connection");
+    let data = dir.path().to_path_buf();
+    let uri = server.uri();
+    let factory: service::ModelFactory =
+        std::sync::Arc::new(move |selection: Option<&session::ModelSelection>| {
+            Ok((
+                "deepseek".to_owned(),
+                DeepSeekConfig {
+                    base_url: uri.clone(),
+                    model: selection
+                        .map(|selection| selection.model.clone())
+                        .unwrap_or_else(|| "model-a".to_owned()),
+                    context_window: DEFAULT_CONTEXT_WINDOW,
+                    ..DeepSeekConfig::default()
+                },
+                Some(crate::common::test_credential(&data)),
+            ))
+        });
+    let mut options = crate::common::options(dir.path());
+    options.model.base_url = server.uri();
+    options.credentials = None;
+    options.identity = Some(identity);
+    options.model_factory = Some(factory);
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    let root_id = host.info().session_id.expect("根会话 id");
+
+    for (index, text) in ["第一轮", "第二轮"].iter().enumerate() {
+        host.dispatch(Call::Send(service::SendRequest {
+            request_id: format!("turn-{index}"),
+            content: (*text).to_owned(),
+            delivery: service::DeliveryMode::FollowUp,
+            pastes: Vec::new(),
+            attachments: Vec::new(),
+            object_refs: Vec::new(),
+            quotes: Vec::new(),
+            canvas: None,
+            result_card: None,
+            result_cards: Vec::new(),
+            canvases: Vec::new(),
+            source: None,
+        }))
+        .await
+        .expect("发送");
+        wait_for_requests(&server, index + 1).await;
+        wait_host_idle(&host).await;
+    }
+
+    // 第 2 轮后换选择：备注进 inbox，不唤醒。
+    host.dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+        connection: Some("deepseek".to_owned()),
+        model: Some("model-b".to_owned()),
+        effort_wanted: None,
+    }))
+    .await
+    .expect("换模型");
+
+    // 第三轮把备注投递出去，读它真实的 turn。
+    host.dispatch(Call::Send(service::SendRequest {
+        request_id: "turn-2".to_owned(),
+        content: "第三轮".to_owned(),
+        delivery: service::DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: Vec::new(),
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    }))
+    .await
+    .expect("发送第三轮");
+    wait_for_requests(&server, 3).await;
+    wait_host_idle(&host).await;
+
+    let events = crate::common::read_root_events(dir.path());
+    let found = events
+        .iter()
+        .find_map(|event| {
+            let session::EventKind::UserMessage { turn, message, .. } = &event.kind else {
+                return None;
+            };
+            let model::MessageSource::User { rpc_id } = &message.source else {
+                return None;
+            };
+            rpc_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("model-selection:"))
+                .then_some((*turn, event))
+        })
+        .expect("换模型备注被投递成 user/message");
+    let (turn, event) = found;
+    assert!(turn > 1, "turn 取真实轮次，不是手填的 1：{turn}");
+    assert_eq!(turn, 3, "两轮后换选择，第三轮投递：{turn}");
+    // trace 落在当轮的 turn span（投递后它是该轮 user/message 的 trace 根，
+    // 没有更高父；手填 turn=1 时这里会落到第 1 轮）。
+    let fields = monitor::trace::trace_fields(&root_id, event);
+    assert_eq!(
+        fields.span_id,
+        monitor::trace::span_id_for_turn(&root_id, turn),
+        "trace span 是当轮 turn {turn}：{fields:?}"
+    );
+    assert_eq!(
+        fields.trace_id,
+        monitor::trace::trace_id_for_turn(&root_id, turn),
+        "trace id 是当轮：{fields:?}"
+    );
+    assert!(
+        fields.parent_span_id.is_none()
+            || fields.parent_span_id.as_deref()
+                == Some(monitor::trace::span_id_for_turn(&root_id, turn).as_str()),
+        "父落在当轮（或当轮根没有更高父）：{fields:?}"
     );
 }
 

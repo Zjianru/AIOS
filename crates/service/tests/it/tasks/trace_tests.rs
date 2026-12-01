@@ -171,6 +171,16 @@ async fn kind_dispatch_and_task_command_share_one_trace_and_resume_opens_a_new_o
         .unwrap()
         .to_owned();
     assert_eq!(dispatch_span, monitor::span_id_for_call("call-accept"));
+    // 派工冻结的选择来源照实写 kind（不是 default）。
+    let model = records
+        .iter()
+        .find(|record| {
+            record["channel"] == "ops"
+                && record["attributes"]["telemetry.op"] == "aios.model.select"
+                && record["attributes"]["aios.model.source"] == "kind"
+        })
+        .expect("派工记 Kind 的模型来源");
+    assert_eq!(model["attributes"]["aios.task.id"], task.id.as_str());
 
     let task_records = ledger_for_session(&records, &task_session);
     let task_turn = task_records
