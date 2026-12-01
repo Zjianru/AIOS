@@ -242,6 +242,7 @@ mod signature_tests {
             checks: Vec::new(),
             changed_count: None,
             outside: Vec::new(),
+            leftover_processes: Vec::new(),
         }
     }
 

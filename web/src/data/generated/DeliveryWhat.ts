@@ -11,4 +11,8 @@ changed: Array<string> | null,
 /**
  * 交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
  */
-changedLine?: string | null, bash: boolean, };
+changedLine?: string | null,
+/**
+ * 任务结束时没收掉的进程一行；空 = 没有记录到。只进交付事实和 Kind 读的文本，不进结果卡。
+ */
+leftoverLine?: string | null, bash: boolean, };

@@ -20,10 +20,10 @@ use crate::task::{
     AcceptBatch, AcceptOutcome, Acceptance, Arrangement, Attempt, AttemptEnd, AttemptStop,
     AttemptTrigger, Cancellation, CancellationReason, CancellationSource, Confirmation,
     FrozenPolicy, GateCandidate, GateCheckItem, GateCheckVersion, GateChecks, GateConclusion,
-    GateVerdict, Handoff, Input, InputAttachment, InputSource, MilestoneGate, MissingItem, Need,
-    NewGraph, NewInput, NewReport, NewSubtask, NewTask, RedLineSettings, Report, ReportOrigin,
-    ReportState, RequirementVersion, Run, SayOutcome, Task, TaskCancellation, TaskPolicy,
-    VerdictSource, VersionSource, Worktree, resolve_write_scope,
+    GateVerdict, Handoff, Input, InputAttachment, InputSource, LeftoverProcess, MilestoneGate,
+    MissingItem, Need, NewGraph, NewInput, NewReport, NewSubtask, NewTask, RedLineSettings, Report,
+    ReportOrigin, ReportState, RequirementVersion, Run, SayOutcome, Task, TaskCancellation,
+    TaskPolicy, VerdictSource, VersionSource, Worktree, resolve_write_scope,
 };
 
 /// 任务库 schema 版本；比这新的库拒绝打开。
@@ -1094,6 +1094,7 @@ impl Store {
             checks,
             changed_count: None,
             outside: Vec::new(),
+            leftover_processes: Vec::new(),
         });
         if let Some(attempt) = gate
             .runs
@@ -1963,6 +1964,7 @@ impl Store {
             checks: Vec::new(),
             changed_count: None,
             outside: Vec::new(),
+            leftover_processes: Vec::new(),
         });
         let attempt = task
             .runs
@@ -2897,6 +2899,7 @@ impl Store {
             checks,
             changed_count: None,
             outside: report.outside,
+            leftover_processes: Vec::new(),
         });
         save_task(Some(self), &transaction, &task)?;
         // T056.2：ready 报告关掉「下一步」叙述条（它意味着这个下一步已经走到了）。
@@ -2955,6 +2958,30 @@ impl Store {
             return Err(TaskError::ReportNotFound(report_id.to_string()));
         };
         report.changed_count = Some(changed_count);
+        save_task(Some(self), &transaction, &task)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// 记这次任务结束时没收掉的进程，挂在交付的那份报告上；Kind 读交付记录时照实说。
+    pub fn set_report_leftover_processes(
+        &self,
+        id: &TaskId,
+        report_id: &ReportId,
+        processes: Vec<LeftoverProcess>,
+    ) -> Result<(), TaskError> {
+        crate::task::validate_leftover_processes(&processes)?;
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, id)?;
+        let Some(report) = task
+            .reports
+            .iter_mut()
+            .find(|report| &report.id == report_id)
+        else {
+            return Err(TaskError::ReportNotFound(report_id.to_string()));
+        };
+        report.leftover_processes = processes;
         save_task(Some(self), &transaction, &task)?;
         transaction.commit()?;
         Ok(())

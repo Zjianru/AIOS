@@ -75,6 +75,14 @@ pub enum TaskError {
     OutsideEmptySuggestion(usize),
     #[error("outside 第 {0} 条：建议超过 500 字，实际 {1} 字")]
     OutsideSuggestionTooLong(usize, usize),
+    #[error("没收掉的进程最多 20 条，实际 {0} 条")]
+    LeftoverTooMany(usize),
+    #[error("没收掉的进程第 {0} 条：pid 不能是 0")]
+    LeftoverEmptyPid(usize),
+    #[error("没收掉的进程第 {0} 条：命令不能为空")]
+    LeftoverEmptyCommand(usize),
+    #[error("没收掉的进程第 {0} 条：命令超过 300 字，实际 {1} 字")]
+    LeftoverCommandTooLong(usize, usize),
     #[error("报告不存在: {0}")]
     ReportNotFound(String),
     #[error("Attempt {attempt} 已经报过 {existing:?}，不能再报 {requested:?}")]

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use tasks::{
     AttemptEnd, AttemptTrigger, ConversationId, GateCandidate, GateCheckOutcome, GateCommand,
-    GateConclusion, ModelChoice, NewGraph, NewReport, NewSubtask, NewTask, ReportOrigin,
-    ReportState, Store, Task, TaskPolicy,
+    GateConclusion, LeftoverProcess, ModelChoice, NewGraph, NewReport, NewSubtask, NewTask,
+    ReportOrigin, ReportState, Store, Task, TaskPolicy,
 };
 use tempfile::TempDir;
 
@@ -468,6 +468,58 @@ fn blocked_after_anchor_and_write_task_changed_list_are_facts() {
     assert_eq!(record.what.changed, Some(Vec::new()));
     assert!(record.what.bash);
     assert!(record.text().contains("开了 bash：命令的改动也算在差异里"));
+}
+
+#[test]
+fn leftover_processes_are_a_delivery_fact_and_not_a_missing_item() {
+    let (dir, store) = open();
+    let task = first_child(&store, dir.path(), true);
+    let report = record(
+        &store,
+        &task,
+        ReportState::Ready,
+        ReportOrigin::Agent,
+        "做完了",
+        T0 + 2,
+    );
+    store
+        .set_report_leftover_processes(
+            &task.id,
+            &report,
+            vec![
+                LeftoverProcess {
+                    pid: 4321,
+                    command: "sleep 600".to_owned(),
+                },
+                LeftoverProcess {
+                    pid: 8765,
+                    command: "python3 -c 'import os,time; os.setsid(); time.sleep(600)'".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+    let task = store.task(&task.id).unwrap().unwrap();
+    let record = delivery_for(dir.path(), &task, None).expect("有交付记录");
+    let line = record
+        .what
+        .leftover_line
+        .as_deref()
+        .expect("交付事实里要有一行");
+    assert!(line.contains("没收掉的进程（2 个）"), "{line}");
+    assert!(line.contains("pid 4321 · sleep 600"), "{line}");
+    assert!(line.contains("pid 8765"), "{line}");
+    assert!(
+        record.text().contains("没收掉的进程（2 个）"),
+        "{}",
+        record.text()
+    );
+    assert!(
+        record
+            .missing
+            .iter()
+            .all(|item| !item.text.contains("没收掉的进程")),
+        "这不是「还缺什么」，是交付事实"
+    );
 }
 
 #[test]

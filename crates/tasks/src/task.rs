@@ -1037,6 +1037,41 @@ pub struct Report {
     /// 任务想改但写不了的世界外路径；交付时逐条给用户看。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<OutsideChange>,
+    /// 任务结束时没收掉的后台进程；空 = 没有记录到。只进交付事实，不出提醒行。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leftover_processes: Vec<LeftoverProcess>,
+}
+
+/// 任务结束时没收掉的一个进程：pid + 命令原文（尽力而为，交付里照实说）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftoverProcess {
+    pub pid: u32,
+    pub command: String,
+}
+
+/// 一份报告最多记几条没收掉的进程。
+pub const MAX_LEFTOVER_PROCESSES: usize = 20;
+/// 每条没收掉的进程命令最多几个字符。
+pub const MAX_LEFTOVER_COMMAND_CHARS: usize = 300;
+
+/// 校验要写进交付的没收进程清单；上限和空值在这里定，写入口只有 store。
+pub(crate) fn validate_leftover_processes(processes: &[LeftoverProcess]) -> Result<(), TaskError> {
+    if processes.len() > MAX_LEFTOVER_PROCESSES {
+        return Err(TaskError::LeftoverTooMany(processes.len()));
+    }
+    for (index, process) in processes.iter().enumerate() {
+        if process.pid == 0 {
+            return Err(TaskError::LeftoverEmptyPid(index + 1));
+        }
+        if process.command.trim().is_empty() {
+            return Err(TaskError::LeftoverEmptyCommand(index + 1));
+        }
+        let chars = process.command.chars().count();
+        if chars > MAX_LEFTOVER_COMMAND_CHARS {
+            return Err(TaskError::LeftoverCommandTooLong(index + 1, chars));
+        }
+    }
+    Ok(())
 }
 
 /// 任务想改、但在任务的世界外面写不了的一条：路径 + 一句建议。

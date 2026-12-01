@@ -42,7 +42,34 @@ pub struct DeliveryWhat {
         skip_serializing_if = "Option::is_none"
     )]
     pub changed_line: Option<String>,
+    /// 任务结束时没收掉的进程一行；空 = 没有记录到。只进交付事实和 Kind 读的文本，不进结果卡。
+    #[serde(
+        rename = "leftoverLine",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub leftover_line: Option<String>,
     pub bash: bool,
+}
+
+/// 交付事实里「没收掉的进程」一行：pid + 命令；命令太长只截展示，不改存下的原样。
+fn leftover_line(processes: &[tasks::LeftoverProcess]) -> Option<String> {
+    if processes.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(processes.len());
+    for process in processes {
+        let mut command: String = process.command.chars().take(120).collect();
+        if process.command.chars().count() > 120 {
+            command.push('…');
+        }
+        parts.push(format!("pid {} · {command}", process.pid));
+    }
+    Some(format!(
+        "任务结束时没收掉的进程（{} 个）：{}",
+        processes.len(),
+        parts.join("；")
+    ))
 }
 
 /// 程序门的逐条检查。
@@ -127,6 +154,9 @@ impl DeliveryRecord {
         }
         if self.what.bash {
             out.push("开了 bash：命令的改动也算在差异里".to_owned());
+        }
+        if let Some(line) = &self.what.leftover_line {
+            out.push(line.clone());
         }
         out.push("用途：没有记录".to_owned());
         out.push("依据什么：".to_owned() + &self.basis.version.text);
@@ -255,6 +285,7 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
             version,
             changed,
             changed_line,
+            leftover_line: leftover_line(&anchor.leftover_processes),
             bash: task.bash,
         },
         basis: DeliveryBasis {
