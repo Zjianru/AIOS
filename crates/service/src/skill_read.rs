@@ -580,7 +580,10 @@ fn referenced_paths(root: &Path, entry: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         let path = Path::new(token);
-        if path.is_absolute() || token.starts_with('~') {
+        if path.is_absolute() {
+            if !looks_like_file(token) {
+                continue;
+            }
             outside.insert(token.to_owned());
             continue;
         }
@@ -614,6 +617,23 @@ mod tests {
         assert!(missing.is_empty(), "夹内文件都在: {missing:?}");
         assert_eq!(outside.len(), 4, "四个 ../ 链接: {outside:?}");
         assert!(outside.iter().all(|path| path.starts_with("../")));
+    }
+
+    #[test]
+    fn the_oversized_sample_reports_its_absent_report_and_score_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../skillstore/tests/fixtures/skill-samples/oversized-or-nonutf8");
+        let (missing, _outside) = referenced_paths(&root, "SKILL.md");
+        assert!(
+            missing
+                .iter()
+                .any(|path| path.ends_with("build-report.mjs")),
+            "build-report.mjs 应该标没有: {missing:?}"
+        );
+        assert!(
+            missing.iter().any(|path| path.ends_with("scores.tsv")),
+            "scores.tsv 应该标没有: {missing:?}"
+        );
     }
 }
 
