@@ -818,6 +818,11 @@ impl Agent {
         self.inner.reap_background_processes(scope)
     }
 
+    /// 运维事件接点：有收不掉的进程时回调（ops 接线用，参数带 pid 和命令）。
+    pub fn set_on_orphans(&self, callback: tools::OrphanCallback) {
+        self.inner.set_on_orphans(callback);
+    }
+
     /// 收尾停：给这个会话打收尾标记，下一次工具调用只放行 task_report。
     ///
     /// 标记只活这个 Agent 实例（一次 Attempt）；下一次 Attempt 开的是新会话，不带标记。

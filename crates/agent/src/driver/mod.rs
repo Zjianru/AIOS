@@ -958,6 +958,11 @@ impl Inner {
         self.job_session().tasks().reap_orphans(scope)
     }
 
+    /// 运维事件接点：有收不掉的进程时回调（ops 在那里写事件）。
+    pub(crate) fn set_on_orphans(&self, callback: tools::OrphanCallback) {
+        self.job_session().tasks().set_on_orphans(callback);
+    }
+
     pub(crate) async fn stop_background_jobs(&self, reason: &str) {
         let tasks = self.job_session().tasks();
         let running: Vec<String> = tasks
