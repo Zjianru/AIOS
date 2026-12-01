@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_62() {
+fn protocol_version_is_63() {
     assert_eq!(
-        PROTOCOL_VERSION, 62,
-        "协议 62：能力页上游决定 skill-upstream-decide；61 是 skill-list / skill-read / skill-file-read；60 是 RewindRequest.taskId（任务对话的恢复连文件一起退）；59 是 RewindApplied.files（恢复文件后的照实说明），58 是 MonitorSnapshotResponse.personalRings（个人任务的环），57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        PROTOCOL_VERSION, 63,
+        "协议 63：能力页导入/复制版写命令（skill-import-read/file-read/install、skill-copy-change/undo）+ skill-upstream-decide 的 requestId/needs_pin；62 是上游决定，61 是 skill-list/read/file-read，60 是 RewindRequest.taskId，59 是 RewindApplied.files"
     );
 }
 
