@@ -391,7 +391,11 @@ impl SkillStore {
                             at,
                         );
                         if let Err(error) = change {
-                            let _ = tree::replace_tree(&previous, &copy.content_path);
+                            if let Err(restore_error) =
+                                tree::replace_tree(&previous, &copy.content_path)
+                            {
+                                eprintln!("复制版恢复失败：{restore_error}");
+                            }
                             return Err(error);
                         }
                         let conn = self.lock();

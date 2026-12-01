@@ -192,7 +192,7 @@ fn replace_writes_the_copy_and_advances_the_origin() {
     assert_eq!(applied.origin_version, 2);
     let origin = store.origin("foo").unwrap().unwrap();
     assert_eq!(origin.version, 2);
-    assert_eq!(origin.whole_hash, tree::tree_hash(&content.path()).unwrap());
+    assert_eq!(origin.whole_hash, tree::tree_hash(content.path()).unwrap());
     let copy = store.copy("personal:foo").unwrap().unwrap();
     assert_eq!(copy.version, 2);
     assert_eq!(copy.base_origin_version, 2);
