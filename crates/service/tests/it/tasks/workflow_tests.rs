@@ -219,11 +219,18 @@ async fn task_report_outside_is_stored_with_path_and_suggestion() {
     assert_eq!(report.outside[0].suggestion, "把日志级别从 debug 改成 info");
 
     // 结果卡数据第二层：世界外那条带路径和建议（前端据此出「去做」）。
-    let relays = relay_messages(&crate::common::read_root_events(fixture.data()));
-    let (_, body) = relays
-        .iter()
-        .find(|(_, body)| body["state"] == "ready")
-        .expect("ready relay");
+    // 报告落库和 relay 到达是两拍，等 relay 真的到了再读。
+    let mut body = serde_json::Value::Null;
+    wait_until("ready relay", || {
+        relay_messages(&crate::common::read_root_events(fixture.data()))
+            .into_iter()
+            .find(|(_, relay)| relay["state"] == "ready")
+            .map(|(_, found)| {
+                body = found;
+            })
+            .is_some()
+    })
+    .await;
     assert_eq!(
         body["attention"],
         serde_json::json!([{
