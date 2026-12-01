@@ -324,6 +324,24 @@ fn is_tool_event(kind: &session::EventKind) -> bool {
     matches!(kind, K::ToolCall { .. } | K::ToolResult { .. })
 }
 
+/// 一轮里一次工具调用/一个程序动作的 trace 字段：span 挂在这一轮的 turn span 下。
+///
+/// 服务在没有会话事件的入口（写被拒、快照失败、收进程结果）用它拼上下文，
+/// 和会话记录同一棵树：trace 取登记的会话 trace，父是 turn span。
+pub fn tool_fields(session_id: &str, turn: u64, span: &str) -> TraceFields {
+    let registered = with_view(session_id, |view| view.trace.clone());
+    TraceFields {
+        trace_id: registered.as_ref().map_or_else(
+            || trace_id_for_turn(session_id, turn),
+            |t| t.trace_id.clone(),
+        ),
+        span_id: span_id_for_call(span),
+        parent_span_id: Some(span_id_for_turn(session_id, turn)),
+        task_id: registered.as_ref().and_then(|t| t.task_id.clone()),
+        origin_trace_id: registered.as_ref().and_then(|t| t.origin_trace_id.clone()),
+    }
+}
+
 /// 一条记录该带的 trace 字段；Kind 会话按会话 id+turn 拼，任务 Attempt 用登记的上下文。
 pub fn trace_fields(session_id: &str, event: &session::Event) -> TraceFields {
     let registered = with_view(session_id, |view| view.trace.clone());

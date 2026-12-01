@@ -2512,6 +2512,7 @@ async fn update_gate_commands_act_stops_a_running_gate_then_reruns_the_new_comma
                 origin: ReportOrigin::Agent,
                 summary: "改好了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_700_000_000_003,
         )

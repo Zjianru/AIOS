@@ -271,6 +271,15 @@ impl RootHost {
                     "任务库没开，交付记录看不了".to_owned(),
                 )),
             },
+            // rewind 带 taskId：任务对话的双 Esc 恢复连文件一起退。在跑用当前 Attempt 的宿主；
+            // 结束了/停了的照 D82 打开原会话临时拉一个宿主，只退不开新一轮（不建 Attempt、
+            // 任务状态不变）；没有会话的照实拒绝，不悄悄退 Kind 的会话。
+            Call::Rewind(request) if request.task_id.is_some() => match self.task_runtime() {
+                Some(runtime) => runtime.rewind_task(request).await.map(Response::Rewind),
+                None => Err(ServiceError::TaskUnavailable(
+                    "任务库没开，任务对话退不回".to_owned(),
+                )),
+            },
             // task-say：输入、delivery 和 notice 都要任务库，效果泵在根宿主。
             Call::TaskSay(request) => match self.task_runtime() {
                 Some(runtime) => runtime.say_task(request).await.map(Response::TaskSay),

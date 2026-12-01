@@ -1,0 +1,13 @@
+{
+  "routes": [
+    {
+      "contains": "\"name\":\"task_accept\"",
+      "file": "t132-kind.jsonl"
+    },
+    {
+      "contains": "\"name\":\"task_report\"",
+      "file": "t132-thin.jsonl",
+      "paceMs": 60
+    }
+  ]
+}

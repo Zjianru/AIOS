@@ -70,6 +70,12 @@ pub(crate) struct Inner {
     write_scope: Option<PathBuf>,
     /// 第二个受控写入根（Office library）；None = 没有。
     extra_write_scope: Option<PathBuf>,
+    /// 命令沙箱（D197）；None = 不起沙箱。
+    command_sandbox: Option<tools::CommandSandbox>,
+    /// 写前补拍快照；None = 不拍。
+    before_write_snapshot: Option<tools::BeforeWriteSnapshot>,
+    /// 工具结果回调；None = 不记（服务用它记 aios.sandbox.write_denied）。
+    tool_result_hook: Option<crate::ToolResultHook>,
     /// 收尾停标记：统一工具入口除 task_report 外全拒。只活这个 Agent 实例（一次 Attempt）。
     stop_after_report: AtomicBool,
     /// 报告后保留宿主；命令结束只落事件，不投 inbox、不唤醒。
@@ -506,6 +512,9 @@ impl Inner {
             no_wait: config.no_wait,
             write_scope: config.write_scope.clone(),
             extra_write_scope: config.extra_write_scope.clone(),
+            command_sandbox: config.command_sandbox.clone(),
+            before_write_snapshot: config.before_write_snapshot.clone(),
+            tool_result_hook: config.tool_result_hook.clone(),
             stop_after_report: AtomicBool::new(false),
             model,
             tools,
@@ -942,6 +951,19 @@ impl Inner {
             .tasks()
             .kill_turn(turn, Some(reason.to_owned()))
             .await;
+    }
+
+    /// 任务结束/停下时收进程组漏掉的 Setsid 后代（照 Bun 的跟踪）；返回收掉的和没收掉的。
+    pub(crate) fn reap_background_processes(
+        &self,
+        scope: tools::OrphanScope,
+    ) -> tools::OrphanSweep {
+        self.job_session().tasks().reap_orphans(scope)
+    }
+
+    /// 运维事件接点：有收不掉的进程时回调（ops 在那里写事件）。
+    pub(crate) fn set_on_orphans(&self, callback: tools::OrphanCallback) {
+        self.job_session().tasks().set_on_orphans(callback);
     }
 
     pub(crate) async fn stop_background_jobs(&self, reason: &str) {

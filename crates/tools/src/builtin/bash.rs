@@ -1,7 +1,8 @@
 //! 内置 bash 工具：每次新起 bash -c，支持超时转后台与 run_in_background。
 //!
 //! 语义照 DSH packages/shell/tool-bash、bash-local、shell-env：前台等结算、超时转后台、
-//! 输出截尾 + 全文路径、受管 AIOS_* 环境变量、父环境凭据 scrub；不做沙箱（D38）。
+//! 输出截尾 + 全文路径、受管 AIOS_* 环境变量、父环境凭据 scrub。任务里的命令在 macOS
+//! 上用 seatbelt 沙箱（D197，写只放任务的世界）；Kind、CLI 的命令不套。
 
 use std::path::{Path, PathBuf};
 
@@ -49,6 +50,11 @@ impl Default for BashTool {
 impl Tool for BashTool {
     fn name(&self) -> &str {
         "bash"
+    }
+
+    /// 前台命令和后台 job 都可能写盘：起命令之前补拍。
+    fn writes(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {
@@ -137,6 +143,7 @@ async fn bash(
             root_call_id: call_id.to_owned(),
         }),
         turn: context.turn(),
+        sandbox: context.command_sandbox().cloned(),
     };
     // T006.8：前台输出边收边写进会话 spill 目录（照 DSH bash-local + subprocess collect）。
     let job_id = if background {

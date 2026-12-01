@@ -116,6 +116,7 @@ fn continue_package_appends_the_ledger_for_every_cause() {
                 origin: ReportOrigin::Agent,
                 summary: "缺文件".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             3,
         )
@@ -152,6 +153,7 @@ fn continue_package_labels_kind_note_as_kind_words_not_user_quote() {
                 origin: ReportOrigin::Agent,
                 summary: "缺文件".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             2,
         )

@@ -23,6 +23,18 @@ impl TaskReportTool {
                     "state": {"type": "string", "enum": ["ready", "blocked", "failed"], "description": "ready: the DoD is met; blocked: cannot continue without the user or a missing condition; failed: the work cannot produce the result."},
                     "summary": {"type": "string", "description": "The answer or the reason, with the evidence it rests on."},
                     "question": {"type": "string", "description": "One concrete question for the user, only with state=blocked and only when the user must answer it (at most 1000 characters)."},
+                    "outside": {
+                        "type": "array",
+                        "description": "Paths outside the task's world that the task wanted to change but could not write, each with one suggestion. At most 20 entries; path at most 1024 characters, suggestion at most 500.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string", "description": "The path outside the task's world."},
+                                "suggestion": {"type": "string", "description": "One sentence saying how to change it."}
+                            },
+                            "required": ["path", "suggestion"]
+                        }
+                    },
                     "check_results": {
                         "type": "array",
                         "description": "Only on a milestone gate review report (state=ready): one entry per criteria item in checks.items. Executable items were already run by the program; do not include them.",
@@ -49,7 +61,7 @@ impl Tool for TaskReportTool {
     }
 
     fn description(&self) -> &str {
-        "Report the task's final state once: ready with the result, blocked with what is missing and what the user must do, or failed with what failed. Do not report progress. The user sees it as a card and the Kind conversation receives it as a message. On a milestone gate review, pass check_results with one entry per criteria item (executable items are already run by the program)."
+        "Report the task's final state once: ready with the result, blocked with what is missing and what the user must do, or failed with what failed. Do not report progress. The user sees it as a card and the Kind conversation receives it as a message. Put paths outside the task's world that needed a change in outside (path + one suggestion); writing outside is not a reason to report blocked. On a milestone gate review, pass check_results with one entry per criteria item (executable items are already run by the program)."
     }
 
     fn parameters(&self) -> &Value {
@@ -93,6 +105,35 @@ impl Tool for TaskReportTool {
                 .and_then(Value::as_str)
                 .filter(|question| !question.trim().is_empty())
                 .map(str::to_owned);
+            let outside = match args.get("outside") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut changes = Vec::with_capacity(items.len());
+                    for item in items {
+                        let Some(path) = item.get("path").and_then(Value::as_str) else {
+                            return ToolResult::error(
+                                call.id,
+                                ToolFailure::plain("outside 的每一条都要 path"),
+                            );
+                        };
+                        let Some(suggestion) = item.get("suggestion").and_then(Value::as_str)
+                        else {
+                            return ToolResult::error(
+                                call.id,
+                                ToolFailure::plain("outside 的每一条都要 suggestion"),
+                            );
+                        };
+                        changes.push(tasks::OutsideChange {
+                            path: path.to_owned(),
+                            suggestion: suggestion.to_owned(),
+                        });
+                    }
+                    changes
+                }
+                Some(_) => {
+                    return ToolResult::error(call.id, ToolFailure::plain("outside 必须是数组"));
+                }
+            };
             let check_results = match args.get("check_results") {
                 None | Some(Value::Null) => None,
                 Some(Value::Array(items)) => {
@@ -137,6 +178,7 @@ impl Tool for TaskReportTool {
                 origin: ReportOrigin::Agent,
                 summary,
                 question,
+                outside,
             };
             match self.runtime.report_from_tool(
                 &self.task_id,

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use tasks::{
     AttemptEnd, AttemptTrigger, ConversationId, GateCandidate, GateCheckOutcome, GateCommand,
-    GateConclusion, ModelChoice, NewGraph, NewReport, NewSubtask, NewTask, ReportOrigin,
-    ReportState, Store, Task, TaskPolicy,
+    GateConclusion, LeftoverProcess, ModelChoice, NewGraph, NewReport, NewSubtask, NewTask,
+    ReportOrigin, ReportState, Store, Task, TaskPolicy,
 };
 use tempfile::TempDir;
 
@@ -88,6 +88,7 @@ fn record(
                 origin,
                 summary: summary.to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             at + 1,
         )
@@ -211,6 +212,7 @@ fn user_gate_unjudged_and_judged_are_separate_lines() {
                 origin: ReportOrigin::Agent,
                 summary: "我看过了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -465,10 +467,116 @@ fn blocked_after_anchor_and_write_task_changed_list_are_facts() {
     );
     assert_eq!(record.what.changed, Some(Vec::new()));
     assert!(record.what.bash);
+    assert!(record.text().contains("开了 bash：命令的改动也算在差异里"));
+}
+
+#[test]
+fn leftover_processes_are_a_delivery_fact_and_not_a_missing_item() {
+    let (dir, store) = open();
+    let task = first_child(&store, dir.path(), true);
+    let report = record(
+        &store,
+        &task,
+        ReportState::Ready,
+        ReportOrigin::Agent,
+        "做完了",
+        T0 + 2,
+    );
+    store
+        .set_report_leftover_processes(
+            &task.id,
+            &report,
+            vec![
+                LeftoverProcess {
+                    pid: 4321,
+                    command: "sleep 600".to_owned(),
+                },
+                LeftoverProcess {
+                    pid: 8765,
+                    command: "python3 -c 'import os,time; os.setsid(); time.sleep(600)'".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+    let task = store.task(&task.id).unwrap().unwrap();
+    let record = delivery_for(dir.path(), &task, None).expect("有交付记录");
+    let line = record
+        .what
+        .leftover_line
+        .as_deref()
+        .expect("交付事实里要有一行");
+    assert!(line.contains("没收掉的进程（2 个）"), "{line}");
+    assert!(line.contains("pid 4321 · sleep 600"), "{line}");
+    assert!(line.contains("pid 8765"), "{line}");
+    assert!(
+        record.text().contains("没收掉的进程（2 个）"),
+        "{}",
+        record.text()
+    );
+    assert!(
+        record
+            .missing
+            .iter()
+            .all(|item| !item.text.contains("没收掉的进程")),
+        "这不是「还缺什么」，是交付事实"
+    );
+}
+
+#[test]
+fn delivery_attention_names_removed_and_fully_overwritten_files() {
+    let (dir, store) = open();
+    let cwd = dir.path().join("world");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("a.txt"), "gone\n").unwrap();
+    std::fs::write(cwd.join("b.txt"), "one\ntwo\n").unwrap();
+    let task = first_child(&store, &cwd, true);
+    crate::snapshot::begin(dir.path(), &task).expect("开始快照");
+    crate::snapshot::touch(dir.path(), &task, 1).expect("这一拍");
+    // 任务删掉开始就有的 a.txt、整个换掉 b.txt，又新建 c.txt。
+    std::fs::remove_file(cwd.join("a.txt")).unwrap();
+    std::fs::write(cwd.join("b.txt"), "three\nfour\nfive\n").unwrap();
+    std::fs::write(cwd.join("c.txt"), "new\n").unwrap();
+    record(
+        &store,
+        &task,
+        ReportState::Ready,
+        ReportOrigin::Agent,
+        "改完了",
+        T0 + 2,
+    );
+    let task = store.task(&task.id).unwrap().unwrap();
+    let record = delivery_for(dir.path(), &task, None).expect("有交付记录");
+    let attention: Vec<(&str, &str)> = record
+        .what
+        .attention
+        .iter()
+        .map(|item| (item.kind.as_str(), item.path.as_str()))
+        .collect();
+    assert_eq!(
+        attention,
+        vec![("removed", "a.txt"), ("overwritten", "b.txt")]
+    );
+    assert!(
+        record.text().contains("删掉了 a.txt（不是这个任务建的）"),
+        "{}",
+        record.text()
+    );
     assert!(
         record
             .text()
-            .contains("开了 bash：清单只含写、改工具做的改动")
+            .contains("整个覆盖了 b.txt（不是这个任务建的）"),
+        "{}",
+        record.text()
+    );
+    assert!(
+        !record.text().contains("c.txt（不是这个任务建的）"),
+        "新建的文件不出提醒行：{}",
+        record.text()
+    );
+    assert_eq!(
+        record.what.changed_line.as_deref(),
+        Some("改了 3 个文件 +4 −3"),
+        "删除、整篇覆盖和新建都算进改动行"
     );
 }
 

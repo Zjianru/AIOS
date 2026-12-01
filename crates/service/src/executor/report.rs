@@ -178,9 +178,14 @@ impl TaskRuntime {
                 })
                 .collect::<Vec<_>>()
         };
+        let task_key = TaskId::from(task_id.clone());
         for (conversation, host, attempt_id) in hosts {
             host.agent().cancel_with(session::AbortCause::User);
             host.agent().stop_background_jobs(STOPPED_JOB_REASON).await;
+            let sweep = host
+                .agent()
+                .reap_background_processes(tools::OrphanScope::All);
+            self.record_leftovers_on_delivery(&task_key, &sweep);
             self.cancel_background_limit(attempt_id);
             self.forget_running(&conversation);
             self.release_seat(task_id.as_str());
@@ -261,16 +266,44 @@ impl TaskRuntime {
                 // 写任务的结果卡：写入范围、改动清单和固定一行。只有当前版本的 ready 报告
                 // 才给「待你核」的卡状态（阶段仍由 task.stage 报待检查）。
                 if let Some(scope) = crate::result_cards::write_scope_display(&task) {
-                    let changed = crate::result_cards::changed_files(&self.data_dir, &task);
-                    body["changed_line"] =
-                        json!(crate::result_cards::changed_line(changed.len(), &scope));
-                    body["changed"] = json!(changed);
+                    // 交付差异按开始快照和当前工作树比；命令改的也算。
+                    let diff = crate::snapshot::diff_from_start(&self.data_dir, &task);
+                    body["changed_line"] = json!(diff.changed_line().unwrap_or_else(|| {
+                        if crate::snapshot::has_start_snapshot(&self.data_dir, &task) {
+                            "没有改动".to_owned()
+                        } else {
+                            "没有记录到改动的快照".to_owned()
+                        }
+                    }));
+                    body["changed"] = json!(
+                        diff.files
+                            .iter()
+                            .map(|file| file.path.clone())
+                            .collect::<Vec<_>>()
+                    );
                     body["write_scope"] = json!(scope);
                     if is_review_report(&task, report) {
                         body["card_state"] = json!("review");
                     }
                 }
-                // 开了 bash 的写任务：卡上照实标明 bash 的改动不在写集清单里（D85）。
+                // 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件（D197 ④），
+                // 加 task_report 的 outside（世界外没改、带建议）。卡上不列文件清单。
+                let mut attention = Vec::new();
+                if task.write_scope.is_some() {
+                    let diff = crate::snapshot::diff_from_start(&self.data_dir, &task);
+                    attention.extend(crate::delivery::attention_of(&diff));
+                }
+                for change in &report.outside {
+                    attention.push(crate::delivery::DeliveryAttention {
+                        kind: "outside".to_owned(),
+                        path: change.path.clone(),
+                        suggestion: Some(change.suggestion.clone()),
+                    });
+                }
+                if task.write_scope.is_some() || !attention.is_empty() {
+                    body["attention"] = json!(attention);
+                }
+                // 开了 bash 的写任务：卡上照实标明 bash 的改动也算在差异里（D85）。
                 if task.bash {
                     body["bash_note"] = json!(BASH_NOTE);
                 }
@@ -708,6 +741,8 @@ impl TaskRuntime {
         }
         let labels = agent.background_labels(turn);
         agent.kill_turn(turn, "跑了 30 分钟被停").await;
+        // 这一轮被停的 job 已经结算；收掉它们进程组之外的后代，其余在跑的 job 不动。
+        let _ = agent.reap_background_processes(tools::OrphanScope::Settled);
         let note = if labels.is_empty() {
             BACKGROUND_STOPPED_NOTE.to_owned()
         } else {
@@ -769,6 +804,7 @@ impl TaskRuntime {
                 origin: ReportOrigin::Executor,
                 summary,
                 question: None,
+                outside: Vec::new(),
             },
             Self::now(),
         ) {
@@ -822,6 +858,103 @@ impl TaskRuntime {
         }
         self.release_seat(task_id.as_str());
         self.wake();
+    }
+
+    /// 收进程组漏掉的后代，把没收掉的挂到这份报告的交付事实上。
+    fn reap_and_record_leftovers(
+        &self,
+        task_id: &TaskId,
+        report_id: &ReportId,
+        running: Option<&RunningThin>,
+        scope: tools::OrphanScope,
+    ) {
+        let sweep = running
+            .map(|entry| entry.host.agent().reap_background_processes(scope))
+            .unwrap_or_default();
+        self.record_leftover_processes(task_id, report_id, &sweep);
+    }
+
+    /// 停下时任务可能已经交过结果：把这次没收掉的进程挂到最近一份 ready 报告上。
+    pub(crate) fn record_leftovers_on_delivery(
+        &self,
+        task_id: &TaskId,
+        sweep: &tools::OrphanSweep,
+    ) {
+        if sweep.leftovers.is_empty() {
+            return;
+        }
+        let Ok(Some(task)) = self.store.task(task_id) else {
+            return;
+        };
+        let Some(report) = task.reports.iter().rev().find(|report| {
+            report.state == ReportState::Ready && report.origin == ReportOrigin::Agent
+        }) else {
+            return;
+        };
+        self.record_leftover_processes(task_id, &report.id, sweep);
+    }
+
+    fn record_leftover_processes(
+        &self,
+        task_id: &TaskId,
+        report_id: &ReportId,
+        sweep: &tools::OrphanSweep,
+    ) {
+        if sweep.leftovers.is_empty() {
+            return;
+        }
+        let processes = sweep
+            .leftovers
+            .iter()
+            .map(|process| tasks::LeftoverProcess {
+                pid: process.pid,
+                command: process.command.clone(),
+            })
+            .collect();
+        best_effort(
+            "没收掉的进程没写进交付事实",
+            self.store
+                .set_report_leftover_processes(task_id, report_id, processes),
+        );
+        // 同一个扫描结果进运维日志：挂在这份报告那次 Attempt 的 trace 上。
+        let attempt_id = self.store.task(task_id).ok().flatten().and_then(|task| {
+            task.reports
+                .iter()
+                .find(|report| report.id == *report_id)
+                .map(|report| report.attempt_id)
+        });
+        let link = attempt_id.and_then(|id| self.store.attempt_trace(task_id, id).ok().flatten());
+        let fields = match link {
+            Some(link) => monitor::TraceFields {
+                trace_id: link.trace_id,
+                span_id: monitor::span_id_for_call(&format!(
+                    "sandbox-orphans:{}:{}",
+                    task_id.as_str(),
+                    report_id.as_str()
+                )),
+                parent_span_id: link
+                    .dispatch_call_id
+                    .as_deref()
+                    .map(monitor::span_id_for_call),
+                task_id: Some(task_id.as_str().to_owned()),
+                origin_trace_id: link.origin_trace_id,
+            },
+            None => monitor::TraceFields {
+                trace_id: monitor::trace_id_for_attempt(
+                    task_id.as_str(),
+                    attempt_id.unwrap_or(tasks::AttemptId(0)).0,
+                ),
+                span_id: monitor::span_id_for_call(&format!(
+                    "sandbox-orphans:{}:{}",
+                    task_id.as_str(),
+                    report_id.as_str()
+                )),
+                parent_span_id: None,
+                task_id: Some(task_id.as_str().to_owned()),
+                origin_trace_id: None,
+            },
+        };
+        crate::sandbox_ops::orphans_left(task_id.as_str(), &fields, sweep);
     }
 
     /// ThinAgent 会话里最后一段助手文字（turn 结束时的最后回复）。
@@ -923,6 +1056,19 @@ impl TaskRuntime {
             );
             // 报告时还有后台命令就保留宿主；否则照旧移除。
             let retained = self.retain_after_report(conversation);
+            // 任务结束：进程组已经由 stop_background_jobs 收过；这里再收跟踪到的 setsid 后代。
+            // 保留宿主时只收已结束的 job，还在跑的后台命令留着让用户回来看输出。
+            let running = self.running_for(task_id, attempt_id);
+            self.reap_and_record_leftovers(
+                task_id,
+                &id,
+                running.as_ref(),
+                if retained {
+                    tools::OrphanScope::Settled
+                } else {
+                    tools::OrphanScope::All
+                },
+            );
             if !retained {
                 self.forget_running(conversation);
             }
@@ -955,6 +1101,7 @@ impl TaskRuntime {
             origin: ReportOrigin::Agent,
             summary: reason,
             question: Some(HANDBACK_QUESTION.to_owned()),
+            outside: Vec::new(),
         };
         let (id, created) = self
             .store

@@ -550,6 +550,7 @@ async fn task_facts_watch_sends_then_unchanged() {
                     origin: tasks::ReportOrigin::Agent,
                     summary: "第一份结果".to_owned(),
                     question: None,
+                    outside: Vec::new(),
                 },
                 now_ms(),
             )
@@ -582,6 +583,7 @@ async fn task_facts_watch_sends_then_unchanged() {
                     origin: tasks::ReportOrigin::Agent,
                     summary: "第二份结果".to_owned(),
                     question: None,
+                    outside: Vec::new(),
                 },
                 now_ms(),
             )

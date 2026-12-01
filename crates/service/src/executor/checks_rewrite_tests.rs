@@ -127,6 +127,7 @@ fn gate_with_checks(items: Vec<GateCheckItem>) -> (tempfile::TempDir, Arc<TaskRu
                 origin: ReportOrigin::Agent,
                 summary: "做完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             4,
         )

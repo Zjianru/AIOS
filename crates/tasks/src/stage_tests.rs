@@ -62,6 +62,7 @@ fn record(store: &Store, task: &Task, state: ReportState) {
                 origin: ReportOrigin::Agent,
                 summary: "报告".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )
@@ -184,6 +185,7 @@ fn stage_ignores_a_late_report_from_an_older_attempt() {
                 origin: ReportOrigin::Agent,
                 summary: "旧 Attempt 的迟到报告".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 4,
         )
@@ -297,6 +299,7 @@ fn interrupted_outranks_a_ready_report_and_a_queued_launch() {
                 origin: ReportOrigin::Agent,
                 summary: "有结果了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )
@@ -326,6 +329,7 @@ fn stopped_outranks_a_ready_report_and_a_queued_launch() {
                 origin: ReportOrigin::Agent,
                 summary: "有结果了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )

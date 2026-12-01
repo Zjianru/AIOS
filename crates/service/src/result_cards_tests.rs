@@ -5,7 +5,7 @@ use std::path::Path;
 use serde_json::json;
 use session::{Event, EventKind, ToolError};
 
-use crate::result_cards::{changed_line, changed_paths};
+use crate::result_cards::changed_paths;
 
 fn call(seq: u64, call_id: &str, name: &str) -> Event {
     Event::new(
@@ -84,14 +84,5 @@ fn changed_paths_takes_successful_write_diffs_once_relative_to_cwd() {
         changed_paths(&events, cwd),
         vec!["a.py", "b.py", "/elsewhere/c.py"],
         "只认成功写的 diffs，去重后相对 cwd"
-    );
-}
-
-#[test]
-fn changed_line_is_the_fixed_text() {
-    assert_eq!(changed_line(2, "."), "改了 2 个文件（写入范围 .）");
-    assert_eq!(
-        changed_line(0, "rank/dedupe.py"),
-        "改了 0 个文件（写入范围 rank/dedupe.py）"
     );
 }

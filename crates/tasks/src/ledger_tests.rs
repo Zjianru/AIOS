@@ -204,6 +204,7 @@ fn ready_report_closes_next_notes() {
                 origin: ReportOrigin::Agent,
                 summary: "改完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 3,
         )
@@ -245,6 +246,7 @@ fn accepting_closes_all_notes() {
                 origin: ReportOrigin::Agent,
                 summary: "改完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 3,
         )

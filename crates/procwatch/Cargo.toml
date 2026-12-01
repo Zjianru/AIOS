@@ -1,0 +1,17 @@
+[package]
+name = "procwatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 这个 crate 不继承 workspace lints：workspace 的 unsafe_code = "forbid" 会让
+# kqueue/libproc 的 FFI 无法编译，而这两组接口没有安全封装。unsafe 只允许出现在
+# macos.rs 的 sys 模块（模块级 expect），其余 lints 照 workspace 抄一份。
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+uninlined_format_args = "warn"
+collapsible_if = "warn"
+redundant_closure_for_method_calls = "warn"
+let_underscore_must_use = "warn"

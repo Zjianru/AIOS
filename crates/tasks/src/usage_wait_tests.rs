@@ -110,6 +110,7 @@ fn terminal_report_and_non_latest_attempt_are_refused() {
                 origin: ReportOrigin::Agent,
                 summary: "失败了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )

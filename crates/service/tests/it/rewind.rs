@@ -78,7 +78,11 @@ async fn rewind(
     from_seq: Option<u64>,
 ) -> Result<RewindResponse, service::ServiceError> {
     match host
-        .dispatch(Call::Rewind(RewindRequest { action, from_seq }))
+        .dispatch(Call::Rewind(RewindRequest {
+            action,
+            from_seq,
+            task_id: None,
+        }))
         .await
     {
         Ok(Response::Rewind(response)) => Ok(response),
@@ -650,3 +654,53 @@ async fn list_keeps_attachment_only_messages_and_skips_empty_first_lines() {
     );
     assert!(listed.messages[0].seq > 0, "附件消息也有可回退的 seq");
 }
+
+#[tokio::test]
+async fn task_rewind_without_a_running_host_is_refused_instead_of_touching_kind() {
+    let server = MockServer::start().await;
+    let (host, data) = open_with(&server).await;
+    let store = tasks::Store::open(data.path().join(service::TASKS_DB_FILE)).expect("任务库");
+    let task = store
+        .create_task(
+            tasks::NewTask {
+                title: "没开跑的任务".to_owned(),
+                requirement: "退文件".to_owned(),
+                dod: "退得回".to_owned(),
+                cwd: data.path().to_path_buf(),
+                conversation: tasks::ConversationId::new("rewind-no-host"),
+                model: tasks::ModelChoice {
+                    connection: "deepseek".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    effort_wanted: "high".to_owned(),
+                },
+                tools: Vec::new(),
+                authorized: None,
+                quote: None,
+                quote_source: None,
+                kind_note: None,
+                project_id: None,
+                cwd_source: None,
+            },
+            1_700_000_000_000,
+        )
+        .expect("建任务");
+
+    let error = host
+        .dispatch(Call::Rewind(RewindRequest {
+            action: RewindAction::Restore,
+            from_seq: Some(1),
+            task_id: Some(task.id.as_str().to_owned()),
+        }))
+        .await
+        .expect_err("没有宿主不能退");
+    match error {
+        service::ServiceError::TaskUnavailable(message) => {
+            assert!(message.contains("没在跑"), "说清原因：{message}")
+        }
+        other => panic!("应该是任务没在跑，不是退 Kind：{other:?}"),
+    }
+    // Kind 的会话没被碰：菜单照样能读。
+    let listed = rewind(&host, RewindAction::List, None).await.expect("Kind rewind 还能用");
+    assert!(listed.messages.is_empty());
+}
+

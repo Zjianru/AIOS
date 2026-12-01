@@ -170,6 +170,7 @@ async fn returns_the_header_and_the_tail_page() {
                 origin: ReportOrigin::Agent,
                 summary: "判重用的是原始链接。".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             2_000,
         )
@@ -414,6 +415,7 @@ async fn waiting_report_does_not_close_the_turn_for_the_page() {
                 origin: ReportOrigin::Executor,
                 summary: "我还在查，别急。".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             2_000,
         )
@@ -807,6 +809,7 @@ async fn header_carries_report_review_and_acceptance() {
                 origin: ReportOrigin::Agent,
                 summary: "跑挂了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             2_000,
         )
@@ -832,6 +835,7 @@ async fn header_carries_report_review_and_acceptance() {
                 origin: ReportOrigin::Package,
                 summary: "缺任务包".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             2_100,
         )
@@ -854,6 +858,7 @@ async fn header_carries_report_review_and_acceptance() {
                 origin: ReportOrigin::Agent,
                 summary: "写完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             2_200,
         )
@@ -916,6 +921,7 @@ async fn read_only_ready_report_is_not_review() {
                 origin: ReportOrigin::Agent,
                 summary: "查完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             2_000,
         )

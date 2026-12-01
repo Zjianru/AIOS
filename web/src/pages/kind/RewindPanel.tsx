@@ -25,6 +25,9 @@ interface Props {
   onBack: () => void;
   onClose: () => void;
   onApply: (action: RewindAction) => void;
+  /** 任务对话里「恢复」连文件一起退；文案和提示由调用方给，四个动作不变。 */
+  restoreLabel?: string;
+  restoreHint?: string;
 }
 
 const ACTIONS: { action: RewindAction | 'cancel'; label: string; hint: string }[] = [
@@ -54,7 +57,14 @@ export function RewindPanel({
   onBack,
   onClose,
   onApply,
+  restoreLabel,
+  restoreHint,
 }: Props) {
+  const actions = ACTIONS.map((item) =>
+    item.action === 'restore'
+      ? { ...item, label: restoreLabel ?? item.label, hint: restoreHint ?? item.hint }
+      : item,
+  );
   const [listIndex, setListIndex] = useState(0);
   const [actionIndex, setActionIndex] = useState(0);
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -71,7 +81,7 @@ export function RewindPanel({
   const listRows = rows.length + 1;
 
   const runAction = (index: number) => {
-    const item = ACTIONS[index];
+    const item = actions[index];
     if (!item) return;
     if (item.action === 'cancel') {
       onBack();
@@ -97,7 +107,7 @@ export function RewindPanel({
       tabIndex={-1}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing) return;
-        const count = phase === 'list' ? listRows : ACTIONS.length;
+        const count = phase === 'list' ? listRows : actions.length;
         const setIndex = phase === 'list' ? setListIndex : setActionIndex;
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           event.preventDefault();
@@ -198,7 +208,7 @@ export function RewindPanel({
             <span className="mr-2 text-1 text-ink-3">{clockOf(selected.time)}</span>
             {firstLine(selected.text)}
           </div>
-          {ACTIONS.map((item, index) => {
+          {actions.map((item, index) => {
             const blocked = item.action === 'summarize-up-to' && upToBlocked;
             return (
               <div

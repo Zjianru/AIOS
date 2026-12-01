@@ -181,6 +181,7 @@ pub(crate) async fn run_gate_commands(
                 .to_owned(),
             tool_call: None,
             turn: 0,
+            sandbox: None,
         };
         let job_id = match registry.start(spec, true) {
             Ok(id) => id,
@@ -378,6 +379,7 @@ impl TaskRuntime {
                             origin: ReportOrigin::Executor,
                             summary: format!("写检查会话没开成：{error}"),
                             question: None,
+                            outside: Vec::new(),
                         },
                         Self::now(),
                     ),
@@ -438,6 +440,7 @@ impl TaskRuntime {
                         origin: ReportOrigin::Executor,
                         summary: format!("写检查任务书没送进去：{error}"),
                         question: None,
+                        outside: Vec::new(),
                     },
                     Self::now(),
                 ),

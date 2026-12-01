@@ -11,7 +11,9 @@ pub mod diff;
 pub mod file_references;
 mod fs;
 mod jobs;
+mod orphans;
 pub mod plugins;
+pub mod sandbox;
 mod session;
 mod skills;
 pub mod spill;
@@ -38,7 +40,9 @@ pub use jobs::{
     JobSettled, JobSettledCallback, JobSpec, JobStatus, JobToolCall, JobView, KILL_GRACE,
     MAX_WAIT_MS, RunningJob, TaskRegistry, command_env, render_model_delta,
 };
+pub use orphans::{OrphanCallback, OrphanProcess, OrphanScope, OrphanSweep};
 pub use plugins::{PluginId, PluginSwitches};
+pub use sandbox::CommandSandbox;
 pub use session::{
     FileVersion, ObservationPolicy, ObservedFile, SharedToolSession, SpillStore, ToolSessionState,
     WriteIntent,
@@ -87,6 +91,10 @@ pub type ToolFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// 本 crate 里 `session` 是工具会话状态模块，会话日志的 crate 要写全路径 `::session`。
 pub type SessionEventsReader = Arc<dyn Fn() -> Vec<::session::Event> + Send + Sync>;
 
+/// 写前补拍快照：写类工具、bash、起后台 job 之前各调一次，参数是本步的轮号。
+/// 钩子自己记失败（不挡执行）；工具层只负责在写之前把它叫上。
+pub type BeforeWriteSnapshot = Arc<dyn Fn(u64) + Send + Sync>;
+
 /// 一次工具调用的执行上下文。
 #[derive(Clone)]
 pub struct ToolContext {
@@ -103,6 +111,10 @@ pub struct ToolContext {
     write_scope: Option<PathBuf>,
     /// 第二个受控写入根（Office：<data>/library/office/<taskId>）；仍走同一 check_write。
     extra_write_scope: Option<PathBuf>,
+    /// 命令沙箱（D197）：Some = 这一步起的命令只写这些根，None = 不套（Kind、CLI、测试）。
+    command_sandbox: Option<CommandSandbox>,
+    /// 写前补拍快照；None = 不拍。
+    before_write_snapshot: Option<BeforeWriteSnapshot>,
     /// 本步属于哪一轮（后台命令按轮杀）；单独驱动工具时是 0。
     turn: u64,
 }
@@ -127,6 +139,8 @@ impl ToolContext {
             session_events: Arc::new(Vec::new),
             write_scope: None,
             extra_write_scope: None,
+            command_sandbox: None,
+            before_write_snapshot: None,
             turn: 0,
         }
     }
@@ -195,6 +209,29 @@ impl ToolContext {
     pub fn with_extra_write_scope(mut self, scope: Option<PathBuf>) -> Self {
         self.extra_write_scope = scope;
         self
+    }
+
+    /// 命令沙箱；None = 这条会话的命令不套沙箱。
+    pub fn with_command_sandbox(mut self, sandbox: Option<CommandSandbox>) -> Self {
+        self.command_sandbox = sandbox;
+        self
+    }
+
+    pub fn command_sandbox(&self) -> Option<&CommandSandbox> {
+        self.command_sandbox.as_ref()
+    }
+
+    /// 接上写前补拍钩子（服务按任务的影子快照填）。
+    pub fn with_before_write_snapshot(mut self, hook: Option<BeforeWriteSnapshot>) -> Self {
+        self.before_write_snapshot = hook;
+        self
+    }
+
+    /// 写之前补拍一次；没接钩子（Kind、CLI、测试）就什么也不做。
+    pub fn snapshot_before_write(&self) {
+        if let Some(hook) = &self.before_write_snapshot {
+            hook(self.turn);
+        }
     }
 
     pub fn extra_write_scope(&self) -> Option<&Path> {
@@ -424,6 +461,11 @@ pub trait Tool: Send + Sync {
     /// 归属的官方插件；None = 内置工具，总会按条件参与。
     fn plugin(&self) -> Option<crate::PluginId> {
         None
+    }
+
+    /// 这次调用会不会写盘（写类工具、bash、起后台 job）。批执行在调用前补拍快照。
+    fn writes(&self) -> bool {
+        false
     }
 
     /// 执行一次调用。实现方不 panic；失败用 is_error 表达。

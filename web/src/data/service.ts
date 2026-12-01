@@ -358,16 +358,26 @@ export async function compactThread(commandId: string): Promise<void> {
 }
 
 /** 回退菜单的候选（最后一次压缩之后、可见的用户消息，最新在下）。 */
-export async function rewindList(): Promise<RewindResponse> {
-  return post({ method: 'rewind', action: 'list' });
+export async function rewindList(taskId?: string): Promise<RewindResponse> {
+  return post({
+    method: 'rewind',
+    action: 'list',
+    ...(taskId === undefined ? {} : { taskId }),
+  });
 }
 
-/** 执行一个回退动作；被拒时服务端回可读原因。 */
+/** 执行一个回退动作；被拒时服务端回可读原因。taskId 只在任务对话里给。 */
 export async function rewindApply(
   action: 'restore' | 'summarize-from' | 'summarize-up-to',
   fromSeq: number,
+  taskId?: string,
 ): Promise<RewindResponse> {
-  return post({ method: 'rewind', action, fromSeq });
+  return post({
+    method: 'rewind',
+    action,
+    fromSeq,
+    ...(taskId === undefined ? {} : { taskId }),
+  });
 }
 
 export async function recheckRoot(): Promise<RootState> {

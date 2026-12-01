@@ -3,5 +3,7 @@ import type { RewindAction } from "./RewindAction";
 
 /**
  * 恢复/总结请求；fromSeq 是选中的那条用户消息的 seq。
+ *
+ * taskId 只在任务对话里给：根会话的恢复不带它。
  */
-export type RewindRequest = { action: RewindAction, fromSeq?: number | null, };
+export type RewindRequest = { action: RewindAction, fromSeq?: number | null, taskId?: string | null, };

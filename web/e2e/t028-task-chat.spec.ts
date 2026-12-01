@@ -344,6 +344,26 @@ test('Esc 停下这一轮：任务不算停、不出新卡，输入框还在', a
     await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
       timeout: 20_000,
     });
+    // Esc 只在真的有一轮在流式输出时才是「停下这一轮」；等 turn/start 还没 turn/end 再按。
+    await expect
+      .poll(
+        async () => {
+          const response = await apiPost(request, fixture, { method: 'task-read', taskId });
+          const body = (await response.json()) as {
+            events?: { type: string; data?: { turn?: number } }[];
+          };
+          let running: number | null = null;
+          for (const event of body.events ?? []) {
+            const turn = event.data?.turn;
+            if (typeof turn !== 'number') continue;
+            if (event.type === 'turn/start') running = turn;
+            if (event.type === 'turn/end' && running === turn) running = null;
+          }
+          return running !== null;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(true);
     await page.keyboard.press('Escape');
     await expect(pane.getByText(/停下了这一轮/)).toBeVisible({ timeout: 20_000 });
 

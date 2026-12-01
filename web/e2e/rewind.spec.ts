@@ -403,6 +403,8 @@ test('总结到这里为止：刷新/翻页后分隔还在原位，后续说话�
 
   await page.reload();
   await expect(input(page)).toBeVisible({ timeout: 20_000 });
+  // 刷新/重连时先在补事件；等连接恢复再量分隔位置。
+  await expect(page.getByText(/和内核的连接断了/)).toHaveCount(0, { timeout: 30_000 });
   const afterReload = page.locator('[data-kind="compaction"][data-manual="upTo"]');
   await expect(afterReload).toHaveCount(1, { timeout: 20_000 });
   const thirdReload = page.locator('[data-kind="user-bubble"]').filter({ hasText: '第三句' }).first();
@@ -437,6 +439,7 @@ test('总结到这里为止：刷新/翻页后分隔还在原位，后续说话�
   await expect(
     page.locator('[data-kind="user-bubble"]').filter({ hasText: '第一句' }),
   ).toHaveCount(1, { timeout: 60_000 });
+  await expect(page.getByText(/和内核的连接断了/)).toHaveCount(0, { timeout: 30_000 });
   const pagedDivider = await page
     .locator('[data-kind="compaction"][data-manual="upTo"]')
     .boundingBox();

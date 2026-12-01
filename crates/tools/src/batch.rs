@@ -53,6 +53,10 @@ async fn invoke<'a>(plan: &'a Planned<'_>, context: &'a ToolContext) -> ToolResu
     }
     match plan.tool {
         Some(tool) => {
+            // 会写盘的调用之前补拍一次快照；钩子自己记失败，不挡执行。
+            if tool.writes() {
+                context.snapshot_before_write();
+            }
             // T005.9：工具自己声明了单次调用时间上限时，超时返回 TOOL_TIMEOUT 错误结果
             // （照 DSH timeout-policy）。超时的是这一次工具调用，不影响本轮后续请求。
             let Some(timeout_ms) = tool.timeout_ms() else {

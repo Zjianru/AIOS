@@ -49,9 +49,12 @@ test('交付记录：任务页收起一行，展开五项；接受后那一行�
       'hello.txt 里的判重',
     );
     await expect(delivery(page).locator('[data-kind="delivery-changed"]')).toContainText(
-      '改了 1 个文件',
+      '改了 1 个文件 +1 −0',
     );
-    await expect(delivery(page).locator('[data-kind="delivery-changed"]')).toContainText('hello.txt');
+    // 不列文件清单：路径只在第二层提醒行里出现（这里没有提醒行）。
+    await expect(delivery(page).locator('[data-kind="delivery-changed"] .process-path')).toHaveCount(
+      0,
+    );
     await expect(delivery(page).locator('[data-kind="delivery-verdict"]')).toContainText(
       '未证明：没安排门任务',
     );

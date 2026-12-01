@@ -6,8 +6,10 @@ use rusqlite::Connection;
 
 use super::Store;
 use crate::{
-    AttemptEnd, AttemptId, ConversationId, EffectKind, EffectPayload, ModelChoice, NewReport,
-    NewTask, ReportOrigin, ReportState, Task, TaskError,
+    AttemptEnd, AttemptId, ConversationId, EffectKind, EffectPayload, LeftoverProcess,
+    MAX_LEFTOVER_COMMAND_CHARS, MAX_LEFTOVER_PROCESSES, MAX_OUTSIDE_ITEMS, MAX_OUTSIDE_PATH_CHARS,
+    MAX_OUTSIDE_SUGGESTION_CHARS, ModelChoice, NewReport, NewTask, OutsideChange, ReportOrigin,
+    ReportState, Task, TaskError,
 };
 
 const T0: i64 = 1_700_000_000_000;
@@ -57,6 +59,7 @@ fn report(state: ReportState, summary: &str) -> NewReport {
         },
         summary: summary.to_owned(),
         question: None,
+        outside: Vec::new(),
     }
 }
 
@@ -158,6 +161,7 @@ fn records_a_report_and_queues_relay_in_one_transaction() {
                 origin: ReportOrigin::Package,
                 summary: "缺 Exa key".to_owned(),
                 question: Some("要我去设置里填吗？".to_owned()),
+                outside: Vec::new(),
             },
             T0 + 2,
         )
@@ -380,6 +384,7 @@ fn rejects_invalid_report_fields() {
                 origin: ReportOrigin::Agent,
                 summary: " ".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         ),
@@ -394,6 +399,7 @@ fn rejects_invalid_report_fields() {
                 origin: ReportOrigin::Agent,
                 summary: "缺条件".to_owned(),
                 question: Some(" ".to_owned()),
+                outside: Vec::new(),
             },
             T0 + 2,
         ),
@@ -408,6 +414,7 @@ fn rejects_invalid_report_fields() {
                 origin: ReportOrigin::Agent,
                 summary: "缺条件".to_owned(),
                 question: Some("问".repeat(1001)),
+                outside: Vec::new(),
             },
             T0 + 2,
         ),
@@ -468,6 +475,7 @@ fn executor_and_waiting_reports_leave_the_attempt_open() {
                     origin,
                     summary: "执行者按事实写的报告".to_owned(),
                     question: None,
+                    outside: Vec::new(),
                 },
                 T0 + 2,
             )
@@ -591,4 +599,122 @@ fn accepts_a_report_for_a_new_attempt_after_a_stop() {
         loaded.latest_report().map(|report| report.state),
         Some(ReportState::Ready)
     );
+}
+#[test]
+fn outside_limits_are_enforced() {
+    let mut candidate = report(ReportState::Ready, "做完了");
+    assert!(candidate.validate().is_ok(), "没有 outside 的报告合法");
+    candidate.outside = vec![
+        OutsideChange {
+            path: "/tmp/a".to_owned(),
+            suggestion: "改一下".to_owned(),
+        };
+        MAX_OUTSIDE_ITEMS + 1
+    ];
+    assert!(matches!(
+        candidate.validate(),
+        Err(TaskError::OutsideTooMany(count)) if count == MAX_OUTSIDE_ITEMS + 1
+    ));
+
+    let mut candidate = report(ReportState::Ready, "做完了");
+    candidate.outside = vec![OutsideChange {
+        path: "x".repeat(MAX_OUTSIDE_PATH_CHARS + 1),
+        suggestion: "改一下".to_owned(),
+    }];
+    assert!(matches!(
+        candidate.validate(),
+        Err(TaskError::OutsidePathTooLong(1, length)) if length == MAX_OUTSIDE_PATH_CHARS + 1
+    ));
+
+    let mut candidate = report(ReportState::Ready, "做完了");
+    candidate.outside = vec![OutsideChange {
+        path: "/tmp/a".to_owned(),
+        suggestion: "x".repeat(MAX_OUTSIDE_SUGGESTION_CHARS + 1),
+    }];
+    assert!(matches!(
+        candidate.validate(),
+        Err(TaskError::OutsideSuggestionTooLong(1, length))
+            if length == MAX_OUTSIDE_SUGGESTION_CHARS + 1
+    ));
+
+    let mut candidate = report(ReportState::Ready, "做完了");
+    candidate.outside = vec![OutsideChange {
+        path: "  ".to_owned(),
+        suggestion: "改一下".to_owned(),
+    }];
+    assert!(matches!(
+        candidate.validate(),
+        Err(TaskError::OutsideEmptyPath(1))
+    ));
+}
+
+#[test]
+fn leftover_processes_are_stored_on_the_report_and_limits_hold() {
+    let (_directory, store) = open_store();
+    let (task, attempt) = task_with_attempt(&store);
+    let report_id = store
+        .record_report(
+            &task.id,
+            attempt,
+            report(ReportState::Ready, "做完了"),
+            T0 + 2,
+        )
+        .unwrap();
+    store
+        .set_report_leftover_processes(
+            &task.id,
+            &report_id,
+            vec![LeftoverProcess {
+                pid: 42,
+                command: "sleep 600".to_owned(),
+            }],
+        )
+        .unwrap();
+    let loaded = store.task(&task.id).unwrap().unwrap();
+    let stored = loaded.latest_report().unwrap();
+    assert_eq!(
+        stored.leftover_processes,
+        vec![LeftoverProcess {
+            pid: 42,
+            command: "sleep 600".to_owned(),
+        }]
+    );
+
+    let too_many = vec![
+        LeftoverProcess {
+            pid: 1,
+            command: "sleep 1".to_owned(),
+        };
+        MAX_LEFTOVER_PROCESSES + 1
+    ];
+    assert!(matches!(
+        store.set_report_leftover_processes(&task.id, &report_id, too_many),
+        Err(TaskError::LeftoverTooMany(count)) if count == MAX_LEFTOVER_PROCESSES + 1
+    ));
+    assert!(matches!(
+        store.set_report_leftover_processes(
+            &task.id,
+            &report_id,
+            vec![LeftoverProcess {
+                pid: 1,
+                command: "  ".to_owned(),
+            }],
+        ),
+        Err(TaskError::LeftoverEmptyCommand(1))
+    ));
+    let long = "x".repeat(MAX_LEFTOVER_COMMAND_CHARS + 1);
+    assert!(matches!(
+        store.set_report_leftover_processes(
+            &task.id,
+            &report_id,
+            vec![LeftoverProcess {
+                pid: 1,
+                command: long,
+            }],
+        ),
+        Err(TaskError::LeftoverCommandTooLong(1, chars)) if chars == MAX_LEFTOVER_COMMAND_CHARS + 1
+    ));
+    // 校验失败的报告不被改写：留下的仍是第一条。
+    let loaded = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(loaded.latest_report().unwrap().leftover_processes.len(), 1);
 }

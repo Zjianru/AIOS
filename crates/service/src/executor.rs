@@ -222,10 +222,10 @@ pub const THIN_WRITE_BASH_TOOLS: [&str; 35] = [
 /// 默认角色的规则（ThinAgent 的 policy_prompt，追加在系统提示末尾；Kind 不装）。
 ///
 /// bash 开关决定 shell/后台那一段的说法（D85）：关着时没有跑命令的手段；开着时
-/// 明说 bash 和后台任务在，且写集不约束它们——命令按用户的完全权限跑。
+/// 明说 bash 和后台任务在，且命令也只写得到任务的世界（D197）。
 fn thin_policy(bash: bool) -> String {
     let shell = if bash {
-        "You also have bash and the background job tools; the write scope does not constrain them, and commands run with the user's full permissions. Use them only for this task. You cannot delegate or ask a person a question directly."
+        "You also have bash and the background job tools; they can read anything but can only write inside the task's world, the same paths as write and edit. If a command is blocked from writing outside it, put the path and your suggestion in task_report's outside instead of trying to get around it; the program does not parse the sandbox's violation log, so only what you write there reaches the user. Use them only for this task. You cannot delegate or ask a person a question directly."
     } else {
         "You cannot run shell commands, start background work, delegate, or ask a person a question directly."
     };
@@ -233,11 +233,11 @@ fn thin_policy(bash: bool) -> String {
         "You are a ThinAgent: the execution carrier for one task. \
 The task's requirement and DoD are the whole scope; work inside them and inside the task's working directory.
 Work only inside this task's working directory and the paths its requirement names; never treat Kind's note as permission to read another path. Do not read other software's configuration, the keychain, key files, or AIOS's own source.
-When a tool refuses (no network, a blocked address, a missing capability), report blocked on the first step; do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser.
+When a tool refuses (no network, a blocked address, a missing capability), report blocked on the first step; do not reach the same thing another way through a different protocol, port, local service, relay, or the user's browser. A write refused because the path is outside the task's world is not that kind of refusal: put the path and your suggestion in task_report's outside and keep going with the rest.
 If the user says something outside this task's scope, asks for a different task, or asks to change the requirement or the DoD, call task_handback once with one sentence saying what exceeded the task; do not do that work yourself.
 If the user only thanks you or acknowledges the result, do not reply.
 You can read, search, load skills, keep a todo list, read the web, and call task_report or task_handback. \
-When the assignment has a write_scope, you also have write and edit, and they only work inside that scope; if what the user asks needs a path outside it, call task_handback instead of trying to get around it. \
+When the assignment has a write_scope, you also have write and edit, and they only work inside that scope; if what the user asks needs a path outside it, put the path and your suggestion in task_report's outside instead of trying to get around it. \
 {shell}
 Your ledger tools keep durable notes for a later attempt: task_ledger_note records a rejected approach with its reason, or what the next attempt should do when you stop or hand back; task_ledger_history reads all lines. Use a short topic; a new line with the same kind and topic replaces the old one. Record progress only through task_report, never in the ledger. \
 When the requirement, the DoD, or Kind's note names a specific tool, command, or approach (for example, \"take the date with the date command\"), that approach is part of the task scope: if this task does not have that tool or permission (for example bash is off), report blocked on the first step with exactly what is missing and what the user should do, and put that direct question in question when the user must decide; do not substitute another tool, do not simulate its output, and do not wait until the ready report to mention it. \
@@ -279,7 +279,7 @@ const AFTER_REPORT_STOP: &str =
 const HANDBACK_QUESTION: &str = "这超出了任务范围，要不要改任务？";
 
 /// 开了 bash 的写任务，结果卡上的固定说明（spec 故事 7；原文进卡数据，由结果卡渲染）。
-const BASH_NOTE: &str = "这个任务开了 bash，bash 的改动不在清单里";
+const BASH_NOTE: &str = "这个任务开了 bash：命令的改动也算在差异里";
 
 /// cwd 不是 git 仓库时开不了工作树的固定说明（卡上照实写）。
 const WORKTREE_NOT_A_REPO: &str = "这个目录不是 git 仓库，开不了工作树";
@@ -676,6 +676,7 @@ impl TaskRuntime {
             agent
                 .stop_background_jobs("AIOS 退出，后台命令一起停")
                 .await;
+            let _ = agent.reap_background_processes(tools::OrphanScope::All);
             host.shutdown().await;
         }
         self.session_relinquished.notify_waiters();
@@ -3399,6 +3400,7 @@ impl TaskRuntime {
                             origin: ReportOrigin::Executor,
                             summary: format!("接着做时任务会话没开成：{error}"),
                             question: None,
+                            outside: Vec::new(),
                         },
                         Self::now(),
                     ),
@@ -3898,8 +3900,19 @@ impl TaskRuntime {
                     return false;
                 }
             };
-        self.record_attempt_trace(&task, attempt_id, &trigger);
+        let attempt_trace = self.record_attempt_trace(&task, attempt_id, &trigger);
         self.record_attempt_rules(&task.id, attempt_id);
+        // 任务开始拍一次影子快照（只读任务没有根，返回空）；失败照实记，不挡开跑。
+        if let Err(error) = crate::snapshot::begin(&self.data_dir, &task) {
+            eprintln!("任务 {} 的开始快照没拍成：{error}", task.id);
+            crate::sandbox_ops::snapshot_failed_at_attempt(
+                &task.id,
+                attempt_id,
+                &attempt_trace,
+                "begin",
+                &error,
+            );
+        }
         let assignment = self.assignment_text(&task, false);
         let opened = self
             .open_attempt(&task, attempt_id, prepared, assignment)
@@ -3932,6 +3945,7 @@ impl TaskRuntime {
                             origin: ReportOrigin::Executor,
                             summary: format!("任务会话没开成：{error}"),
                             question: None,
+                            outside: Vec::new(),
                         },
                         Self::now(),
                     ),
@@ -4014,6 +4028,7 @@ impl TaskRuntime {
                         origin: ReportOrigin::Executor,
                         summary: format!("任务派发没送进 ThinAgent：{error}"),
                         question: None,
+                        outside: Vec::new(),
                     },
                     Self::now(),
                 ),
@@ -4061,6 +4076,7 @@ impl TaskRuntime {
                     origin: ReportOrigin::Package,
                     summary,
                     question: None,
+                    outside: Vec::new(),
                 },
                 Self::now(),
             ),
@@ -4293,6 +4309,76 @@ impl TaskRuntime {
                 .join("office")
                 .join(task.id.as_str()),
         );
+        // 命令沙箱的世界 = 任务自己的工作目录 + 写集 + Office 第二个根（D197）。
+        // 只读任务没有写根：命令也没有写的地方（这些任务本来就没有 bash）。
+        let mut sandbox_roots = Vec::new();
+        let mut task_temp_dir = None;
+        if let Some(scope) = agent_config.write_scope.clone() {
+            sandbox_roots.push(task.effective_cwd().to_path_buf());
+            sandbox_roots.push(scope);
+            if let Some(extra) = agent_config.extra_write_scope.clone() {
+                sandbox_roots.push(extra);
+            }
+            // D199：每件任务一个临时目录（任务数据目录下）；TMPDIR 和包缓存指过去，
+            // 写只多放这一个；它不在快照的根里，所以不进快照/交付差异。
+            let temp = self
+                .data_dir
+                .join("tasks")
+                .join(task.id.as_str())
+                .join("tmp");
+            if let Err(error) = std::fs::create_dir_all(&temp) {
+                eprintln!("任务 {} 的临时目录没建成：{error}", task.id);
+            }
+            sandbox_roots.push(temp.clone());
+            task_temp_dir = Some(temp);
+        }
+        let mut sandbox = tools::CommandSandbox::new(sandbox_roots);
+        if let Some(temp) = task_temp_dir {
+            sandbox = sandbox.with_temp_dir(temp);
+        }
+        agent_config.command_sandbox = Some(sandbox);
+        // 写类工具/bash/起后台 job 之前补拍一次快照；失败只记日志和 ops，不挡执行。
+        // 会话 id 在 Agent::open 之后填进来：ops 的 trace 要挂到这次 Attempt 的会话树上。
+        let session_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        {
+            let data_dir = self.data_dir.clone();
+            let snapshot_task = task.clone();
+            let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+            let session_slot = Arc::clone(&session_slot);
+            agent_config.before_write_snapshot = Some(std::sync::Arc::new(move |turn| {
+                let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Err(error) = crate::snapshot::touch(&data_dir, &snapshot_task, turn) {
+                    eprintln!("任务 {} 的写前快照没拍成：{error}", snapshot_task.id);
+                    let session = session_slot
+                        .lock()
+                        .map(|slot| slot.clone())
+                        .unwrap_or_default();
+                    crate::sandbox_ops::snapshot_failed_for_turn(
+                        snapshot_task.id.as_str(),
+                        session.as_deref(),
+                        turn,
+                        attempt_id,
+                        "touch",
+                        &error,
+                    );
+                }
+                drop(guard);
+            }));
+        }
+        // 进程内写工具被程序拒绝（WRITE_OUT_OF_SCOPE）→ aios.sandbox.write_denied。
+        {
+            let task_id = task.id.clone();
+            agent_config.tool_result_hook =
+                Some(std::sync::Arc::new(move |session, turn, call, result| {
+                    crate::sandbox_ops::on_tool_result(
+                        task_id.as_str(),
+                        session,
+                        turn,
+                        call,
+                        result,
+                    );
+                }));
+        }
         agent_config.identity_prompt = Some(
             "You are AIOS's executor: you investigate and implement the task Kind hands you."
                 .to_owned(),
@@ -4384,7 +4470,17 @@ impl TaskRuntime {
         .await
         .map_err(|error| error.to_string())?;
         register_attempt_session(&self.store, task, attempt_id, agent.id().as_str());
-        Ok(ServiceHost::new(agent))
+        if let Ok(mut slot) = session_slot.lock() {
+            *slot = Some(agent.id().as_str().to_owned());
+        }
+        // 任务对话的恢复连文件一起退（按这之前每一拍的快照）。
+        let data_dir = self.data_dir.clone();
+        let rewind_task = task.clone();
+        Ok(
+            ServiceHost::new(agent).with_file_rewind(std::sync::Arc::new(move |turn| {
+                crate::snapshot::restore_before_turn(&data_dir, &rewind_task, turn)
+            })),
+        )
     }
 
     /// 开写检查 Attempt 的会话：空目录、只读工具 + gate_checks_write、固定说明。
@@ -4439,6 +4535,124 @@ impl TaskRuntime {
         .map_err(|error| error.to_string())?;
         register_attempt_session(&self.store, gate, attempt_id, agent.id().as_str());
         Ok(ServiceHost::new(agent))
+    }
+
+    /// 任务当前 Attempt 的宿主还开着时给出来（任务对话的双 Esc 恢复要用）。
+    pub fn running_host_for_task(&self, task_id: &str) -> Option<Arc<ServiceHost>> {
+        let task = self.task(task_id).ok()?;
+        let attempt = task.latest_attempt()?;
+        self.running_for(&task.id, attempt.id)
+            .map(|running| running.host)
+    }
+
+    /// 任务对话的双 Esc 恢复：有宿主用宿主；结束了/停了的任务照 D82 接回原会话的那条路
+    /// 临时拉一个宿主，只退，不开新的一轮——不建 Attempt、任务状态不变。
+    ///
+    /// 菜单（List）只读会话日志，不用为看一眼菜单去开宿主。
+    pub(crate) async fn rewind_task(
+        self: &Arc<Self>,
+        request: crate::protocol::RewindRequest,
+    ) -> Result<crate::protocol::RewindResponse, ServiceError> {
+        let task_id = request
+            .task_id
+            .clone()
+            .ok_or_else(|| ServiceError::TaskUnavailable("没有指定任务".to_owned()))?;
+        if let Some(host) = self.running_host_for_task(&task_id) {
+            return host.rewind(request).await;
+        }
+        let task = self.task(&task_id)?;
+        let attempt = task
+            .latest_attempt()
+            .filter(|attempt| attempt.conversation.is_some())
+            .cloned()
+            .ok_or_else(|| {
+                ServiceError::TaskUnavailable(
+                    "这个任务没在跑，也没有可退的会话；文件也一起退不了".to_owned(),
+                )
+            })?;
+        if attempt.ended_at.is_none() {
+            return Err(ServiceError::TaskUnavailable(
+                "这个任务还在收尾，等它结束再退".to_owned(),
+            ));
+        }
+        if request.action == crate::protocol::RewindAction::List {
+            let events = self.attempt_session_events(&attempt)?;
+            return Ok(crate::protocol::RewindResponse {
+                messages: crate::rewind::candidates(&events),
+                applied: None,
+            });
+        }
+        let host = self.open_rewind_host(&task, &attempt).await?;
+        let response = host.rewind(request).await;
+        host.shutdown().await;
+        response
+    }
+
+    /// 读一个已结束 Attempt 的会话日志（只读，不抢写锁）。
+    fn attempt_session_events(
+        &self,
+        attempt: &Attempt,
+    ) -> Result<Vec<session::Event>, ServiceError> {
+        let conversation = attempt
+            .conversation
+            .as_ref()
+            .ok_or_else(|| ServiceError::TaskUnavailable("这个任务没有可退的会话".to_owned()))?;
+        let session_id = SessionId::parse(conversation.as_str()).map_err(|error| {
+            ServiceError::TaskUnavailable(format!("任务对话的会话 id 不合法：{error}"))
+        })?;
+        let snapshot = session::SessionStore::open_read_only(&self.data_dir, &session_id)
+            .map_err(|error| ServiceError::TaskUnavailable(format!("任务对话打不开：{error}")))?;
+        Ok(snapshot.events().to_vec())
+    }
+
+    /// 用已完成 Attempt 的会话开一个只用来恢复的宿主：走 open_thin 的原会话接回路径，
+    /// 不建 Attempt，也不进在跑表。
+    async fn open_rewind_host(
+        self: &Arc<Self>,
+        task: &Task,
+        attempt: &Attempt,
+    ) -> Result<Arc<ServiceHost>, ServiceError> {
+        let conversation = attempt
+            .conversation
+            .as_ref()
+            .map(|id| id.as_str())
+            .unwrap_or_default();
+        let resume = SessionId::parse(conversation).map_err(|error| {
+            ServiceError::TaskUnavailable(format!("任务对话的会话 id 不合法：{error}"))
+        })?;
+        // 刚结束的任务可能还在收尾：上一轮的宿主没让出会话写锁。轮询等它让出来，
+        // 最多 5 秒；还不让就照实说，别把「正在收尾」说成「退不了」。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match session::SessionStore::open(&self.data_dir, &resume) {
+                Err(session::SessionError::AlreadyOwned { .. })
+                    if std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(session::SessionError::AlreadyOwned { .. }) => {
+                    return Err(ServiceError::TaskUnavailable(
+                        "任务刚结束，原会话还在收尾；等它收完再退".to_owned(),
+                    ));
+                }
+                _ => break,
+            }
+        }
+        let prepared = self.prepare(task).map_err(|missing| {
+            let detail = missing
+                .iter()
+                .map(|item| item.as_str().to_owned())
+                .collect::<Vec<_>>()
+                .join("；");
+            ServiceError::TaskUnavailable(format!("原会话现在打不开：{detail}"))
+        })?;
+        let host = self
+            .open_thin(task, attempt.id, prepared, Some(resume))
+            .await
+            .map_err(|error| {
+                ServiceError::TaskUnavailable(format!("原会话没打开，退不了：{error}"))
+            })?;
+        Ok(Arc::new(host))
     }
 
     /// 一个 Attempt 的会话在本进程里还开着（task_status 要状态用）。
@@ -5421,7 +5635,7 @@ impl TaskRuntime {
         };
         // 第一条输入写明新范围：新 Attempt 的模型从这条消息知道现在能写哪里。
         let mut note = format!(
-            "AIOS：用户在 Kind 对话里同意把写入范围改成 {}（要求第 {version} 版）。先看当前的文件再继续；只在这个范围里写，范围外的调 task_handback。",
+            "AIOS：用户在 Kind 对话里同意把写入范围改成 {}（要求第 {version} 版）。先看当前的文件再继续；只在这个范围里写，范围外的写进 task_report 的 outside。",
             note_scope.display()
         );
         let ledger = self.ledger_section(&updated);
@@ -6136,6 +6350,9 @@ Kind 的补充（不算用户要求）：{note_text}"
         agent.cancel_with(session::AbortCause::User);
         // 开了 bash 的任务：后台命令也一起停，收到 SIGTERM 而不是留到任务结束之后（D85）。
         agent.stop_background_jobs(STOPPED_JOB_REASON).await;
+        // 进程组收不到的 setsid 后代再按跟踪收一遍；收不掉的挂到最近一份交付报告上。
+        let sweep = agent.reap_background_processes(tools::OrphanScope::All);
+        self.record_leftovers_on_delivery(&id, &sweep);
         self.cancel_background_limit(attempt_id);
         self.forget_running(running.host.agent().id().as_str());
         self.release_seat(task_id);

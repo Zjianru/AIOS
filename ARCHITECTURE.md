@@ -27,6 +27,7 @@ AIOS 是本地 agent 内核：会话日志是唯一事实来源，loop 只做驱
 - **tasks**：任务聚合（Task、Run、Attempt、报告、执行者写入的缺项）与 SQLite 存储（kv/task/effect）；持久效果表（launch/relay/停止 relay/delivery/notice/restart，同键合并、代次、退避、健康）、启动扫描（效果循环前把上次没结束的 Attempt 收成 reported/interrupted/not_opened，打断的排 restart，一次启动合并一条并记下本次打断的任务）、阶段派生（stopped/interrupted → 待补足条件）和席位计数（起跑预约 + 在跑集合，照 DSH WorkerSlots）；不依赖 agent 和 session。
 - **calendar**：日历库的数据层与纯规则：约定/版本/运行记录（SQLite，单写者、迁移、schema 版本）、RRULE 规则与注入时钟、复核与合并的纯逻辑；只依赖 rusqlite、serde、rrule、chrono、chrono-tz，不依赖 workspace 内其它 crate。服务层的运行时、送达、循环和页面协议在 service 里装配（见「日历」一节）。
 - **tools**：Tool 接口与 ToolSet、工具批执行（独占屏障/并行池/按模型顺序提交）、内置文件工具与观察策略、spill、后台 job、bash、canvas（画布）。
+- **procwatch**：macOS 后代进程跟踪（kqueue NOTE_FORK + p_puniqueid 定点扫表 + 按 uniqueid 核对后冻结/SIGKILL），补进程组收不到的 setsid 后代；不依赖其他内部 crate。它是 workspace 里唯一不继承 `unsafe_code = "forbid"` 的 crate：kqueue/libproc 没有安全封装，unsafe 只允许出现在私有 sys 模块，公开接口都是安全函数。
 - **agent**：轮次驱动、收件箱、能力注册表与各能力实现；唯一产品组装入口是 Agent::open；Agent::select 写 session/model 并只改下一轮。
 - **agent 能力**：compaction（自动/溢出/手动）、prune、instructions、skill、todo、ask、spill、reminder、jobs。
 - **credentials**：Keyring 真恢复；age 加密整份存储（0600/0700）、age 身份文件作钥匙（换位置/指回/重新开始）、连接描述不含 key 正文、每请求签发并只追加签发记录、变化通知；数据目录配置只存钥匙位置。model::CredentialSource 是模型出站的凭证接缝：每次 stream 前 issue 一次、只用一次；此后还带 auth_header（连接上记住的单头，None = 两个都发）与 remember_auth_header（适配器学到单头后回报产品层写回连接）；聊天这一路由 CLI 的 KeyringCredentialSource 写回（service 经 model_factory 注入同一个实现）。
@@ -76,7 +77,8 @@ AIOS 是本地 agent 内核：会话日志是唯一事实来源，loop 只做驱
 - agent → model、session、tools
 - replay → model、session
 - monitor → session
-- tools → model、session
+- tools → model、session、procwatch
+- procwatch 不依赖其他内部 crate
 - session → model
 - credentials 不依赖其他内部 crate
 - model 不依赖其他内部 crate

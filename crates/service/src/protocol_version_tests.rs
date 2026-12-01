@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_58() {
+fn protocol_version_is_60() {
     assert_eq!(
-        PROTOCOL_VERSION, 58,
-        "协议 58：MonitorSnapshotResponse.personalRings（个人任务的环）；57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        PROTOCOL_VERSION, 60,
+        "协议 60：RewindRequest.taskId（任务对话的恢复连文件一起退）；59 是 RewindApplied.files（恢复文件后的照实说明），58 是 MonitorSnapshotResponse.personalRings（个人任务的环），57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
     );
 }
 

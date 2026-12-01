@@ -25,6 +25,9 @@ pub struct ServiceHost {
     /// 串行化发送受理：并发同 requestId 时一次进、其余拿到 durable 判重。
     send_lock: tokio::sync::Mutex<()>,
     forward: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 恢复时连文件一起退（任务对话按影子快照；Kind 没有）。
+    file_rewind:
+        Option<Arc<dyn Fn(u64) -> Result<crate::snapshot::RestoreReport, String> + Send + Sync>>,
 }
 
 impl ServiceHost {
@@ -66,7 +69,19 @@ impl ServiceHost {
             events,
             send_lock: tokio::sync::Mutex::new(()),
             forward: Mutex::new(Some(forward)),
+            file_rewind: None,
         }
+    }
+
+    /// 接上「恢复连文件一起退」：闭包按目标轮号回退文件并给照实说明。
+    pub fn with_file_rewind(
+        mut self,
+        file_rewind: Arc<
+            dyn Fn(u64) -> Result<crate::snapshot::RestoreReport, String> + Send + Sync,
+        >,
+    ) -> Self {
+        self.file_rewind = Some(file_rewind);
+        self
     }
 
     /// 选模型（下一轮生效；正在跑的请求不受影响）。
@@ -360,11 +375,36 @@ impl ServiceHost {
         }
         let events = self.agent.session_events_from(0);
         crate::rewind::validate(&events, from_seq, request.action)?;
+        let target_turn = events
+            .iter()
+            .find(|event| event.seq == from_seq)
+            .and_then(|event| match &event.kind {
+                session::EventKind::UserMessage { turn, .. } => Some(*turn),
+                _ => None,
+            });
         let outcome = match request.action {
             RewindAction::Restore => self.agent.rewind_restore(from_seq).await?,
             RewindAction::SummarizeFrom => self.agent.rewind_summarize_from(from_seq).await?,
             RewindAction::SummarizeUpTo => self.agent.rewind_summarize_up_to(from_seq).await?,
             RewindAction::List => unreachable!("list 在上面已返回"),
+        };
+        let files = match (&self.file_rewind, target_turn, request.action) {
+            (Some(restore), Some(turn), RewindAction::Restore) => Some(match restore(turn) {
+                Ok(report) if !report.errors.is_empty() => format!(
+                    "文件只退回一部分（{} 个根）；没退成的：{}；被 git 忽略的文件不退，发到外面的退不回",
+                    report.roots,
+                    report.errors.join("；")
+                ),
+                Ok(report) if report.roots == 0 => {
+                    "文件没有要退的改动；被 git 忽略的文件不退，发到外面的退不回".to_owned()
+                }
+                Ok(report) => format!(
+                    "文件退回到那一步之前（{} 个根）；被 git 忽略的文件不退，发到外面的退不回",
+                    report.roots
+                ),
+                Err(error) => format!("文件没退成：{error}"),
+            }),
+            _ => None,
         };
         Ok(RewindResponse {
             messages: Vec::new(),
@@ -373,6 +413,7 @@ impl ServiceHost {
                 checkpoint_seq: outcome.checkpoint_seq,
                 start_seq: outcome.start_seq,
                 end_seq: outcome.end_seq,
+                files,
             }),
         })
     }

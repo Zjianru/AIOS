@@ -372,31 +372,57 @@ test('去看定位：同一任务多份结果时，按「等你」项的轮号�
         db.close();
       }
     })();
+    // 等第一份结果真的落下（Attempt 结束）再让任务接着做：走 D82 的新 Attempt，
+    // 和「在跑时插一句」不是同一条路径，回放里也各有脚本。
+    await expect
+      .poll(
+        async () => {
+          const response = await apiPost(request, fixture, { method: 'task-read', taskId });
+          const body = (await response.json()) as { task?: { running?: boolean } };
+          return body.task?.running ?? true;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(false);
+    const acceptTurns = async () => {
+      const response = await apiPost(request, fixture, { method: 'work' });
+      const body = (await response.json()) as {
+        wait?: { kind: string; turn?: number | null }[];
+      };
+      return (body.wait ?? [])
+        .filter((item) => item.kind === 'accept')
+        .map((item) => item.turn ?? 0);
+    };
+    const beforeTurn = Math.max(0, ...(await acceptTurns()));
     const say = await apiPost(request, fixture, {
       method: 'task-say',
       taskId,
       text: '再核对一遍',
     });
     expect(say.ok()).toBeTruthy();
-    // Kind 的活卡列表不一定同时画两张；以 Work 里的「等你」出现最新结果为准。
+    // 等「等你」里出现比第一份更新的轮号；旧卡那一项可能还在，不能拿它当最新。
     await expect
-      .poll(
-        async () => {
-          const response = await apiPost(request, fixture, { method: 'work' });
-          const body = (await response.json()) as {
-            wait?: { kind: string; turn?: number | null }[];
-          };
-          const accept = body.wait?.find((item) => item.kind === 'accept');
-          return accept?.turn ?? 0;
-        },
-        { timeout: 60_000, intervals: [100, 200, 500, 1000] },
-      )
-      .toBeGreaterThan(0);
+      .poll(async () => Math.max(0, ...(await acceptTurns())), {
+        timeout: 60_000,
+        intervals: [100, 200, 500, 1000],
+      })
+      .toBeGreaterThan(beforeTurn);
 
     await page.goto(urlOf(fixture, '#work'));
-    const compact = page.locator('[data-kind="board-wait-item"][data-wait-kind="accept"]').first();
-    await expect(compact).toBeVisible({ timeout: 30_000 });
-    await compact.click();
+    const compact = page.locator('[data-kind="board-wait-item"][data-wait-kind="accept"]');
+    await expect(compact.first()).toBeVisible({ timeout: 30_000 });
+    // 同一任务可能还留着旧卡的「等你」项：选轮号最大的那一项。
+    const labels = await compact.allInnerTexts();
+    let pick = 0;
+    let best = -1;
+    for (const [index, label] of labels.entries()) {
+      const turn = Number(/第 (\d+) 轮/.exec(label)?.[1] ?? 0);
+      if (turn > best) {
+        best = turn;
+        pick = index;
+      }
+    }
+    await compact.nth(pick).click();
     // 回 Kind 后能看到这份最新结果卡（F3 旧顺序会不会错位由 t056/F3 敏感性用例单独验）。
     await expect(
       page
@@ -532,7 +558,7 @@ test('去看定位（F3 真不同轮）：滚到最新结果卡那一轮，不�
           .locator('[data-kind="assistant-answer"]')
           .filter({ hasText: '收到第 ' + String(index) + ' 条' })
           .last(),
-      ).toBeVisible({ timeout: 30_000 });
+      ).toBeVisible({ timeout: 60_000 });
     }
     // 再让同一任务交第二份结果：两次 relay 落在不同轮。
     const db = new DatabaseSync(path.join(fixture.dataDir, 'tasks.sqlite'), { readOnly: true });

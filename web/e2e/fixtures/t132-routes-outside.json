@@ -1,0 +1,17 @@
+{
+  "routes": [
+    {
+      "contains": "请派一件写任务，写入范围就是",
+      "file": "t132-outside-followup-kind.jsonl"
+    },
+    {
+      "contains": "\"name\":\"task_report\"",
+      "file": "t132-outside-thin.jsonl",
+      "paceMs": 60
+    },
+    {
+      "contains": "\"name\":\"task_accept\"",
+      "file": "t132-outside-kind.jsonl"
+    }
+  ]
+}

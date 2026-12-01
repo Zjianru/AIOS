@@ -13,7 +13,6 @@ use tasks::{
 use ts_rs::TS;
 
 use crate::protocol::TaskReadGateCheck;
-use crate::result_cards;
 
 /// 一条有颜色的事实行；颜色由程序定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -26,6 +25,18 @@ pub struct DeliveryLine {
     pub at: Option<i64>,
 }
 
+/// 交付第二层的一行：程序按后果挑，不按数量（D197 ④）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryAttention {
+    /// removed / overwritten / outside
+    pub kind: String,
+    pub path: String,
+    /// 世界外的建议；其余两种没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
 /// 交了什么。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -34,9 +45,75 @@ pub struct DeliveryWhat {
     pub at: i64,
     pub attempt: u64,
     pub version: u32,
-    /// None = 只读调查任务；Some(空数组) = 写任务但没记录到改动。
+    /// 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件；世界外那条另行追加。
+    pub attention: Vec<DeliveryAttention>,
+    /// None = 只读调查任务；Some(空数组) = 写任务但没记录到改动（旧字段，保留兼容）。
     pub changed: Option<Vec<String>>,
+    /// 交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
+    #[serde(
+        rename = "changedLine",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub changed_line: Option<String>,
+    /// 任务结束时没收掉的进程一行；空 = 没有记录到。只进交付事实和 Kind 读的文本，不进结果卡。
+    #[serde(
+        rename = "leftoverLine",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub leftover_line: Option<String>,
     pub bash: bool,
+}
+
+/// 交付事实里「没收掉的进程」一行：pid + 命令；命令太长只截展示，不改存下的原样。
+fn leftover_line(processes: &[tasks::LeftoverProcess]) -> Option<String> {
+    if processes.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(processes.len());
+    for process in processes {
+        let mut command: String = process.command.chars().take(120).collect();
+        if process.command.chars().count() > 120 {
+            command.push('…');
+        }
+        parts.push(format!("pid {} · {command}", process.pid));
+    }
+    Some(format!(
+        "任务结束时没收掉的进程（{} 个）：{}",
+        processes.len(),
+        parts.join("；")
+    ))
+}
+
+/// 第二层一行给 Kind 读的固定说法（和结果卡、交付记录同一句）。
+fn attention_text(item: &DeliveryAttention) -> String {
+    match item.kind.as_str() {
+        "overwritten" => format!("整个覆盖了 {}（不是这个任务建的）", item.path),
+        "outside" => format!(
+            "{} 在任务的世界外面，没改。它建议：{}",
+            item.path,
+            item.suggestion.as_deref().unwrap_or("")
+        ),
+        _ => format!("删掉了 {}（不是这个任务建的）", item.path),
+    }
+}
+
+/// 从交付差异挑第二层：开始快照里就有的文件被删掉、或整个内容被换掉。
+pub(crate) fn attention_of(diff: &crate::snapshot::DiffSummary) -> Vec<DeliveryAttention> {
+    diff.removed_or_overwritten()
+        .into_iter()
+        .map(|file| DeliveryAttention {
+            kind: if file.deleted {
+                "removed"
+            } else {
+                "overwritten"
+            }
+            .to_owned(),
+            path: file.path.clone(),
+            suggestion: None,
+        })
+        .collect()
 }
 
 /// 程序门的逐条检查。
@@ -112,21 +189,21 @@ impl DeliveryRecord {
             self.what.attempt,
             clock(self.what.at)
         ));
-        match &self.what.changed {
-            Some(changed) if changed.is_empty() => {
-                out.push("没有记录到改过的文件".to_owned());
+        for item in &self.what.attention {
+            out.push(attention_text(item));
+        }
+        match &self.what.changed_line {
+            Some(line) => out.push(line.clone()),
+            None if self.what.changed.is_none() => {
+                out.push("调查任务：没有改动清单".to_owned());
             }
-            Some(changed) => {
-                out.push(format!(
-                    "改了 {} 个文件：{}",
-                    changed.len(),
-                    changed.join("、")
-                ));
-            }
-            None => out.push("调查任务：没有改动清单".to_owned()),
+            None => out.push("没有记录到改动的快照".to_owned()),
         }
         if self.what.bash {
-            out.push("开了 bash：清单只含写、改工具做的改动".to_owned());
+            out.push("开了 bash：命令的改动也算在差异里".to_owned());
+        }
+        if let Some(line) = &self.what.leftover_line {
+            out.push(line.clone());
         }
         out.push("用途：没有记录".to_owned());
         out.push("依据什么：".to_owned() + &self.basis.version.text);
@@ -225,10 +302,37 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
     } else {
         line("等你接受", "wait")
     };
-    let changed = task
-        .write_scope
-        .as_ref()
-        .map(|_| result_cards::changed_files(data_dir, task));
+    // 交付差异按开始快照和当前工作树比（命令改的也算）；
+    // 旧的「从写类工具事件取 changed_files」不再作为来源。
+    let diff = crate::snapshot::diff_from_start(data_dir, task);
+    let changed = task.write_scope.as_ref().map(|_| {
+        diff.files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>()
+    });
+    let changed_line = task.write_scope.as_ref().map(|_| {
+        diff.changed_line().unwrap_or_else(|| {
+            if crate::snapshot::has_start_snapshot(data_dir, task) {
+                "没有改动".to_owned()
+            } else {
+                "没有记录到改动的快照".to_owned()
+            }
+        })
+    });
+    let mut attention = if task.write_scope.is_some() {
+        attention_of(&diff)
+    } else {
+        Vec::new()
+    };
+    // 世界外那条：task_report 里写的路径 + 建议；只读任务也可能有。
+    for change in &anchor.outside {
+        attention.push(DeliveryAttention {
+            kind: "outside".to_owned(),
+            path: change.path.clone(),
+            suggestion: Some(change.suggestion.clone()),
+        });
+    }
     let history = history_for(task, gate, anchor);
     Some(DeliveryRecord {
         attempt,
@@ -239,7 +343,10 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
             at: sec(anchor.at),
             attempt,
             version,
+            attention,
             changed,
+            changed_line,
+            leftover_line: leftover_line(&anchor.leftover_processes),
             bash: task.bash,
         },
         basis: DeliveryBasis {

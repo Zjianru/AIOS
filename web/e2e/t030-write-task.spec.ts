@@ -1,7 +1,8 @@
 import { test, expect, type Page } from '@playwright/test';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { realpath } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
@@ -19,7 +20,7 @@ const TITLE = '把 hello.txt 的判重改成按 url';
 const WRITE_SCOPE = 'hello.txt';
 const ORIGINAL = 'hello from fixture\n';
 const CHANGED = 'hello from fixture\nurl: https://example.com/1\n';
-const BASH_NOTE = '这个任务开了 bash，bash 的改动不在清单里';
+const BASH_NOTE = '这个任务开了 bash：命令的改动也算在差异里';
 const NOT_A_REPO = '这个目录不是 git 仓库，开不了工作树';
 
 const urlOf = (fixture: KernelFixture, hash = '#kind') =>
@@ -166,9 +167,8 @@ test('写任务：点名直接派，卡「待你核」+清单只该文件；接�
     await expect(card.getByText('写任务')).toBeVisible();
     await expect(card.locator('[data-kind="task-state"]')).toHaveText('待你核');
     const changed = card.locator('[data-kind="task-changed"]');
-    await expect(changed).toContainText('改了 1 个文件（写入范围 hello.txt）');
-    await expect(changed.locator('.process-path')).toHaveCount(1);
-    await expect(changed.locator('.process-path')).toHaveText('hello.txt');
+    await expect(changed).toContainText('改了 1 个文件 +1 −0');
+    await expect(changed.locator('.process-path')).toHaveCount(0);
     await expect(card).not.toContainText('完成');
     await expect(card.getByRole('button', { name: '接受', exact: true })).toBeVisible();
 
@@ -251,7 +251,7 @@ test('写任务：没说改哪里时 Kind 先问并给具体路径；同意前�
     await expect(card).toBeVisible({ timeout: 30_000 });
     await expect(card.getByText('写任务')).toBeVisible();
     await expect(card.locator('[data-kind="task-changed"]')).toContainText(
-      '改了 1 个文件（写入范围 hello.txt）',
+      '改了 1 个文件 +1 −0',
     );
 
     // 同意之后只派了一次，而且带的就是问出来的那个路径。
@@ -305,9 +305,11 @@ test('写任务：越界卡住、文件没改；同意扩大后版本 2 在新�
       'utf8',
     );
     template = template.split('__TASK_ID__').join(taskId);
-    const kind2 = path.join(fixture.dataDir, 't030-kind-write2.jsonl');
+    // 回放脚本放任务世界外面：它属于测试，不属于任务的改动。
+    const artifacts = await mkdtemp(path.join(tmpdir(), 'aios-t030-expand-'));
+    const kind2 = path.join(artifacts, 't030-kind-write2.jsonl');
     await writeFile(kind2, template);
-    const routesPath = path.join(fixture.dataDir, 't030-routes-expand2.json');
+    const routesPath = path.join(artifacts, 't030-routes-expand2.json');
     await writeFile(
       routesPath,
       JSON.stringify({
@@ -340,9 +342,9 @@ test('写任务：越界卡住、文件没改；同意扩大后版本 2 在新�
     await expect(card).toBeVisible({ timeout: 40_000 });
     await expect(card.getByText('写任务')).toBeVisible();
     await expect(card.locator('[data-kind="task-changed"]')).toContainText(
-      '改了 1 个文件（写入范围 .）',
+      '改了 1 个文件 +1 −0',
     );
-    await expect(card.locator('[data-kind="task-changed"]')).toContainText('other.txt');
+    await expect(card.locator('[data-kind="task-changed"] .process-path')).toHaveCount(0);
     expect(await readText(path.join(fixture.dataDir, 'other.txt'))).toBe(
       'url: https://example.com/2\n',
     );
@@ -378,9 +380,9 @@ test('写任务页头：有写入范围写「写任务 · 写入范围 notes.md�
     const card = reviewCard(page);
     await expect(card).toBeVisible({ timeout: 30_000 });
     await expect(card.getByText('写任务')).toBeVisible();
-    await expect(card.locator('[data-kind="task-changed"]')).toContainText(
-      '改了 1 个文件（写入范围 notes.md）',
-    );
+    const changed = card.locator('[data-kind="task-changed"]');
+    await expect(changed).toContainText('整个覆盖了 notes.md（不是这个任务建的）');
+    await expect(changed).toContainText('改了 1 个文件 +1 −3');
 
     await card.getByRole('button', { name: /打开任务对话/ }).click();
     await expect(page).toHaveURL(/#taskchat:/);
@@ -390,6 +392,18 @@ test('写任务页头：有写入范围写「写任务 · 写入范围 notes.md�
     await expect(scope).toContainText('写任务 · 写入范围 notes.md');
     await expect(scope).not.toContainText('开了 bash');
     await expect(pane.getByText('调查任务 · 只读')).toHaveCount(0);
+
+    // 交付记录同一份事实：第二层提醒行 + 「改了 N 个文件 +a −b」，不列清单、不弹浮框。
+    const delivery = pane.locator('[data-kind="task-delivery"]');
+    await delivery.locator('[data-kind="delivery-toggle"]').click();
+    await expect(
+      delivery.locator('[data-kind="delivery-attention-overwritten"]'),
+    ).toContainText('整个覆盖了 notes.md（不是这个任务建的）');
+    await expect(delivery.locator('[data-kind="delivery-changed"]')).toContainText(
+      '改了 1 个文件 +1 −3',
+    );
+    await expect(delivery.locator('[data-kind="delivery-changed"] .process-path')).toHaveCount(0);
+    await expect(pane.locator('[data-kind="task-diff"], [data-kind="task-diff-pop"]')).toHaveCount(0);
   } finally {
     await fixture.close();
   }
@@ -409,7 +423,7 @@ test('bash 开关：打开后刷新还在；写任务 26 件、卡上说明；�
     await expect(toggle).toHaveAttribute('aria-checked', 'false');
     // 提醒照 spec 原文。
     await expect(section).toContainText(
-      '打开以后，写任务的 ThinAgent 能跑任意命令，写入范围管不住 bash。改动和后果由你自己承担。',
+      '打开以后，写任务的 ThinAgent 能跑任意命令；命令也只写得到任务的世界（自己的目录或项目工作树，加写集），读不受限，想改世界外的写进交付的 outside。',
     );
     await toggle.click();
     await expect(toggle).toHaveAttribute('aria-checked', 'true');
@@ -430,8 +444,8 @@ test('bash 开关：打开后刷新还在；写任务 26 件、卡上说明；�
     await expect(card).toBeVisible({ timeout: 40_000 });
     await expect(card).toContainText(BASH_NOTE);
     const changed = card.locator('[data-kind="task-changed"]');
-    await expect(changed).toContainText('改了 1 个文件（写入范围 hello.txt）');
-    await expect(changed.locator('.process-path')).toHaveCount(1);
+    await expect(changed).toContainText('改了 2 个文件 +2 −0');
+    await expect(changed.locator('.process-path')).toHaveCount(0);
     await expect(changed).not.toContainText('bash-output.txt');
     expect(await readText(path.join(fixture.dataDir, 'bash-output.txt'))).toBe('ran by bash\n');
 
@@ -485,7 +499,7 @@ test('工作树：ThinAgent 在工作树里改，原目录不动，卡上写工�
     const card = reviewCard(page);
     await expect(card).toBeVisible({ timeout: 40_000 });
     await expect(card.locator('[data-kind="task-changed"]')).toContainText(
-      '改了 1 个文件（写入范围 hello.txt）',
+      '改了 1 个文件 +1 −0',
     );
 
     const taskId = await taskIdOf(fixture);
@@ -540,9 +554,9 @@ test('Kind 没有写工具：让它改错字，它派写任务，文件由 ThinA
     const card = reviewCard(page);
     await expect(card).toBeVisible({ timeout: 40_000 });
     await expect(card.getByText('写任务')).toBeVisible();
-    await expect(card.locator('[data-kind="task-changed"]')).toContainText(
-      '改了 1 个文件（写入范围 hello.txt）',
-    );
+    const changed = card.locator('[data-kind="task-changed"]');
+    await expect(changed).toContainText('整个覆盖了 hello.txt（不是这个任务建的）');
+    await expect(changed).toContainText('改了 1 个文件 +1 −1');
     expect(await readText(path.join(fixture.dataDir, 'hello.txt'))).toBe(
       'hello from the fixture\n',
     );

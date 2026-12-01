@@ -69,6 +69,7 @@ fn add_report(
                 origin: tasks::ReportOrigin::Agent,
                 summary: summary.to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             now_ms(),
         )
@@ -99,6 +100,7 @@ fn add_report_with_session(
                 origin: tasks::ReportOrigin::Agent,
                 summary: summary.to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             now_ms(),
         )

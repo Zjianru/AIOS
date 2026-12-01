@@ -816,6 +816,7 @@ async fn dispatched_block_follows_task_stage_until_it_closes() {
                 origin: tasks::ReportOrigin::Agent,
                 summary: "查完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             1_800_000_000_200,
         )
@@ -1083,6 +1084,7 @@ async fn range_block_reads_task_stage_for_blocked_and_stopped_single_tasks() {
                 origin: tasks::ReportOrigin::Agent,
                 summary: "缺一个目录".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             now + 2,
         )
@@ -1180,6 +1182,7 @@ async fn range_block_for_dispatched_graph_closes_and_freezes_end() {
                     origin: tasks::ReportOrigin::Agent,
                     summary: format!("{} 做完了", child.title),
                     question: None,
+                    outside: Vec::new(),
                 },
                 now + 3 + index as i64,
             )

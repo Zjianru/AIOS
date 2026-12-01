@@ -63,6 +63,7 @@ fn reported_task(store: &Store) -> (Task, AttemptId) {
                 origin: ReportOrigin::Agent,
                 summary: "做完了".to_owned(),
                 question: None,
+                outside: Vec::new(),
             },
             T0 + 2,
         )

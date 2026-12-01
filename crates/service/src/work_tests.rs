@@ -55,6 +55,7 @@ fn report(state: ReportState, summary: &str, question: Option<&str>) -> NewRepor
         origin: ReportOrigin::Agent,
         summary: summary.to_owned(),
         question: question.map(str::to_owned),
+        outside: Vec::new(),
     }
 }
 

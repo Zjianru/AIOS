@@ -49,6 +49,7 @@ fn report(state: ReportState, summary: &str) -> NewReport {
         origin: ReportOrigin::Agent,
         summary: summary.to_owned(),
         question: None,
+        outside: Vec::new(),
     }
 }
 

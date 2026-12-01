@@ -147,6 +147,10 @@ pub type PreCompactionHook =
 /// 每步求值的授权工具名单；`None` = 这个会话不按能力授权收紧。
 pub type AuthorizedTools = Arc<dyn Fn() -> Option<BTreeSet<String>> + Send + Sync>;
 
+/// 一次工具结果交给服务记运维事件（写被拒）：会话 id、轮号、调用、结果。
+pub type ToolResultHook =
+    Arc<dyn Fn(&str, u64, &tools::ToolCall, &tools::ToolResult) + Send + Sync>;
+
 /// agent 的运行配置。默认值照 DSH 默认组合：agent-loop 的并发上限、
 /// compaction-basic 的阈值/保留/预留 token、bundle/base 的 spill 预算。
 #[derive(Clone)]
@@ -214,6 +218,12 @@ pub struct AgentConfig {
     pub write_scope: Option<PathBuf>,
     /// 第二个受控写入根（Office library）；None = 没有。
     pub extra_write_scope: Option<PathBuf>,
+    /// 命令沙箱（D197）：Some = 这个会话起的命令只写这些根；None = 不套（Kind、CLI）。
+    pub command_sandbox: Option<tools::CommandSandbox>,
+    /// 写前补拍快照；None = 不拍（Kind、CLI、测试）。
+    pub before_write_snapshot: Option<tools::BeforeWriteSnapshot>,
+    /// 工具结果回调；None = 不记（Kind、CLI、测试）。服务用它记 aios.sandbox.write_denied。
+    pub tool_result_hook: Option<ToolResultHook>,
     /// 每步向服务要记忆上下文；None = 这个会话不注入。
     pub memory_context: Option<MemoryContextProvider>,
     /// 记忆送达落账回调；None = 不记（CLI/测试）。
@@ -297,6 +307,9 @@ impl Default for AgentConfig {
             dynamic_block: None,
             write_scope: None,
             extra_write_scope: None,
+            command_sandbox: None,
+            before_write_snapshot: None,
+            tool_result_hook: None,
             memory_context: None,
             memory_delivery: None,
             memory_flashback: None,
@@ -803,6 +816,18 @@ impl Agent {
     /// 返回时这些任务已经不再跑（单个停不下来的留一条警告，不挡住其余任务）。
     pub async fn stop_background_jobs(&self, reason: &str) {
         self.inner.stop_background_jobs(reason).await;
+    }
+
+    /// 任务结束/停下时收进程组漏掉的 setsid 后代（照 Bun 的跟踪）。
+    ///
+    /// Settled 只收已结束的 job；All 连还在跑的后台任务一起收（停下、退出）。
+    pub fn reap_background_processes(&self, scope: tools::OrphanScope) -> tools::OrphanSweep {
+        self.inner.reap_background_processes(scope)
+    }
+
+    /// 运维事件接点：有收不掉的进程时回调（ops 接线用，参数带 pid 和命令）。
+    pub fn set_on_orphans(&self, callback: tools::OrphanCallback) {
+        self.inner.set_on_orphans(callback);
     }
 
     /// 收尾停：给这个会话打收尾标记，下一次工具调用只放行 task_report。

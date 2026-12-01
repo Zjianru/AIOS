@@ -241,6 +241,8 @@ mod signature_tests {
             version: 1,
             checks: Vec::new(),
             changed_count: None,
+            outside: Vec::new(),
+            leftover_processes: Vec::new(),
         }
     }
 
@@ -338,6 +340,7 @@ mod attempt_signature_tests {
                         origin: tasks::ReportOrigin::Agent,
                         summary: format!("第 {index} 轮"),
                         question: None,
+                        outside: Vec::new(),
                     },
                     now + index as i64,
                 )

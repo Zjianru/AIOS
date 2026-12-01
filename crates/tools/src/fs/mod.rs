@@ -102,7 +102,7 @@ pub(crate) fn resolve(context: &ToolContext, requested: &str) -> Result<Target, 
 ///
 /// `target` 必须是 `resolve` 出来的真实路径（存在的部分已 canonicalize），不是模型
 /// 给的原始串。None = 不限（Kind、CLI 照旧）。拒绝时码固定为 `WRITE_OUT_OF_SCOPE`，
-/// 文案固定，指明写入范围和交回方式。
+/// 文案固定：说清在世界外面，让模型写进 task_report 的 outside，不指向 task_handback。
 pub fn check_write(context: &ToolContext, target: &Path) -> Result<(), ToolFailure> {
     let Some(scope) = context.write_scope() else {
         return Ok(());
@@ -117,10 +117,7 @@ pub fn check_write(context: &ToolContext, target: &Path) -> Result<(), ToolFailu
     if !in_scope || in_git {
         return Err(ToolFailure::coded(
             "WRITE_OUT_OF_SCOPE",
-            format!(
-                "这个路径不在写入范围里（写入范围：{}）。要改范围外的，调 task_handback。",
-                scope.display()
-            ),
+            "写不了：这个路径在任务的世界外面。不用停，把想怎么改写进 task_report 的 outside，交付时用户看。".to_owned(),
         ));
     }
     Ok(())

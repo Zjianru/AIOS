@@ -63,6 +63,7 @@ fn ready_report() -> NewReport {
         origin: ReportOrigin::Agent,
         summary: "改完了".to_owned(),
         question: None,
+        outside: Vec::new(),
     }
 }
 
@@ -470,6 +471,7 @@ fn a_blocked_report_is_not_acceptable() {
                 origin: ReportOrigin::Agent,
                 summary: "缺一个链接样本".to_owned(),
                 question: Some("给我一条样本".to_owned()),
+                outside: Vec::new(),
             },
             T0 + 2,
         )

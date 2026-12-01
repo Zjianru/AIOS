@@ -537,6 +537,7 @@ async fn foreground_fast_settlement_without_wait_does_not_notify() {
                 label: "fast".to_owned(),
                 tool_call: None,
                 turn: 0,
+                sandbox: None,
             },
             true,
         )
@@ -595,6 +596,7 @@ async fn promote_after_settlement_still_notifies() {
                 label: "gated".to_owned(),
                 tool_call: None,
                 turn: 0,
+                sandbox: None,
             },
             true,
         )

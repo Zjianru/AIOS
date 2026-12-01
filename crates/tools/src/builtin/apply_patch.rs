@@ -42,6 +42,10 @@ impl Tool for ApplyPatchTool {
         "apply_patch"
     }
 
+    fn writes(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Create, update, delete, or move UTF-8 text files with one Codex-style patch; prefer it over multiple edit calls when a change spans several files or separated regions."
     }

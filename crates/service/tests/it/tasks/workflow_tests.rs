@@ -137,14 +137,10 @@ async fn an_out_of_scope_write_is_refused_unchanged_and_hands_back() {
     let attempt = task_row.latest_attempt().expect("Attempt").clone();
     let events = thin_events(fixture.data(), &attempt);
     let (text, error) = tool_result(&events, "call-write");
-    let scope = std::fs::canonicalize(&target).unwrap();
     assert_eq!(error, Some(true), "{text}");
     assert_eq!(
         text,
-        format!(
-            "Error: 这个路径不在写入范围里（写入范围：{}）。要改范围外的，调 task_handback。",
-            scope.display()
-        ),
+        "Error: 写不了：这个路径在任务的世界外面。不用停，把想怎么改写进 task_report 的 outside，交付时用户看。",
         "拒绝原文固定"
     );
     let code = events.iter().find_map(|event| match &event.kind {
@@ -178,6 +174,97 @@ async fn an_out_of_scope_write_is_refused_unchanged_and_hands_back() {
         attempt.end,
         Some(AttemptEnd::Reported),
         "交回结束这个 Attempt"
+    );
+}
+
+/// task_report 的 outside 逐条落进报告：路径 + 建议，读出的是报告里的原样。
+#[tokio::test]
+async fn task_report_outside_is_stored_with_path_and_suggestion() {
+    let fixture = Fixture::new().await;
+    fixture.router.push_thin(crate::common::tool_use_sse(
+        1,
+        "call-report",
+        "task_report",
+        &serde_json::json!({
+            "state": "ready",
+            "summary": "做完了",
+            "outside": [{
+                "path": "/Users/me/.config/other/app.conf",
+                "suggestion": "把日志级别从 debug 改成 info"
+            }]
+        })
+        .to_string(),
+    ));
+    fixture.router.push_thin(crate::common::text_sse("收到"));
+    let task = fixture.accept_write(false, "target.py").await;
+    wait_until("报告落库", || {
+        tasks_store(fixture.data())
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_report().cloned())
+            .is_some_and(|report| report.state == ReportState::Ready)
+    })
+    .await;
+
+    let report = tasks_store(fixture.data())
+        .task(&task.id)
+        .unwrap()
+        .unwrap()
+        .latest_report()
+        .cloned()
+        .unwrap();
+    assert_eq!(report.outside.len(), 1);
+    assert_eq!(report.outside[0].path, "/Users/me/.config/other/app.conf");
+    assert_eq!(report.outside[0].suggestion, "把日志级别从 debug 改成 info");
+
+    // 结果卡数据第二层：世界外那条带路径和建议（前端据此出「去做」）。
+    // 报告落库和 relay 到达是两拍，等 relay 真的到了再读。
+    let mut body = serde_json::Value::Null;
+    wait_until("ready relay", || {
+        relay_messages(&crate::common::read_root_events(fixture.data()))
+            .into_iter()
+            .find(|(_, relay)| relay["state"] == "ready")
+            .map(|(_, found)| {
+                body = found;
+            })
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        body["attention"],
+        serde_json::json!([{
+            "kind": "outside",
+            "path": "/Users/me/.config/other/app.conf",
+            "suggestion": "把日志级别从 debug 改成 info"
+        }]),
+        "{body}"
+    );
+
+    // 交付记录同一份事实（Kind 读的文本也照实说）。
+    let response = fixture
+        .host
+        .dispatch(Call::TaskDelivery(TaskDeliveryRequest {
+            task_id: task.id.as_str().to_owned(),
+        }))
+        .await
+        .expect("task-delivery");
+    let Response::TaskDelivery(response) = response else {
+        panic!("不是 task-delivery");
+    };
+    let delivery = response.delivery.expect("交付记录");
+    assert_eq!(delivery.what.attention.len(), 1);
+    assert_eq!(delivery.what.attention[0].kind, "outside");
+    assert_eq!(
+        delivery.what.attention[0].path,
+        "/Users/me/.config/other/app.conf"
+    );
+    assert!(
+        delivery.text().contains(
+            "/Users/me/.config/other/app.conf 在任务的世界外面，没改。它建议：把日志级别从 debug 改成 info"
+        ),
+        "{}",
+        delivery.text()
     );
 }
 
@@ -377,7 +464,7 @@ async fn a_bash_task_card_carries_the_fixed_note() {
     let body = &relays[0].1;
     assert_eq!(body["task"]["id"], task.id.as_str(), "{body}");
     assert_eq!(
-        body["bash_note"], "这个任务开了 bash，bash 的改动不在清单里",
+        body["bash_note"], "这个任务开了 bash：命令的改动也算在差异里",
         "说明原文进卡数据"
     );
 }
@@ -574,10 +661,7 @@ async fn a_worktree_task_runs_in_the_worktree_and_writes_only_there() {
         serde_json::json!(["app.py"]),
         "清单相对工作树里的 cwd：{ready}"
     );
-    assert_eq!(
-        ready["changed_line"], "改了 1 个文件（写入范围 app.py）",
-        "{ready}"
-    );
+    assert_eq!(ready["changed_line"], "改了 1 个文件 +1 −1", "{ready}");
 }
 
 /// cwd 不是 git 仓库：不开会话，进待补足条件，卡上写固定的说明。
@@ -735,14 +819,11 @@ async fn a_bash_write_task_card_notes_bash_and_lists_the_changes() {
 
     let (_, body) = ready_relay(&fixture).await;
     assert_eq!(
-        body["bash_note"], "这个任务开了 bash，bash 的改动不在清单里",
+        body["bash_note"], "这个任务开了 bash：命令的改动也算在差异里",
         "{body}"
     );
     assert_eq!(body["changed"], serde_json::json!(["a.py"]), "{body}");
-    assert_eq!(
-        body["changed_line"], "改了 1 个文件（写入范围 .）",
-        "{body}"
-    );
+    assert_eq!(body["changed_line"], "改了 1 个文件 +1 −0", "{body}");
     assert_eq!(body["card_state"], "review", "{body}");
 }
 
