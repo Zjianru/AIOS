@@ -3,4 +3,8 @@
 /**
  * apply 的回执：写了哪条事件、区间和（总结时的）checkpoint seq。
  */
-export type RewindApplied = { eventSeq: number, checkpointSeq?: number | null, startSeq: number, endSeq: number, };
+export type RewindApplied = { eventSeq: number, checkpointSeq?: number | null, startSeq: number, endSeq: number,
+/**
+ * 文件恢复的照实说明（任务对话有开始/每步快照时才有）。
+ */
+files?: string | null, };
