@@ -6,6 +6,11 @@
       "paceMs": 50
     },
     {
+      "contains": "接着做吧",
+      "file": "t054-thin-second-report.jsonl",
+      "paceMs": 60
+    },
+    {
       "contains": "\"name\":\"task_report\"",
       "file": "t054-thin-two-reports.jsonl",
       "paceMs": 60
