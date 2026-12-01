@@ -302,7 +302,9 @@ function ChangesPop({ slots }: { slots: TaskResultSlots }) {
               <div
                 key={file.path}
                 className="flex min-w-0 items-center gap-2 px-1 text-2 text-ink-2"
-                data-kind="task-diff-file"
+                data-kind={
+                  officeKindOf(file.path) !== null ? 'task-diff-office' : 'task-diff-file'
+                }
                 data-path={file.path}
               >
                 {officeKindOf(file.path) !== null ? (
@@ -321,7 +323,7 @@ function ChangesPop({ slots }: { slots: TaskResultSlots }) {
               <div
                 key={path}
                 className="flex min-w-0 items-center gap-2 px-1 text-2 text-ink-2"
-                data-kind="task-diff-file"
+                data-kind="task-diff-office"
                 data-path={path}
               >
                 <OfficeDeliverable path={path} />
