@@ -95,6 +95,96 @@ async fn settled_job_descendants_are_reaped_and_reported() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn settled_scope_reaps_its_tree_while_a_retained_job_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let context = session_context(dir.path(), data.path());
+    let registry = context.session().tasks();
+    // 已结算的 job：shell 起一个 sleep 后代就退出。
+    let settled_pid_file = dir.path().join("settled-child.pid");
+    let settled_command = format!(
+        "sleep 300 >/dev/null 2>&1 & echo $! > {file}",
+        file = settled_pid_file.display()
+    );
+    let started = run(
+        &BashTool::new(),
+        json!({
+            "description": "settled tree",
+            "command": settled_command,
+            "run_in_background": true
+        }),
+        &context,
+    )
+    .await;
+    assert!(!started.is_error, "{}", started.content);
+    let settled_job = extract_job_id(&started.content);
+    let read = registry
+        .wait_async(&settled_job, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(read.view.status.is_terminal(), "{read:?}");
+
+    // 保留中的 job：还在跑，带一个 setsid 后代。
+    let running_pid_file = dir.path().join("running-child.pid");
+    let running_command = format!(
+        "python3 -c 'import os,time; os.setsid(); time.sleep(300)' >/dev/null 2>&1 & echo $! > {file}; wait",
+        file = running_pid_file.display()
+    );
+    let started = run(
+        &BashTool::new(),
+        json!({
+            "description": "retained tree",
+            "command": running_command,
+            "run_in_background": true
+        }),
+        &context,
+    )
+    .await;
+    assert!(!started.is_error, "{}", started.content);
+    let retained_job = extract_job_id(&started.content);
+
+    let mut settled_pid = 0;
+    let mut running_pid = 0;
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&settled_pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            settled_pid = pid;
+        }
+        if let Ok(text) = std::fs::read_to_string(&running_pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            running_pid = pid;
+        }
+        if settled_pid != 0 && running_pid != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(settled_pid != 0 && running_pid != 0, "两个后代都要写 pid");
+
+    let sweep = registry.reap_orphans(OrphanScope::Settled);
+    assert!(sweep.leftovers.is_empty(), "{sweep:?}");
+    assert!(
+        sweep
+            .killed
+            .iter()
+            .any(|process| process.pid == settled_pid),
+        "已结算 job 的后代应被收掉：{sweep:?}"
+    );
+    assert!(alive(running_pid), "保留中的 job 的后代被误杀");
+    assert!(
+        registry
+            .output(&retained_job)
+            .is_ok_and(|read| read.view.status == JobStatus::Running),
+        "保留中的 job 应还在跑"
+    );
+
+    let _ = registry.reap_orphans(OrphanScope::All);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn settled_scope_leaves_a_running_job_alone_and_all_scope_reaps_it() {
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
