@@ -74,6 +74,17 @@ export async function startKernelFixture(
   if (options.t111Carries) {
     await seedT111ProjectCarries(dataDir);
   }
+  if (options.skillStore) {
+    // 能力页：data-dir/skills 下一个真技能；服务第一次读时登记（不预置 sqlite）。
+    const skill = path.join(dataDir, 'skills', 'demo');
+    await mkdir(skill, { recursive: true });
+    await writeFile(
+      path.join(skill, 'SKILL.md'),
+      '---\nname: demo\ndescription: 演示技能：看文件和版本。\n---\n\n# Demo\n\n读 `notes.md`，缺的写 `missing.md`，夹外写 `../outside.md`。\n',
+    );
+    await writeFile(path.join(skill, 'notes.md'), 'notes\n');
+    await writeFile(path.join(skill, 'run.sh'), '#!/bin/sh\necho demo\n');
+  }
   if (options.t073Cards) {
     await copyFile(
       path.join(FIXTURE_DIR, 't073-memory.sqlite'),

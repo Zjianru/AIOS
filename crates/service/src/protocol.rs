@@ -177,6 +177,12 @@ pub enum Call {
     MonitorTask(MonitorTaskRequest),
     /// T055.2：勾选后的组接受（每项带勾选那一刻看到的报告与版本）。
     TaskAcceptMany(TaskAcceptManyRequest),
+    /// 能力页：技能列表。
+    SkillList(SkillListRequest),
+    /// 能力页：一个技能的三标签事实。
+    SkillRead(SkillReadRequest),
+    /// 能力页：一个文件的正文/元数据。
+    SkillFileRead(SkillFileReadRequest),
     /// 记忆页读取（M02/M05/M11）：关于你/条目/日记/隔离区/做梦/搜索/小卡状态。
     MemoryRead(MemoryReadRequest),
     /// 记忆变更（M01/M03/M04/M10/M12/M13/M14；一次只改一个对象/一处动作）。
@@ -260,6 +266,9 @@ pub enum Response {
     SettingsUpdate(SettingsUpdateResponse),
     /// 执行默认红线值。
     ExecLinesUpdate(ExecSettingsView),
+    SkillList(SkillListResponse),
+    SkillRead(SkillReadResponse),
+    SkillFileRead(SkillFileReadResponse),
     VisionTest(VisionTestResponse),
     ScreenPermission(ScreenPermissionResponse),
     PackageStatus(PackageStatusResponse),
@@ -2492,6 +2501,250 @@ pub struct ActionActResponse {
     pub data: serde_json::Value,
 }
 
+/// 能力页：技能列表（不带参数）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillListRequest {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillListResponse {
+    pub skills: Vec<SkillRowView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillRowView {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "when")]
+    pub when_text: String,
+    pub source_kind: String,
+    pub managed: bool,
+    pub copies: u32,
+    pub uses: u64,
+    pub returned: u64,
+    pub has_upstream: bool,
+}
+
+/// 能力页：一个技能；place = origin / personal / project:<id>。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillReadRequest {
+    #[serde(rename = "skillId")]
+    pub skill_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillReadResponse {
+    pub skill: SkillReadView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillReadView {
+    pub id: String,
+    pub name: String,
+    pub place: String,
+    pub version: u32,
+    pub version_label: String,
+    pub source_kind: String,
+    pub managed: bool,
+    pub whole_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_file: Option<String>,
+    #[serde(rename = "when")]
+    pub when_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<ObjectNoteView>,
+    pub stats: SkillStatsView,
+    pub opens: Vec<String>,
+    pub files: Vec<SkillFileEntryView>,
+    pub missing: Vec<String>,
+    pub outside: Vec<String>,
+    pub copies: Vec<SkillCopyView>,
+    pub origin_versions: Vec<SkillVersionUsageView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<SkillUpstreamView>,
+    pub acts: Vec<SkillActView>,
+    pub rejected_acts: u64,
+    pub recent_uses: Vec<SkillUseView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUseView {
+    pub at: i64,
+    pub attempt_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    pub target_kind: String,
+    pub target_id: String,
+    pub version: u32,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillStatsView {
+    pub uses: u64,
+    pub returned: u64,
+    pub copies: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileEntryView {
+    pub path: String,
+    pub size: u64,
+    pub executable: bool,
+    pub binary: bool,
+    pub previewable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCopyView {
+    pub id: String,
+    pub place: String,
+    pub version: u32,
+    pub base_origin_version: u32,
+    pub whole_hash: String,
+    pub changes: Vec<SkillChangeView>,
+    pub versions: Vec<SkillCopyVersionUsageView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillChangeView {
+    pub version: u32,
+    pub previous_version: u32,
+    pub what: String,
+    pub why: String,
+    pub from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    pub at: i64,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillVersionUsageView {
+    pub version: u32,
+    pub whole_hash: String,
+    pub version_label: String,
+    pub created_at: i64,
+    pub uses: u64,
+    pub returned: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillCopyVersionUsageView {
+    pub version: u32,
+    pub whole_hash: String,
+    pub base_origin_version: u32,
+    pub created_at: i64,
+    pub uses: u64,
+    pub returned: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpstreamView {
+    pub id: i64,
+    pub from_version: u32,
+    pub to_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_commit: Option<String>,
+    pub version_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    pub title: String,
+    pub notes: String,
+    pub to_hash: String,
+    pub risky: u32,
+    pub files: Vec<SkillUpstreamFileView>,
+    pub touches: Vec<SkillUpstreamTouchView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpstreamFileView {
+    pub path: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_hash: Option<String>,
+    pub risky: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUpstreamTouchView {
+    #[serde(rename = "copyId")]
+    pub copy_id: String,
+    pub place: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillActView {
+    pub kind: String,
+    pub what: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_text: Option<String>,
+    pub file: String,
+    pub quote: String,
+    pub runs: Vec<String>,
+    pub stale: bool,
+}
+
+/// 能力页：按一版读一个文件；place 同 SkillReadRequest。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileReadRequest {
+    #[serde(rename = "skillId")]
+    pub skill_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileReadResponse {
+    pub file: SkillFileReadView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillFileReadView {
+    pub path: String,
+    pub size: u64,
+    pub executable: bool,
+    pub binary: bool,
+    pub previewable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// 服务协议版本：只增不改的对外面每次扩展都记在这里，Web ready 帧里带上。
 ///
 /// - 4：第一版；
@@ -2531,10 +2784,11 @@ pub struct ActionActResponse {
 /// - 59：RewindApplied 加 files（恢复文件后的照实说明；只增可选字段，旧页忽略）。
 /// - 60：RewindRequest 加 taskId（任务对话的双 Esc 恢复连文件一起退；只增可选字段，
 ///   旧页忽略，根会话不带它）。
+/// - 61：能力页读口——skill-list / skill-read / skill-file-read；只增，旧页忽略。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 60;
+pub const PROTOCOL_VERSION: u64 = 61;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

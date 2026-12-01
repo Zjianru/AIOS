@@ -63,6 +63,9 @@ import type { TaskSayResponse } from './generated/TaskSayResponse';
 import type { TaskStopResponse } from './generated/TaskStopResponse';
 import type { ToolKeyView } from './generated/ToolKeyView';
 import type { WorkResponse } from './generated/WorkResponse';
+import type { SkillListResponse } from './generated/SkillListResponse';
+import type { SkillReadResponse } from './generated/SkillReadResponse';
+import type { SkillFileReadResponse } from './generated/SkillFileReadResponse';
 import type { WebSearchReadResponse } from './generated/WebSearchReadResponse';
 
 // 页面从这里按名字取线上类型；类型本体只有 Rust 一份。
@@ -740,6 +743,39 @@ export async function monitorTask(
 
 export async function getWork(): Promise<WorkResponse> {
   return post({ method: 'work' });
+}
+
+/** 能力页：技能列表。 */
+export async function skillList(): Promise<SkillListResponse> {
+  return post({ method: 'skill-list' });
+}
+
+/** 能力页：一份 SkillRead（三标签共用）。 */
+export async function skillRead(
+  skillId: string,
+  place?: string,
+): Promise<SkillReadResponse> {
+  return post({
+    method: 'skill-read',
+    skillId,
+    ...(place ? { place } : {}),
+  });
+}
+
+/** 能力页：按一版读一个文件；大文件/二进制只回元数据。 */
+export async function skillFileRead(
+  skillId: string,
+  path: string,
+  place?: string,
+  version?: number,
+): Promise<SkillFileReadResponse> {
+  return post({
+    method: 'skill-file-read',
+    skillId,
+    path,
+    ...(place ? { place } : {}),
+    ...(version !== undefined ? { version } : {}),
+  });
 }
 
 /** 项目清单（页面和侧栏共用）。 */

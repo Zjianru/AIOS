@@ -73,6 +73,7 @@ export function AppShell() {
       scene !== 'kind' &&
       scene !== 'settings' &&
       scene !== 'taskchat' &&
+      scene !== 'ability' &&
       scene !== 'work' &&
       scene !== 'now' &&
       scene !== 'memory' &&

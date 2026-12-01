@@ -429,6 +429,11 @@ impl RootHost {
                 .file_references_list(request)
                 .await
                 .map(Response::FileReferencesList),
+            Call::SkillList(request) => self.skill_list(request).map(Response::SkillList),
+            Call::SkillRead(request) => self.skill_read(request).map(Response::SkillRead),
+            Call::SkillFileRead(request) => {
+                self.skill_file_read(request).map(Response::SkillFileRead)
+            }
             other => {
                 let guard = self.inner.lock().await;
                 match guard.as_ref() {

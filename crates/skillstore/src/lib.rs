@@ -35,9 +35,9 @@ pub use merge::{
     MergePlan, MergeResolution, MergeWrite,
 };
 pub use model::{
-    Change, ChangeAction, ChangeFrom, ChangeInput, Copy, FileChange, JudgedBy, LocalRoot,
-    ObjectNote, Origin, Place, Registration, SourceKind, UndoOutcome, UndoRecord, UsageStats,
-    UsageTarget,
+    Change, ChangeAction, ChangeFrom, ChangeInput, Copy, CopyVersion, FileChange, JudgedBy,
+    LocalRoot, ObjectNote, Origin, OriginVersion, Place, Registration, SkillUse, SourceKind,
+    UndoOutcome, UndoRecord, UsageStats, UsageTarget,
 };
 pub use store::{
     COPY_RECORDS_DIR, ORIGIN_RECORDS_DIR, SCHEMA_VERSION, SKILL_COPIES_DIR, SKILL_FILE,

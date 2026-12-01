@@ -14,9 +14,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::SkillStoreError;
 use crate::model::{
-    Change, ChangeAction, ChangeFrom, ChangeInput, Copy, FileChange, JudgedBy, LocalRoot,
-    ObjectNote, Origin, Place, Registration, SourceKind, UndoOutcome, UndoRecord, UsageStats,
-    UsageTarget,
+    Change, ChangeAction, ChangeFrom, ChangeInput, Copy, CopyVersion, FileChange, JudgedBy,
+    LocalRoot, ObjectNote, Origin, OriginVersion, Place, Registration, SkillUse, SourceKind,
+    UndoOutcome, UndoRecord, UsageStats, UsageTarget,
 };
 use crate::tree::{self, FileMeta};
 
@@ -40,7 +40,7 @@ pub const COPY_RECORDS_DIR: &str = "copy";
 /// 技能入口文件名。
 pub const SKILL_FILE: &str = "SKILL.md";
 /// 库结构版本；只增，旧程序不打开新库。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 const CREATE_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS skill_origin (
@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS skill_origin (
     note_text TEXT,
     note_written_at INTEGER,
     registered_at INTEGER NOT NULL,
-    entry_file TEXT
+    entry_file TEXT,
+    when_text TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_origin_version (
     origin_id TEXT NOT NULL,
@@ -265,7 +266,7 @@ CREATE TABLE IF NOT EXISTS skill_act_reject (
 ";
 
 const SELECT_ORIGIN: &str = "SELECT id, content_path, source_kind, version, version_label, \
-     whole_hash, managed, note_text, note_written_at, registered_at, entry_file FROM skill_origin";
+     whole_hash, managed, note_text, note_written_at, registered_at, entry_file, when_text FROM skill_origin";
 
 const SELECT_COPY: &str = "SELECT id, origin_id, slug, place_kind, project_id, content_path, \
      version, next_version, base_origin_version, created_at FROM skill_copy";
@@ -304,6 +305,12 @@ impl SkillStore {
                 "skill_origin",
                 "entry_file",
                 "ALTER TABLE skill_origin ADD COLUMN entry_file TEXT",
+            )?;
+            ensure_column(
+                &conn,
+                "skill_origin",
+                "when_text",
+                "ALTER TABLE skill_origin ADD COLUMN when_text TEXT",
             )?;
         }
         if version < SCHEMA_VERSION {
@@ -543,6 +550,99 @@ impl SkillStore {
                 Err(error)
             }
         }
+    }
+
+    /// 原件的版本记录，从旧到新。
+    pub fn origin_versions(&self, origin_id: &str) -> Result<Vec<OriginVersion>, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT origin_id, version, whole_hash, version_label, created_at              FROM skill_origin_version WHERE origin_id = ?1 ORDER BY version",
+        )?;
+        let rows = statement.query_map(params![origin_id], |row| {
+            Ok(OriginVersion {
+                origin_id: row.get(0)?,
+                version: u32_column(row.get(1)?, 1)?,
+                whole_hash: row.get(2)?,
+                version_label: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 一份复制版的版本记录，从旧到新。
+    pub fn copy_versions(&self, copy_id: &str) -> Result<Vec<CopyVersion>, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT copy_id, version, whole_hash, base_origin_version, created_at              FROM skill_copy_version WHERE copy_id = ?1 ORDER BY version",
+        )?;
+        let rows = statement.query_map(params![copy_id], |row| {
+            Ok(CopyVersion {
+                copy_id: row.get(0)?,
+                version: u32_column(row.get(1)?, 1)?,
+                whole_hash: row.get(2)?,
+                base_origin_version: u32_column(row.get(3)?, 3)?,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 一个技能所有版本/复制版合计的加载和打回次数。
+    pub fn skill_usage(&self, origin_id: &str) -> Result<UsageStats, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT event, COUNT(*) FROM skill_use              WHERE (target_kind = 'origin' AND target_id = ?1)                 OR (target_kind = 'copy' AND target_id IN                     (SELECT id FROM skill_copy WHERE origin_id = ?1))              GROUP BY event",
+        )?;
+        let rows = statement.query_map(params![origin_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut stats = UsageStats::default();
+        for row in rows {
+            let (event, count) = row?;
+            let count = u64::try_from(count)
+                .map_err(|_| SkillStoreError::CorruptData(format!("使用次数是负数: {count}")))?;
+            match event.as_str() {
+                "loaded" => stats.uses = count,
+                "returned" => stats.returned = count,
+                other => {
+                    return Err(SkillStoreError::CorruptData(format!(
+                        "使用记录里有不认识的事件: {other}"
+                    )));
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    /// 一个技能最近的使用流水，新的在前。
+    pub fn recent_uses(
+        &self,
+        origin_id: &str,
+        limit: u32,
+    ) -> Result<Vec<SkillUse>, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT at, attempt_id, task_id, target_kind, target_id, version, event, judged_by \
+             FROM skill_use \
+             WHERE (target_kind = 'origin' AND target_id = ?1) \
+                OR (target_kind = 'copy' AND target_id IN \
+                    (SELECT id FROM skill_copy WHERE origin_id = ?1)) \
+             ORDER BY at DESC, id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![origin_id, i64::from(limit)], |row| {
+            Ok(SkillUse {
+                at: row.get(0)?,
+                attempt_id: row.get(1)?,
+                task_id: row.get(2)?,
+                target_kind: row.get(3)?,
+                target_id: row.get(4)?,
+                version: u32_column(row.get(5)?, 5)?,
+                event: row.get(6)?,
+                judged_by: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// 一份复制版的改动，从旧到新。
@@ -1195,6 +1295,7 @@ fn decode_origin(row: &rusqlite::Row<'_>) -> rusqlite::Result<Origin> {
         note,
         registered_at: row.get(9)?,
         entry_file: row.get(10)?,
+        when_text: row.get(11)?,
     })
 }
 

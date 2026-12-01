@@ -388,7 +388,7 @@ impl SkillStore {
         }
 
         let mut installed = Vec::new();
-        for (selection, skill, final_name, _when) in planned {
+        for (selection, skill, final_name, when) in planned {
             let content = preview.package_path.join(&skill.scope_path);
             match selection.choice {
                 ImportChoice::New | ImportChoice::SaveAs => {
@@ -396,6 +396,7 @@ impl SkillStore {
                         &final_name,
                         &content,
                         &skill.entry_file,
+                        &when,
                         &preview.source,
                         at,
                     )?;
@@ -443,6 +444,7 @@ impl SkillStore {
         name: &str,
         content: &Path,
         entry_file: &Path,
+        when_text: &str,
         source: &SourceSpec,
         at: i64,
     ) -> Result<u32, SkillStoreError> {
@@ -460,8 +462,8 @@ impl SkillStore {
         let version_label = import_version_label(source);
         let conn = self.lock();
         conn.execute(
-            "UPDATE skill_origin SET version_label = ?1 WHERE id = ?2",
-            params![version_label, name],
+            "UPDATE skill_origin SET version_label = ?1, when_text = ?2 WHERE id = ?3",
+            params![version_label, when_text, name],
         )?;
         Ok(1)
     }

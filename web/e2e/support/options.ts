@@ -185,6 +185,8 @@ export interface FixtureOptions {
   t062TaskGraphs?: boolean;
   /// 两层图夹具（4 个叶子关 1 个 / 再拆一个后 5 个叶子）+ 一个单派在跑任务。
   t105TwoLayer?: 4 | 5;
+  /// 能力页夹具：data-dir/skills 下一个真技能（SKILL.md + 脚本 + 缺文件/夹外引用）。
+  skillStore?: boolean;
   /// T132.8：任务对话双 Esc 恢复文件（Kind 派写任务，ThinAgent 删掉 sub 后报 ready）。
   t132Rewind?: boolean;
   /// T132.6：交付里世界外一条 +「去做」（Kind 的下一轮按回放派一件写集为该路径的任务）。

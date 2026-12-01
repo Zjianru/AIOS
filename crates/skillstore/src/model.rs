@@ -122,6 +122,28 @@ pub struct Origin {
     pub registered_at: i64,
     /// 导入的非标准形状：正文入口文件（相对原件根）；标准 SKILL.md 是 Some("SKILL.md")。
     pub entry_file: Option<String>,
+    /// 导入时 Kind 补的「什么时候用」；标准 SKILL.md 也可以从 frontmatter 读。
+    pub when_text: Option<String>,
+}
+
+/// 原件的一个版本记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginVersion {
+    pub origin_id: String,
+    pub version: u32,
+    pub whole_hash: String,
+    pub version_label: String,
+    pub created_at: i64,
+}
+
+/// 复制版的一个版本记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyVersion {
+    pub copy_id: String,
+    pub version: u32,
+    pub whole_hash: String,
+    pub base_origin_version: u32,
+    pub created_at: i64,
 }
 
 /// 一份复制版。
@@ -349,6 +371,19 @@ impl JudgedBy {
             _ => None,
         }
     }
+}
+
+/// 一条使用流水（最近用到）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillUse {
+    pub at: i64,
+    pub attempt_id: String,
+    pub task_id: Option<String>,
+    pub target_kind: String,
+    pub target_id: String,
+    pub version: u32,
+    pub event: String,
+    pub judged_by: Option<String>,
 }
 
 /// 一版技能被用的次数。

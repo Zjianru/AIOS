@@ -118,6 +118,7 @@ mod session_host;
 mod session_select;
 mod settings_surface;
 mod skill_import;
+mod skill_read;
 mod status;
 mod vision_runtime;
 mod vision_tools;
