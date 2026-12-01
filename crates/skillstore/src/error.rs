@@ -26,6 +26,16 @@ pub enum SkillStoreError {
     MissingSnapshot { version: u32, path: PathBuf },
     #[error("改动记录不完整: {0}")]
     InvalidChange(String),
+    #[error("合并稿还有 {0} 处没解决")]
+    UnresolvedMerge(usize),
+    #[error("合并没有给这一处回填: {0}")]
+    MissingMergeResolution(PathBuf),
+    #[error("合并回填多了一个路径: {0}")]
+    UnexpectedMergeResolution(PathBuf),
+    #[error("合并后的文件里还有冲突标记: {0}")]
+    ConflictMarkersLeft(PathBuf),
+    #[error("合并路径不在技能文件夹里: {0}")]
+    UnsafeMergePath(PathBuf),
     #[error("复制版没有可撤销的改动")]
     NothingToUndo,
     #[error("复制版当前内容和上一版一样，没有改动可记")]

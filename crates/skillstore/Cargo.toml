@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 rusqlite.workspace = true
 serde.workspace = true
+# 三路合并的行级实现；只在 merge 模块用。
+diffy.workspace = true
 thiserror.workspace = true
 # 整份 sha256 与项目目录名。ring 已在 Cargo.lock（tools 用它算 spill 目录名），
 # Apache-2.0/ISC，macOS 与 Linux 都能用，不引新锁。

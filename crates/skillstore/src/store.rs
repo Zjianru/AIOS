@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::tree::{self, FileMeta};
 
+mod merge;
 mod upstream;
 
 /// 元数据文件名，放在数据目录根。

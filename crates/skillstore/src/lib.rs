@@ -17,10 +17,15 @@ mod error;
 mod model;
 mod store;
 
+pub mod merge;
 pub mod tree;
 pub mod upstream;
 
 pub use error::SkillStoreError;
+pub use merge::{
+    MAX_MERGE_BYTES, MergeConflict, MergeConflictReason, MergeContent, MergeFile, MergeHunk,
+    MergePlan, MergeResolution, MergeWrite,
+};
 pub use model::{
     Change, ChangeAction, ChangeFrom, ChangeInput, Copy, FileChange, JudgedBy, LocalRoot,
     ObjectNote, Origin, Place, Registration, SourceKind, UndoOutcome, UndoRecord, UsageStats,
