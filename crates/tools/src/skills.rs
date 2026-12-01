@@ -173,6 +173,15 @@ pub fn bundled_skills() -> &'static [BundledSkill] {
             plugin: None,
         },
         BundledSkill {
+            name: "aios-skills",
+            raw: include_str!("../bundled/aios-skills/SKILL.md"),
+            requires: None,
+            tools: &["aios_query", "propose_action"],
+            read_only: false,
+            unavailable_hint: "",
+            plugin: None,
+        },
+        BundledSkill {
             name: "web",
             raw: include_str!("../bundled/web/SKILL.md"),
             requires: Some(crate::ToolKey::WebSearch),
@@ -232,6 +241,23 @@ pub struct SkillFrontmatter {
 struct Discovered {
     summary: SkillSummary,
     body: String,
+}
+
+/// 没有项目时的 skill 根：个人复制版在最前（同名遮蔽原件），再 <data-dir>/skills 和配置根。
+///
+/// 复制版和原件都由 skillstore 管，这里只读目录；Kind 不读 `~/.agents/skills`，
+/// 那是项目角色用的登记根，不在这条路径里。
+fn workspace_roots(data_dir: &Path, configured: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = vec![
+        skillstore::personal_copies_root(data_dir),
+        skillstore::origins_root(data_dir),
+    ];
+    for root in configured {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    roots
 }
 
 /// 会话可用的 skill 根：项目根/.agents/skills、<data-dir>/skills、配置根（去重、保序）。
@@ -495,13 +521,7 @@ fn discover(
     let roots = if include_project {
         skill_roots(cwd, data_dir, configured)
     } else {
-        let mut roots = vec![data_dir.join("skills")];
-        for root in configured {
-            if !roots.contains(root) {
-                roots.push(root.clone());
-            }
-        }
-        roots
+        workspace_roots(data_dir, configured)
     };
     for root in roots {
         let entries = match std::fs::read_dir(&root) {
@@ -780,6 +800,55 @@ fn find_project_root(cwd: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_skill(path: &Path, description: &str) {
+        let directory = path.parent().expect("技能文件要有父目录");
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(
+            path,
+            format!("---\nname: foo\ndescription: {description}\n---\nBody.\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn personal_copy_shadows_origin_without_project() {
+        let cwd = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        write_skill(&data_dir.path().join("skills/foo/SKILL.md"), "From origin.");
+        write_skill(
+            &data_dir.path().join("skill-copies/personal/foo/SKILL.md"),
+            "From personal copy.",
+        );
+        let discovery =
+            discover_skill_catalog_without_project(cwd.path(), data_dir.path(), &[], &[]);
+        assert_eq!(discovery.warnings, Vec::new());
+        assert_eq!(discovery.skills.len(), 1, "同名只留一份");
+        assert_eq!(discovery.skills[0].description, "From personal copy.");
+        assert!(
+            discovery.skills[0]
+                .path
+                .starts_with(data_dir.path().join("skill-copies/personal/foo"))
+        );
+    }
+
+    #[test]
+    fn external_registration_does_not_become_a_kind_root() {
+        let cwd = tempfile::tempdir().unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        write_skill(&external.path().join("foo/SKILL.md"), "From external.");
+        let store = skillstore::SkillStore::open(data_dir.path()).unwrap();
+        store
+            .register_local_origins(&[skillstore::LocalRoot::new(external.path(), false)], 0)
+            .unwrap();
+        let discovery =
+            discover_skill_catalog_without_project(cwd.path(), data_dir.path(), &[], &[]);
+        assert!(
+            discovery.skills.is_empty(),
+            "外部只读登记只给项目角色用，Kind 的根里没有它"
+        );
+    }
 
     #[test]
     fn skill_names_are_kebab_case() {

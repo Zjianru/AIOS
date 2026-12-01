@@ -185,6 +185,20 @@ export interface FixtureOptions {
   t062TaskGraphs?: boolean;
   /// 两层图夹具（4 个叶子关 1 个 / 再拆一个后 5 个叶子）+ 一个单派在跑任务。
   t105TwoLayer?: 4 | 5;
+  /// 能力页夹具：data-dir/skills 下一个真技能（SKILL.md + 脚本 + 缺文件/夹外引用）。
+  skillStore?: boolean;
+  /// 技能导入：回放 Kind 取本地包 + 补全草稿；能力页出现待确认的导入预览。
+  skillImport?: boolean;
+  /// 技能页：把 12 个样例包逐个导入装好（回放 Kind 取包/草稿），验详情三标签。
+  skillSamples?: boolean;
+  /// 技能页：Kind 出一张 skill_copy_change 确认卡，点了才写复制版；验改/撤 UI。
+  skillCopyCard?: boolean;
+  /// 上游与复制版：改一份复制版后再导入同名新版本，页面四选一（update_keep 合并落盘）。
+  skillUpstream?: boolean;
+  /// 上游与复制版：Kind 出 skill_copy_pin 卡（第一行「这是你的判断」），点了才钉旧版。
+  skillPinCard?: boolean;
+  /// 混合选择：个人份替换、项目份这次不更新；先 needs_pin，钉旧版后原件才换。
+  skillUpstreamMixed?: boolean;
   /// T132.8：任务对话双 Esc 恢复文件（Kind 派写任务，ThinAgent 删掉 sub 后报 ready）。
   t132Rewind?: boolean;
   /// T132.6：交付里世界外一条 +「去做」（Kind 的下一轮按回放派一件写集为该路径的任务）。

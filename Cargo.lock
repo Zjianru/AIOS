@@ -1085,6 +1085,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "diffy"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49"
+dependencies = [
+ "hashbrown 0.17.1",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3734,6 +3743,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "encoding_rs",
+ "futures-channel",
  "futures-core",
  "futures-util",
  "http",
@@ -4127,6 +4137,7 @@ dependencies = [
  "chrono-tz",
  "credentials",
  "encoding_rs",
+ "flate2",
  "htmd",
  "memory",
  "model",
@@ -4140,6 +4151,8 @@ dependencies = [
  "session",
  "shell-words",
  "similar",
+ "skillstore",
+ "tar",
  "tasks",
  "tempfile",
  "thiserror 2.0.21",
@@ -4272,6 +4285,19 @@ name = "siphasher"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
+
+[[package]]
+name = "skillstore"
+version = "0.0.0"
+dependencies = [
+ "diffy",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "slab"
@@ -4699,6 +4725,7 @@ dependencies = [
  "serde_json",
  "session",
  "similar",
+ "skillstore",
  "tempfile",
  "tokio",
  "uuid",

@@ -28,6 +28,7 @@ const SECTIONS = [
   { id: 'quarantine', label: '隔离区' },
 ] as const;
 import { mountMemoryLive, useMemoryState } from './memoryStore';
+import { memorySourceLabel } from './sourceLabel';
 import { setPendingDraft } from '@/lib/pendingDraft';
 
 function clock(at: number | null | undefined): string {
@@ -158,7 +159,7 @@ function ItemRow({
         </p>
         {open ? (
           <p className="mt-1 text-1 text-ink-3">
-            来源 {item.sourceKind} · 第 {item.revision} 版 · {clock(item.updatedAt)}
+            {memorySourceLabel(item.sourceKind, item.sourceRef)} · 第 {item.revision} 版 · {clock(item.updatedAt)}
           </p>
         ) : null}
       </div>

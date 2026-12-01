@@ -44,6 +44,9 @@ pub enum ServiceError {
     /// 记忆库没开或读写失败；文字已是可读原因。
     #[error("记忆不可用：{0}")]
     MemoryUnavailable(String),
+    /// 技能库没开或读写失败；文字已是可读原因。
+    #[error("技能不可用：{0}")]
+    SkillUnavailable(String),
     /// 恢复/总结被拒（跑着、目标不在最后 checkpoint 之后、不是用户消息、已被藏）。
     #[error("{0}")]
     RewindRejected(String),
@@ -75,11 +78,12 @@ pub enum ServiceErrorCode {
     TaskUnavailable,
     MemoryUnavailable,
     RewindRejected,
+    SkillUnavailable,
 }
 
 impl ServiceErrorCode {
     /// 码表全集（覆盖检查用：多一个少一个都要失败）。
-    pub const ALL: [ServiceErrorCode; 21] = [
+    pub const ALL: [ServiceErrorCode; 22] = [
         ServiceErrorCode::AgentInternal,
         ServiceErrorCode::QuestionAnswerRejected,
         ServiceErrorCode::RootUnavailable,
@@ -101,6 +105,7 @@ impl ServiceErrorCode {
         ServiceErrorCode::TaskUnavailable,
         ServiceErrorCode::MemoryUnavailable,
         ServiceErrorCode::RewindRejected,
+        ServiceErrorCode::SkillUnavailable,
     ];
 
     /// 线上的码名。
@@ -127,7 +132,14 @@ impl ServiceErrorCode {
             Self::TaskUnavailable => "task/unavailable",
             Self::MemoryUnavailable => "memory/unavailable",
             Self::RewindRejected => "rewind/rejected",
+            Self::SkillUnavailable => "skill/unavailable",
         }
+    }
+}
+
+impl From<skillstore::SkillStoreError> for ServiceError {
+    fn from(error: skillstore::SkillStoreError) -> Self {
+        Self::SkillUnavailable(error.to_string())
     }
 }
 
@@ -165,6 +177,7 @@ impl ServiceError {
             Self::TaskUnavailable(_) => ServiceErrorCode::TaskUnavailable,
             Self::MemoryUnavailable(_) => ServiceErrorCode::MemoryUnavailable,
             Self::RewindRejected(_) => ServiceErrorCode::RewindRejected,
+            Self::SkillUnavailable(_) => ServiceErrorCode::SkillUnavailable,
         }
     }
 }

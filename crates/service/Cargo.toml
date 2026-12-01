@@ -23,12 +23,16 @@ tasks = { path = "../tasks" }
 # 运维日志的 trace 登记和判断事件出口。
 monitor = { path = "../monitor" }
 memory = { path = "../memory" }
+# 技能存储：导入取包落库、Kind 取包/草稿工具读同一份。
+skillstore = { path = "../skillstore" }
 # 附件仓库（tools 层的 attachments 模块）
 tools = { path = "../tools" }
 htmd.workspace = true
 # reqwest 0.12.28 已经带同一版本（不是新 crate）；受限正文先按字节截断，再按 charset 解码。
 encoding_rs = "0.8.44"
 reqwest.workspace = true
+flate2.workspace = true
+tar.workspace = true
 base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true

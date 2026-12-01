@@ -18,6 +18,7 @@ mod resume_task;
 mod select_model;
 mod set_paused;
 mod settings_actions;
+mod skill_actions;
 mod start_task_graph;
 mod start_task_graph_without_gates;
 mod task_actions;
@@ -218,6 +219,9 @@ impl ActionRegistry {
         registry.register(Arc::new(settings_actions::SettingsUpdateAction::new(
             data_dir.clone(),
         )));
+        registry.register(Arc::new(skill_actions::SkillCopyChangeAction));
+        registry.register(Arc::new(skill_actions::SkillCopyPinAction));
+        registry.register(Arc::new(skill_actions::SkillMergeResolveAction));
         registry.register(Arc::new(settings_actions::WebSearchUpdateAction::new(
             data_dir.clone(),
         )));

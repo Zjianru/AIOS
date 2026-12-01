@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 model = { path = "../model" }
 session = { path = "../session" }
+# 技能存储：复制版根由它管；这里只读出运行时根，不写库。
+skillstore = { path = "../skillstore" }
 # 任务结束收进程：kqueue + p_puniqueid 跟踪（照 Bun；FFI 只在这个 crate 里，见它的 Cargo.toml）
 procwatch = { path = "../procwatch" }
 globset.workspace = true

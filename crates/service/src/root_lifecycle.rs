@@ -292,6 +292,11 @@ impl RootHost {
             let pump = runtime.start_pump();
             *host.task_pump.lock().expect("task pump 锁被毒化") = Some(pump);
         }
+        // 服务启动查一次技能新版；后台跑，失败只记一行，不挡页面。
+        crate::skill_upstream::spawn_startup_check(
+            host.options.data_dir.clone(),
+            host.events.clone(),
+        );
         // 服务启动是一个做梦检查时机；条件到才跑，不影响打开。
         if let Some(dream) = &host.dream {
             dream.trigger(crate::memory::DreamTrigger::Startup);
@@ -880,6 +885,42 @@ impl RootHost {
             cause: None,
         };
         // 没有订阅端是正常情况（页面没开）；不把广播失败当错误。
+        let _delivered = self.events.send(event).unwrap_or(0);
+    }
+
+    /// 往 Kind 对话末尾追加一条程序消息（不唤醒新回答；页面刷新也能从日志读到）。
+    /// 上游新版几处选择不一致时用它把决定摘要交给 Kind。
+    pub(crate) async fn append_program_message(
+        &self,
+        rpc_prefix: &str,
+        text: &str,
+    ) -> Result<(), String> {
+        let guard = self.inner.lock().await;
+        let host = guard.as_ref().ok_or_else(|| "Kind 会话没开".to_owned())?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let rpc = format!("{rpc_prefix}:{stamp}");
+        host.send_message(
+            &rpc,
+            model::UserMessage::text_with_request_id(text, &rpc).as_program("inject"),
+            crate::protocol::DeliveryMode::Inject,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("程序消息没送出去：{error}"))
+    }
+
+    /// 技能内容/记录变了：seq=0 的合成事件，能力页/现在页收到重读。
+    pub(crate) fn emit_skill_changed(&self, skill_id: &str) {
+        let event = ServiceEvent {
+            seq: 0,
+            time: 0,
+            event_type: "skill/changed".to_owned(),
+            data: serde_json::json!({ "skillId": skill_id }),
+            cause: None,
+        };
         let _delivered = self.events.send(event).unwrap_or(0);
     }
 
