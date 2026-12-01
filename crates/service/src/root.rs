@@ -168,7 +168,7 @@ impl RootSession {
 ///
 /// 写、改、跑命令和三件后台任务不在里面；这些活派给 ThinAgent。任务工具看
 /// `task_runtime` 有没有装配，由 `kind_tool_policy` 追加。
-pub(crate) const KIND_TOOLS: [&str; 39] = [
+pub(crate) const KIND_TOOLS: [&str; 41] = [
     "read",
     "glob",
     "grep",
@@ -179,6 +179,8 @@ pub(crate) const KIND_TOOLS: [&str; 39] = [
     "canvas",
     "aios_query",
     "propose_action",
+    "skill_import_fetch",
+    "skill_import_draft",
     "project_create",
     "web_search_sources",
     "web_search",
@@ -378,6 +380,12 @@ pub async fn open_root_session_with(
         std::sync::Arc::new(crate::executor::ProjectCreateTool::new(
             options.projects.clone(),
             options.task_runtime.clone(),
+        )) as std::sync::Arc<dyn tools::Tool>,
+        std::sync::Arc::new(crate::skill_import::SkillImportFetchTool::new(
+            options.data_dir.clone(),
+        )) as std::sync::Arc<dyn tools::Tool>,
+        std::sync::Arc::new(crate::skill_import::SkillImportDraftTool::new(
+            options.data_dir.clone(),
         )) as std::sync::Arc<dyn tools::Tool>,
         // Kind 只有 office_read；插件关着时 ToolSet 过滤掉，执行入口回 PLUGIN_CLOSED。
         std::sync::Arc::new(office::OfficeReadTool) as std::sync::Arc<dyn tools::Tool>,

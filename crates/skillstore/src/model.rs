@@ -120,6 +120,8 @@ pub struct Origin {
     pub managed: bool,
     pub note: Option<ObjectNote>,
     pub registered_at: i64,
+    /// 导入的非标准形状：正文入口文件（相对原件根）；标准 SKILL.md 是 Some("SKILL.md")。
+    pub entry_file: Option<String>,
 }
 
 /// 一份复制版。

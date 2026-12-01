@@ -154,6 +154,41 @@ impl SkillStore {
         Ok(reports)
     }
 
+    /// 导入的新内容作为待决定的新版本；原件不换，等 .7 的四选一。
+    pub(super) fn record_import_version(
+        &self,
+        origin_id: &str,
+        content: &Path,
+        version_label: &str,
+        notes: &str,
+        at: i64,
+    ) -> Result<UpstreamRecord, SkillStoreError> {
+        let origin = self.origin_required(origin_id)?;
+        let stored = self.source(origin_id)?.unwrap_or(StoredSource {
+            spec: SourceSpec {
+                kind: SourceKind::Local,
+                repo: None,
+                path: None,
+                git_ref: None,
+                commit: None,
+                license: None,
+            },
+            seen_commit: None,
+            checked_at: None,
+            last_error: None,
+        });
+        let whole_hash = tree::tree_hash(content)?;
+        let resolved = ResolvedUpstream {
+            version_label: version_label.to_owned(),
+            release: None,
+            tag: None,
+            title: "导入的新版本".to_owned(),
+            notes: notes.to_owned(),
+            commit: None,
+        };
+        self.record_new_upstream(&origin, &stored, &resolved, content, &whole_hash, at)
+    }
+
     /// 一个原件的上游记录，新的在前。
     pub fn upstreams(&self, origin_id: &str) -> Result<Vec<UpstreamRecord>, SkillStoreError> {
         let conn = self.lock();

@@ -4149,6 +4149,7 @@ dependencies = [
  "session",
  "shell-words",
  "similar",
+ "skillstore",
  "tasks",
  "tempfile",
  "thiserror 2.0.21",

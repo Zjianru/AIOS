@@ -50,6 +50,20 @@ pub enum SkillStoreError {
     NonUtf8Path(PathBuf),
     #[error("技能来源配置不对: {0}")]
     InvalidSource(String),
+    #[error("这个包里没找到 SKILL.md、README.md 或唯一的 .md/.mdc: {0}")]
+    NoSkillEntry(PathBuf),
+    #[error("导入预览不存在: {0}")]
+    ImportNotFound(i64),
+    #[error("导入预览里没有这个技能: {0}")]
+    ImportSkillNotFound(i64),
+    #[error("导入预览已经装过了: {0}")]
+    ImportInstalled(i64),
+    #[error("技能 {0} 的补全信息不完整: {1}")]
+    ImportDraftIncomplete(i64, String),
+    #[error("技能名「{0}」已经有原件了；请选另存一份或作为新版本")]
+    ImportNameTaken(String),
+    #[error("导入文件不在预览里: {0}")]
+    ImportFileNotFound(PathBuf),
     #[error("技能原件版本不存在: {origin} v{version}")]
     OriginVersionNotFound { origin: String, version: u32 },
     #[error("复制版版本不存在: {copy} v{version}")]

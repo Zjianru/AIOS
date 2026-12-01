@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::tree::{self, FileMeta};
 
+mod import;
 mod merge;
 mod upstream;
 
@@ -38,7 +39,7 @@ pub const COPY_RECORDS_DIR: &str = "copy";
 /// 技能入口文件名。
 pub const SKILL_FILE: &str = "SKILL.md";
 /// 库结构版本；只增，旧程序不打开新库。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const CREATE_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS skill_origin (
@@ -51,7 +52,8 @@ CREATE TABLE IF NOT EXISTS skill_origin (
     managed INTEGER NOT NULL,
     note_text TEXT,
     note_written_at INTEGER,
-    registered_at INTEGER NOT NULL
+    registered_at INTEGER NOT NULL,
+    entry_file TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_origin_version (
     origin_id TEXT NOT NULL,
@@ -196,10 +198,45 @@ CREATE TABLE IF NOT EXISTS skill_upstream_check (
     seen_commit TEXT
 );
 CREATE INDEX IF NOT EXISTS skill_upstream_check_by_origin ON skill_upstream_check(origin_id);
+CREATE TABLE IF NOT EXISTS skill_import (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    status TEXT NOT NULL CHECK (status IN ('preview','installed','discarded')),
+    source_kind TEXT NOT NULL,
+    repo TEXT,
+    path TEXT,
+    git_ref TEXT,
+    commit_sha TEXT,
+    license TEXT,
+    package_path TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_import_entry (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    import_id INTEGER NOT NULL,
+    scope_path TEXT NOT NULL,
+    entry_file TEXT NOT NULL,
+    entry_kind TEXT NOT NULL CHECK (entry_kind IN ('skill_md','readme','markdown')),
+    suggested_name TEXT,
+    draft_name TEXT,
+    draft_when TEXT,
+    draft_json TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS skill_import_entry_by_import ON skill_import_entry(import_id);
+CREATE TABLE IF NOT EXISTS skill_import_file (
+    import_id INTEGER NOT NULL,
+    entry_id INTEGER NOT NULL,
+    path BLOB NOT NULL,
+    size INTEGER NOT NULL,
+    executable INTEGER NOT NULL,
+    binary INTEGER NOT NULL,
+    symlink INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS skill_import_file_by_entry ON skill_import_file(entry_id);
 ";
 
 const SELECT_ORIGIN: &str = "SELECT id, content_path, source_kind, version, version_label, \
-     whole_hash, managed, note_text, note_written_at, registered_at FROM skill_origin";
+     whole_hash, managed, note_text, note_written_at, registered_at, entry_file FROM skill_origin";
 
 const SELECT_COPY: &str = "SELECT id, origin_id, slug, place_kind, project_id, content_path, \
      version, next_version, base_origin_version, created_at FROM skill_copy";
@@ -232,6 +269,14 @@ impl SkillStore {
         }
         conn.execute_batch("PRAGMA synchronous=FULL;")?;
         conn.execute_batch(CREATE_TABLES)?;
+        if version > 0 && version < SCHEMA_VERSION {
+            ensure_column(
+                &conn,
+                "skill_origin",
+                "entry_file",
+                "ALTER TABLE skill_origin ADD COLUMN entry_file TEXT",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -289,7 +334,7 @@ impl SkillStore {
             });
             for path in children {
                 match local_skill_entry(&path) {
-                    Ok(Some((id, content_path))) => {
+                    Ok(Some((id, content_path, entry_file))) => {
                         if origin_in(&conn, &id)?.is_some() {
                             registration.existing += 1;
                             continue;
@@ -301,6 +346,7 @@ impl SkillStore {
                                     &id,
                                     &content_path,
                                     &whole_hash,
+                                    &entry_file,
                                     root.managed,
                                     at,
                                 )?;
@@ -786,7 +832,7 @@ fn copy_id_for(origin_id: &str, place: &Place) -> String {
     }
 }
 
-fn local_skill_entry(path: &Path) -> Result<Option<(String, PathBuf)>, SkillStoreError> {
+fn local_skill_entry(path: &Path) -> Result<Option<(String, PathBuf, String)>, SkillStoreError> {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return Err(SkillStoreError::NonUtf8Path(path.to_path_buf()));
     };
@@ -801,7 +847,11 @@ fn local_skill_entry(path: &Path) -> Result<Option<(String, PathBuf)>, SkillStor
         if !is_skill_slug(name) {
             return Err(SkillStoreError::InvalidSlug(name.to_owned()));
         }
-        Ok(Some((name.to_owned(), std::path::absolute(path)?)))
+        Ok(Some((
+            name.to_owned(),
+            std::path::absolute(path)?,
+            SKILL_FILE.to_owned(),
+        )))
     } else if metadata.is_file() {
         let Some(id) = name.strip_suffix(".md") else {
             return Ok(None);
@@ -809,7 +859,11 @@ fn local_skill_entry(path: &Path) -> Result<Option<(String, PathBuf)>, SkillStor
         if !is_skill_slug(id) {
             return Err(SkillStoreError::InvalidSlug(id.to_owned()));
         }
-        Ok(Some((id.to_owned(), std::path::absolute(path)?)))
+        Ok(Some((
+            id.to_owned(),
+            std::path::absolute(path)?,
+            name.to_owned(),
+        )))
     } else {
         Ok(None)
     }
@@ -820,6 +874,7 @@ fn insert_local_origin(
     id: &str,
     content_path: &Path,
     whole_hash: &str,
+    entry_file: &str,
     managed: bool,
     at: i64,
 ) -> Result<(), SkillStoreError> {
@@ -828,9 +883,16 @@ fn insert_local_origin(
     transaction.execute(
         "INSERT INTO skill_origin \
          (id, content_path, source_kind, version, version_label, whole_hash, managed, \
-          note_text, note_written_at, registered_at) \
-         VALUES (?1, ?2, 'local', 1, 'local', ?3, ?4, NULL, NULL, ?5)",
-        params![id, content_path, whole_hash, i64::from(managed), at],
+          note_text, note_written_at, registered_at, entry_file) \
+         VALUES (?1, ?2, 'local', 1, 'local', ?3, ?4, NULL, NULL, ?5, ?6)",
+        params![
+            id,
+            content_path,
+            whole_hash,
+            i64::from(managed),
+            at,
+            entry_file
+        ],
     )?;
     transaction.execute(
         "INSERT INTO skill_origin_version \
@@ -1099,6 +1161,7 @@ fn decode_origin(row: &rusqlite::Row<'_>) -> rusqlite::Result<Origin> {
         managed: row.get::<_, i64>(6)? != 0,
         note,
         registered_at: row.get(9)?,
+        entry_file: row.get(10)?,
     })
 }
 
@@ -1230,6 +1293,22 @@ fn ensure_usage_target(conn: &Connection, target: &UsageTarget) -> Result<(), Sk
             Ok(())
         }
     }
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    ddl: &str,
+) -> Result<(), SkillStoreError> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !names.iter().any(|name| name == column) {
+        conn.execute_batch(ddl)?;
+    }
+    Ok(())
 }
 
 fn place_from_row(place_kind: &str, project_id: &str) -> rusqlite::Result<Place> {

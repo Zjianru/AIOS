@@ -17,11 +17,17 @@ mod error;
 mod model;
 mod store;
 
+pub mod import;
+
 pub mod merge;
 pub mod tree;
 pub mod upstream;
 
 pub use error::SkillStoreError;
+pub use import::{
+    ImportChoice, ImportDraft, ImportEntryKind, ImportFile, ImportFilePreview, ImportPreview,
+    ImportSelection, ImportSkill, InstalledImport, MAX_IMPORT_PREVIEW,
+};
 pub use merge::{
     MAX_MERGE_BYTES, MergeConflict, MergeConflictReason, MergeContent, MergeFile, MergeHunk,
     MergePlan, MergeResolution, MergeWrite,
