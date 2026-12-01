@@ -65,16 +65,29 @@ test('T106.4 导入确认卡：多技能、缺 when、同名、二进制/超大�
     await alpha.locator('[data-import-file="1:SKILL.md"]').click();
     await expect(page.locator('[data-import-preview] pre')).toContainText('# Alpha');
 
-    // 勾一个，装。
+    // 勾两个：alpha 新装；beta 同名 demo，作为 demo 的新版本（进等你决定）。
     await page.locator('[data-import-check="1"]').check();
+    await page.locator('[data-import-check="2"]').check();
+    await beta.locator('[data-import-choice="new_version"]').check();
     await page.locator('[data-import-install="true"]').click();
     await expect(page.locator('[data-import-notice]')).toContainText('alpha-import');
     await expect(card).toBeHidden({ timeout: 20_000 });
     await expect(
       page.locator('[data-kind="skill-row"]').filter({ hasText: 'alpha-import' }),
     ).toBeVisible({ timeout: 20_000 });
-    // 同名 demo 原来的技能还在。
-    await expect(page.locator('[data-kind="skill-row"]').filter({ hasText: 'demo' }).first()).toBeVisible();
+    // 同名 demo 原来的技能还在，并有了待决定的新版本。
+    const demoRow = page.locator('[data-kind="skill-row"]').filter({ hasText: 'demo' }).first();
+    await expect(demoRow).toBeVisible();
+    await demoRow.click();
+    await expect(page.locator('[data-kind="skill-upstream"]')).toContainText('有新版');
+    await expect(page.locator('[data-skill-choice="update_keep"]')).toBeDisabled();
+    await expect(page.locator('[data-skill-choice="replace"]')).toBeEnabled();
+    await expect(page.locator('[data-skill-choice="skip"]')).toBeEnabled();
+    await expect(page.locator('[data-skill-choice="never"]')).toBeEnabled();
+    await page.locator('[data-skill-choice="skip"]').click();
+    await expect(page.locator('[data-kind="skill-decision-notice"]')).toContainText('这次不更新');
+    await expect(page.locator('[data-kind="skill-upstream"]')).toBeHidden({ timeout: 20_000 });
+    await page.locator('[data-action="skill-back"]').click();
 
     // 引文核对：一条过、一条核不上；核不上的不显示，页面写「另有 1 条」。
     await page

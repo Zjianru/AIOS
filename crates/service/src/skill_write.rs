@@ -34,65 +34,20 @@ impl RootHost {
         {
             return Ok(response);
         }
-        if request.text.len() > MAX_EDIT_BYTES {
-            return Err(ServiceError::SkillUnavailable(
-                "这个文件超过 256KiB，页面不编辑".to_owned(),
-            ));
-        }
         let copy = store
             .copy(&request.copy_id)?
             .ok_or_else(|| ServiceError::SkillUnavailable("复制版不存在".to_owned()))?;
         let origin_id = copy.origin_id.clone();
-        let relative = safe_relative(&request.path)?;
-        let full = copy.content_path.join(&relative);
-        if let Ok(metadata) = fs::symlink_metadata(&full)
-            && metadata.file_type().is_symlink()
-        {
-            return Err(ServiceError::SkillUnavailable(
-                "符号链接不在页面里改".to_owned(),
-            ));
-        }
-        let previous = match fs::read(&full) {
-            Ok(bytes) => {
-                if bytes == request.text.as_bytes() {
-                    return Err(ServiceError::SkillUnavailable("内容没变".to_owned()));
-                }
-                if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
-                    return Err(ServiceError::SkillUnavailable(
-                        "这个文件不是 UTF-8 文本，页面不改".to_owned(),
-                    ));
-                }
-                Some(bytes)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(ServiceError::SkillUnavailable(format!(
-                    "文件读不出来：{error}"
-                )));
-            }
-        };
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| ServiceError::SkillUnavailable(format!("建目录失败：{error}")))?;
-        }
-        fs::write(&full, request.text.as_bytes())
-            .map_err(|error| ServiceError::SkillUnavailable(format!("写文件失败：{error}")))?;
-        let change = match store.record_change(
-            &copy.id,
-            ChangeInput {
-                what: request.what,
-                why: request.why,
-                from: ChangeFrom::UserSaid,
-                reference: request.reference,
-            },
-            now_ms(),
-        ) {
-            Ok(change) => change,
-            Err(error) => {
-                restore(&full, previous.as_deref());
-                return Err(skill_error(error));
-            }
-        };
+        let change = write_copy_file(
+            &store,
+            &copy,
+            &request.path,
+            &request.text,
+            request.what,
+            request.why,
+            ChangeFrom::UserSaid,
+            request.reference,
+        )?;
         let response = SkillCopyChangeResponse {
             copy_id: copy.id,
             version: change.version,
@@ -139,6 +94,75 @@ impl RootHost {
         store.remember_write(request_id, "skill-copy-undo", &json, now_ms())?;
         self.emit_skill_changed(&origin_id);
         Ok(response)
+    }
+}
+
+/// 改复制版的一个文本文件并记一行改动；页面写命令和确认卡动作共用。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_copy_file(
+    store: &skillstore::SkillStore,
+    copy: &skillstore::Copy,
+    path: &str,
+    text: &str,
+    what: String,
+    why: String,
+    from: ChangeFrom,
+    reference: Option<String>,
+) -> Result<skillstore::Change, ServiceError> {
+    if text.len() > MAX_EDIT_BYTES {
+        return Err(ServiceError::SkillUnavailable(
+            "这个文件超过 256KiB，页面不编辑".to_owned(),
+        ));
+    }
+    let relative = safe_relative(path)?;
+    let full = copy.content_path.join(&relative);
+    if let Ok(metadata) = fs::symlink_metadata(&full)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(ServiceError::SkillUnavailable(
+            "符号链接不在页面里改".to_owned(),
+        ));
+    }
+    let previous = match fs::read(&full) {
+        Ok(bytes) => {
+            if bytes == text.as_bytes() {
+                return Err(ServiceError::SkillUnavailable("内容没变".to_owned()));
+            }
+            if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+                return Err(ServiceError::SkillUnavailable(
+                    "这个文件不是 UTF-8 文本，页面不改".to_owned(),
+                ));
+            }
+            Some(bytes)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ServiceError::SkillUnavailable(format!(
+                "文件读不出来：{error}"
+            )));
+        }
+    };
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| ServiceError::SkillUnavailable(format!("建目录失败：{error}")))?;
+    }
+    fs::write(&full, text.as_bytes())
+        .map_err(|error| ServiceError::SkillUnavailable(format!("写文件失败：{error}")))?;
+    match store.record_change(
+        &copy.id,
+        ChangeInput {
+            what,
+            why,
+            from,
+            reference,
+        },
+        now_ms(),
+    ) {
+        Ok(change) => Ok(change),
+        Err(error) => {
+            restore(&full, previous.as_deref());
+            Err(skill_error(error))
+        }
     }
 }
 

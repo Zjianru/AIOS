@@ -436,6 +436,7 @@ impl RootHost {
             }
             Call::SkillUpstreamDecide(request) => self
                 .skill_upstream_decide(request)
+                .await
                 .map(Response::SkillUpstreamDecide),
             Call::SkillImportRead(request) => self
                 .skill_import_read(request)

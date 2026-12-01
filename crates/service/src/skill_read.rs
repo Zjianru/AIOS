@@ -269,7 +269,7 @@ impl RootHost {
         })
     }
 
-    pub(crate) fn skill_upstream_decide(
+    pub(crate) async fn skill_upstream_decide(
         &self,
         request: SkillUpstreamDecideRequest,
     ) -> Result<SkillUpstreamDecisionResponse, ServiceError> {
@@ -296,6 +296,7 @@ impl RootHost {
         let mut outcome = "waiting".to_owned();
         let mut origin_version = None;
         let mut needs_merge = Vec::new();
+        let mut needs_pin = Vec::new();
         if state.resolved {
             match store.apply_upstream(request.upstream_id, now_ms())? {
                 UpstreamApply::Applied(applied) => {
@@ -310,6 +311,23 @@ impl RootHost {
                     outcome = "needs_merge".to_owned();
                     needs_merge = places.iter().map(upstream_place_text).collect();
                 }
+                UpstreamApply::NeedsPin(places) => {
+                    outcome = "needs_pin".to_owned();
+                    needs_pin = places.iter().map(upstream_place_text).collect();
+                    let labels: Vec<String> = places
+                        .iter()
+                        .map(skillstore::UpstreamPlace::label)
+                        .collect();
+                    let text = format!(
+                        "技能 {} 的新版决定不一致：{} 要留旧版，别处要新版。要给这些处留旧版，用 propose_action 的 skill_copy_pin 卡（details 里有 upstreamId {}、place、version、reason）；钉完之前原件不换，「等你」不撤。",
+                        state.origin_id,
+                        labels.join("、"),
+                        request.upstream_id
+                    );
+                    if let Err(error) = self.append_program_message("skill-pin", &text).await {
+                        eprintln!("技能钉旧版的程序消息没送出去：{error}");
+                    }
+                }
             }
         }
         let response = SkillUpstreamDecisionResponse {
@@ -317,6 +335,7 @@ impl RootHost {
             outcome,
             origin_version,
             needs_merge,
+            needs_pin,
         };
         if let Some(request_id) = request_id {
             let json = serde_json::to_string(&response)
@@ -330,19 +349,7 @@ impl RootHost {
     }
 
     pub(crate) fn skill_store(&self) -> Result<SkillStore, ServiceError> {
-        let store = SkillStore::open(&self.options.data_dir)
-            .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
-        // 第一次读时登记现有原件：data-dir/skills 是 AIOS 管的；~/.agents/skills 是外部只读，
-        // 只给项目角色用，Kind 的运行时根仍不包含它。
-        let mut roots = vec![LocalRoot::new(self.options.data_dir.join("skills"), true)];
-        if let Some(home) = std::env::var_os("HOME") {
-            let external = PathBuf::from(home).join(".agents/skills");
-            if external.is_dir() {
-                roots.push(LocalRoot::new(external, false));
-            }
-        }
-        store.register_local_origins(&roots, now_ms())?;
-        Ok(store)
+        open_skill_store(&self.options.data_dir)
     }
 
     fn skill_place(
@@ -388,6 +395,24 @@ impl RootHost {
             ))),
         }
     }
+}
+
+/// 打开技能库并登记现有原件：`<data-dir>/skills` 是 AIOS 管的；`~/.agents/skills`
+/// 是外部只读，只给项目角色用，Kind 的运行时根仍不包含它。页面读口和确认卡动作共用。
+pub(crate) fn open_skill_store(data_dir: &Path) -> Result<SkillStore, ServiceError> {
+    let store = SkillStore::open(data_dir)
+        .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
+    let mut roots = vec![LocalRoot::new(data_dir.join("skills"), true)];
+    if let Some(home) = std::env::var_os("HOME") {
+        let external = PathBuf::from(home).join(".agents/skills");
+        if external.is_dir() {
+            roots.push(LocalRoot::new(external, false));
+        }
+    }
+    store
+        .register_local_origins(&roots, now_ms())
+        .map_err(skill_error)?;
+    Ok(store)
 }
 
 fn now_ms() -> i64 {

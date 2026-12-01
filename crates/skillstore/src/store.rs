@@ -40,7 +40,7 @@ pub const COPY_RECORDS_DIR: &str = "copy";
 /// 技能入口文件名。
 pub const SKILL_FILE: &str = "SKILL.md";
 /// 库结构版本；只增，旧程序不打开新库。
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const CREATE_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS skill_origin (
@@ -292,6 +292,14 @@ CREATE TABLE IF NOT EXISTS skill_copy_pin (
     reason TEXT NOT NULL,
     at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS skill_upstream_pin (
+    upstream_id INTEGER NOT NULL,
+    place_kind TEXT NOT NULL CHECK (place_kind IN ('origin','personal','project')),
+    project_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    UNIQUE (upstream_id, place_kind, project_id)
+);
 ";
 
 const SELECT_ORIGIN: &str = "SELECT id, content_path, source_kind, version, version_label, \
@@ -489,6 +497,7 @@ impl SkillStore {
             return Err(SkillStoreError::InvalidChange("钉旧版要给原因".to_owned()));
         }
         let origin = self.origin_required(origin_id)?;
+        self.ensure_origin_snapshot(&origin)?;
         let snapshot = self.origin_snapshot_path(origin_id, version);
         if !snapshot.is_dir() {
             return Err(SkillStoreError::MissingSnapshot {

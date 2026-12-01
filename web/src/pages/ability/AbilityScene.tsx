@@ -541,9 +541,11 @@ function SkillOverview({
           ? '记下了；其它地方都选完才会动'
           : response.outcome === 'needs_merge'
             ? '这处要合并，等 Kind 给合并稿'
-            : response.outcome === 'skipped'
-              ? '这次不更新；原件没动'
-              : '已按新版更新',
+            : response.outcome === 'needs_pin'
+              ? '几处选择不一致：等 Kind 把要留旧版的那处钉住，原件才换'
+              : response.outcome === 'skipped'
+                ? '这次不更新；原件没动'
+                : '已按新版更新',
       );
       onRefresh();
     } catch (cause) {
@@ -646,13 +648,13 @@ function SkillOverview({
                   </div>
                 </div>
               ))}
-              {notice ? (
-                <div className="text-1 text-ink-3" data-kind="skill-decision-notice">
-                  {notice}
-                </div>
-              ) : null}
             </div>
           ) : null}
+        </div>
+      ) : null}
+      {notice ? (
+        <div className="text-1 text-ink-3" data-kind="skill-decision-notice">
+          {notice}
         </div>
       ) : null}
       <div className="rounded-card border border-line bg-pane/30 p-3" data-kind="skill-acts">

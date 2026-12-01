@@ -173,6 +173,15 @@ pub fn bundled_skills() -> &'static [BundledSkill] {
             plugin: None,
         },
         BundledSkill {
+            name: "aios-skills",
+            raw: include_str!("../bundled/aios-skills/SKILL.md"),
+            requires: None,
+            tools: &["aios_query", "propose_action"],
+            read_only: false,
+            unavailable_hint: "",
+            plugin: None,
+        },
+        BundledSkill {
             name: "web",
             raw: include_str!("../bundled/web/SKILL.md"),
             requires: Some(crate::ToolKey::WebSearch),

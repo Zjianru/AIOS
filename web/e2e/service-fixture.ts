@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -76,7 +76,7 @@ function replayText(
       },
       stream: [
         { type: 'chunk', time, chunk: { type: 'block-start', index: 0, blockType: 'text' } },
-        { type: 'chunk', time, chunk: { type: 'text-delta', index: 0, text } },
+        { type: 'text-chunks', time0: time, index: 0, dt: [], texts: [text] },
         {
           type: 'chunk',
           time,
@@ -287,6 +287,242 @@ export async function startKernelFixture(
       replayText(4, 1, 4, '取好了，去能力页确认。', startedAt + 4),
     ];
     replayFile = path.join(dataDir, 'replay-skill-import.jsonl');
+    await writeFile(
+      replayFile,
+      rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
+    );
+  }
+
+  if (options.skillSamples) {
+    // T106.6：12 个样例包逐个走 Kind 的取包/草稿工具；页面只负责确认安装和看详情。
+    const samples = [
+      'binary',
+      'cursor-mdc',
+      'missing-ref',
+      'multi-skill',
+      'no-frontmatter',
+      'oversized-or-nonutf8',
+      'prompt-md',
+      'readme-only',
+      'script-heavy',
+      'single-file',
+      'status-report',
+      'wechat-layout',
+    ];
+    const samplesRoot = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../../crates/skillstore/tests/fixtures/skill-samples',
+    );
+    const packageRoot = path.join(dataDir, 'import-samples');
+    await mkdir(packageRoot, { recursive: true });
+    const startedAt = Date.now();
+    const rows: Record<string, unknown>[] = [
+      { type: 'session', version: 18, id: randomUUID(), createdAt: startedAt, cwd: await realpath(dataDir) },
+    ];
+    let seq = 1;
+    let at = startedAt;
+    const next = () => {
+      seq += 1;
+      at += 1;
+      return { seq, at };
+    };
+    const importIds = new Map<string, number>();
+    let importIndex = 0;
+    for (const name of samples) {
+      await cp(path.join(samplesRoot, name), path.join(packageRoot, name), { recursive: true });
+      importIndex += 1;
+      importIds.set(name, importIndex);
+      const stamp = next();
+      rows.push(
+        replayToolCall(
+          stamp.seq,
+          1,
+          seq,
+          'call-sample-fetch-' + name,
+          'skill_import_fetch',
+          JSON.stringify({ path: path.join(packageRoot, name) }),
+          stamp.at,
+        ),
+      );
+    }
+    // skill_import_entry.id 是全局自增：按取包顺序累加，不按每条导入从 1 开始。
+    const drafts: { importName: string; skillId: number; name: string }[] = [];
+    let entryId = 0;
+    for (const name of samples) {
+      if (name === 'multi-skill') {
+        entryId += 1;
+        drafts.push({ importName: name, skillId: entryId, name: 'brainstorming' });
+        entryId += 1;
+        drafts.push({ importName: name, skillId: entryId, name: 'systematic-debugging' });
+      } else {
+        entryId += 1;
+        drafts.push({ importName: name, skillId: entryId, name });
+      }
+    }
+    for (const draft of drafts) {
+      const stamp = next();
+      rows.push(
+        replayToolCall(
+          stamp.seq,
+          1,
+          seq,
+          'call-sample-draft-' + draft.name,
+          'skill_import_draft',
+          JSON.stringify({
+            importId: importIds.get(draft.importName),
+            skillId: draft.skillId,
+            name: draft.name,
+            when: '样例：' + draft.name,
+          }),
+          stamp.at,
+        ),
+      );
+    }
+    const end = next();
+    rows.push(replayText(end.seq, 1, seq, '12 个样例都取好了，去能力页逐个确认安装。', end.at));
+    replayFile = path.join(dataDir, 'replay-skill-samples.jsonl');
+    await writeFile(
+      replayFile,
+      rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
+    );
+  }
+
+  if (options.skillCopyCard) {
+    const demo = path.join(dataDir, 'skills', 'demo');
+    await mkdir(demo, { recursive: true });
+    await writeFile(
+      path.join(demo, 'SKILL.md'),
+      '---\nname: demo\ndescription: 演示改复制版\n---\n\n# Demo\n\n原文。\n',
+    );
+    const startedAt = Date.now();
+    const rows = [
+      { type: 'session', version: 18, id: randomUUID(), createdAt: startedAt, cwd: await realpath(dataDir) },
+      replayToolCall(
+        1,
+        1,
+        1,
+        'call-load-skills',
+        'skill',
+        JSON.stringify({ name: 'aios-skills' }),
+        startedAt + 1,
+      ),
+      replayToolCall(
+        2,
+        1,
+        2,
+        'call-copy-change',
+        'propose_action',
+        JSON.stringify({
+          title: '把 demo 的正文改掉',
+          brief: '确认后先给个人份建复制版，再把 SKILL.md 记成新一版。',
+          options: [
+            {
+              id: 'change',
+              action: 'skill_copy_change',
+              label: '记成新一版',
+              description: '只改个人份的 SKILL.md',
+              details: {
+                skillId: 'demo',
+                place: 'personal',
+                path: 'SKILL.md',
+                text: '---\nname: demo\ndescription: 演示改复制版\n---\n\n# Demo\n\n改过的正文。\n',
+                what: '把正文改成「改过的正文」',
+                why: '用户要求',
+              },
+            },
+          ],
+        }),
+        startedAt + 2,
+      ),
+      replayText(3, 1, 3, '确认卡在下面；点了才会写。', startedAt + 3),
+    ];
+    replayFile = path.join(dataDir, 'replay-skill-copy-card.jsonl');
+    await writeFile(
+      replayFile,
+      rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
+    );
+  }
+
+  if (options.skillUpstream) {
+    const demo = path.join(dataDir, 'skills', 'demo');
+    await mkdir(demo, { recursive: true });
+    await writeFile(
+      path.join(demo, 'SKILL.md'),
+      '---\nname: demo\ndescription: 演示上游\n---\n\n# Demo\n\n原文。\n',
+    );
+    const pkg = path.join(dataDir, 'demo-v2');
+    await mkdir(pkg, { recursive: true });
+    await writeFile(
+      path.join(pkg, 'SKILL.md'),
+      '---\nname: demo\ndescription: 演示上游 v2\n---\n\n# Demo\n\n新版正文。\n',
+    );
+    const startedAt = Date.now();
+    const rows = [
+      { type: 'session', version: 18, id: randomUUID(), createdAt: startedAt, cwd: await realpath(dataDir) },
+      replayToolCall(1, 1, 1, 'call-load-skills', 'skill', JSON.stringify({ name: 'aios-skills' }), startedAt + 1),
+      replayToolCall(2, 1, 2, 'call-copy-notes', 'propose_action', JSON.stringify({
+        title: '给 demo 加一条笔记',
+        brief: '确认后给个人份建复制版，加 notes.md。',
+        options: [{
+          id: 'change',
+          action: 'skill_copy_change',
+          label: '加这条笔记',
+          details: {
+            skillId: 'demo',
+            place: 'personal',
+            path: 'notes.md',
+            text: '用户要求加的一条笔记。\n',
+            what: '加一条笔记',
+            why: '用户要求',
+          },
+        }],
+      }), startedAt + 2),
+      replayText(3, 1, 3, '卡在下面。', startedAt + 3),
+      replayToolCall(4, 2, 1, 'call-fetch-v2', 'skill_import_fetch', JSON.stringify({ path: pkg }), startedAt + 4),
+      replayToolCall(5, 2, 2, 'call-draft-v2', 'skill_import_draft', JSON.stringify({
+        importId: 1,
+        skillId: 1,
+        name: 'demo',
+        when: '演示上游',
+      }), startedAt + 5),
+      replayText(6, 2, 3, '取好了同名新版。', startedAt + 6),
+    ];
+    replayFile = path.join(dataDir, 'replay-skill-upstream.jsonl');
+    await writeFile(
+      replayFile,
+      rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
+    );
+  }
+
+  if (options.skillPinCard) {
+    const demo = path.join(dataDir, 'skills', 'demo');
+    await mkdir(demo, { recursive: true });
+    await writeFile(
+      path.join(demo, 'SKILL.md'),
+      '---\nname: demo\ndescription: 演示钉旧版\n---\n\n# Demo\n\n原文。\n',
+    );
+    const startedAt = Date.now();
+    const rows = [
+      { type: 'session', version: 18, id: randomUUID(), createdAt: startedAt, cwd: await realpath(dataDir) },
+      replayToolCall(1, 1, 1, 'call-load-skills', 'skill', JSON.stringify({ name: 'aios-skills' }), startedAt + 1),
+      replayToolCall(2, 1, 2, 'call-pin', 'propose_action', JSON.stringify({
+        title: '把 demo 的个人份钉在 v1',
+        brief: '确认后这一处留在旧版；原件以后再换新版。',
+        options: [{
+          id: 'pin',
+          action: 'skill_copy_pin',
+          label: '钉在 v1',
+          details: {
+            skillId: 'demo',
+            place: 'personal',
+            version: 1,
+            reason: '这版先用着，先不跟新版',
+          },
+        }],
+      }), startedAt + 2),
+      replayText(3, 1, 3, '卡在下面。', startedAt + 3),
+    ];
+    replayFile = path.join(dataDir, 'replay-skill-pin.jsonl');
     await writeFile(
       replayFile,
       rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),

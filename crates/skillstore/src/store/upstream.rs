@@ -257,6 +257,43 @@ impl SkillStore {
         decision_state(&conn, upstream_id, &record.origin_id)
     }
 
+    /// 记一处「留旧版」：用户在 Kind 卡上确认后，这处不再挡着原件换新版。
+    pub fn pin_upstream_place(
+        &self,
+        upstream_id: i64,
+        place: &UpstreamPlace,
+        reason: &str,
+        at: i64,
+    ) -> Result<(), SkillStoreError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(SkillStoreError::InvalidChange("钉旧版要给原因".to_owned()));
+        }
+        let conn = self.lock();
+        upstream_in(&conn, upstream_id)?.ok_or(SkillStoreError::UpstreamNotFound(upstream_id))?;
+        conn.execute(
+            "INSERT INTO skill_upstream_pin (upstream_id, place_kind, project_id, reason, at) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(upstream_id, place_kind, project_id) DO UPDATE SET \
+             reason = excluded.reason, at = excluded.at",
+            params![upstream_id, place.kind(), place.project_id(), reason, at],
+        )?;
+        Ok(())
+    }
+
+    /// 这一版已经钉住「留旧版」的地方。
+    pub fn upstream_pins(&self, upstream_id: i64) -> Result<Vec<UpstreamPlace>, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT place_kind, project_id FROM skill_upstream_pin WHERE upstream_id = ?1 \
+             ORDER BY place_kind, project_id",
+        )?;
+        let rows = statement.query_map(params![upstream_id], |row| {
+            place_from_db(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?)
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// 记一处选择；同一个 upstream+place 再选一次覆盖。never 会记到这个原件上，之后不再问这处。
     pub fn decide_upstream(
         &self,
@@ -320,15 +357,6 @@ impl SkillStore {
         if !state.resolved {
             return Err(SkillStoreError::InvalidDecision("还有地方没选".to_owned()));
         }
-        let merge_places: Vec<UpstreamPlace> = state
-            .decisions
-            .iter()
-            .filter(|decision| decision.choice == UpstreamChoice::UpdateKeep)
-            .map(|decision| decision.place.clone())
-            .collect();
-        if !merge_places.is_empty() {
-            return Ok(UpstreamApply::NeedsMerge(merge_places));
-        }
         let record = self
             .upstream(upstream_id)?
             .ok_or(SkillStoreError::UpstreamNotFound(upstream_id))?;
@@ -347,14 +375,64 @@ impl SkillStore {
                 path: snapshot,
             });
         }
-        let replace_any = state
-            .decisions
-            .iter()
-            .any(|decision| decision.choice == UpstreamChoice::Replace);
+        // update_keep 也意味着原件要换新版，只是复制版先把改动合进来。
+        let replace_any = state.decisions.iter().any(|decision| {
+            matches!(
+                decision.choice,
+                UpstreamChoice::Replace | UpstreamChoice::UpdateKeep
+            )
+        });
         if replace_any && !origin.managed {
             return Err(SkillStoreError::InvalidDecision(
                 "外部原件只读，不能替换".to_owned(),
             ));
+        }
+
+        // 能自动合的合并稿先算出来；有冲突就一处都不写，等 Kind 回填。
+        let mut merge_writes: Vec<(UpstreamPlace, crate::merge::MergePlan)> = Vec::new();
+        let mut conflicts = Vec::new();
+        for decision in &state.decisions {
+            if decision.choice != UpstreamChoice::UpdateKeep {
+                continue;
+            }
+            let copy_id = Self::copy_id_for_place(&origin.id, &decision.place);
+            let copy = self
+                .copy(&copy_id)?
+                .ok_or_else(|| SkillStoreError::CopyNotFound(copy_id.clone()))?;
+            let base = self.origin_snapshot_path(&origin.id, copy.base_origin_version);
+            if !base.is_dir() {
+                return Err(SkillStoreError::MissingSnapshot {
+                    version: copy.base_origin_version,
+                    path: base,
+                });
+            }
+            let plan = crate::merge::MergePlan::merge(&base, &copy.content_path, &snapshot)?;
+            if plan.conflicts.is_empty() {
+                merge_writes.push((decision.place.clone(), plan));
+            } else {
+                conflicts.push(decision.place.clone());
+            }
+        }
+        if !conflicts.is_empty() {
+            return Ok(UpstreamApply::NeedsMerge(conflicts));
+        }
+
+        // 一处要新版、一处这次不更新：先让 Kind 把留旧版的那处钉住，原件才换。
+        let skip_places: Vec<UpstreamPlace> = state
+            .decisions
+            .iter()
+            .filter(|decision| decision.choice == UpstreamChoice::Skip)
+            .map(|decision| decision.place.clone())
+            .collect();
+        if replace_any && !skip_places.is_empty() {
+            let pins = self.upstream_pins(upstream_id)?;
+            let unpinned: Vec<UpstreamPlace> = skip_places
+                .into_iter()
+                .filter(|place| !pins.contains(place))
+                .collect();
+            if !unpinned.is_empty() {
+                return Ok(UpstreamApply::NeedsPin(unpinned));
+            }
         }
 
         let mut replaced = Vec::new();
@@ -362,7 +440,33 @@ impl SkillStore {
         let mut never = Vec::new();
         for decision in &state.decisions {
             match decision.choice {
-                UpstreamChoice::UpdateKeep => unreachable!("已经提前返回 NeedsMerge"),
+                UpstreamChoice::UpdateKeep => {
+                    let index = merge_writes
+                        .iter()
+                        .position(|(place, _)| place == &decision.place)
+                        .ok_or_else(|| {
+                            SkillStoreError::CorruptData(format!(
+                                "合并稿丢了: {}",
+                                decision.place.label()
+                            ))
+                        })?;
+                    let (_, plan) = merge_writes.remove(index);
+                    let copy_id = Self::copy_id_for_place(&origin.id, &decision.place);
+                    let copy = self
+                        .copy(&copy_id)?
+                        .ok_or_else(|| SkillStoreError::CopyNotFound(copy_id.clone()))?;
+                    let reference = format!("upstream:{}:{}", upstream_id, decision.place.label());
+                    self.apply_merge(crate::merge::MergeWrite {
+                        copy_id: &copy.id,
+                        plan: &plan,
+                        what: "更新保留改动",
+                        why: "用户在新版本里选了更新保留改动",
+                        reference: &reference,
+                        base_origin_version: record.to_version,
+                        at,
+                    })?;
+                    replaced.push(decision.place.clone());
+                }
                 UpstreamChoice::Skip => skipped.push(decision.place.clone()),
                 UpstreamChoice::Never => {
                     never.push(decision.place.clone());

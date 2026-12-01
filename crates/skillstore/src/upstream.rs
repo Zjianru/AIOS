@@ -525,11 +525,13 @@ pub struct UpstreamApplied {
     pub never: Vec<UpstreamPlace>,
 }
 
-/// apply 的结果：还差合并的处先不写，等 Kind 回填合并稿。
+/// apply 的结果：还差合并的稿、或几处选择不一致要先钉旧版时，先不写。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpstreamApply {
     Applied(UpstreamApplied),
     NeedsMerge(Vec<UpstreamPlace>),
+    /// 一处要新版、一处这次不更新：先让 Kind 把留旧版的那处钉住，原件才换。
+    NeedsPin(Vec<UpstreamPlace>),
 }
 
 /// 一次检查的流水（成功也记，失败必记一行）。

@@ -2768,11 +2768,13 @@ pub struct SkillUpstreamDecideRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SkillUpstreamDecisionResponse {
     pub state: SkillUpstreamDecisionView,
-    /// waiting / applied / skipped / needs_merge。
+    /// waiting / applied / skipped / needs_merge / needs_pin。
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_version: Option<u32>,
     pub needs_merge: Vec<String>,
+    /// needs_pin 时要先钉住「留旧版」的地方。
+    pub needs_pin: Vec<String>,
 }
 
 /// 能力页：读一条待确认的导入预览。

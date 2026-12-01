@@ -3,6 +3,10 @@ import type { SkillUpstreamDecisionView } from "./SkillUpstreamDecisionView";
 
 export type SkillUpstreamDecisionResponse = { state: SkillUpstreamDecisionView,
 /**
- * waiting / applied / skipped / needs_merge。
+ * waiting / applied / skipped / needs_merge / needs_pin。
  */
-outcome: string, originVersion?: number | null, needsMerge: Array<string>, };
+outcome: string, originVersion?: number | null, needsMerge: Array<string>,
+/**
+ * needs_pin 时要先钉住「留旧版」的地方。
+ */
+needsPin: Array<string>, };
