@@ -9,7 +9,7 @@
  * 接受与否从日志里的 card/decision 回填（刷新后照样是「你已接受」）。
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowUpRight,
   Check,
@@ -27,6 +27,11 @@ import {
 import { go } from '@/app/navigate';
 import { officeKindOf } from '@/office/format';
 import { OfficeDeliverable } from '@/office/DeliverableList';
+import { taskDelivery } from '@/data/service';
+import type { TaskDeliveryDiff } from '@/data/generated/TaskDeliveryDiff';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { DiffFileBlock } from './ToolViews';
+import type { DiffFileSlot } from './model';
 import { usageResumeLine } from '@/data/usageWait.ts';
 import { useKindStore } from '@/pages/kind/kindStore';
 import type { LucideIcon } from 'lucide-react';
@@ -133,10 +138,12 @@ function AttentionRow({
 /**
  * 写任务交了什么（D197 ④，照 app-v14 5b53163）：第二层提醒行只在有事时出
  * （删掉/整个覆盖了不是这个任务建的文件；世界外那条带「去做」），
- * 第三层一行「改了 N 个文件 +a −b」。卡上不列文件清单、不弹浮框（spec v2.1）；
- * Office 只记「改了」，不比行数。
+ * 第三层一行「改了 N 个文件 +a −b」，点了就地弹浮框看每个文件的差异
+ * （和任务对话改文件那张卡同一副样子），不用进任务对话；卡上不列清单。
+ * 差异由服务按开始快照算，前端只画；Office 只记「改了」，不比行数。
  */
 function Changed({ slots }: { slots: TaskResultSlots }) {
+  const hasChanges = slots.changed.length > 0;
   return (
     <div className="mt-2 text-2 leading-5" data-kind="task-changed">
       {slots.attention.length > 0 ? (
@@ -151,9 +158,31 @@ function Changed({ slots }: { slots: TaskResultSlots }) {
           ))}
         </ul>
       ) : null}
-      <div className="text-1 text-ink-3" data-kind="task-changed-line">
-        {slots.changedLine}
-      </div>
+      {hasChanges ? (
+        <Popover>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              data-kind="task-diff"
+              className="flex items-center gap-1.5 text-1 text-ink-3 transition-colors hover:text-ink-2 data-[state=open]:text-ink"
+            >
+              <FilePen className="size-3 shrink-0" />
+              {slots.changedLine}
+            </button>
+          </PopoverTrigger>
+          <PopoverContent
+            align="start"
+            className="w-[min(640px,80vw)] p-0"
+            data-kind="task-diff-pop"
+          >
+            <ChangesPop slots={slots} />
+          </PopoverContent>
+        </Popover>
+      ) : (
+        <div className="text-1 text-ink-3" data-kind="task-changed-line">
+          {slots.changedLine}
+        </div>
+      )}
       {slots.changed.some((file) => officeKindOf(file) !== null) ? (
         <ul className="mt-0.5" data-kind="task-office-deliverables">
           {slots.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
@@ -177,6 +206,130 @@ function Changed({ slots }: { slots: TaskResultSlots }) {
           <span className="min-w-0 break-all">工作树：{slots.worktreePath}</span>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/** 服务给的差异文件 → 任务对话差异卡同一副槽位；前端只转形状，不算差异。 */
+function toDiffSlot(file: TaskDeliveryDiff['files'][number]): DiffFileSlot {
+  return {
+    path: file.path,
+    isNew: file.isNew,
+    added: file.added,
+    removed: file.removed,
+    lines: file.lines.map((line) => ({
+      kind: line.kind as DiffFileSlot['lines'][number]['kind'],
+      text: line.text,
+      number: line.number ?? null,
+    })),
+  };
+}
+
+/**
+ * 点「改了 N 个文件」就地弹出的改动（D197 ④）：每个文件一份差异，样子和任务对话里
+ * 改文件那张卡一样；Office 文件只说改了。差异从交付读接口拿同一份开始快照对比，
+ * 比不出来就只写「改动没比出来」。
+ */
+function ChangesPop({ slots }: { slots: TaskResultSlots }) {
+  const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [diff, setDiff] = useState<TaskDeliveryDiff | null>(null);
+  useEffect(() => {
+    let live = true;
+    setState('loading');
+    setDiff(null);
+    void taskDelivery(slots.taskId, true)
+      .then((response) => {
+        if (!live) return;
+        if (!response.diff || response.diff.failure) {
+          setState('failed');
+          return;
+        }
+        setDiff(response.diff);
+        setState('ready');
+      })
+      .catch(() => {
+        if (live) setState('failed');
+      });
+    return () => {
+      live = false;
+    };
+  }, [slots.taskId]);
+
+  const textFiles = diff?.files.filter(
+    (file) => !file.binary && officeKindOf(file.path) === null,
+  );
+  const binaryFiles = diff?.files.filter(
+    (file) => file.binary || officeKindOf(file.path) !== null,
+  );
+  const missingOffice = slots.changed.filter(
+    (path) =>
+      officeKindOf(path) !== null && !diff?.files.some((file) => file.path === path),
+  );
+  return (
+    <div className="flex max-h-[60vh] flex-col">
+      <div className="flex items-center gap-2 border-b border-line px-3 py-2 text-2">
+        <span className="min-w-0 truncate text-ink">{slots.changedLine}</span>
+        <span className="shrink-0 text-1 text-ink-3">和任务开始时比</span>
+        <button
+          type="button"
+          onClick={() => go('taskchat:' + slots.taskId)}
+          className="ml-auto flex shrink-0 items-center gap-0.5 text-1 text-ink-3 transition-colors hover:text-ink-2"
+        >
+          看过程
+          <ArrowUpRight className="size-3" />
+        </button>
+      </div>
+      <div className="min-h-0 space-y-2 overflow-auto p-2">
+        {state === 'loading' ? (
+          <div className="px-1 text-2 text-ink-3" data-kind="task-diff-loading">
+            正在比…
+          </div>
+        ) : null}
+        {state === 'failed' ? (
+          <div className="px-1 text-2 text-ink-2" data-kind="task-diff-failed">
+            改动没比出来
+          </div>
+        ) : null}
+        {state === 'ready' && textFiles
+          ? textFiles.map((file) => (
+              <div key={file.path} data-kind="task-diff-file" data-path={file.path}>
+                <DiffFileBlock file={toDiffSlot(file)} showPath />
+              </div>
+            ))
+          : null}
+        {state === 'ready' && binaryFiles
+          ? binaryFiles.map((file) => (
+              <div
+                key={file.path}
+                className="flex min-w-0 items-center gap-2 px-1 text-2 text-ink-2"
+                data-kind="task-diff-file"
+                data-path={file.path}
+              >
+                {officeKindOf(file.path) !== null ? (
+                  <OfficeDeliverable path={file.path} />
+                ) : (
+                  <span className="process-path min-w-0 truncate">{file.path}</span>
+                )}
+                <span className="shrink-0 text-1 text-ink-3">
+                  {officeKindOf(file.path) !== null ? 'Office 文件，只说改了' : '改了'}
+                </span>
+              </div>
+            ))
+          : null}
+        {state === 'ready'
+          ? missingOffice.map((path) => (
+              <div
+                key={path}
+                className="flex min-w-0 items-center gap-2 px-1 text-2 text-ink-2"
+                data-kind="task-diff-file"
+                data-path={path}
+              >
+                <OfficeDeliverable path={path} />
+                <span className="shrink-0 text-1 text-ink-3">Office 文件，只说改了</span>
+              </div>
+            ))
+          : null}
+      </div>
     </div>
   );
 }

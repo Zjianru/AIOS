@@ -64,7 +64,8 @@ export function TerminalCardView({ envelope, slots }: CardViewProps<TerminalSlot
 
 const DIFF_PREVIEW = 9;
 
-function DiffFileBlock({ file, showPath }: { file: DiffFileSlot; showPath: boolean }) {
+/** 一个文件的差异块：任务对话的差异卡和结果卡浮框共用同一副样子。 */
+export function DiffFileBlock({ file, showPath }: { file: DiffFileSlot; showPath: boolean }) {
   const [all, setAll] = useState(false);
   const lines = all ? file.lines : file.lines.slice(0, DIFF_PREVIEW);
   const hidden = file.lines.length - lines.length;

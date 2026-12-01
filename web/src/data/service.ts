@@ -397,8 +397,11 @@ export async function taskRead(taskId: string, beforeSeq?: number) {
 }
 
 /** T058：读一份交付记录（只读；不挂 task-read，页面按需读一次）。 */
-export async function taskDelivery(taskId: string): Promise<TaskDeliveryResponse> {
-  return post({ method: 'task-delivery', taskId });
+export async function taskDelivery(
+  taskId: string,
+  includeDiff = false,
+): Promise<TaskDeliveryResponse> {
+  return post({ method: 'task-delivery', taskId, includeDiff });
 }
 
 /** 停一个任务；Kind 的 task_stop 走同一个服务方法。 */
