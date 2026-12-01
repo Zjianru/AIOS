@@ -36,7 +36,11 @@ pub struct DeliveryWhat {
     /// None = 只读调查任务；Some(空数组) = 写任务但没记录到改动（旧字段，保留兼容）。
     pub changed: Option<Vec<String>>,
     /// T132.4：交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
-    #[serde(rename = "changedLine", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "changedLine",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub changed_line: Option<String>,
     pub bash: bool,
 }
@@ -122,7 +126,7 @@ impl DeliveryRecord {
             None => out.push("没有记录到改动的快照".to_owned()),
         }
         if self.what.bash {
-            out.push("开了 bash：清单只含写、改工具做的改动".to_owned());
+            out.push("开了 bash：命令的改动也算在差异里".to_owned());
         }
         out.push("用途：没有记录".to_owned());
         out.push("依据什么：".to_owned() + &self.basis.version.text);
@@ -224,14 +228,21 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
     // T132.4：交付差异按开始快照和当前工作树比（命令改的也算）；
     // 旧的「从写类工具事件取 changed_files」不再作为来源。
     let diff = crate::snapshot::diff_from_start(data_dir, task);
-    let changed = task
-        .write_scope
-        .as_ref()
-        .map(|_| diff.files.iter().map(|file| file.path.clone()).collect::<Vec<_>>());
-    let changed_line = task
-        .write_scope
-        .as_ref()
-        .map(|_| diff.changed_line().unwrap_or_else(|| "没有记录到改动的快照".to_owned()));
+    let changed = task.write_scope.as_ref().map(|_| {
+        diff.files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>()
+    });
+    let changed_line = task.write_scope.as_ref().map(|_| {
+        diff.changed_line().unwrap_or_else(|| {
+            if crate::snapshot::has_start_snapshot(data_dir, task) {
+                "没有改动".to_owned()
+            } else {
+                "没有记录到改动的快照".to_owned()
+            }
+        })
+    });
     let history = history_for(task, gate, anchor);
     Some(DeliveryRecord {
         attempt,

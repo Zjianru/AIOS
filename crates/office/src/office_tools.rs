@@ -157,6 +157,10 @@ impl Tool for OfficeCreateTool {
         "office_create"
     }
 
+    fn writes(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "新建 xlsx（第一刀只支持 xlsx；写任务里使用）。文件写到 AIOS 的 library/office/<taskId>/，生成后程序读回校验；回执固定「未做视觉自检」。docx/pptx 不生成。"
     }

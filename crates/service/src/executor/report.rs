@@ -263,14 +263,19 @@ impl TaskRuntime {
                 if let Some(scope) = crate::result_cards::write_scope_display(&task) {
                     // T132.4：交付差异按开始快照和当前工作树比；命令改的也算。
                     let diff = crate::snapshot::diff_from_start(&self.data_dir, &task);
-                    body["changed_line"] = json!(diff
-                        .changed_line()
-                        .unwrap_or_else(|| "没有记录到改动的快照".to_owned()));
-                    body["changed"] = json!(diff
-                        .files
-                        .iter()
-                        .map(|file| file.path.clone())
-                        .collect::<Vec<_>>());
+                    body["changed_line"] = json!(diff.changed_line().unwrap_or_else(|| {
+                        if crate::snapshot::has_start_snapshot(&self.data_dir, &task) {
+                            "没有改动".to_owned()
+                        } else {
+                            "没有记录到改动的快照".to_owned()
+                        }
+                    }));
+                    body["changed"] = json!(
+                        diff.files
+                            .iter()
+                            .map(|file| file.path.clone())
+                            .collect::<Vec<_>>()
+                    );
                     body["write_scope"] = json!(scope);
                     if is_review_report(&task, report) {
                         body["card_state"] = json!("review");

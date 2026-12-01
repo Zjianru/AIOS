@@ -4312,6 +4312,19 @@ impl TaskRuntime {
             }
         }
         agent_config.command_sandbox = Some(tools::CommandSandbox::new(sandbox_roots));
+        // T132.4：写类工具/bash/起后台 job 之前补拍一次快照；失败只记日志，不挡执行。
+        {
+            let data_dir = self.data_dir.clone();
+            let snapshot_task = task.clone();
+            let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+            agent_config.before_write_snapshot = Some(std::sync::Arc::new(move |turn| {
+                let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Err(error) = crate::snapshot::touch(&data_dir, &snapshot_task, turn) {
+                    eprintln!("任务 {} 的写前快照没拍成：{error}", snapshot_task.id);
+                }
+                drop(guard);
+            }));
+        }
         agent_config.identity_prompt = Some(
             "You are AIOS's executor: you investigate and implement the task Kind hands you."
                 .to_owned(),
@@ -4403,7 +4416,14 @@ impl TaskRuntime {
         .await
         .map_err(|error| error.to_string())?;
         register_attempt_session(&self.store, task, attempt_id, agent.id().as_str());
-        Ok(ServiceHost::new(agent))
+        // T132.8：任务对话的恢复连文件一起退（按这之前每一拍的快照）。
+        let data_dir = self.data_dir.clone();
+        let rewind_task = task.clone();
+        Ok(
+            ServiceHost::new(agent).with_file_rewind(std::sync::Arc::new(move |turn| {
+                crate::snapshot::restore_before_turn(&data_dir, &rewind_task, turn)
+            })),
+        )
     }
 
     /// 开写检查 Attempt 的会话：空目录、只读工具 + gate_checks_write、固定说明。

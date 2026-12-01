@@ -467,11 +467,7 @@ fn blocked_after_anchor_and_write_task_changed_list_are_facts() {
     );
     assert_eq!(record.what.changed, Some(Vec::new()));
     assert!(record.what.bash);
-    assert!(
-        record
-            .text()
-            .contains("开了 bash：清单只含写、改工具做的改动")
-    );
+    assert!(record.text().contains("开了 bash：命令的改动也算在差异里"));
 }
 
 #[test]

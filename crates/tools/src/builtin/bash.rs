@@ -52,6 +52,11 @@ impl Tool for BashTool {
         "bash"
     }
 
+    /// 前台命令和后台 job 都可能写盘：起命令之前补拍。
+    fn writes(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Execute a bash command (bash -c) and return its stdout/stderr. Each call runs in a fresh shell; pass workdir instead of using cd. Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. An unset variable expands to an empty string, so guard variables in such paths with ${VAR:?}. A foreground command that reaches its timeout keeps running as a background job instead of being killed."
     }

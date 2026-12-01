@@ -37,6 +37,10 @@ impl Tool for WriteTool {
         "write"
     }
 
+    fn writes(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Create or fully replace a UTF-8 text file."
     }

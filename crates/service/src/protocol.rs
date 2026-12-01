@@ -539,6 +539,9 @@ pub struct RewindApplied {
     pub start_seq: u64,
     #[serde(rename = "endSeq")]
     pub end_seq: u64,
+    /// 文件恢复的照实说明（任务对话有开始/每步快照时才有）。
+    #[serde(default, rename = "files", skip_serializing_if = "Option::is_none")]
+    pub files: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -103,11 +103,6 @@ pub(crate) fn changed_paths(events: &[Event], cwd: &Path) -> Vec<String> {
     changed
 }
 
-/// 卡上固定一行：改了 N 个文件（写入范围 X）。
-pub(crate) fn changed_line(count: usize, scope: &str) -> String {
-    format!("改了 {count} 个文件（写入范围 {scope}）")
-}
-
 /// 写入范围在卡上的显示：相对任务 cwd；不在 cwd 里时用原路径。
 pub(crate) fn write_scope_display(task: &Task) -> Option<String> {
     task.write_scope

@@ -39,6 +39,10 @@ impl Tool for EditTool {
         "edit"
     }
 
+    fn writes(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Edit an existing UTF-8 text file by replacing literal text."
     }
