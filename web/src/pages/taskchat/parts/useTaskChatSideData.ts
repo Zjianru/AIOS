@@ -98,8 +98,20 @@ export function useTaskChatSideData(options: {
     return queued.filter((item) => !seen.has(item.inputId));
   }, [events, queued]);
 
+  // 只有一轮真的在流式输出时 Esc 才当「停下这一轮」；轮与轮之间留给双 Esc 开回退菜单。
+  const turnRunning = useMemo(() => {
+    let running: number | null = null;
+    for (const event of events) {
+      const turn = typeof event.data?.turn === 'number' ? Number(event.data.turn) : null;
+      if (turn === null) continue;
+      if (event.type === 'turn/start') running = turn;
+      if (event.type === 'turn/end' && running === turn) running = null;
+    }
+    return running !== null;
+  }, [events]);
+
   useEffect(() => {
-    if (!task?.running) return;
+    if (!task?.running || !turnRunning) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (document.querySelector('[role="dialog"],[role="menu"]')) return;
@@ -108,9 +120,9 @@ export function useTaskChatSideData(options: {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
- // stopTurn 只用 taskId，跟着 running 重新挂。
+ // stopTurn 只用 taskId，跟着 running/turnRunning 重新挂。
  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [task?.running, taskId]);
+  }, [task?.running, turnRunning, taskId]);
 
   return { paused, views, upstreamResults, queuedVisible };
 }
