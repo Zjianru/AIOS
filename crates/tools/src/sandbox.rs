@@ -11,6 +11,8 @@ use std::process::Command;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSandbox {
     roots: Vec<PathBuf>,
+    /// 任务自己的临时目录（D199）：TMPDIR 和包缓存都指过去，写只多放这一个。
+    temp_dir: Option<PathBuf>,
 }
 
 impl CommandSandbox {
@@ -21,7 +23,43 @@ impl CommandSandbox {
             .map(|root| resolve(&root))
             .filter(|root| seen.insert(root.clone()))
             .collect();
-        Self { roots }
+        Self {
+            roots,
+            temp_dir: None,
+        }
+    }
+
+    /// 任务自己的临时目录：设置 TMPDIR/npm/pip/XDG 缓存，写只多放这一个。
+    pub fn with_temp_dir(mut self, dir: PathBuf) -> Self {
+        self.temp_dir = Some(resolve(&dir));
+        self
+    }
+
+    pub fn temp_dir(&self) -> Option<&Path> {
+        self.temp_dir.as_deref()
+    }
+
+    /// 命令环境里的临时目录变量（D199）：全部指进任务自己的临时目录。
+    pub fn temp_environment(&self) -> Vec<(String, String)> {
+        let Some(dir) = &self.temp_dir else {
+            return Vec::new();
+        };
+        let text = dir.to_string_lossy().into_owned();
+        vec![
+            ("TMPDIR".to_owned(), text.clone()),
+            ("TMP".to_owned(), text.clone()),
+            ("TEMP".to_owned(), text.clone()),
+            ("npm_config_cache".to_owned(), format!("{text}/npm")),
+            ("PIP_CACHE_DIR".to_owned(), format!("{text}/pip")),
+            ("XDG_CACHE_HOME".to_owned(), format!("{text}/cache")),
+        ]
+    }
+
+    /// 起命令前把临时目录变量补上（D199）。
+    pub fn prepare(&self, command: &mut Command) {
+        for (key, value) in self.temp_environment() {
+            command.env(key, value);
+        }
     }
 
     /// 世界的根（写只放这些路径）。
@@ -58,6 +96,13 @@ impl CommandSandbox {
         );
         for root in &self.roots {
             profile.push_str(&format!("(allow file-write* (subpath {}))\n", quote(root)));
+        }
+        if let Some(temp) = &self.temp_dir {
+            profile.push_str(&format!(
+                "(allow file-write* (subpath {}))
+",
+                quote(temp)
+            ));
         }
         for path in denied_paths(&self.roots) {
             profile.push_str(&format!("(deny file-write* {})\n", path));

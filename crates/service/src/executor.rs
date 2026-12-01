@@ -4304,14 +4304,31 @@ impl TaskRuntime {
         // 命令沙箱的世界 = 任务自己的工作目录 + 写集 + Office 第二个根（D197）。
         // 只读任务没有写根：命令也没有写的地方（这些任务本来就没有 bash）。
         let mut sandbox_roots = Vec::new();
+        let mut task_temp_dir = None;
         if let Some(scope) = agent_config.write_scope.clone() {
             sandbox_roots.push(task.effective_cwd().to_path_buf());
             sandbox_roots.push(scope);
             if let Some(extra) = agent_config.extra_write_scope.clone() {
                 sandbox_roots.push(extra);
             }
+            // D199：每件任务一个临时目录（任务数据目录下）；TMPDIR 和包缓存指过去，
+            // 写只多放这一个；它不在快照的根里，所以不进快照/交付差异。
+            let temp = self
+                .data_dir
+                .join("tasks")
+                .join(task.id.as_str())
+                .join("tmp");
+            if let Err(error) = std::fs::create_dir_all(&temp) {
+                eprintln!("任务 {} 的临时目录没建成：{error}", task.id);
+            }
+            sandbox_roots.push(temp.clone());
+            task_temp_dir = Some(temp);
         }
-        agent_config.command_sandbox = Some(tools::CommandSandbox::new(sandbox_roots));
+        let mut sandbox = tools::CommandSandbox::new(sandbox_roots);
+        if let Some(temp) = task_temp_dir {
+            sandbox = sandbox.with_temp_dir(temp);
+        }
+        agent_config.command_sandbox = Some(sandbox);
         // 写类工具/bash/起后台 job 之前补拍一次快照；失败只记日志，不挡执行。
         {
             let data_dir = self.data_dir.clone();

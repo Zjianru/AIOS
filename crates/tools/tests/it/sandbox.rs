@@ -254,3 +254,70 @@ fn profile_denies_home_launch_agents_and_crontab_spool() {
     assert!(profile.contains("Library/LaunchAgents"), "{profile}");
     assert!(profile.contains(".git/config"), "{profile}");
 }
+
+fn world_with_temp(root: &std::path::Path, temp: &std::path::Path) -> ToolContext {
+    session_context(root, root).with_command_sandbox(Some(
+        CommandSandbox::new(vec![root.to_path_buf()]).with_temp_dir(temp.to_path_buf()),
+    ))
+}
+
+#[tokio::test]
+async fn task_temp_dir_exports_tmpdir_and_package_caches_inside_the_world() {
+    let root = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let context = world_with_temp(root.path(), temp.path());
+    let temp_resolved = std::fs::canonicalize(temp.path()).unwrap();
+
+    // mktemp 默认在 TMPDIR 里建文件：必须落在任务临时目录。
+    let result = sh("mktemp", &context).await;
+    assert!(!result.is_error, "{}", result.content);
+    let created = std::path::PathBuf::from(result.content.trim());
+    assert!(
+        created.exists(),
+        "mktemp 建出来了：content={:?} temp={:?}",
+        result.content,
+        temp_resolved
+    );
+    assert!(
+        created.starts_with(&temp_resolved),
+        "mktemp 落在任务临时目录：{created:?} vs {temp_resolved:?}"
+    );
+
+    // npm/pip/XDG 缓存都指进同一个临时目录，并且那里写得进去。
+    for (name, path) in [
+        ("npm_config_cache", "npm"),
+        ("PIP_CACHE_DIR", "pip"),
+        ("XDG_CACHE_HOME", "cache"),
+    ] {
+        let result = sh(&format!("printenv {name}"), &context).await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(
+            result.content.trim(),
+            format!("{}/{}", temp_resolved.display(), path),
+            "{name} 指进任务临时目录"
+        );
+    }
+    let npm = temp_resolved.join("npm");
+    let pip = temp_resolved.join("pip");
+    let xdg = temp_resolved.join("cache");
+    let result = sh(
+        &format!(
+            "mkdir -p {} {} {} && printf ok > {}/x && printf ok > {}/x && printf ok > {}/x",
+            npm.display(),
+            pip.display(),
+            xdg.display(),
+            npm.display(),
+            pip.display(),
+            xdg.display()
+        ),
+        &context,
+    )
+    .await;
+    assert!(!result.is_error, "缓存目录写得进去：{}", result.content);
+
+    // 世界外的 /tmp 不在允许写根里（只多放任务临时目录这一个）。
+    let outside = format!("/tmp/aios-d199-blocked-{}", std::process::id());
+    sh(&format!("printf x > {outside}"), &context).await;
+    assert!(!std::path::Path::new(&outside).exists(), "/tmp 没被放行");
+}
+

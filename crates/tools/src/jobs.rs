@@ -473,6 +473,10 @@ impl TaskRegistry {
         for (key, value) in &spec.env {
             process.env(key, value);
         }
+        // D199：TMPDIR 和包缓存指进任务自己的临时目录。
+        if let Some(sandbox) = &spec.sandbox {
+            sandbox.prepare(&mut process);
+        }
         let mut child = process.spawn().map_err(|error| {
             ToolFailure::plain(format!(
                 "cannot run bash in {}: {error}",
