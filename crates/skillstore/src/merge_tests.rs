@@ -28,6 +28,7 @@ fn content(plan: &MergePlan, path: &str) -> Vec<u8> {
     match &file(plan, path).content {
         MergeContent::File(bytes) => bytes.clone(),
         MergeContent::Symlink(_) => panic!("期望普通文件"),
+        MergeContent::Absent => panic!("期望普通文件"),
     }
 }
 

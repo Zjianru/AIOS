@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use skillstore::{
-    CheckReport, FetchedContent, FixtureSource, LocalRoot, Place, ResolvedUpstream, SkillStore,
-    SkillStoreError, SourceKind, SourceSpec, StoredSource, UpstreamApply, UpstreamChoice,
-    UpstreamPlace, UpstreamSource, UpstreamStatus, tree,
+    CheckReport, FetchedContent, FixtureSource, HunkChoice, LocalRoot, MergeContent,
+    MergeResolution, Place, ResolvedUpstream, SkillStore, SkillStoreError, SourceKind, SourceSpec,
+    StoredSource, UpstreamApply, UpstreamChoice, UpstreamPlace, UpstreamSource, UpstreamStatus,
+    apply_hunk_choices, tree,
 };
 
 fn write(path: &Path, bytes: &str) {
@@ -553,6 +554,177 @@ fn update_keep_with_a_conflict_writes_nothing_and_waits() {
             .map(|change| &change.what)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn kind_hunk_choices_resolve_conflicts_and_write_once() {
+    let data = tempfile::tempdir().unwrap();
+    let skills = data.path().join("skills");
+    write(&skills.join("foo/SKILL.md"), "a\n");
+    write(&skills.join("foo/run.sh"), "echo v1\n");
+    write(&skills.join("foo/gone.txt"), "old\n");
+    fs::write(skills.join("foo/bin.dat"), [0u8, 1, 2]).unwrap();
+    let store = SkillStore::open(data.path()).unwrap();
+    store
+        .register_local_origins(&[LocalRoot::new(skills, true)], 1_000)
+        .unwrap();
+    set_github(&store, "c1");
+    let copy = store.create_copy("foo", Place::Personal, 1_200).unwrap();
+    write(&copy.content_path.join("SKILL.md"), "b\n");
+    write(&copy.content_path.join("run.sh"), "echo copy\n");
+    fs::remove_file(copy.content_path.join("gone.txt")).unwrap();
+    fs::write(copy.content_path.join("bin.dat"), [9u8, 9, 9]).unwrap();
+    store
+        .record_change(
+            &copy.id,
+            skillstore::ChangeInput {
+                what: "四处都改了".to_owned(),
+                why: "测试冲突".to_owned(),
+                from: skillstore::ChangeFrom::UserSaid,
+                reference: None,
+            },
+            1_300,
+        )
+        .unwrap();
+
+    let v2 = tempfile::tempdir().unwrap();
+    write(&v2.path().join("SKILL.md"), "c\n");
+    write(&v2.path().join("run.sh"), "echo v2\n");
+    let mut permissions = fs::metadata(v2.path().join("run.sh"))
+        .unwrap()
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(v2.path().join("run.sh"), permissions).unwrap();
+    write(&v2.path().join("gone.txt"), "new\n");
+    fs::write(v2.path().join("bin.dat"), [7u8, 7, 7]).unwrap();
+    let fixture = FixtureSource::new(release("c2"), FetchedContent::new(v2.path(), None));
+    let record = match store.check_origin(&fixture, "foo", 2_000).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("应该是新版本: {other:?}"),
+    };
+    store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Personal,
+            UpstreamChoice::UpdateKeep,
+            2_100,
+        )
+        .unwrap();
+    assert_eq!(
+        store.apply_upstream(record.id, 2_200).unwrap(),
+        UpstreamApply::NeedsMerge(vec![UpstreamPlace::Personal]),
+        "四处冲突都没解"
+    );
+    assert_eq!(store.copy("personal:foo").unwrap().unwrap().version, 2);
+    assert_eq!(store.origin("foo").unwrap().unwrap().version, 1);
+
+    let source = store
+        .merge_source(record.id, &UpstreamPlace::Personal)
+        .unwrap();
+    let mut reasons: Vec<(String, &'static str)> = source
+        .plan
+        .conflicts
+        .iter()
+        .map(|conflict| {
+            (
+                conflict.path.display().to_string(),
+                conflict.reason.as_str(),
+            )
+        })
+        .collect();
+    reasons.sort();
+    assert_eq!(
+        reasons,
+        vec![
+            ("SKILL.md".to_owned(), "content"),
+            ("bin.dat".to_owned(), "binary"),
+            ("gone.txt".to_owned(), "deleted_by_us"),
+            ("run.sh".to_owned(), "content"),
+        ]
+    );
+
+    let mut resolutions = Vec::new();
+    for conflict in &source.plan.conflicts {
+        let path = conflict.path.display().to_string();
+        let resolution = match path.as_str() {
+            "SKILL.md" => {
+                let marked = conflict.marked.as_deref().unwrap();
+                let text =
+                    apply_hunk_choices(marked, &[HunkChoice::Text("merged\n".to_owned())]).unwrap();
+                MergeResolution {
+                    path: conflict.path.clone(),
+                    content: MergeContent::File(text),
+                    mode: 0o644,
+                }
+            }
+            "gone.txt" => MergeResolution {
+                path: conflict.path.clone(),
+                content: MergeContent::Absent,
+                mode: 0,
+            },
+            "bin.dat" => MergeResolution {
+                path: conflict.path.clone(),
+                content: MergeContent::File(fs::read(source.ours.join("bin.dat")).unwrap()),
+                mode: 0o644,
+            },
+            "run.sh" => {
+                let mode = fs::metadata(source.theirs.join("run.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                MergeResolution {
+                    path: conflict.path.clone(),
+                    content: MergeContent::File(fs::read(source.theirs.join("run.sh")).unwrap()),
+                    mode,
+                }
+            }
+            other => panic!("没准备这一处: {other}"),
+        };
+        resolutions.push(resolution);
+    }
+    let outcome = store
+        .apply_upstream_with_resolutions(
+            record.id,
+            &[(UpstreamPlace::Personal, resolutions)],
+            "按冲突区间合并",
+            2_300,
+        )
+        .unwrap();
+    let UpstreamApply::Applied(applied) = outcome else {
+        panic!("回填完整应该落盘: {outcome:?}");
+    };
+    assert_eq!(applied.origin_version, 2);
+    let copy = store.copy("personal:foo").unwrap().unwrap();
+    assert_eq!(copy.version, 3);
+    assert_eq!(copy.base_origin_version, 2);
+    assert_eq!(
+        fs::read_to_string(copy.content_path.join("SKILL.md")).unwrap(),
+        "merged\n"
+    );
+    assert!(
+        !copy.content_path.join("gone.txt").exists(),
+        "选的删除要落盘"
+    );
+    assert_eq!(
+        fs::read(copy.content_path.join("bin.dat")).unwrap(),
+        [9, 9, 9]
+    );
+    assert_eq!(
+        fs::read_to_string(copy.content_path.join("run.sh")).unwrap(),
+        "echo v2\n"
+    );
+    assert_eq!(
+        fs::metadata(copy.content_path.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    let changes = store.changes("personal:foo").unwrap();
+    assert_eq!(changes.last().unwrap().what, "按冲突区间合并");
+    assert!(store.pending_upstream("foo").unwrap().is_none());
 }
 
 #[test]

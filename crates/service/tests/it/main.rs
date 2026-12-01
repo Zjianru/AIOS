@@ -29,6 +29,7 @@ mod root_states;
 mod scripted_sse;
 mod send_blocks;
 mod settings;
+mod skill_merge;
 mod status;
 mod task_read;
 mod tasks;

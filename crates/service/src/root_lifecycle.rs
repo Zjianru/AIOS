@@ -292,6 +292,11 @@ impl RootHost {
             let pump = runtime.start_pump();
             *host.task_pump.lock().expect("task pump 锁被毒化") = Some(pump);
         }
+        // 服务启动查一次技能新版；后台跑，失败只记一行，不挡页面。
+        crate::skill_upstream::spawn_startup_check(
+            host.options.data_dir.clone(),
+            host.events.clone(),
+        );
         // 服务启动是一个做梦检查时机；条件到才跑，不影响打开。
         if let Some(dream) = &host.dream {
             dream.trigger(crate::memory::DreamTrigger::Startup);

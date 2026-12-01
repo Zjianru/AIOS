@@ -221,6 +221,7 @@ impl ActionRegistry {
         )));
         registry.register(Arc::new(skill_actions::SkillCopyChangeAction));
         registry.register(Arc::new(skill_actions::SkillCopyPinAction));
+        registry.register(Arc::new(skill_actions::SkillMergeResolveAction));
         registry.register(Arc::new(settings_actions::WebSearchUpdateAction::new(
             data_dir.clone(),
         )));

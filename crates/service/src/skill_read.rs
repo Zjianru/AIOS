@@ -310,6 +310,17 @@ impl RootHost {
                 UpstreamApply::NeedsMerge(places) => {
                     outcome = "needs_merge".to_owned();
                     needs_merge = places.iter().map(upstream_place_text).collect();
+                    let labels: Vec<String> = places.iter().map(UpstreamPlace::label).collect();
+                    let text = format!(
+                        "技能 {} 的新版有 {} 处冲突（{}），还没写任何东西。先用 skill_merge_resolve 工具（upstreamId {}）读出 base/ours/theirs 和冲突区间，按用户看过的选择回填；再用 propose_action 出 skill_merge_resolve 卡，details 带 upstreamId、what、resolutions。卡确认前什么都不写。",
+                        state.origin_id,
+                        places.len(),
+                        labels.join("、"),
+                        request.upstream_id
+                    );
+                    if let Err(error) = self.append_program_message("skill-merge", &text).await {
+                        eprintln!("技能合并冲突的程序消息没送出去：{error}");
+                    }
                 }
                 UpstreamApply::NeedsPin(places) => {
                     outcome = "needs_pin".to_owned();

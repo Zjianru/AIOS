@@ -25,6 +25,8 @@ mod import;
 mod merge;
 mod upstream;
 
+pub use upstream::MergeSource;
+
 /// 元数据文件名，放在数据目录根。
 pub const SKILLS_DB_FILE: &str = "skills.sqlite";
 /// 原件文件夹的名字（数据目录下）。

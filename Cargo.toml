@@ -12,7 +12,10 @@ license = "MIT"
 similar = "2.7.0"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "signal"] }
 # charset：网页正文按 Content-Type 声明的编码解码。
-reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "charset", "json"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "charset", "json", "blocking"] }
+# GitHub 上游 tarball 解包；flate2/tar 已在锁里（图片/OCR 依赖间接用到）。
+flate2 = "1.1.11"
+tar = "0.4.46"
 # 3-way 行级合并：MIT/Apache-2.0，成熟实现，不自己写 diff3。
 diffy = "0.5.2"
 # 网页 HTML 转 Markdown；Apache-2.0，维护中的成熟实现。

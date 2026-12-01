@@ -776,6 +776,8 @@ fn tool_can(tool: &str) -> &'static str {
         "canvas" => "把代码/文档/网页画成可看的画布。",
         "aios_query" => "读 AIOS 自己的设置、连接、模型、用量、工作页、技能和日历。",
         "propose_action" => "出确认卡；改设置、建项目、派任务图都等你在卡上点。",
+        "skill_upstream_check" => "按你的要求现在去 GitHub 查技能有没有新版（没有定时器）。",
+        "skill_merge_resolve" => "读新版合并的冲突区间；回填写入要你在卡上点确认。",
         "project_create" => "用户直接说要建项目时，当场建并回执。",
         "web_search" => "搜网页（要你在设置页存 Exa key）。",
         "web_fetch" => "读网页链接（要你在设置页存 Exa key）。",

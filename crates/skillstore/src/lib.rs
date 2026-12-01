@@ -31,8 +31,8 @@ pub use import::{
     ImportSelection, ImportSkill, InstalledImport, MAX_IMPORT_PREVIEW,
 };
 pub use merge::{
-    MAX_MERGE_BYTES, MergeConflict, MergeConflictReason, MergeContent, MergeFile, MergeHunk,
-    MergePlan, MergeResolution, MergeWrite,
+    HunkChoice, MAX_MERGE_BYTES, MergeConflict, MergeConflictReason, MergeContent, MergeFile,
+    MergeHunk, MergePlan, MergeResolution, MergeWrite, apply_hunk_choices,
 };
 pub use model::{
     Change, ChangeAction, ChangeFrom, ChangeInput, Copy, CopyVersion, FileChange, JudgedBy,
@@ -40,9 +40,9 @@ pub use model::{
     UndoOutcome, UndoRecord, UsageStats, UsageTarget,
 };
 pub use store::{
-    COPY_RECORDS_DIR, ORIGIN_RECORDS_DIR, SCHEMA_VERSION, SKILL_COPIES_DIR, SKILL_FILE,
-    SKILL_RECORDS_DIR, SKILLS_DB_FILE, SKILLS_DIR, SkillStore, copy_root, is_skill_slug,
-    origins_root, personal_copies_root, project_copies_root, project_folder,
+    COPY_RECORDS_DIR, MergeSource, ORIGIN_RECORDS_DIR, SCHEMA_VERSION, SKILL_COPIES_DIR,
+    SKILL_FILE, SKILL_RECORDS_DIR, SKILLS_DB_FILE, SKILLS_DIR, SkillStore, copy_root,
+    is_skill_slug, origins_root, personal_copies_root, project_copies_root, project_folder,
 };
 pub use upstream::{
     CheckReport, FetchedContent, FixtureSource, GitHubApi, GitHubCommit, GitHubRelease,

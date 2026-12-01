@@ -5,11 +5,12 @@
 
 use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::SkillStoreError;
+use crate::merge::{MergePlan, MergeResolution};
 use crate::model::{ChangeAction, ChangeFrom, ChangeInput, Origin, Place, SourceKind};
 use crate::tree::{self, FileMeta};
 use crate::upstream::{
@@ -21,6 +22,18 @@ use crate::upstream::{
 use super::{
     SkillStore, conversion_error, file_meta, path_from_blob, place_from_row, size_to_db, u32_column,
 };
+
+/// 一处复制版做三路合并要的三个目录和当前合并稿；Kind 回填冲突前先读它。
+#[derive(Debug, Clone)]
+pub struct MergeSource {
+    pub origin_id: String,
+    pub place: UpstreamPlace,
+    pub copy_id: String,
+    pub base: PathBuf,
+    pub ours: PathBuf,
+    pub theirs: PathBuf,
+    pub plan: MergePlan,
+}
 
 impl SkillStore {
     /// 给原件配来源；查新版只认这里配过的来源。
@@ -346,11 +359,75 @@ impl SkillStore {
         self.upstream_decisions(upstream_id)
     }
 
+    /// 一处复制版做三路合并的三个目录和当前合并稿；不写任何东西。
+    pub fn merge_source(
+        &self,
+        upstream_id: i64,
+        place: &UpstreamPlace,
+    ) -> Result<MergeSource, SkillStoreError> {
+        if matches!(place, UpstreamPlace::Origin) {
+            return Err(SkillStoreError::InvalidDecision(
+                "直接用原件的地方没有合并".to_owned(),
+            ));
+        }
+        let record = self
+            .upstream(upstream_id)?
+            .ok_or(SkillStoreError::UpstreamNotFound(upstream_id))?;
+        if record.status != UpstreamStatus::Pending {
+            return Err(SkillStoreError::InvalidDecision(
+                "这一版已经处理过".to_owned(),
+            ));
+        }
+        let origin = self
+            .origin(&record.origin_id)?
+            .ok_or_else(|| SkillStoreError::OriginNotFound(record.origin_id.clone()))?;
+        let theirs = self.origin_snapshot_path(&origin.id, record.to_version);
+        if !theirs.is_dir() {
+            return Err(SkillStoreError::MissingSnapshot {
+                version: record.to_version,
+                path: theirs,
+            });
+        }
+        let copy_id = Self::copy_id_for_place(&origin.id, place);
+        let copy = self
+            .copy(&copy_id)?
+            .ok_or_else(|| SkillStoreError::CopyNotFound(copy_id.clone()))?;
+        let base = self.origin_snapshot_path(&origin.id, copy.base_origin_version);
+        if !base.is_dir() {
+            return Err(SkillStoreError::MissingSnapshot {
+                version: copy.base_origin_version,
+                path: base,
+            });
+        }
+        let plan = MergePlan::merge(&base, &copy.content_path, &theirs)?;
+        Ok(MergeSource {
+            origin_id: origin.id,
+            place: place.clone(),
+            copy_id,
+            base,
+            ours: copy.content_path,
+            theirs,
+            plan,
+        })
+    }
+
     /// 执行已经全选完的决议：replace 写复制版/原件；skip/never 不写。
     /// 有 update_keep 的地方先不写，返回 NeedsMerge，由调用方合并后再来。
     pub fn apply_upstream(
         &self,
         upstream_id: i64,
+        at: i64,
+    ) -> Result<UpstreamApply, SkillStoreError> {
+        self.apply_upstream_with_resolutions(upstream_id, &[], "更新保留改动", at)
+    }
+
+    /// 同上；Kind 已经对冲突区间回了整份内容时，把这些回填一起算进去。
+    /// 'what' 是 Kind 写的一句改了什么；只要还有一处冲突没回填，就一处都不写。
+    pub fn apply_upstream_with_resolutions(
+        &self,
+        upstream_id: i64,
+        resolutions: &[(UpstreamPlace, Vec<MergeResolution>)],
+        what: &str,
         at: i64,
     ) -> Result<UpstreamApply, SkillStoreError> {
         let state = self.upstream_decisions(upstream_id)?;
@@ -408,9 +485,40 @@ impl SkillStore {
             }
             let plan = crate::merge::MergePlan::merge(&base, &copy.content_path, &snapshot)?;
             if plan.conflicts.is_empty() {
+                if resolutions
+                    .iter()
+                    .any(|(place, _)| place == &decision.place)
+                {
+                    return Err(SkillStoreError::InvalidDecision(format!(
+                        "{} 现在没有冲突，不用回填",
+                        decision.place.label()
+                    )));
+                }
                 merge_writes.push((decision.place.clone(), plan));
+            } else if let Some((_, given)) = resolutions
+                .iter()
+                .find(|(place, _)| place == &decision.place)
+            {
+                merge_writes.push((decision.place.clone(), plan.resolve(given)?));
             } else {
                 conflicts.push(decision.place.clone());
+            }
+        }
+        for (place, given) in resolutions {
+            let update_keep = state.decisions.iter().any(|decision| {
+                &decision.place == place && decision.choice == UpstreamChoice::UpdateKeep
+            });
+            if !update_keep {
+                return Err(SkillStoreError::InvalidDecision(format!(
+                    "{} 没有选更新保留改动，不能回填合并",
+                    place.label()
+                )));
+            }
+            if given.is_empty() {
+                return Err(SkillStoreError::InvalidDecision(format!(
+                    "{} 的回填是空的",
+                    place.label()
+                )));
             }
         }
         if !conflicts.is_empty() {
@@ -459,7 +567,7 @@ impl SkillStore {
                     self.apply_merge(crate::merge::MergeWrite {
                         copy_id: &copy.id,
                         plan: &plan,
-                        what: "更新保留改动",
+                        what,
                         why: "用户在新版本里选了更新保留改动",
                         reference: &reference,
                         base_origin_version: record.to_version,

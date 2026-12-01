@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
-use skillstore::{ChangeFrom, Place, SkillStore};
+use skillstore::{ChangeFrom, Place, SkillStore, UpstreamPlace};
 
 use super::{ActionEnv, ActionFuture, ActionKind, ActionOutcome, CardFact};
 use crate::root_lifecycle::RootHost;
@@ -346,6 +346,163 @@ impl ActionKind for SkillCopyPinAction {
                 }),
             })
         })
+    }
+}
+
+pub(crate) struct SkillMergeResolveAction;
+
+impl ActionKind for SkillMergeResolveAction {
+    fn name(&self) -> &str {
+        "skill_merge_resolve"
+    }
+
+    fn skill(&self) -> &str {
+        "aios-skills"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let (upstream_id, what, _grouped) = crate::skill_merge::parse_action_details(raw)?;
+        let resolutions = raw.get("resolutions").cloned().unwrap_or_else(|| json!([]));
+        Ok(json!({
+            "upstreamId": upstream_id,
+            "what": what,
+            "resolutions": resolutions,
+        }))
+    }
+
+    fn describe(&self, details: &Value, env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let (upstream_id, what, grouped) = crate::skill_merge::parse_action_details(details)?;
+        let store = open_store(env.data_dir)?;
+        let record = store
+            .upstream(upstream_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("新版记录不存在: {upstream_id}"))?;
+        let sources = crate::skill_merge::checked_places(&store, upstream_id, &grouped)?;
+        let mut facts = vec![
+            CardFact {
+                name: "这是你的判断".to_owned(),
+                value: "冲突怎么合由你定；点确认才写".to_owned(),
+            },
+            CardFact {
+                name: "技能".to_owned(),
+                value: record.origin_id.clone(),
+            },
+            CardFact {
+                name: "新版".to_owned(),
+                value: record.title.clone(),
+            },
+            CardFact {
+                name: "改了什么".to_owned(),
+                value: what,
+            },
+        ];
+        for (place, specs) in &grouped {
+            let source = sources
+                .iter()
+                .find(|source| &source.place == place)
+                .ok_or_else(|| "合并位置对不上".to_owned())?;
+            for conflict in &source.plan.conflicts {
+                let path = conflict.path.display().to_string();
+                let spec = specs
+                    .iter()
+                    .find(|spec| spec.path == path)
+                    .ok_or_else(|| format!("冲突 {path} 还没回填"))?;
+                facts.push(CardFact {
+                    name: format!("{} · {path}", crate::skill_merge::place_text(place)),
+                    value: resolution_label(&spec.choice),
+                });
+            }
+        }
+        facts.push(CardFact {
+            name: "不冲突的文件".to_owned(),
+            value: "按程序的三路合并结果，Kind 不改".to_owned(),
+        });
+        facts.push(CardFact {
+            name: "点确认后".to_owned(),
+            value: "写出合并稿、记一行改动；原件按你前面选的四选一处理".to_owned(),
+        });
+        Ok(facts)
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let (upstream_id, what, grouped) = crate::skill_merge::parse_action_details(details)?;
+            let store = host.skill_store().map_err(|error| error.to_string())?;
+            let sources = crate::skill_merge::checked_places(&store, upstream_id, &grouped)?;
+            let mut resolved = Vec::new();
+            for (place, specs) in &grouped {
+                let source = sources
+                    .iter()
+                    .find(|source| &source.place == place)
+                    .ok_or_else(|| "合并位置对不上".to_owned())?;
+                let resolutions = crate::skill_merge::build_resolutions(source, specs)?;
+                resolved.push((place.clone(), resolutions));
+            }
+            match store
+                .apply_upstream_with_resolutions(upstream_id, &resolved, &what, now_ms())
+                .map_err(|error| error.to_string())?
+            {
+                skillstore::UpstreamApply::Applied(applied) => {
+                    host.emit_skill_changed(&applied.origin_id);
+                    let places: Vec<String> =
+                        applied.replaced.iter().map(upstream_place_label).collect();
+                    Ok(ActionOutcome {
+                        summary: format!(
+                            "合并完成：{}；原件换到 v{}",
+                            places.join("、"),
+                            applied.origin_version
+                        ),
+                        data: json!({
+                            "skillId": applied.origin_id,
+                            "upstreamId": applied.upstream_id,
+                            "originVersion": applied.origin_version,
+                            "places": places,
+                        }),
+                    })
+                }
+                skillstore::UpstreamApply::NeedsMerge(places) => Err(format!(
+                    "还有 {} 处冲突没解（{}）；什么都没写",
+                    places.len(),
+                    places
+                        .iter()
+                        .map(upstream_place_label)
+                        .collect::<Vec<_>>()
+                        .join("、")
+                )),
+                skillstore::UpstreamApply::NeedsPin(places) => Err(format!(
+                    "还有 {} 处要先钉旧版（{}）；先出 skill_copy_pin 卡，这次什么都没写",
+                    places.len(),
+                    places
+                        .iter()
+                        .map(upstream_place_label)
+                        .collect::<Vec<_>>()
+                        .join("、")
+                )),
+            }
+        })
+    }
+}
+
+fn resolution_label(choice: &crate::skill_merge::ResolutionChoice) -> String {
+    use crate::skill_merge::ResolutionChoice;
+    match choice {
+        ResolutionChoice::Ours => "保留我的这一版".to_owned(),
+        ResolutionChoice::Theirs => "用新版的这一版".to_owned(),
+        ResolutionChoice::Delete => "删掉这个文件".to_owned(),
+        ResolutionChoice::Text(text) => format!("用自己写的整份内容（{} 字节）", text.len()),
+        ResolutionChoice::Hunks(choices) => format!("按冲突区间回填（{} 段）", choices.len()),
+    }
+}
+
+fn upstream_place_label(place: &UpstreamPlace) -> String {
+    match place {
+        UpstreamPlace::Origin => "直接用原件".to_owned(),
+        UpstreamPlace::Personal => "个人份".to_owned(),
+        UpstreamPlace::Project(project) => format!("项目 {project}"),
     }
 }
 

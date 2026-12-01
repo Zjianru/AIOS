@@ -18,11 +18,13 @@ use crate::SkillStoreError;
 /// 参与三路合并的文本上限；超过就列为冲突，不做行级合并。
 pub const MAX_MERGE_BYTES: usize = 256 * 1024;
 
-/// 合并稿里一个文件的内容：普通文件或符号链接。
+/// 合并稿里一个路径的最终内容：普通文件、符号链接，或删除。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeContent {
     File(Vec<u8>),
     Symlink(PathBuf),
+    /// 这一处最终删掉；写合并稿时跳过它。
+    Absent,
 }
 
 /// 合并稿里一个路径的最终样子。
@@ -77,14 +79,82 @@ pub struct MergeConflict {
     pub path: PathBuf,
     pub reason: MergeConflictReason,
     pub hunks: Vec<MergeHunk>,
+    /// 文本冲突的 diff3 原文（带冲突标记）；按区间回填时拿它重组。
+    /// 非文本冲突是 None。
+    pub marked: Option<String>,
 }
 
-/// Kind 回填的一处：给整份文件内容（或删除），不是只给冲突区间。
+/// Kind 回填的一处：给整份文件内容或删除；文本冲突也可以先在
+/// '[apply_hunk_choices]' 里按区间选好，再拼成整份内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeResolution {
     pub path: PathBuf,
     pub content: MergeContent,
     pub mode: u32,
+}
+
+/// 文本冲突里一个区间的选法。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HunkChoice {
+    Ours,
+    Theirs,
+    Text(String),
+}
+
+/// 按 Kind 对每个冲突区间的选择重组文件；区间数必须刚好对上。
+pub fn apply_hunk_choices(
+    marked: &str,
+    choices: &[HunkChoice],
+) -> Result<Vec<u8>, SkillStoreError> {
+    const START: &str = "<<<<<<< ours";
+    const MIDDLE: &str = "||||||| original";
+    const SEPARATOR: &str = "=======";
+    const END: &str = ">>>>>>> theirs";
+    let lines: Vec<&str> = marked.split_inclusive('\n').collect();
+    let mut output = String::new();
+    let mut index = 0;
+    let mut used = 0;
+    while index < lines.len() {
+        if marker(lines[index], START) {
+            let start = index + 1;
+            let middle = find_marker(&lines, start, MIDDLE)?;
+            let separator = find_marker(&lines, middle + 1, SEPARATOR)?;
+            let end = find_marker(&lines, separator + 1, END)?;
+            let choice = choices.get(used).ok_or_else(|| {
+                SkillStoreError::CorruptData("冲突区间比 Kind 回填的多".to_owned())
+            })?;
+            match choice {
+                HunkChoice::Ours => output.push_str(&lines[start..middle].concat()),
+                HunkChoice::Theirs => output.push_str(&lines[separator + 1..end].concat()),
+                HunkChoice::Text(text) => output.push_str(text),
+            }
+            used += 1;
+            index = end + 1;
+        } else if is_marker(lines[index]) {
+            return Err(SkillStoreError::CorruptData(
+                "合并稿的冲突标记不成对".to_owned(),
+            ));
+        } else {
+            output.push_str(lines[index]);
+            index += 1;
+        }
+    }
+    if used != choices.len() {
+        return Err(SkillStoreError::CorruptData(
+            "Kind 回填的区间比冲突区间多".to_owned(),
+        ));
+    }
+    Ok(output.into_bytes())
+}
+
+fn find_marker(lines: &[&str], start: usize, expected: &str) -> Result<usize, SkillStoreError> {
+    lines
+        .iter()
+        .enumerate()
+        .skip(start)
+        .find(|(_, line)| marker(line, expected))
+        .map(|(index, _)| index)
+        .ok_or_else(|| SkillStoreError::CorruptData(format!("合并稿里找不到冲突标记 {expected}")))
 }
 
 /// 把一份解决完的合并稿写进复制版时带的参数。
@@ -221,6 +291,7 @@ impl MergePlan {
                     fs::set_permissions(&target, fs::Permissions::from_mode(file.mode & 0o777))?;
                 }
                 MergeContent::Symlink(link) => symlink(link, &target)?,
+                MergeContent::Absent => {}
             }
         }
         Ok(())
@@ -316,6 +387,7 @@ fn merge_one(
                     path,
                     reason: MergeConflictReason::BothAdded,
                     hunks: Vec::new(),
+                    marked: None,
                 });
             }
             Ok(())
@@ -329,6 +401,7 @@ fn merge_one(
                     path,
                     reason: MergeConflictReason::DeletedByTheirs,
                     hunks: Vec::new(),
+                    marked: None,
                 });
                 Ok(())
             }
@@ -341,6 +414,7 @@ fn merge_one(
                     path,
                     reason: MergeConflictReason::DeletedByUs,
                     hunks: Vec::new(),
+                    marked: None,
                 });
                 Ok(())
             }
@@ -365,6 +439,7 @@ fn merge_one(
                     path,
                     reason: MergeConflictReason::Type,
                     hunks: Vec::new(),
+                    marked: None,
                 });
                 return Ok(());
             }
@@ -373,6 +448,7 @@ fn merge_one(
                     path,
                     reason: MergeConflictReason::Permission,
                     hunks: Vec::new(),
+                    marked: None,
                 });
                 return Ok(());
             };
@@ -390,6 +466,17 @@ fn merge_one(
                             path,
                             reason: MergeConflictReason::Oversize,
                             hunks: Vec::new(),
+                            marked: None,
+                        });
+                        return Ok(());
+                    }
+                    if base_bytes.contains(&0) || our_bytes.contains(&0) || their_bytes.contains(&0)
+                    {
+                        conflicts.push(MergeConflict {
+                            path,
+                            reason: MergeConflictReason::Binary,
+                            hunks: Vec::new(),
+                            marked: None,
                         });
                         return Ok(());
                     }
@@ -402,6 +489,7 @@ fn merge_one(
                             path,
                             reason: MergeConflictReason::Binary,
                             hunks: Vec::new(),
+                            marked: None,
                         });
                         return Ok(());
                     };
@@ -424,6 +512,7 @@ fn merge_one(
                                 path,
                                 reason: MergeConflictReason::Content,
                                 hunks,
+                                marked: Some(marked),
                             });
                             Ok(())
                         }
@@ -434,6 +523,7 @@ fn merge_one(
                         path,
                         reason: MergeConflictReason::Content,
                         hunks: Vec::new(),
+                        marked: None,
                     });
                     Ok(())
                 }
@@ -442,6 +532,7 @@ fn merge_one(
                         path,
                         reason: MergeConflictReason::Type,
                         hunks: Vec::new(),
+                        marked: None,
                     });
                     Ok(())
                 }
