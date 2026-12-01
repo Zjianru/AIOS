@@ -1150,6 +1150,8 @@ export function TaskChatScene() {
                 onBack={() => setRewindPhase('list')}
                 onClose={closeRewind}
                 onApply={(action) => void applyRewind(action)}
+                restoreLabel="恢复对话和文件"
+                restoreHint="这句和它后面的都收起，文件退回这句之前；被 git 忽略的文件、发到外面的退不回"
               />
             ) : null}
           <Composer
