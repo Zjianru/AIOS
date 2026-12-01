@@ -261,6 +261,9 @@ pub(super) async fn run_turn_steps(
             StepEnd::Aborted => {
                 let reason = take_abort_cause(abort, cause).unwrap_or(AbortCause::User);
                 *turn_end = Some(TurnEndReason::Aborted { reason });
+                // 中断就是这一轮的结尾：下一步的注入消息留在收件箱，等下一轮；
+                // 继续开 step 会带着已置位的 abort 再记一次 User 中断，盖掉真正的原因。
+                return Ok(());
             }
         }
         if turn_end.is_some()

@@ -108,7 +108,7 @@ fn add(
     Ok(())
 }
 
-/// T131.1：能进诊断包的监控文件——端点令牌文件一律不进（正常已挪出 monitor，
+/// 能进诊断包的监控文件——端点令牌文件一律不进（正常已挪出 monitor，
 /// 旧版本留下的也挡一层）。
 fn packable_log(path: &Path) -> bool {
     path.is_file()

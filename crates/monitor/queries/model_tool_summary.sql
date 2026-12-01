@@ -1,6 +1,6 @@
 -- SQL 查询 3：按模型和工具汇总耗时与花费。
 -- 用法：AIOS_MONITOR_DIR=<数据目录>/monitor duckdb < model_tool_summary.sql
--- T131.1：花费只由内核（统计时按用户单价/目录价）算好，记录带 aios.cost.usd；
+-- 花费只由内核（统计时按用户单价/目录价）算好，记录带 aios.cost.usd；
 -- 这里只求和。未知（没有字段/没价）写「未知」，不补 0。工具行没有价格。
 WITH events AS (
   SELECT *

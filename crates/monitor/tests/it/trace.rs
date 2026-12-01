@@ -76,6 +76,22 @@ fn tool_result(call_id: &str, text: &str, error: Option<ToolError>) -> EventKind
     }
 }
 
+fn schema(name: &str) -> ToolSchema {
+    ToolSchema {
+        name: name.to_owned(),
+        description: format!("{name} 的说明"),
+        parameters: serde_json::json!({"type": "object"}),
+        defer_loading: false,
+    }
+}
+
+fn catalog_entry(name: &str) -> model::SkillCatalogEntry {
+    model::SkillCatalogEntry {
+        name: name.to_owned(),
+        description: format!("{name} 的说明"),
+    }
+}
+
 fn kind_session(data_dir: &std::path::Path, cwd: &std::path::Path) -> (SessionStore, String) {
     let store = SessionStore::create(data_dir, cwd).expect("建会话");
     let id = store.id().as_str().to_owned();
@@ -269,7 +285,8 @@ fn model_and_tool_records_carry_otel_fields_and_exit_codes() {
     assert_eq!(chat["attributes"]["gen_ai.provider.name"], "minimax");
     assert_eq!(chat["attributes"]["gen_ai.request.model"], "MiniMax-M2");
     assert_eq!(chat["attributes"]["gen_ai.response.model"], "MiniMax-M2");
-    assert_eq!(chat["attributes"]["gen_ai.usage.input_tokens"], 10);
+    // OTel：input_tokens 是输入合计（10 + 缓存读 3 + 缓存写 2）。
+    assert_eq!(chat["attributes"]["gen_ai.usage.input_tokens"], 15);
     assert_eq!(chat["attributes"]["gen_ai.usage.output_tokens"], 5);
     assert_eq!(
         chat["attributes"]["gen_ai.usage.cache_read.input_tokens"],
@@ -279,8 +296,8 @@ fn model_and_tool_records_carry_otel_fields_and_exit_codes() {
         chat["attributes"]["gen_ai.usage.cache_creation.input_tokens"],
         2
     );
-    assert_eq!(chat["attributes"]["requestAt"], 1_000);
-    assert_eq!(chat["attributes"]["gen_ai.request.duration_ms"], 1_000);
+    assert_eq!(chat["attributes"]["aios.request.at"], 1_000);
+    assert_eq!(chat["attributes"]["aios.request.duration_ms"], 1_000);
 
     let find_result = |call_id: &str| {
         ledgers
@@ -370,6 +387,11 @@ fn judgement_events_have_stable_names_and_trace_context() {
         tools[0]["attributes"]["aios.tools.added"],
         serde_json::json!(["web_fetch"])
     );
+    // 会话里没有技能载入/设置就绪/卡片授权：第一条工具表照实写「第一次请求」，不写同义反复。
+    assert_eq!(
+        tools[0]["attributes"]["aios.tools.causes"],
+        serde_json::json!(["会话第一次请求：按当前技能/设置条件开出工具表"])
+    );
     assert!(
         !tools[0]["attributes"]["trace_id"]
             .as_str()
@@ -394,29 +416,165 @@ fn judgement_events_have_stable_names_and_trace_context() {
 }
 
 #[test]
-fn repeated_session_model_emits_model_select_event() {
+fn model_select_source_follows_the_writer() {
     let data = tempfile::tempdir().expect("数据目录");
     let cwd = tempfile::tempdir().expect("工作目录");
-    let (mut store, _) = kind_session(data.path(), cwd.path());
+    let (mut store, session_id) = kind_session(data.path(), cwd.path());
     let monitor = monitor::Monitor::open_with_capacity(data.path(), 1024).expect("监控");
     wire_ledger(&monitor, &mut store);
+    // 服务在写第一条 session/model 前标注 durable（从设置/默认连接恢复）。
+    monitor::trace::note_model_source(&session_id, "durable");
     store
         .append(&[EventKind::SessionModel {
             connection: "minimax".to_owned(),
             model: "MiniMax-M2".to_owned(),
             effort_wanted: "max".to_owned(),
         }])
-        .expect("模型选择");
+        .expect("初始模型选择");
+    // 用户改选择：来源是 user。
+    monitor::trace::note_model_source(&session_id, "user");
+    store
+        .append(&[EventKind::SessionModel {
+            connection: "minimax".to_owned(),
+            model: "MiniMax-M3".to_owned(),
+            effort_wanted: "high".to_owned(),
+        }])
+        .expect("用户改模型");
     drop(store);
     monitor.shutdown();
     let records = read_monitor(data.path());
     let model = ops(&records, "aios.model.select");
-    assert_eq!(model.len(), 1);
+    assert_eq!(model.len(), 2);
+    assert_eq!(model[0]["attributes"]["aios.model.source"], "durable");
+    assert_eq!(model[1]["attributes"]["aios.model.source"], "user");
     assert_eq!(model[0]["attributes"]["aios.model.connection"], "minimax");
-    assert_eq!(model[0]["attributes"]["aios.model.effort"], "max");
+    assert_eq!(model[1]["attributes"]["aios.model.effort"], "high");
+}
+
+#[test]
+fn tool_table_causes_name_skill_settings_key_and_card_grant() {
+    let data = tempfile::tempdir().expect("数据目录");
+    let cwd = tempfile::tempdir().expect("工作目录");
+    let (mut store, session_id) = kind_session(data.path(), cwd.path());
+    let monitor = monitor::Monitor::open_with_capacity(data.path(), 1024).expect("监控");
+    wire_ledger(&monitor, &mut store);
+    store
+        .append(&[
+            EventKind::TurnStart { turn: 1 },
+            tool_call("call-skill", "skill", serde_json::json!({"name": "web"})),
+            tool_result("call-skill", "skill 正文", None),
+            EventKind::ToolRegistry {
+                turn: 1,
+                step: 2,
+                additions: vec![schema("skill_added_tool")],
+            },
+        ])
+        .expect("载入技能后的工具表");
+    monitor::trace::note_capability_ready("web_search.enabled", &["key_added_tool"]);
+    store
+        .append(&[EventKind::ToolRegistry {
+            turn: 1,
+            step: 3,
+            additions: vec![schema("key_added_tool")],
+        }])
+        .expect("能力就绪后的工具表");
+    monitor::register_session_trace(
+        &session_id,
+        monitor::SessionTrace {
+            trace_id: "trace-task".to_owned(),
+            parent_span_id: Some("parent-task".to_owned()),
+            task_id: Some("task-1".to_owned()),
+            origin_trace_id: None,
+        },
+    );
+    monitor::trace::note_capability_granted("task-1", "web", &["card_added_tool"]);
+    store
+        .append(&[EventKind::ToolRegistry {
+            turn: 1,
+            step: 4,
+            additions: vec![schema("card_added_tool")],
+        }])
+        .expect("卡片授权后的工具表");
+    drop(store);
+    monitor.shutdown();
+
+    let records = read_monitor(data.path());
+    let tools = ops(&records, "aios.tool_table.changed");
+    assert_eq!(tools.len(), 3, "{tools:?}");
+    let causes = |index: usize| {
+        tools[index]["attributes"]["aios.tools.causes"]
+            .as_array()
+            .expect("causes")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect::<Vec<_>>()
+            .join("；")
+    };
+    assert!(causes(0).contains("载入技能 web"), "{}", causes(0));
+    assert!(
+        causes(1).contains("能力就绪（设置键名 web_search.enabled）"),
+        "{}",
+        causes(1)
+    );
+    assert!(causes(2).contains("确认卡加的能力：web"), "{}", causes(2));
     assert_eq!(
-        model[0]["body"]["cause"].as_str().unwrap().contains("模型"),
-        true
+        tools[0]["attributes"]["aios.tools.added"],
+        serde_json::json!(["skill_added_tool"])
+    );
+}
+
+#[test]
+fn skill_catalog_republish_emits_event_with_added_and_removed() {
+    let data = tempfile::tempdir().expect("数据目录");
+    let cwd = tempfile::tempdir().expect("工作目录");
+    let (mut store, _) = kind_session(data.path(), cwd.path());
+    let monitor = monitor::Monitor::open_with_capacity(data.path(), 1024).expect("监控");
+    wire_ledger(&monitor, &mut store);
+    store
+        .append(&[EventKind::UserMessage {
+            turn: 1,
+            step: 0,
+            message: Message::skill_catalog(
+                "第一份目录",
+                false,
+                false,
+                vec![catalog_entry("alpha"), catalog_entry("beta")],
+            ),
+        }])
+        .expect("初始目录");
+    store
+        .append(&[EventKind::UserMessage {
+            turn: 2,
+            step: 0,
+            message: Message::skill_catalog(
+                "目录更新",
+                true,
+                false,
+                vec![catalog_entry("beta"), catalog_entry("gamma")],
+            ),
+        }])
+        .expect("目录重发");
+    drop(store);
+    monitor.shutdown();
+
+    let records = read_monitor(data.path());
+    let tools = ops(&records, "aios.tool_table.changed");
+    assert_eq!(tools.len(), 1, "初始发布不是变化，重发才记一条：{tools:?}");
+    assert_eq!(tools[0]["attributes"]["aios.tools.scope"], "skill_catalog");
+    assert_eq!(
+        tools[0]["attributes"]["aios.skills.added"],
+        serde_json::json!(["gamma"])
+    );
+    assert_eq!(
+        tools[0]["attributes"]["aios.skills.removed"],
+        serde_json::json!(["alpha"])
+    );
+    assert_eq!(tools[0]["attributes"]["aios.skills.count"], 2);
+    assert!(
+        tools[0]["body"]["cause"]
+            .as_str()
+            .unwrap()
+            .contains("技能目录重新扫描")
     );
 }
 
@@ -485,5 +643,8 @@ fn otel_usage_fields_and_core_cost_follow_the_contract() {
     assert_eq!(attrs["gen_ai.response.model"], "MiniMax-M2");
     // 花费只由内核算好带进来；未知不带字段。
     assert_eq!(attrs["aios.cost.usd"], 0.25);
-    assert!(chat[1]["attributes"].get("aios.cost.usd").is_none(), "未知不带");
+    assert!(
+        chat[1]["attributes"].get("aios.cost.usd").is_none(),
+        "未知不带"
+    );
 }

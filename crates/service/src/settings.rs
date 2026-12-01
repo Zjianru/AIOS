@@ -416,6 +416,31 @@ fn log_settings_change(data_dir: &Path, before: &Settings, after: &Settings) {
     {
         let _ = writeln!(file, "{line}");
     }
+    // 能力就绪的归因：设置键名 + 会让哪些工具开出；下一步工具表新增时由监控取走。
+    // 只有影响「能不能开工」的字段才算能力就绪；health/schedule 变了不改工具条件。
+    let web_keys: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .filter(|key| {
+            matches!(
+                *key,
+                "web_search"
+                    | "web_search.enabled"
+                    | "web_search.priority"
+                    | "web_search.hosts"
+                    | "web_search.auth"
+            )
+        })
+        .collect();
+    if !web_keys.is_empty() {
+        monitor::trace::note_capability_ready(
+            &web_keys.join(","),
+            tools::capabilities::tools_for(tools::capabilities::WEB),
+        );
+    }
+    if keys.iter().any(|key| key == "plugins") {
+        monitor::trace::note_capability_ready("plugins", &["office_read", "office_create"]);
+    }
     // 判断事件：同一处进 ops 频道；只记键名，不记值（设置写入口 的口径）。
     monitor::emit_ops(
         "aios.settings.changed",

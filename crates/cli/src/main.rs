@@ -575,7 +575,7 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
     let cwd = default_home_dir()?;
     // T011.4：本进程的监控记录（process-start 先写；文件在 <数据目录>/monitor/ 下）。
     let monitor = Monitor::open(&data_dir).map_err(|error| CliError::Message(error.to_string()))?;
-    // T131.1：花费由内核算好写进记录（监控只求和，不再自己读价目）。
+    // 花费由内核算好写进记录（监控只求和，不再自己读价目）。
     monitor::set_usage_cost_fn(Some(service::stats::usage_cost_fn(
         data_dir.clone(),
         args.common.identity.clone(),
@@ -761,12 +761,12 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
         handle.addr.port(),
         &handle.token,
     ) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                eprintln!("aios-dev: ops 端点没写成：{error}");
-                None
-            }
-        };
+        Ok(path) => Some(path),
+        Err(error) => {
+            eprintln!("aios-dev: ops 端点没写成：{error}");
+            None
+        }
+    };
     // 正常退出/Ctrl-C/SIGTERM 走同一个收尾顺序。
     #[cfg(unix)]
     {
@@ -792,7 +792,7 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
     Ok(0)
 }
 
-/// T131.1：运行时目录（照 Jupyter 的 runtime）：不放数据目录/监控目录，诊断包打不到。
+/// 运行时目录（照 Jupyter 的 runtime）：不放数据目录/监控目录，诊断包打不到。
 /// 可用 AIOS_RUNTIME_DIR 覆盖（测试用）；否则放系统临时目录下按用户区分的私有目录。
 fn ops_runtime_dir() -> Result<PathBuf, CliError> {
     let dir = match std::env::var_os("AIOS_RUNTIME_DIR") {

@@ -161,6 +161,12 @@ impl ActionKind for AddTaskCapabilityAction {
             let task = store
                 .add_capability(&TaskId::from(task_id.as_str()), &capability)
                 .map_err(|error| error.to_string())?;
+            // 卡片加的能力是这件任务下一次工具表新增的真实原因。
+            monitor::trace::note_capability_granted(
+                task.id.as_str(),
+                &capability,
+                tools::capabilities::tools_for(&capability),
+            );
             let ready = capability_ready(self.data_dir.as_path(), None, &capability);
             let summary = if ready {
                 "已经加给这件任务；下一次请求会带上".to_owned()

@@ -47,6 +47,8 @@ impl RootHost {
                     self.state.lock().expect("root state 锁被毒化").clone(),
                 ));
             };
+            // 用户从设置页/会话里改的；trace 判断事件的来源照实写。
+            monitor::trace::note_model_source(host.agent().id().as_str(), "user");
             host.agent().select(&target).await?;
             !host.agent().is_running()
         };
@@ -99,13 +101,12 @@ impl RootHost {
                     .map(|elapsed| elapsed.as_millis())
                     .unwrap_or(0);
                 let rpc = format!("model-selection:{stamp}");
-                // T131.1：走生产发送路径（和别的程序消息同一条路），不手填 turn；
+                // 走生产发送路径（和别的程序消息同一条路），不手填 turn；
                 // turn 由 agent 按真实轮次记，trace 父落在当轮。Inject 不唤醒回复。
                 let sent = host
                     .send_message(
                         &rpc,
-                        model::UserMessage::text_with_request_id(&text, &rpc)
-                            .as_program("inject"),
+                        model::UserMessage::text_with_request_id(&text, &rpc).as_program("inject"),
                         crate::protocol::DeliveryMode::Inject,
                     )
                     .await;

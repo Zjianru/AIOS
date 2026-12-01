@@ -35,6 +35,10 @@ impl RootHost {
     ) -> Result<credentials::ToolKeyView, ServiceError> {
         let view = self.keyring()?.save_exa_key(&request.key)?;
         self.emit_settings_changed(&["web_search"]);
+        monitor::trace::note_capability_ready(
+            "web_search.exa.key",
+            tools::capabilities::tools_for(tools::capabilities::WEB),
+        );
         self.notify_keyring_changed();
         Ok(view)
     }

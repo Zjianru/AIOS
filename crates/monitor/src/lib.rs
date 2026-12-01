@@ -28,7 +28,7 @@ pub use trace::{
 /// 队列上限（T011.7 写进开发规范）。
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 
-/// T131.1：花费只在服务侧算一次（用户单价/目录价都在那边），监控只拿算好的美元数。
+/// 花费只在服务侧算一次（用户单价/目录价都在那边），监控只拿算好的美元数。
 /// 参数：连接 id、模型、用量 JSON。返回 None = 未知价格，不写字段。
 pub type UsageCostFn = Arc<dyn Fn(&str, &str, &Value) -> Option<f64> + Send + Sync>;
 
