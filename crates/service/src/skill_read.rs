@@ -246,7 +246,7 @@ impl RootHost {
         let size = metadata.len();
         let binary = if size <= PREVIEW_LIMIT {
             fs::read(&full)
-                .map(|bytes| std::str::from_utf8(&bytes).is_err())
+                .map(|bytes| is_binary(&bytes))
                 .unwrap_or(true)
         } else {
             false
@@ -512,7 +512,7 @@ fn file_entries(root: &Path) -> Result<Vec<SkillFileEntryView>, skillstore::Skil
             let binary = !symlink
                 && size <= PREVIEW_LIMIT
                 && fs::read(root.join(&entry.path))
-                    .map(|bytes| std::str::from_utf8(&bytes).is_err())
+                    .map(|bytes| is_binary(&bytes))
                     .unwrap_or(true);
             let previewable = !binary && !symlink && size <= PREVIEW_LIMIT;
             SkillFileEntryView {
@@ -635,6 +635,10 @@ mod tests {
             "scores.tsv 应该标没有: {missing:?}"
         );
     }
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
 }
 
 fn looks_like_file(token: &str) -> bool {

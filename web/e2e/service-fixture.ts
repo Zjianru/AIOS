@@ -84,6 +84,8 @@ export async function startKernelFixture(
     );
     await writeFile(path.join(skill, 'notes.md'), 'notes\n');
     await writeFile(path.join(skill, 'run.sh'), '#!/bin/sh\necho demo\n');
+    await writeFile(path.join(skill, 'big.md'), 'x'.repeat(300 * 1024));
+    await writeFile(path.join(skill, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
   }
   if (options.t073Cards) {
     await copyFile(
