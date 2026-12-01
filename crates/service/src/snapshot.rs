@@ -48,15 +48,19 @@ impl DiffSummary {
     }
 
     /// 交付记录/结果卡那一行：「改了 N 个文件 +a −b」；没有改动时给 None。
+    /// Office/二进制没有行数：只有这种文件时写「改了 N 个文件」，不写 +0 −0。
     pub fn changed_line(&self) -> Option<String> {
         if self.files.is_empty() {
             return None;
         }
+        let additions = self.total_additions();
+        let deletions = self.total_deletions();
+        if additions == 0 && deletions == 0 {
+            return Some(format!("改了 {} 个文件", self.files.len()));
+        }
         Some(format!(
-            "改了 {} 个文件 +{} −{}",
-            self.files.len(),
-            self.total_additions(),
-            self.total_deletions()
+            "改了 {} 个文件 +{additions} −{deletions}",
+            self.files.len()
         ))
     }
 
@@ -85,6 +89,9 @@ fn office_like(path: &Path) -> bool {
 
 fn git_command(git_dir: &Path, root: &Path) -> Command {
     let mut command = Command::new("git");
+    // 中文/空格文件名原样输出，不按 core.quotePath 包成 "\346..."；
+    // 交付差异的路径要和实际路径逐字对得上（Office 预览按扩展名认文件）。
+    command.args(["-c", "core.quotePath=false"]);
     command
         .current_dir(root)
         .env("GIT_DIR", git_dir)
@@ -273,6 +280,15 @@ pub fn begin(data_dir: &Path, task: &Task) -> Result<Vec<RootSnapshot>, String> 
     }
     let dir = snapshot_dir(data_dir, task);
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    // Office 的第二个根通常到第一次 office_create 才出现；开始就建出来拍空快照，
+    // 否则交付差异里看不到新生成的 xlsx。它在 data 目录下，由 AIOS 自己管。
+    let office = data_dir
+        .join("library")
+        .join("office")
+        .join(task.id.as_str());
+    if roots.iter().any(|root| root == &office) {
+        let _ = std::fs::create_dir_all(&office);
+    }
     let mut snapshots = Vec::new();
     for root in roots {
         if !root.exists() {
@@ -580,6 +596,22 @@ mod tests {
         );
         assert!(office_like(Path::new("book.xlsx")));
         assert!(!office_like(Path::new("a.txt")));
+        assert_eq!(
+            DiffSummary {
+                files: vec![FileDiff {
+                    path: "水果表.xlsx".to_owned(),
+                    additions: 0,
+                    deletions: 0,
+                    binary: true,
+                    deleted: false,
+                    overwritten: false,
+                }],
+            }
+            .changed_line()
+            .as_deref(),
+            Some("改了 1 个文件"),
+            "Office/二进制只写改了，不写 +0 −0"
+        );
         assert!(DiffSummary::default().changed_line().is_none());
     }
 
@@ -787,6 +819,92 @@ two
                 .collect::<Vec<_>>(),
             vec![("created.txt", 1, 0)],
             "新文件只算一条：{diff:?}"
+        );
+    }
+
+    #[test]
+    fn begin_with_a_file_scope_in_the_data_dir_takes_both_roots() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("hello.txt"), "hi\n").unwrap();
+        let store = tasks::Store::open(data.path().join("tasks.db")).unwrap();
+        let task = store
+            .create_task_with(
+                tasks::NewTask {
+                    title: "文件写集".to_owned(),
+                    requirement: "改 hello.txt".to_owned(),
+                    dod: "改了".to_owned(),
+                    cwd: data.path().to_path_buf(),
+                    conversation: tasks::ConversationId::new("file-scope-data-dir"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    authorized: None,
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                },
+                tasks::TaskPolicy {
+                    write_scope: Some("hello.txt".to_owned()),
+                    worktree: false,
+                    bash: true,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        let snapshots = begin(data.path(), &task).expect("开始快照");
+        assert_eq!(snapshots.len(), 2, "{snapshots:?}");
+        assert!(has_start_snapshot(data.path(), &task));
+    }
+
+    #[test]
+    fn diff_paths_keep_non_ascii_names_verbatim() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let store = tasks::Store::open(data.path().join("tasks.db")).unwrap();
+        let task = store
+            .create_task_with(
+                tasks::NewTask {
+                    title: "中文文件名".to_owned(),
+                    requirement: "生成水果表".to_owned(),
+                    dod: "差异里路径原样".to_owned(),
+                    cwd: root.path().to_path_buf(),
+                    conversation: tasks::ConversationId::new("unicode-path-test"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    authorized: None,
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                },
+                tasks::TaskPolicy {
+                    write_scope: Some(root.path().to_string_lossy().into_owned()),
+                    worktree: false,
+                    bash: true,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        begin(data.path(), &task).expect("开始快照");
+        std::fs::write(root.path().join("水果表.xlsx"), b"xlsx").unwrap();
+        let diff = diff_from_start(data.path(), &task);
+        assert_eq!(
+            diff.files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["水果表.xlsx"],
+            "中文路径不包引号/转义：{diff:?}"
         );
     }
 

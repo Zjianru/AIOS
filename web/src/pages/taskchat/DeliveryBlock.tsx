@@ -9,6 +9,8 @@ import type { DeliveryRecord } from '@/data/generated/DeliveryRecord';
 import type { DeliveryHistoryItem } from '@/data/generated/DeliveryHistoryItem';
 import type { TaskReadGateCheck } from '@/data/generated/TaskReadGateCheck';
 import { clockOf } from '@/lib/numbers';
+import { officeKindOf } from '@/office/format';
+import { OfficeDeliverable } from '@/office/DeliverableList';
 import { cn } from '@/lib/utils';
 
 const TONE: Record<string, string> = {
@@ -135,6 +137,13 @@ export function DeliveryBlock({ delivery }: { delivery: DeliveryRecord | null })
                 没有记录到改动的快照
               </div>
             )}
+            {what.changed?.some((file) => officeKindOf(file) !== null) ? (
+              <div className="mt-0.5 flex min-w-0 flex-wrap" data-kind="delivery-office-deliverables">
+                {what.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
+                  <OfficeDeliverable key={file} path={file} />
+                ))}
+              </div>
+            ) : null}
             <div className="text-ink-3">用途：没有记录</div>
           </div>
 

@@ -25,6 +25,8 @@ import {
   Terminal,
 } from 'lucide-react';
 import { go } from '@/app/navigate';
+import { officeKindOf } from '@/office/format';
+import { OfficeDeliverable } from '@/office/DeliverableList';
 import { usageResumeLine } from '@/data/usageWait.ts';
 import { useKindStore } from '@/pages/kind/kindStore';
 import type { LucideIcon } from 'lucide-react';
@@ -152,6 +154,15 @@ function Changed({ slots }: { slots: TaskResultSlots }) {
       <div className="text-1 text-ink-3" data-kind="task-changed-line">
         {slots.changedLine}
       </div>
+      {slots.changed.some((file) => officeKindOf(file) !== null) ? (
+        <ul className="mt-0.5" data-kind="task-office-deliverables">
+          {slots.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
+            <li key={file} className="flex min-w-0 items-center">
+              <OfficeDeliverable path={file} />
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {slots.bashNote ? (
         <div className="mt-0.5 text-1 text-wait" data-kind="task-bash-note">
           {slots.bashNote}
