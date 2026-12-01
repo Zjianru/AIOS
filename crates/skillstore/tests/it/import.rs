@@ -94,6 +94,74 @@ fn a_skill_folder_is_one_candidate_and_previews_files() {
     assert!(file.previewable);
 }
 
+fn sample(shape: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/skill-samples")
+        .join(shape)
+}
+
+#[test]
+fn the_real_samples_are_recognized_by_shape() {
+    let (_data, store) = open_data();
+    let cases = [
+        ("single-file", ImportEntryKind::SkillMd, 1),
+        ("script-heavy", ImportEntryKind::SkillMd, 1),
+        ("binary", ImportEntryKind::SkillMd, 1),
+        ("missing-ref", ImportEntryKind::SkillMd, 1),
+        ("no-frontmatter", ImportEntryKind::SkillMd, 1),
+        ("oversized-or-nonutf8", ImportEntryKind::SkillMd, 1),
+        ("readme-only", ImportEntryKind::Readme, 1),
+        ("prompt-md", ImportEntryKind::Markdown, 1),
+        ("cursor-mdc", ImportEntryKind::Markdown, 1),
+        ("multi-skill", ImportEntryKind::SkillMd, 2),
+        ("status-report", ImportEntryKind::SkillMd, 1),
+        ("wechat-layout", ImportEntryKind::SkillMd, 1),
+    ];
+    for (shape, kind, count) in cases {
+        let preview = store
+            .start_import(local_source(), &sample(shape), 1_000)
+            .unwrap_or_else(|error| panic!("{shape} 识别失败: {error}"));
+        assert_eq!(preview.skills.len(), count, "{shape} 的技能数");
+        assert_eq!(preview.skills[0].kind, kind, "{shape} 的入口形状");
+        assert!(!preview.skills[0].files.is_empty(), "{shape} 有文件");
+    }
+}
+
+#[test]
+fn a_no_frontmatter_sample_installs_with_the_kind_draft() {
+    let (_data, store) = open_data();
+    let content = sample("no-frontmatter");
+    let preview = store.start_import(local_source(), &content, 1_000).unwrap();
+    let skill = preview.skills[0].clone();
+    assert!(
+        skill.suggested_name.is_none(),
+        "没有 frontmatter，也没有目录名可补"
+    );
+    store
+        .save_import_draft(
+            preview.id,
+            skill.id,
+            draft("claude-api", "问 Claude API 的时候"),
+            1_100,
+        )
+        .unwrap();
+    store
+        .install_import(
+            preview.id,
+            &[select(skill.id, ImportChoice::New, Some("claude-api"))],
+            1_200,
+        )
+        .unwrap();
+    let origin = store.origin("claude-api").unwrap().unwrap();
+    assert_eq!(origin.entry_file.as_deref(), Some("SKILL.md"));
+    assert_eq!(origin.when_text.as_deref(), Some("问 Claude API 的时候"));
+    assert_eq!(
+        tree::tree_hash(&origin.content_path).unwrap(),
+        tree::tree_hash(&content).unwrap(),
+        "装前后整夹 hash 不变"
+    );
+}
+
 #[test]
 fn readme_and_the_only_markdown_are_nonstandard_entries() {
     let package = tempfile::tempdir().unwrap();
