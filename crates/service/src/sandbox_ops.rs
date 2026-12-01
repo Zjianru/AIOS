@@ -3,8 +3,6 @@
 //! 三条都带 trace 上下文（trace_id、span_id、parent_span_id）和 aios.task.id；
 //! 只记路径、原因、结果、进程 pid + 命令，不记文件正文、命令输出或差异内容。
 
-use std::path::Path;
-
 use monitor::{Severity, TraceFields};
 use serde_json::{Value, json};
 use tools::{OrphanSweep, ToolCall, ToolResult};
@@ -40,10 +38,10 @@ pub(crate) fn on_tool_result(
 fn path_argument(arguments: &str) -> Option<String> {
     let value: Value = serde_json::from_str(arguments).ok()?;
     for key in ["file_path", "path"] {
-        if let Some(path) = value.get(key).and_then(Value::as_str) {
-            if !path.trim().is_empty() {
-                return Some(path.to_owned());
-            }
+        if let Some(path) = value.get(key).and_then(Value::as_str)
+            && !path.trim().is_empty()
+        {
+            return Some(path.to_owned());
         }
     }
     None
@@ -169,6 +167,8 @@ fn emit(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use tools::{OrphanProcess, OrphanSweep};
 
@@ -255,7 +255,7 @@ mod tests {
         if let Ok(target) = std::env::var("AIOS_SANDBOX_OPS_EVIDENCE") {
             let text = rows
                 .iter()
-                .map(|row| row.to_string())
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("\n")
                 + "\n";

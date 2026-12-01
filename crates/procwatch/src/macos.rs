@@ -777,6 +777,6 @@ mod tests {
                 .any(|item| item.pid == pid && item.command.contains("sleep")),
             "命令没读到：{report:?}"
         );
-        let _ = root.wait();
+        drop(root.wait());
     }
 }
