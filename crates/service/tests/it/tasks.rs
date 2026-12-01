@@ -46,6 +46,7 @@ mod pause_tests;
 mod project_tests;
 mod report_tests;
 mod restart_tests;
+mod rewind_tests;
 mod retained_background_tests;
 mod rules_injection_tests;
 mod stop_tests;

@@ -4506,6 +4506,108 @@ impl TaskRuntime {
             .map(|running| running.host)
     }
 
+    /// 任务对话的双 Esc 恢复：有宿主用宿主；结束了/停了的任务照 D82 接回原会话的那条路
+    /// 临时拉一个宿主，只退，不开新的一轮——不建 Attempt、任务状态不变。
+    ///
+    /// 菜单（List）只读会话日志，不用为看一眼菜单去开宿主。
+    pub(crate) async fn rewind_task(
+        self: &Arc<Self>,
+        request: crate::protocol::RewindRequest,
+    ) -> Result<crate::protocol::RewindResponse, ServiceError> {
+        let task_id = request
+            .task_id
+            .clone()
+            .ok_or_else(|| ServiceError::TaskUnavailable("没有指定任务".to_owned()))?;
+        if let Some(host) = self.running_host_for_task(&task_id) {
+            return host.rewind(request).await;
+        }
+        let task = self.task(&task_id)?;
+        let attempt = task
+            .latest_attempt()
+            .filter(|attempt| attempt.conversation.is_some())
+            .cloned()
+            .ok_or_else(|| {
+                ServiceError::TaskUnavailable(
+                    "这个任务没在跑，也没有可退的会话；文件也一起退不了".to_owned(),
+                )
+            })?;
+        if attempt.ended_at.is_none() {
+            return Err(ServiceError::TaskUnavailable(
+                "这个任务还在收尾，等它结束再退".to_owned(),
+            ));
+        }
+        if request.action == crate::protocol::RewindAction::List {
+            let events = self.attempt_session_events(&attempt)?;
+            return Ok(crate::protocol::RewindResponse {
+                messages: crate::rewind::candidates(&events),
+                applied: None,
+            });
+        }
+        let host = self.open_rewind_host(&task, &attempt).await?;
+        let response = host.rewind(request).await;
+        host.shutdown().await;
+        response
+    }
+
+    /// 读一个已结束 Attempt 的会话日志（只读，不抢写锁）。
+    fn attempt_session_events(&self, attempt: &Attempt) -> Result<Vec<session::Event>, ServiceError> {
+        let conversation = attempt.conversation.as_ref().ok_or_else(|| {
+            ServiceError::TaskUnavailable("这个任务没有可退的会话".to_owned())
+        })?;
+        let session_id = SessionId::parse(conversation.as_str()).map_err(|error| {
+            ServiceError::TaskUnavailable(format!("任务对话的会话 id 不合法：{error}"))
+        })?;
+        let snapshot = session::SessionStore::open_read_only(&self.data_dir, &session_id)
+            .map_err(|error| ServiceError::TaskUnavailable(format!("任务对话打不开：{error}")))?;
+        Ok(snapshot.events().to_vec())
+    }
+
+    /// 用已完成 Attempt 的会话开一个只用来恢复的宿主：走 open_thin 的原会话接回路径，
+    /// 不建 Attempt，也不进在跑表。
+    async fn open_rewind_host(
+        self: &Arc<Self>,
+        task: &Task,
+        attempt: &Attempt,
+    ) -> Result<Arc<ServiceHost>, ServiceError> {
+        let conversation = attempt.conversation.as_ref().map(|id| id.as_str()).unwrap_or_default();
+        let resume = SessionId::parse(conversation).map_err(|error| {
+            ServiceError::TaskUnavailable(format!("任务对话的会话 id 不合法：{error}"))
+        })?;
+        // 刚结束的任务可能还在收尾：上一轮的宿主没让出会话写锁。轮询等它让出来，
+        // 最多 5 秒；还不让就照实说，别把「正在收尾」说成「退不了」。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match session::SessionStore::open(&self.data_dir, &resume) {
+                Err(session::SessionError::AlreadyOwned { .. })
+                    if std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(session::SessionError::AlreadyOwned { .. }) => {
+                    return Err(ServiceError::TaskUnavailable(
+                        "任务刚结束，原会话还在收尾；等它收完再退".to_owned(),
+                    ));
+                }
+                _ => break,
+            }
+        }
+        let prepared = self.prepare(task).map_err(|missing| {
+            let detail = missing
+                .iter()
+                .map(|item| item.as_str().to_owned())
+                .collect::<Vec<_>>()
+                .join("；");
+            ServiceError::TaskUnavailable(format!("原会话现在打不开：{detail}"))
+        })?;
+        let host = self
+            .open_thin(task, attempt.id, prepared, Some(resume))
+            .await
+            .map_err(|error| {
+                ServiceError::TaskUnavailable(format!("原会话没打开，退不了：{error}"))
+            })?;
+        Ok(Arc::new(host))
+    }
+
     /// 一个 Attempt 的会话在本进程里还开着（task_status 要状态用）。
     fn running_for(&self, task_id: &TaskId, attempt_id: AttemptId) -> Option<RunningThin> {
         let running = self.running.lock().expect("thinagent 表锁被毒化");
