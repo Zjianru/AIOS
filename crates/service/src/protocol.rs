@@ -3031,10 +3031,13 @@ pub struct SkillFileReadView {
 ///   旧页忽略，根会话不带它）。
 /// - 61：能力页读口——skill-list / skill-read / skill-file-read；只增，旧页忽略。
 /// - 62：能力页上游决定——skill-upstream-decide；只增，旧页忽略。
+/// - 63：能力页导入/复制版写命令——skill-import-read / skill-import-file-read /
+///   skill-import-install / skill-copy-change / skill-copy-undo；skill-upstream-decide
+///   加 requestId 幂等和 needs_pin 结果。只增，旧页忽略。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 62;
+pub const PROTOCOL_VERSION: u64 = 63;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
