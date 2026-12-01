@@ -510,7 +510,7 @@ export function TaskChatScene() {
       const seq = rewindSelected;
       if (seq === null || !taskId) return;
       if (liveTurnRef.current !== null) {
-        setRewindNotice('任务正在做事。先按 Esc 停下，再选。');
+        setRewindNotice('任务正在做事。先点停止，再选。');
         setRewindPhase('list');
         return;
       }
