@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use skillstore::{
     CheckReport, FetchedContent, FixtureSource, LocalRoot, Place, ResolvedUpstream, SkillStore,
-    SkillStoreError, SourceKind, SourceSpec, StoredSource, UpstreamSource, UpstreamStatus, tree,
+    SkillStoreError, SourceKind, SourceSpec, StoredSource, UpstreamApply, UpstreamChoice,
+    UpstreamPlace, UpstreamSource, UpstreamStatus, tree,
 };
 
 fn write(path: &Path, bytes: &str) {
@@ -154,6 +155,271 @@ impl UpstreamSource for FailingSource {
     ) -> Result<FetchedContent, String> {
         Err("network down".to_owned())
     }
+}
+
+fn pending_with_copy(
+    store: &SkillStore,
+    body: &str,
+) -> (skillstore::UpstreamRecord, Arc<tempfile::TempDir>) {
+    set_github(store, "c1");
+    store.create_copy("foo", Place::Personal, 1_200).unwrap();
+    let content = content(body);
+    let fixture = FixtureSource::new(release("c2"), fetched(&content));
+    let record = match store.check_origin(&fixture, "foo", 2_000).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("应该是新版本: {other:?}"),
+    };
+    (*record, content)
+}
+
+#[test]
+fn replace_writes_the_copy_and_advances_the_origin() {
+    let (_data, store) = setup();
+    let (record, content) = pending_with_copy(&store, "v2");
+    store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Personal,
+            UpstreamChoice::Replace,
+            2_100,
+        )
+        .unwrap();
+    let outcome = store.apply_upstream(record.id, 2_200).unwrap();
+    let UpstreamApply::Applied(applied) = outcome else {
+        panic!("应该是直接执行");
+    };
+    assert_eq!(applied.replaced, vec![UpstreamPlace::Personal]);
+    assert_eq!(applied.origin_version, 2);
+    let origin = store.origin("foo").unwrap().unwrap();
+    assert_eq!(origin.version, 2);
+    assert_eq!(origin.whole_hash, tree::tree_hash(&content.path()).unwrap());
+    let copy = store.copy("personal:foo").unwrap().unwrap();
+    assert_eq!(copy.version, 2);
+    assert_eq!(copy.base_origin_version, 2);
+    assert!(
+        fs::read_to_string(copy.content_path.join("SKILL.md"))
+            .unwrap()
+            .contains("v2")
+    );
+    assert_eq!(store.changes("personal:foo").unwrap().len(), 1);
+    assert!(store.pending_upstream("foo").unwrap().is_none());
+    assert_eq!(
+        store.upstream(record.id).unwrap().unwrap().status,
+        UpstreamStatus::Accepted
+    );
+}
+
+#[test]
+fn skip_keeps_both_old_and_clears_the_pending_row() {
+    let (_data, store) = setup();
+    let (record, _content) = pending_with_copy(&store, "v2");
+    store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Personal,
+            UpstreamChoice::Skip,
+            2_100,
+        )
+        .unwrap();
+    let UpstreamApply::Applied(applied) = store.apply_upstream(record.id, 2_200).unwrap() else {
+        panic!("应该是直接执行");
+    };
+    assert_eq!(applied.origin_version, 1);
+    assert_eq!(applied.skipped, vec![UpstreamPlace::Personal]);
+    assert_eq!(store.origin("foo").unwrap().unwrap().version, 1);
+    assert_eq!(store.copy("personal:foo").unwrap().unwrap().version, 1);
+    assert!(store.pending_upstream("foo").unwrap().is_none());
+    assert_eq!(
+        store.upstream(record.id).unwrap().unwrap().status,
+        UpstreamStatus::Rejected
+    );
+}
+
+#[test]
+fn update_keep_waits_for_a_merge_and_writes_nothing() {
+    let (_data, store) = setup();
+    let (record, _content) = pending_with_copy(&store, "v2");
+    store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Personal,
+            UpstreamChoice::UpdateKeep,
+            2_100,
+        )
+        .unwrap();
+    let outcome = store.apply_upstream(record.id, 2_200).unwrap();
+    assert_eq!(
+        outcome,
+        UpstreamApply::NeedsMerge(vec![UpstreamPlace::Personal])
+    );
+    assert_eq!(store.origin("foo").unwrap().unwrap().version, 1);
+    assert_eq!(store.copy("personal:foo").unwrap().unwrap().version, 1);
+    assert!(store.pending_upstream("foo").unwrap().is_some());
+}
+
+#[test]
+fn mixed_replace_and_skip_still_only_touches_the_chosen_place() {
+    let (_data, store) = setup();
+    set_github(&store, "c1");
+    store.create_copy("foo", Place::Personal, 1_200).unwrap();
+    store
+        .create_copy("foo", Place::Project("proj-1".to_owned()), 1_200)
+        .unwrap();
+    let content = content("v2");
+    let fixture = FixtureSource::new(release("c2"), fetched(&content));
+    let record = match store.check_origin(&fixture, "foo", 2_000).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("应该是新版本: {other:?}"),
+    };
+    store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Personal,
+            UpstreamChoice::Replace,
+            2_100,
+        )
+        .unwrap();
+    store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Project("proj-1".to_owned()),
+            UpstreamChoice::Skip,
+            2_200,
+        )
+        .unwrap();
+    let UpstreamApply::Applied(applied) = store.apply_upstream(record.id, 2_300).unwrap() else {
+        panic!("应该是直接执行");
+    };
+    assert_eq!(applied.replaced, vec![UpstreamPlace::Personal]);
+    assert_eq!(
+        applied.skipped,
+        vec![UpstreamPlace::Project("proj-1".to_owned())]
+    );
+    let origin = store.origin("foo").unwrap().unwrap();
+    assert_eq!(origin.version, 2);
+    let personal = store.copy("personal:foo").unwrap().unwrap();
+    assert_eq!(personal.version, 2);
+    let project_folder = skillstore::project_folder("proj-1");
+    let project = store
+        .copy(&format!("project:{project_folder}:foo"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(project.version, 1);
+    assert_eq!(project.base_origin_version, 1);
+}
+
+#[test]
+fn decisions_need_every_place_and_never_sticks_across_versions() {
+    let (_data, store) = setup();
+    set_github(&store, "c1");
+    store.create_copy("foo", Place::Personal, 1_200).unwrap();
+    let v2 = content("v2");
+    let first = FixtureSource::new(release("c2"), fetched(&v2));
+    let record = match store.check_origin(&first, "foo", 2_000).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("应该是新版本: {other:?}"),
+    };
+    let state = store.upstream_decisions(record.id).unwrap();
+    assert_eq!(state.places, vec![UpstreamPlace::Personal]);
+    assert!(!state.resolved);
+
+    let state = store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Personal,
+            UpstreamChoice::Never,
+            2_100,
+        )
+        .unwrap();
+    assert!(state.resolved);
+    assert_eq!(state.never, vec![UpstreamPlace::Personal]);
+
+    let v3 = content("v3");
+    let second = FixtureSource::new(release("c3"), fetched(&v3));
+    let next = match store.check_origin(&second, "foo", 2_200).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("应该再来一个新版本: {other:?}"),
+    };
+    let state = store.upstream_decisions(next.id).unwrap();
+    assert!(state.never.contains(&UpstreamPlace::Personal));
+    assert!(state.resolved, "never 的地方不用再问");
+}
+
+#[test]
+fn the_origin_place_refuses_update_keep_but_accepts_replace() {
+    let (_data, store) = setup();
+    set_github(&store, "c1");
+    let v2 = content("v2");
+    let fixture = FixtureSource::new(release("c2"), fetched(&v2));
+    let record = match store.check_origin(&fixture, "foo", 2_000).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("应该是新版本: {other:?}"),
+    };
+    let state = store.upstream_decisions(record.id).unwrap();
+    assert_eq!(state.places, vec![UpstreamPlace::Origin]);
+    assert!(matches!(
+        store.decide_upstream(
+            record.id,
+            UpstreamPlace::Origin,
+            UpstreamChoice::UpdateKeep,
+            2_100,
+        ),
+        Err(SkillStoreError::InvalidDecision(_))
+    ));
+    let state = store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Origin,
+            UpstreamChoice::Replace,
+            2_100,
+        )
+        .unwrap();
+    assert!(state.resolved);
+    assert_eq!(state.decisions.len(), 1);
+    assert_eq!(state.decisions[0].choice, UpstreamChoice::Replace);
+}
+
+#[test]
+fn two_copies_both_need_a_decision() {
+    let (_data, store) = setup();
+    set_github(&store, "c1");
+    store.create_copy("foo", Place::Personal, 1_200).unwrap();
+    store
+        .create_copy("foo", Place::Project("proj-1".to_owned()), 1_200)
+        .unwrap();
+    let v2 = content("v2");
+    let fixture = FixtureSource::new(release("c2"), fetched(&v2));
+    let record = match store.check_origin(&fixture, "foo", 2_000).unwrap() {
+        CheckReport::NewVersion(record) => record,
+        other => panic!("应该是新版本: {other:?}"),
+    };
+    let state = store.upstream_decisions(record.id).unwrap();
+    assert_eq!(
+        state.places,
+        vec![
+            UpstreamPlace::Personal,
+            UpstreamPlace::Project("proj-1".to_owned())
+        ]
+    );
+    let state = store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Personal,
+            UpstreamChoice::Replace,
+            2_100,
+        )
+        .unwrap();
+    assert!(!state.resolved);
+    let state = store
+        .decide_upstream(
+            record.id,
+            UpstreamPlace::Project("proj-1".to_owned()),
+            UpstreamChoice::Skip,
+            2_200,
+        )
+        .unwrap();
+    assert!(state.resolved);
+    assert_eq!(state.decisions.len(), 2);
 }
 
 #[test]

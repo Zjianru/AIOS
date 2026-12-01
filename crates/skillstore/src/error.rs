@@ -64,6 +64,10 @@ pub enum SkillStoreError {
     ImportNameTaken(String),
     #[error("导入文件不在预览里: {0}")]
     ImportFileNotFound(PathBuf),
+    #[error("上游新版本不存在: {0}")]
+    UpstreamNotFound(i64),
+    #[error("这一处不能这样选: {0}")]
+    InvalidDecision(String),
     #[error("技能原件版本不存在: {origin} v{version}")]
     OriginVersionNotFound { origin: String, version: u32 },
     #[error("复制版版本不存在: {copy} v{version}")]

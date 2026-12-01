@@ -40,7 +40,7 @@ pub const COPY_RECORDS_DIR: &str = "copy";
 /// 技能入口文件名。
 pub const SKILL_FILE: &str = "SKILL.md";
 /// 库结构版本；只增，旧程序不打开新库。
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 const CREATE_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS skill_origin (
@@ -262,6 +262,21 @@ CREATE TABLE IF NOT EXISTS skill_act_reject (
     reason TEXT NOT NULL,
     at INTEGER NOT NULL,
     UNIQUE (owner_kind, owner_id, version, file, quote, reason)
+);
+CREATE TABLE IF NOT EXISTS skill_upstream_decision (
+    upstream_id INTEGER NOT NULL,
+    place_kind TEXT NOT NULL CHECK (place_kind IN ('origin','personal','project')),
+    project_id TEXT NOT NULL DEFAULT '',
+    choice TEXT NOT NULL CHECK (choice IN ('update_keep','replace','skip','never')),
+    at INTEGER NOT NULL,
+    UNIQUE (upstream_id, place_kind, project_id)
+);
+CREATE TABLE IF NOT EXISTS skill_upstream_never (
+    origin_id TEXT NOT NULL,
+    place_kind TEXT NOT NULL CHECK (place_kind IN ('origin','personal','project')),
+    project_id TEXT NOT NULL DEFAULT '',
+    at INTEGER NOT NULL,
+    UNIQUE (origin_id, place_kind, project_id)
 );
 ";
 

@@ -432,6 +432,106 @@ pub struct UpstreamRecord {
     pub touches: Vec<UpstreamTouch>,
 }
 
+/// 新版本要决定的「一处」：直接用原件，或个人份，或某个项目份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamPlace {
+    Origin,
+    Personal,
+    Project(String),
+}
+
+impl UpstreamPlace {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Origin => "origin",
+            Self::Personal => "personal",
+            Self::Project(_) => "project",
+        }
+    }
+
+    pub fn project_id(&self) -> &str {
+        match self {
+            Self::Project(project) => project,
+            Self::Origin | Self::Personal => "",
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Origin => "直接用原件".to_owned(),
+            Self::Personal => "个人份".to_owned(),
+            Self::Project(project) => format!("项目 {project}"),
+        }
+    }
+}
+
+/// 四选一；直接用原件处没有「更新保留改动」（没有复制版可合）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpstreamChoice {
+    UpdateKeep,
+    Replace,
+    Skip,
+    Never,
+}
+
+impl UpstreamChoice {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UpdateKeep => "update_keep",
+            Self::Replace => "replace",
+            Self::Skip => "skip",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "update_keep" => Some(Self::UpdateKeep),
+            "replace" => Some(Self::Replace),
+            "skip" => Some(Self::Skip),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamDecision {
+    pub place: UpstreamPlace,
+    pub choice: UpstreamChoice,
+    pub at: i64,
+}
+
+/// 一处新版本的当前决定状态；all places 都有决定才 resolved。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamDecisionState {
+    pub upstream_id: i64,
+    pub origin_id: String,
+    pub places: Vec<UpstreamPlace>,
+    pub decisions: Vec<UpstreamDecision>,
+    pub never: Vec<UpstreamPlace>,
+    pub resolved: bool,
+}
+
+/// 一次决议执行的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamApplied {
+    pub upstream_id: i64,
+    pub origin_id: String,
+    /// 有 replace 时原件换到的版本；全是 skip/never 就还是旧版。
+    pub origin_version: u32,
+    pub replaced: Vec<UpstreamPlace>,
+    pub skipped: Vec<UpstreamPlace>,
+    pub never: Vec<UpstreamPlace>,
+}
+
+/// apply 的结果：还差合并的处先不写，等 Kind 回填合并稿。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamApply {
+    Applied(UpstreamApplied),
+    NeedsMerge(Vec<UpstreamPlace>),
+}
+
 /// 一次检查的流水（成功也记，失败必记一行）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamCheck {

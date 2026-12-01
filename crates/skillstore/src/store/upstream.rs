@@ -10,11 +10,12 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::SkillStoreError;
-use crate::model::{ChangeAction, Origin, Place, SourceKind};
+use crate::model::{ChangeAction, ChangeFrom, ChangeInput, Origin, Place, SourceKind};
 use crate::tree::{self, FileMeta};
 use crate::upstream::{
-    CheckReport, ResolvedUpstream, SourceSpec, StoredSource, UpstreamCheck, UpstreamFile,
-    UpstreamRecord, UpstreamSource, UpstreamStatus, UpstreamTouch,
+    CheckReport, ResolvedUpstream, SourceSpec, StoredSource, UpstreamApplied, UpstreamApply,
+    UpstreamCheck, UpstreamChoice, UpstreamDecision, UpstreamDecisionState, UpstreamFile,
+    UpstreamPlace, UpstreamRecord, UpstreamSource, UpstreamStatus, UpstreamTouch,
 };
 
 use super::{
@@ -224,6 +225,251 @@ impl SkillStore {
         match head {
             Some(record) => Ok(Some(with_upstream_parts(&conn, record)?)),
             None => Ok(None),
+        }
+    }
+
+    /// 一条上游记录。
+    pub fn upstream(&self, upstream_id: i64) -> Result<Option<UpstreamRecord>, SkillStoreError> {
+        let conn = self.lock();
+        let head = conn
+            .query_row(
+                "SELECT id, origin_id, from_version, to_version, from_commit, to_commit, \
+                 version_label, release_label, tag, title, notes, to_hash, risky, status, checked_at \
+                 FROM skill_upstream WHERE id = ?1",
+                params![upstream_id],
+                decode_upstream_head,
+            )
+            .optional()?;
+        match head {
+            Some(record) => Ok(Some(with_upstream_parts(&conn, record)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 这一版要选的地方 + 已经选了什么。
+    pub fn upstream_decisions(
+        &self,
+        upstream_id: i64,
+    ) -> Result<UpstreamDecisionState, SkillStoreError> {
+        let conn = self.lock();
+        let record = upstream_in(&conn, upstream_id)?
+            .ok_or(SkillStoreError::UpstreamNotFound(upstream_id))?;
+        decision_state(&conn, upstream_id, &record.origin_id)
+    }
+
+    /// 记一处选择；同一个 upstream+place 再选一次覆盖。never 会记到这个原件上，之后不再问这处。
+    pub fn decide_upstream(
+        &self,
+        upstream_id: i64,
+        place: UpstreamPlace,
+        choice: UpstreamChoice,
+        at: i64,
+    ) -> Result<UpstreamDecisionState, SkillStoreError> {
+        let conn = self.lock();
+        let record = upstream_in(&conn, upstream_id)?
+            .ok_or(SkillStoreError::UpstreamNotFound(upstream_id))?;
+        if record.status != UpstreamStatus::Pending {
+            return Err(SkillStoreError::InvalidDecision(
+                "这一版已经处理过".to_owned(),
+            ));
+        }
+        if matches!(place, UpstreamPlace::Origin) && choice == UpstreamChoice::UpdateKeep {
+            return Err(SkillStoreError::InvalidDecision(
+                "直接用原件没有复制版可合，不能选「更新保留改动」".to_owned(),
+            ));
+        }
+        if !upstream_places_in(&conn, &record.origin_id)?.contains(&place) {
+            return Err(SkillStoreError::InvalidDecision(format!(
+                "这一处不在要决定的地方里: {}",
+                place.label()
+            )));
+        }
+        conn.execute(
+            "INSERT INTO skill_upstream_decision \
+             (upstream_id, place_kind, project_id, choice, at) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT(upstream_id, place_kind, project_id) DO UPDATE SET \
+             choice = excluded.choice, at = excluded.at",
+            params![
+                upstream_id,
+                place.kind(),
+                place.project_id(),
+                choice.as_str(),
+                at
+            ],
+        )?;
+        if choice == UpstreamChoice::Never {
+            conn.execute(
+                "INSERT INTO skill_upstream_never (origin_id, place_kind, project_id, at) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(origin_id, place_kind, project_id) DO UPDATE SET at = excluded.at",
+                params![record.origin_id, place.kind(), place.project_id(), at],
+            )?;
+        }
+        drop(conn);
+        self.upstream_decisions(upstream_id)
+    }
+
+    /// 执行已经全选完的决议：replace 写复制版/原件；skip/never 不写。
+    /// 有 update_keep 的地方先不写，返回 NeedsMerge，由调用方合并后再来。
+    pub fn apply_upstream(
+        &self,
+        upstream_id: i64,
+        at: i64,
+    ) -> Result<UpstreamApply, SkillStoreError> {
+        let state = self.upstream_decisions(upstream_id)?;
+        if !state.resolved {
+            return Err(SkillStoreError::InvalidDecision("还有地方没选".to_owned()));
+        }
+        let merge_places: Vec<UpstreamPlace> = state
+            .decisions
+            .iter()
+            .filter(|decision| decision.choice == UpstreamChoice::UpdateKeep)
+            .map(|decision| decision.place.clone())
+            .collect();
+        if !merge_places.is_empty() {
+            return Ok(UpstreamApply::NeedsMerge(merge_places));
+        }
+        let record = self
+            .upstream(upstream_id)?
+            .ok_or(SkillStoreError::UpstreamNotFound(upstream_id))?;
+        if record.status != UpstreamStatus::Pending {
+            return Err(SkillStoreError::InvalidDecision(
+                "这一版已经处理过".to_owned(),
+            ));
+        }
+        let origin = self
+            .origin(&record.origin_id)?
+            .ok_or_else(|| SkillStoreError::OriginNotFound(record.origin_id.clone()))?;
+        let snapshot = self.origin_snapshot_path(&origin.id, record.to_version);
+        if !snapshot.is_dir() {
+            return Err(SkillStoreError::MissingSnapshot {
+                version: record.to_version,
+                path: snapshot,
+            });
+        }
+        let replace_any = state
+            .decisions
+            .iter()
+            .any(|decision| decision.choice == UpstreamChoice::Replace);
+        if replace_any && !origin.managed {
+            return Err(SkillStoreError::InvalidDecision(
+                "外部原件只读，不能替换".to_owned(),
+            ));
+        }
+
+        let mut replaced = Vec::new();
+        let mut skipped = Vec::new();
+        let mut never = Vec::new();
+        for decision in &state.decisions {
+            match decision.choice {
+                UpstreamChoice::UpdateKeep => unreachable!("已经提前返回 NeedsMerge"),
+                UpstreamChoice::Skip => skipped.push(decision.place.clone()),
+                UpstreamChoice::Never => {
+                    never.push(decision.place.clone());
+                    skipped.push(decision.place.clone());
+                }
+                UpstreamChoice::Replace => {
+                    if !matches!(decision.place, UpstreamPlace::Origin) {
+                        let copy_id = Self::copy_id_for_place(&origin.id, &decision.place);
+                        let copy = self
+                            .copy(&copy_id)?
+                            .ok_or_else(|| SkillStoreError::CopyNotFound(copy_id.clone()))?;
+                        let previous = self.copy_snapshot_path(&copy.id, copy.version);
+                        tree::replace_tree(&snapshot, &copy.content_path)?;
+                        let change = self.record_change(
+                            &copy.id,
+                            ChangeInput {
+                                what: "按新版替换".to_owned(),
+                                why: "用户在新版本里选了替换".to_owned(),
+                                from: ChangeFrom::KindAsked,
+                                reference: Some(format!(
+                                    "upstream:{}:{}",
+                                    upstream_id,
+                                    decision.place.label()
+                                )),
+                            },
+                            at,
+                        );
+                        if let Err(error) = change {
+                            let _ = tree::replace_tree(&previous, &copy.content_path);
+                            return Err(error);
+                        }
+                        let conn = self.lock();
+                        conn.execute(
+                            "UPDATE skill_copy SET base_origin_version = ?1 WHERE id = ?2",
+                            params![i64::from(record.to_version), copy.id],
+                        )?;
+                    }
+                    replaced.push(decision.place.clone());
+                }
+            }
+        }
+
+        let mut conn = self.lock();
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if replace_any {
+            tree::replace_tree(&snapshot, &origin.content_path)?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO skill_origin_version \
+                 (origin_id, version, whole_hash, version_label, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    origin.id,
+                    i64::from(record.to_version),
+                    record.to_hash,
+                    record.version_label,
+                    at
+                ],
+            )?;
+            transaction.execute(
+                "UPDATE skill_origin SET version = ?1, whole_hash = ?2, version_label = ?3 \
+                 WHERE id = ?4",
+                params![
+                    i64::from(record.to_version),
+                    record.to_hash,
+                    record.version_label,
+                    origin.id
+                ],
+            )?;
+            if let Some(commit) = record.to_commit.as_deref() {
+                transaction.execute(
+                    "UPDATE skill_source SET commit_sha = ?1 WHERE origin_id = ?2",
+                    params![commit, origin.id],
+                )?;
+            }
+        }
+        let status = if replace_any {
+            UpstreamStatus::Accepted
+        } else {
+            UpstreamStatus::Rejected
+        };
+        transaction.execute(
+            "UPDATE skill_upstream SET status = ?1 WHERE id = ?2",
+            params![status.as_str(), upstream_id],
+        )?;
+        transaction.commit()?;
+        drop(conn);
+        Ok(UpstreamApply::Applied(UpstreamApplied {
+            upstream_id,
+            origin_id: origin.id,
+            origin_version: if replace_any {
+                record.to_version
+            } else {
+                origin.version
+            },
+            replaced,
+            skipped,
+            never,
+        }))
+    }
+
+    fn copy_id_for_place(origin_id: &str, place: &UpstreamPlace) -> String {
+        match place {
+            UpstreamPlace::Origin => origin_id.to_owned(),
+            UpstreamPlace::Personal => format!("personal:{origin_id}"),
+            UpstreamPlace::Project(project) => {
+                format!("project:{}:{origin_id}", crate::project_folder(project))
+            }
         }
     }
 
@@ -711,6 +957,115 @@ fn supersede_pending_in(
         connection.execute("DELETE FROM skill_upstream WHERE id = ?1", params![id])?;
     }
     Ok(pending)
+}
+
+fn upstream_in(
+    conn: &Connection,
+    upstream_id: i64,
+) -> Result<Option<UpstreamRecord>, SkillStoreError> {
+    let head = conn
+        .query_row(
+            "SELECT id, origin_id, from_version, to_version, from_commit, to_commit, \
+             version_label, release_label, tag, title, notes, to_hash, risky, status, checked_at \
+             FROM skill_upstream WHERE id = ?1",
+            params![upstream_id],
+            decode_upstream_head,
+        )
+        .optional()?;
+    match head {
+        Some(record) => Ok(Some(with_upstream_parts(conn, record)?)),
+        None => Ok(None),
+    }
+}
+
+fn decision_state(
+    conn: &Connection,
+    upstream_id: i64,
+    origin_id: &str,
+) -> Result<UpstreamDecisionState, SkillStoreError> {
+    let places = upstream_places_in(conn, origin_id)?;
+    let decisions = {
+        let mut statement = conn.prepare(
+            "SELECT place_kind, project_id, choice, at FROM skill_upstream_decision \
+             WHERE upstream_id = ?1 ORDER BY place_kind, project_id",
+        )?;
+        let rows = statement.query_map(params![upstream_id], |row| {
+            let kind: String = row.get(0)?;
+            let project: String = row.get(1)?;
+            let choice_text: String = row.get(2)?;
+            let place = place_from_db(&kind, &project)?;
+            let choice = UpstreamChoice::parse(&choice_text)
+                .ok_or_else(|| conversion_error(2, choice_text.clone()))?;
+            Ok(UpstreamDecision {
+                place,
+                choice,
+                at: row.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let never = {
+        let mut statement = conn.prepare(
+            "SELECT place_kind, project_id FROM skill_upstream_never \
+             WHERE origin_id = ?1 ORDER BY place_kind, project_id",
+        )?;
+        let rows = statement.query_map(params![origin_id], |row| {
+            place_from_db(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let resolved = places.iter().all(|place| {
+        decisions.iter().any(|decision| &decision.place == place) || never.contains(place)
+    });
+    Ok(UpstreamDecisionState {
+        upstream_id,
+        origin_id: origin_id.to_owned(),
+        places,
+        decisions,
+        never,
+        resolved,
+    })
+}
+
+fn upstream_places_in(
+    conn: &Connection,
+    origin_id: &str,
+) -> Result<Vec<UpstreamPlace>, SkillStoreError> {
+    let mut places = {
+        let mut statement = conn.prepare(
+            "SELECT place_kind, project_id FROM skill_copy WHERE origin_id = ?1 \
+             ORDER BY place_kind, project_id",
+        )?;
+        let rows = statement.query_map(params![origin_id], |row| {
+            place_from_db(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?)
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if places.is_empty() {
+        places.push(UpstreamPlace::Origin);
+    }
+    places.sort_by_key(place_order);
+    Ok(places)
+}
+
+fn place_order(place: &UpstreamPlace) -> (u8, String) {
+    match place {
+        UpstreamPlace::Origin => (0, String::new()),
+        UpstreamPlace::Personal => (1, String::new()),
+        UpstreamPlace::Project(project) => (2, project.clone()),
+    }
+}
+
+fn place_from_db(kind: &str, project: &str) -> rusqlite::Result<UpstreamPlace> {
+    match (kind, project) {
+        ("origin", "") => Ok(UpstreamPlace::Origin),
+        ("personal", "") => Ok(UpstreamPlace::Personal),
+        ("project", value) if !value.is_empty() => Ok(UpstreamPlace::Project(value.to_owned())),
+        _ => Err(conversion_error(
+            0,
+            format!("place_kind={kind}, project_id={project}"),
+        )),
+    }
 }
 
 fn decode_upstream_head(row: &rusqlite::Row<'_>) -> rusqlite::Result<UpstreamRecord> {

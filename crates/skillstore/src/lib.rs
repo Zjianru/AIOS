@@ -47,5 +47,7 @@ pub use store::{
 pub use upstream::{
     CheckReport, FetchedContent, FixtureSource, GitHubApi, GitHubCommit, GitHubRelease,
     GitHubRepository, GitHubSource, GitHubTag, ResolvedUpstream, SourceSpec, StoredSource,
-    UpstreamCheck, UpstreamFile, UpstreamRecord, UpstreamSource, UpstreamStatus, UpstreamTouch,
+    UpstreamApply, UpstreamApplied, UpstreamCheck, UpstreamChoice, UpstreamDecision,
+    UpstreamDecisionState, UpstreamFile, UpstreamPlace, UpstreamRecord, UpstreamSource,
+    UpstreamStatus, UpstreamTouch,
 };
