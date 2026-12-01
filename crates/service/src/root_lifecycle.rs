@@ -1095,6 +1095,8 @@ async fn ensure_initial_selection(
     if session::last_model_selection(&agent.session_events_from(0)).is_some() {
         return Ok(());
     }
+    // 第一条 session/model 是从设置里恢复的 durable 选择，不是产品默认值。
+    monitor::trace::note_model_source(agent.id().as_str(), "durable");
     agent
         .select(selection)
         .await

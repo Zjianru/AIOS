@@ -7,8 +7,9 @@
 //! 授权判定字段留给 授权判定票：前缀是 aios.authz.*；本票只记工具碰到的路径/URL 和 AIOS 判断，
 //! 不产出授权判定事件（D196/D197 与 claude-reply-20261130n 第 11 行）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
@@ -55,10 +56,46 @@ struct SessionView {
     calls: HashMap<String, CallInfo>,
     /// 这个会话记过几条 session/model：第一条是打开时写下的默认选择，之后是用户改的。
     model_events: u64,
+    /// 上一步成功载入的 skill 和时刻；下一次工具表新增时归因，随后清掉。
+    skill_loaded: Option<(String, u64)>,
+    /// 最近一次发布的技能目录条目；用于判断目录增删。
+    catalog_entries: Option<BTreeSet<String>>,
+    /// 这个会话记过几条 tool/registry（第一条是首次请求的工具表）。
+    tool_registries: u64,
 }
+
+/// 一条「能力就绪」或「卡片加能力」的归因信号。
+///
+/// 设置入口和确认卡在动作发生处标注原因与受影响的工具名；监控在下一步 tool/registry
+/// 记新增工具时取走匹配的信号。信号只说明「为什么这次工具表会变」，不替代工具表事实。
+#[derive(Debug, Clone)]
+struct CapabilitySignal {
+    cause: String,
+    tools: BTreeSet<String>,
+    /// Some = 只归到这件任务的会话（确认卡）；None = 进程内哪步先匹配就归给哪步。
+    task_id: Option<String>,
+    at_ms: u64,
+}
+
+/// 设置改动/卡片授权到下一步请求之间的归因窗口。超过就当信号过期，不硬套原因。
+const CAPABILITY_SIGNAL_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, SessionView>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static CAPABILITY_SIGNALS: LazyLock<Mutex<Vec<CapabilitySignal>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// 服务写的 session/model 来源（durable 恢复、user 用户改）；按会话排队，下一条事件取走。
+static MODEL_SOURCES: LazyLock<Mutex<HashMap<String, VecDeque<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn wall_clock_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn with_view<R>(session_id: &str, read: impl FnOnce(&SessionView) -> R) -> R {
     let sessions = SESSIONS.lock().expect("trace 会话表锁被毒化");
@@ -66,6 +103,11 @@ fn with_view<R>(session_id: &str, read: impl FnOnce(&SessionView) -> R) -> R {
         Some(view) => read(view),
         None => read(&SessionView::default()),
     }
+}
+
+fn with_view_mut<R>(session_id: &str, write: impl FnOnce(&mut SessionView) -> R) -> R {
+    let mut sessions = SESSIONS.lock().expect("trace 会话表锁被毒化");
+    write(sessions.entry(session_id.to_owned()).or_default())
 }
 
 /// FNV-1a 128 位：稳定、无依赖，输出 32 位小写十六进制（OTel trace id 的形状）。
@@ -123,6 +165,95 @@ pub fn register_session_trace(session_id: &str, trace: SessionTrace) {
 pub fn forget_session_trace(session_id: &str) {
     let mut sessions = SESSIONS.lock().expect("trace 会话表锁被毒化");
     sessions.remove(session_id);
+    let mut sources = MODEL_SOURCES.lock().expect("trace 模型来源锁被毒化");
+    sources.remove(session_id);
+}
+
+/// 设置或凭证写入点标注：哪项设置让能力就绪、会让哪些工具开出。
+///
+/// 下一步请求的 tool/registry 新增这些工具时，判断事件的 cause 写这个原因（带设置键名）。
+pub fn note_capability_ready(settings_key: &str, tools: &[&str]) {
+    let signal = CapabilitySignal {
+        cause: format!("能力就绪（设置键名 {settings_key}）"),
+        tools: tools.iter().map(|name| (*name).to_owned()).collect(),
+        task_id: None,
+        at_ms: wall_clock_ms(),
+    };
+    let mut signals = CAPABILITY_SIGNALS.lock().expect("能力信号锁被毒化");
+    signals.push(signal);
+    // 只留有限的近期信号，避免长期不用的积压影响后面的归因。
+    if signals.len() > 32 {
+        signals.remove(0);
+    }
+}
+
+/// 确认卡给任务加能力后标注：这件任务下一步新增这些工具时，cause 写卡片加的能力。
+pub fn note_capability_granted(task_id: &str, capability: &str, tools: &[&str]) {
+    let signal = CapabilitySignal {
+        cause: format!("确认卡加的能力：{capability}"),
+        tools: tools.iter().map(|name| (*name).to_owned()).collect(),
+        task_id: Some(task_id.to_owned()),
+        at_ms: wall_clock_ms(),
+    };
+    let mut signals = CAPABILITY_SIGNALS.lock().expect("能力信号锁被毒化");
+    signals.push(signal);
+    if signals.len() > 32 {
+        signals.remove(0);
+    }
+}
+
+/// 服务写 session/model 事件前标注来源：durable（重启/首次打开从设置恢复）、user（用户改）。
+pub fn note_model_source(session_id: &str, source: &str) {
+    let mut sources = MODEL_SOURCES.lock().expect("trace 模型来源锁被毒化");
+    let queue = sources.entry(session_id.to_owned()).or_default();
+    queue.push_back(source.to_owned());
+    if queue.len() > 8 {
+        queue.pop_front();
+    }
+}
+
+fn take_model_source(session_id: &str) -> Option<String> {
+    let mut sources = MODEL_SOURCES.lock().expect("trace 模型来源锁被毒化");
+    let queue = sources.get_mut(session_id)?;
+    let source = queue.pop_front();
+    if queue.is_empty() {
+        sources.remove(session_id);
+    }
+    source
+}
+
+/// 取走这次工具表新增能对上的能力信号；没对上的留着等下一步。
+fn take_capability_causes(session_id: &str, at_ms: u64, added: &[String]) -> Vec<String> {
+    let task_id = with_view(session_id, |view| {
+        view.trace.as_ref().and_then(|trace| trace.task_id.clone())
+    });
+    let mut signals = CAPABILITY_SIGNALS.lock().expect("能力信号锁被毒化");
+    let mut kept = Vec::new();
+    let mut causes = Vec::new();
+    for signal in signals.drain(..) {
+        let fresh = at_ms.saturating_sub(signal.at_ms) <= CAPABILITY_SIGNAL_WINDOW_MS;
+        let tool_matches = signal.tools.is_empty()
+            || added
+                .iter()
+                .any(|name| signal.tools.contains(name.as_str()));
+        let task_matches = signal
+            .task_id
+            .as_deref()
+            .is_none_or(|id| Some(id) == task_id.as_deref());
+        // 过期的信号直接丢，不留在表里给以后的事件套原因。
+        if !fresh {
+            continue;
+        }
+        if tool_matches && task_matches {
+            if !causes.contains(&signal.cause) {
+                causes.push(signal.cause.clone());
+            }
+        } else {
+            kept.push(signal);
+        }
+    }
+    *signals = kept;
+    causes
 }
 
 fn turn_of(kind: &session::EventKind) -> Option<u64> {
@@ -260,8 +391,34 @@ pub fn observe(session_id: &str, event: &session::Event) {
                 },
             );
         }
+        session::EventKind::ToolResult { message, error, .. } => {
+            // 成功载入 skill 是下一步工具表新增的一个真实原因；记到 view，等 tool/registry 取走。
+            if error.is_none()
+                && let Some(call_id) = message.tool_call_id.as_deref()
+                && let Some(call) = view.calls.get(call_id)
+                && call.name == "skill"
+            {
+                view.skill_loaded = skill_name_of(&call.arguments).map(|name| (name, event.time));
+            }
+        }
         _ => {}
     }
+}
+
+fn names_or_none(names: &[String]) -> String {
+    if names.is_empty() {
+        "无".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn skill_name_of(arguments: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 fn insert_trace(attributes: &mut Map<String, Value>, fields: &TraceFields) {
@@ -471,18 +628,30 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
             if let Some((provider, model)) = &model_names {
                 attributes.insert("gen_ai.provider.name".to_owned(), json!(provider));
                 attributes.insert("gen_ai.request.model".to_owned(), json!(model));
-                attributes.insert("gen_ai.response.model".to_owned(), json!(model));
+            }
+            // OTel：response.model 只在响应真的给了模型时填。
+            if let Some((_, response_model)) = message_model(&event.kind) {
+                attributes.insert("gen_ai.response.model".to_owned(), json!(response_model));
             }
             if let Some(request_at) = request_at {
-                attributes.insert("requestAt".to_owned(), json!(request_at));
+                attributes.insert("aios.request.at".to_owned(), json!(request_at));
                 attributes.insert(
-                    "gen_ai.request.duration_ms".to_owned(),
+                    "aios.request.duration_ms".to_owned(),
                     json!(event.time.saturating_sub(*request_at)),
                 );
             }
             if let Some(usage) = usage {
+                // OTel：input_tokens 是输入合计，含缓存读/写；缓存两项照旧分列。
+                let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+                let cache_write = usage.cache_creation_input_tokens.unwrap_or(0);
+                let total_input = usage
+                    .input_tokens
+                    .map(|input| input + cache_read + cache_write)
+                    .or_else(|| (cache_read + cache_write > 0).then_some(cache_read + cache_write));
+                if let Some(tokens) = total_input {
+                    attributes.insert("gen_ai.usage.input_tokens".to_owned(), json!(tokens));
+                }
                 for (otel, value) in [
-                    ("gen_ai.usage.input_tokens", usage.input_tokens),
                     ("gen_ai.usage.output_tokens", usage.output_tokens),
                     (
                         "gen_ai.usage.cache_read.input_tokens",
@@ -497,6 +666,14 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
                         attributes.insert(otel.to_owned(), json!(tokens));
                     }
                 }
+                // 花费只由内核算（用户单价/目录价在内核），未知不带。
+                if let Some((provider, model)) = &model_names {
+                    if let Ok(usage_value) = serde_json::to_value(usage) {
+                        if let Some(cost) = crate::usage_cost(provider, model, &usage_value) {
+                            attributes.insert("aios.cost.usd".to_owned(), json!(cost));
+                        }
+                    }
+                }
             }
             if let Some(effort) = effort {
                 attributes.insert("gen_ai.request.reasoning_effort".to_owned(), json!(effort));
@@ -509,9 +686,9 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
                 attributes.insert("gen_ai.request.model".to_owned(), json!(model));
             }
             if let Some(request_at) = request_at {
-                attributes.insert("requestAt".to_owned(), json!(request_at));
+                attributes.insert("aios.request.at".to_owned(), json!(request_at));
                 attributes.insert(
-                    "gen_ai.request.duration_ms".to_owned(),
+                    "aios.request.duration_ms".to_owned(),
                     json!(event.time.saturating_sub(*request_at)),
                 );
             }
@@ -631,12 +808,15 @@ pub fn decision_records(session_id: &str, event: &session::Event) -> Vec<Record>
             effort_wanted,
         } => {
             let mut attributes = decision_attributes(session_id, event);
-            let source = with_view(session_id, |view| {
-                if view.model_events <= 1 {
-                    "default"
-                } else {
-                    "user"
-                }
+            let source = take_model_source(session_id).unwrap_or_else(|| {
+                with_view(session_id, |view| {
+                    if view.model_events <= 1 {
+                        "default"
+                    } else {
+                        "user"
+                    }
+                })
+                .to_owned()
             });
             attributes.insert("aios.model.source".to_owned(), json!(source));
             attributes.insert("aios.model.connection".to_owned(), json!(connection));
@@ -655,17 +835,117 @@ pub fn decision_records(session_id: &str, event: &session::Event) -> Vec<Record>
         }
         session::EventKind::ToolRegistry { additions, .. } => {
             let names: Vec<String> = additions.iter().map(|tool| tool.name.clone()).collect();
+            if names.is_empty() {
+                return records;
+            }
+            let skill = with_view_mut(session_id, |view| {
+                view.tool_registries = view.tool_registries.saturating_add(1);
+                view.skill_loaded.take()
+            });
+            let mut causes = Vec::new();
+            if let Some((skill, at_ms)) = skill
+                && event.time.saturating_sub(at_ms) <= CAPABILITY_SIGNAL_WINDOW_MS
+            {
+                causes.push(format!("载入技能 {skill}"));
+            }
+            causes.extend(take_capability_causes(session_id, event.time, &names));
+            if causes.is_empty() {
+                let first = with_view(session_id, |view| view.tool_registries == 1);
+                causes.push(
+                    if first {
+                        "会话第一次请求：按当前技能/设置条件开出工具表"
+                    } else {
+                        "来源未知（会话里没有技能载入、设置就绪或卡片授权的记录）"
+                    }
+                    .to_owned(),
+                );
+            }
             let mut attributes = decision_attributes(session_id, event);
+            attributes.insert("aios.tools.scope".to_owned(), json!("tools"));
             attributes.insert("aios.tools.added".to_owned(), json!(names));
             attributes.insert("aios.tools.addedCount".to_owned(), json!(names.len()));
+            attributes.insert("aios.tools.causes".to_owned(), json!(&causes));
             records.push(decision_record(
                 "aios.tool_table.changed",
                 session_id,
                 event,
                 attributes,
                 json!({
-                    "cause": "这一步请求的工具表和上一步相比有新工具",
+                    "cause": causes.join("；"),
                     "result": format!("新增 {}", names.join(", "))
+                }),
+            ));
+        }
+        session::EventKind::UserMessage { message, .. } => {
+            let model::MessageSource::SkillCatalog {
+                update,
+                incomplete,
+                entries,
+                ..
+            } = &message.source
+            else {
+                return records;
+            };
+            let current: BTreeSet<String> =
+                entries.iter().map(|entry| entry.name.clone()).collect();
+            let previous = with_view_mut(session_id, |view| {
+                view.catalog_entries.replace(current.clone())
+            });
+            let diff_known = previous.is_some();
+            // 第一次发布的是初始目录，不是变化；之后每次重新发布都记一条。
+            if !update && previous.is_none() {
+                return records;
+            }
+            let (added, removed, cause) = match previous {
+                Some(before) => {
+                    let added: Vec<String> = current.difference(&before).cloned().collect();
+                    let removed: Vec<String> = before.difference(&current).cloned().collect();
+                    let cause = if added.is_empty() && removed.is_empty() {
+                        "技能目录重新扫描：条目没变，可用性/完整性变了".to_owned()
+                    } else {
+                        format!(
+                            "技能目录重新扫描：新增 {}；移出 {}",
+                            names_or_none(&added),
+                            names_or_none(&removed),
+                        )
+                    };
+                    (added, removed, cause)
+                }
+                // 会话恢复后的第一次目录重发：监视器没见过上一份，不能凭空说哪些是新增。
+                None => (
+                    Vec::new(),
+                    Vec::new(),
+                    "技能目录重新发布：会话里没有上一份目录，增删未知".to_owned(),
+                ),
+            };
+            let mut attributes = decision_attributes(session_id, event);
+            attributes.insert("aios.tools.scope".to_owned(), json!("skill_catalog"));
+            attributes.insert(
+                "aios.skills.added".to_owned(),
+                if diff_known {
+                    json!(added)
+                } else {
+                    Value::Null
+                },
+            );
+            attributes.insert(
+                "aios.skills.removed".to_owned(),
+                if diff_known {
+                    json!(removed)
+                } else {
+                    Value::Null
+                },
+            );
+            attributes.insert("aios.skills.count".to_owned(), json!(current.len()));
+            attributes.insert("aios.skills.incomplete".to_owned(), json!(incomplete));
+            records.push(decision_record(
+                "aios.tool_table.changed",
+                session_id,
+                event,
+                attributes,
+                json!({
+                    "cause": cause,
+                    "result": format!("目录现在 {} 个技能", current.len())
                 }),
             ));
         }

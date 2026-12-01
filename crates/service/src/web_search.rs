@@ -268,6 +268,10 @@ impl RootHost {
             self.keyring()?
                 .set_search_sync_connection("deepseek", Some("deepseek"))?;
         }
+        monitor::trace::note_capability_ready(
+            &format!("web_search.{}.key", spec.id),
+            tools::capabilities::tools_for(tools::capabilities::WEB),
+        );
         self.after_web_change().await?;
         self.web_search_read().await
     }
