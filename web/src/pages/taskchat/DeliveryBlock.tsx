@@ -9,8 +9,6 @@ import type { DeliveryRecord } from '@/data/generated/DeliveryRecord';
 import type { DeliveryHistoryItem } from '@/data/generated/DeliveryHistoryItem';
 import type { TaskReadGateCheck } from '@/data/generated/TaskReadGateCheck';
 import { clockOf } from '@/lib/numbers';
-import { officeKindOf } from '@/office/format';
-import { OfficeDeliverable } from '@/office/DeliverableList';
 import { cn } from '@/lib/utils';
 
 const TONE: Record<string, string> = {

@@ -509,11 +509,15 @@ pub enum RewindAction {
 }
 
 /// 恢复/总结请求；fromSeq 是选中的那条用户消息的 seq。
+///
+/// taskId 只在任务对话里给：根会话的恢复不带它。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct RewindRequest {
     pub action: RewindAction,
     #[serde(default, rename = "fromSeq", skip_serializing_if = "Option::is_none")]
     pub from_seq: Option<u64>,
+    #[serde(default, rename = "taskId", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 /// 菜单里的一条用户消息（时间 + 开头一行）。
@@ -2525,10 +2529,12 @@ pub struct ActionActResponse {
 /// - 56：里程碑门检查事实（D183/D184）——TaskReadGate.checks 版本链、检查项；
 ///   TaskReadGateCheck 加 kind/text/passed（只增可选字段，旧页忽略）。
 /// - 59：RewindApplied 加 files（恢复文件后的照实说明；只增可选字段，旧页忽略）。
+/// - 60：RewindRequest 加 taskId（任务对话的双 Esc 恢复连文件一起退；只增可选字段，
+///   旧页忽略，根会话不带它）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 59;
+pub const PROTOCOL_VERSION: u64 = 60;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

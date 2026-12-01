@@ -4497,6 +4497,14 @@ impl TaskRuntime {
         Ok(ServiceHost::new(agent))
     }
 
+    /// 任务当前 Attempt 的宿主还开着时给出来（任务对话的双 Esc 恢复要用）。
+    pub fn running_host_for_task(&self, task_id: &str) -> Option<Arc<ServiceHost>> {
+        let task = self.task(task_id).ok()?;
+        let attempt = task.latest_attempt()?;
+        self.running_for(&task.id, attempt.id)
+            .map(|running| running.host)
+    }
+
     /// 一个 Attempt 的会话在本进程里还开着（task_status 要状态用）。
     fn running_for(&self, task_id: &TaskId, attempt_id: AttemptId) -> Option<RunningThin> {
         let running = self.running.lock().expect("thinagent 表锁被毒化");

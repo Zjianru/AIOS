@@ -78,7 +78,11 @@ async fn rewind(
     from_seq: Option<u64>,
 ) -> Result<RewindResponse, service::ServiceError> {
     match host
-        .dispatch(Call::Rewind(RewindRequest { action, from_seq }))
+        .dispatch(Call::Rewind(RewindRequest {
+            action,
+            from_seq,
+            task_id: None,
+        }))
         .await
     {
         Ok(Response::Rewind(response)) => Ok(response),

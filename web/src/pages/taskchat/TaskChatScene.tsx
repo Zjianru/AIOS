@@ -15,8 +15,9 @@ import { toast } from 'sonner';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
 import { useTaskChromeStore } from '@/app/taskChrome';
-import { actionAct, actionDescribe, connectTaskSession, displayPath, taskDelivery, taskInterrupt, taskRead, taskSay, taskStop } from '@/data/service';
+import { actionAct, actionDescribe, connectTaskSession, displayPath, rewindApply, rewindList, taskDelivery, taskInterrupt, taskRead, taskSay, taskStop } from '@/data/service';
 import type { Frame, SendAttachmentRef, ServiceEvent } from '@/data/service';
+import { ServiceHttpError } from '@/data/service';
 import type { DeliveryRecord } from '@/data/generated/DeliveryRecord';
 import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
 import type { TaskReadLedger } from '@/data/generated/TaskReadLedger';
@@ -26,6 +27,10 @@ import { DeliveryBlock } from './DeliveryBlock';
 import { TurnRow, UserCards } from '@/pages/kind/TurnRow';
 import type { TurnUserView } from '@/pages/kind/turnViews';
 import { Composer } from '@/pages/kind/composer/Composer';
+import { RewindPanel } from '@/pages/kind/RewindPanel';
+import type { RewindAction } from '@/pages/kind/RewindPanel';
+import type { RewindRow } from '@/pages/kind/rewind';
+import { rewindSourceOfMessage } from '@/pages/kind/rewind';
 import { SelectionQuote } from '@/pages/kind/SelectionQuote';
 import type { ComposerHandle, ComposerSendOptions } from '@/pages/kind/composer/Composer';
 import { mergeLiveEvent } from './taskLive';
@@ -74,6 +79,13 @@ export function TaskChatScene() {
   }>({ open: false, title: '', running: false, downstream: [], reason: null });
   const [cancelling, setCancelling] = useState(false);
   const [events, setEvents] = useState<ServiceEvent[]>([]);
+  /** 双 Esc 的菜单：任务对话里恢复连文件一起退。 */
+  const [rewindPhase, setRewindPhase] = useState<'closed' | 'list' | 'actions'>('closed');
+  const [rewindRows, setRewindRows] = useState<RewindRow[]>([]);
+  const [rewindSelected, setRewindSelected] = useState<number | null>(null);
+  const [rewindNotice, setRewindNotice] = useState<string | null>(null);
+  const [escHint, setEscHint] = useState<string | null>(null);
+  const lastEscRef = useRef(0);
   const [error, setError] = useState('');
   const [hasOlder, setHasOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -465,6 +477,106 @@ export function TaskChatScene() {
       toast('这一轮没停下来', { description: reasonOf(error) });
     }
   }
+
+  const closeRewind = useCallback(() => {
+    setRewindPhase('closed');
+    setRewindNotice(null);
+    setRewindSelected(null);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  }, []);
+
+  const openRewind = useCallback(async () => {
+    if (!taskId) return;
+    try {
+      const response = await rewindList(taskId);
+      const rows = response.messages ?? [];
+      setRewindRows(rows);
+      setRewindSelected(rows.length > 0 ? (rows[rows.length - 1]?.seq ?? null) : null);
+      setRewindNotice(null);
+      setRewindPhase('list');
+    } catch (error) {
+      toast('回退菜单没打开', {
+        description: error instanceof Error ? error.message : '再试一次',
+      });
+    }
+  }, [taskId]);
+
+  /**
+   * 四个动作照 Kind 的 RewindPanel；恢复这一项的服务端会把文件按这一步之前的快照退回。
+   * 正在流式输出时先拒绝（服务端也不让退）；文件退成什么样照服务回的说明说。
+   */
+  const applyRewind = useCallback(
+    async (action: RewindAction) => {
+      const seq = rewindSelected;
+      if (seq === null || !taskId) return;
+      if (liveTurnRef.current !== null) {
+        setRewindNotice('任务正在做事。先按 Esc 停下，再选。');
+        setRewindPhase('list');
+        return;
+      }
+      const source =
+        action === 'restore'
+          ? null
+          : rewindSourceOfMessage(
+              events.find((event) => event.seq === seq && event.type === 'user/message')?.data
+                ?.message,
+            );
+      try {
+        const response = await rewindApply(action, seq, taskId);
+        if (!response.applied) throw new Error('服务没有回写入结果');
+        if (action === 'restore') {
+          const startSeq = response.applied.startSeq;
+          lastSeqRef.current = Math.max(0, startSeq - 1);
+          setEvents((current) => current.filter((event) => event.seq < startSeq));
+          closeRewind();
+          // 服务端的会话日志已经退回；断开重连，按新的 lastSeq 补齐。
+          socketRef.current?.close();
+          toast('对话和文件退回去了', {
+            description: response.applied.files ?? '文件退回到这句之前',
+          });
+          return;
+        }
+        if (source) composerRef.current?.putBack(source);
+        closeRewind();
+      } catch (error) {
+        const detail =
+          error instanceof ServiceHttpError
+            ? (error.detail ?? error.message)
+            : error instanceof Error
+              ? error.message
+              : '这句现在回退不了';
+        setRewindNotice(detail);
+        setRewindPhase('list');
+      }
+    },
+    [closeRewind, events, rewindSelected, taskId],
+  );
+
+  // 双 Esc 开面板：有弹层/菜单开着时让它们先处理 Esc。
+  useEffect(() => {
+    let timer = 0;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
+      if (document.querySelector('[role="dialog"],[role="menu"]')) return;
+      event.preventDefault();
+      window.clearTimeout(timer);
+      const now = Date.now();
+      if (now - lastEscRef.current < 500) {
+        lastEscRef.current = 0;
+        setEscHint(null);
+        void openRewind();
+        return;
+      }
+      lastEscRef.current = now;
+      setEscHint('再按一次 Esc 回到之前说过的一句');
+      timer = window.setTimeout(() => setEscHint(null), 500);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [openRewind]);
 
   /**
    * 刷新页头事实：running/stopped/interrupted/reportedAt 一律以任务库为准，页面不自己猜。
@@ -1018,6 +1130,28 @@ export function TaskChatScene() {
       ) : (
       <div className="shrink-0 border-t border-line px-6 pb-2 pt-3">
         <div className="mx-auto w-full max-w-[680px]">
+          {escHint ? (
+            <div className="pb-1 text-1 text-ink-3" data-kind="task-esc-hint">
+              {escHint}
+            </div>
+          ) : null}
+          <div className="relative">
+            {rewindPhase !== 'closed' ? (
+              <RewindPanel
+                phase={rewindPhase}
+                rows={rewindRows}
+                views={views}
+                selectedSeq={rewindSelected}
+                notice={rewindNotice}
+                onSelect={(seq) => {
+                  setRewindSelected(seq);
+                  setRewindPhase('actions');
+                }}
+                onBack={() => setRewindPhase('list')}
+                onClose={closeRewind}
+                onApply={(action) => void applyRewind(action)}
+              />
+            ) : null}
           <Composer
             ref={composerRef}
             offline={false}
@@ -1059,6 +1193,7 @@ export function TaskChatScene() {
               </button>
             )}
           </Composer>
+          </div>
           {attemptStats === null ? null : (
             <TaskStatsDock
               stats={attemptStats}
