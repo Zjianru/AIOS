@@ -4,5 +4,6 @@ mod act;
 mod import;
 mod live;
 mod merge;
+mod samples;
 mod store;
 mod upstream;
