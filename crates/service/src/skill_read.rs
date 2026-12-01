@@ -532,23 +532,34 @@ fn referenced_paths(root: &Path, entry: &str) -> (Vec<String>, Vec<String>) {
     };
     let mut tokens = BTreeSet::new();
     let tick = '\u{60}';
-    let mut rest = text.as_str();
-    while let Some(start) = rest.find(tick) {
-        rest = &rest[start + 1..];
-        let Some(end) = rest.find(tick) else {
-            break;
-        };
-        tokens.insert(rest[..end].trim().to_owned());
-        rest = &rest[end + 1..];
-    }
-    let mut rest = text.as_str();
-    while let Some(start) = rest.find("](") {
-        rest = &rest[start + 2..];
-        let Some(end) = rest.find(')') else {
-            break;
-        };
-        tokens.insert(rest[..end].trim().to_owned());
-        rest = &rest[end + 1..];
+    let mut in_fence = false;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("\u{60}\u{60}\u{60}") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(start) = rest.find(tick) {
+            rest = &rest[start + 1..];
+            let Some(end) = rest.find(tick) else {
+                break;
+            };
+            tokens.insert(rest[..end].trim().to_owned());
+            rest = &rest[end + 1..];
+        }
+        let mut rest = line;
+        while let Some(start) = rest.find("](") {
+            rest = &rest[start + 2..];
+            let Some(end) = rest.find(')') else {
+                break;
+            };
+            tokens.insert(rest[..end].trim().to_owned());
+            rest = &rest[end + 1..];
+        }
     }
     let mut missing = BTreeSet::new();
     let mut outside = BTreeSet::new();
@@ -558,6 +569,9 @@ fn referenced_paths(root: &Path, entry: &str) -> (Vec<String>, Vec<String>) {
                 || matches!(character, '"' | '\'' | ',' | ';' | ':' | '(' | ')')
         });
         if token.is_empty()
+            || token.chars().any(char::is_whitespace)
+            || token.starts_with('@')
+            || token.starts_with('~')
             || token.starts_with("http://")
             || token.starts_with("https://")
             || token.starts_with('#')
@@ -585,6 +599,22 @@ fn referenced_paths(root: &Path, entry: &str) -> (Vec<String>, Vec<String>) {
         }
     }
     (missing.into_iter().collect(), outside.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::referenced_paths;
+    use std::path::Path;
+
+    #[test]
+    fn the_missing_ref_sample_reports_parent_links_as_outside() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../skillstore/tests/fixtures/skill-samples/missing-ref");
+        let (missing, outside) = referenced_paths(&root, "SKILL.md");
+        assert!(missing.is_empty(), "夹内文件都在: {missing:?}");
+        assert_eq!(outside.len(), 4, "四个 ../ 链接: {outside:?}");
+        assert!(outside.iter().all(|path| path.starts_with("../")));
+    }
 }
 
 fn looks_like_file(token: &str) -> bool {
