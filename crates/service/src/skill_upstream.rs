@@ -343,8 +343,11 @@ pub(crate) fn check_github_origins(
     data_dir: &Path,
     at: i64,
 ) -> Result<Vec<(String, CheckReport)>, String> {
+    if !data_dir.join(skillstore::SKILLS_DB_FILE).is_file() {
+        return Ok(Vec::new());
+    }
     let store = SkillStore::open(data_dir).map_err(|error| format!("技能库打不开：{error}"))?;
-    let source = github_source();
+    let mut source = None;
     let mut reports = Vec::new();
     for origin in store.list_origins().map_err(|error| error.to_string())? {
         let Some(stored) = store
@@ -356,7 +359,8 @@ pub(crate) fn check_github_origins(
         if !stored.spec.kind.is_github() {
             continue;
         }
-        match store.check_origin(&source, &origin.id, at) {
+        let source = source.get_or_insert_with(github_source);
+        match store.check_origin(source, &origin.id, at) {
             Ok(report) => {
                 if let CheckReport::Failed(error) = &report {
                     eprintln!("技能 {} 查新版失败（记了一行）：{error}", origin.id);
@@ -404,6 +408,10 @@ pub(crate) fn spawn_startup_check(
     events: tokio::sync::broadcast::Sender<crate::protocol::ServiceEvent>,
 ) {
     if crate::e2e_legacy_mode() {
+        return;
+    }
+    // 还没有技能库就没有配过来源；连后台任务都不开，别在无技能的数据目录里建库。
+    if !data_dir.join(skillstore::SKILLS_DB_FILE).is_file() {
         return;
     }
     tokio::spawn(async move {
@@ -690,6 +698,20 @@ mod tests {
         assert_eq!(
             std::fs::read(fetched.path().join("SKILL.md")).unwrap(),
             b"hello\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_check_without_a_skill_store_does_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let (events, _receiver) = tokio::sync::broadcast::channel(1);
+        spawn_startup_check(data.path().to_path_buf(), events);
+        tokio::task::yield_now().await;
+        let reports = check_github_origins(data.path(), 1_000).unwrap();
+        assert!(reports.is_empty());
+        assert!(
+            !data.path().join(skillstore::SKILLS_DB_FILE).exists(),
+            "没有技能库时不要建库"
         );
     }
 
