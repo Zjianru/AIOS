@@ -17,12 +17,14 @@ mod error;
 mod model;
 mod store;
 
+pub mod act;
 pub mod import;
 
 pub mod merge;
 pub mod tree;
 pub mod upstream;
 
+pub use act::{Act, ActInput, ActList, ActOwner, ActRejection, SaveActs};
 pub use error::SkillStoreError;
 pub use import::{
     ImportChoice, ImportDraft, ImportEntryKind, ImportFile, ImportFilePreview, ImportPreview,

@@ -20,6 +20,7 @@ use crate::model::{
 };
 use crate::tree::{self, FileMeta};
 
+mod act;
 mod import;
 mod merge;
 mod upstream;
@@ -39,7 +40,7 @@ pub const COPY_RECORDS_DIR: &str = "copy";
 /// 技能入口文件名。
 pub const SKILL_FILE: &str = "SKILL.md";
 /// 库结构版本；只增，旧程序不打开新库。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 const CREATE_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS skill_origin (
@@ -233,6 +234,34 @@ CREATE TABLE IF NOT EXISTS skill_import_file (
     symlink INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS skill_import_file_by_entry ON skill_import_file(entry_id);
+CREATE TABLE IF NOT EXISTS skill_act (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN ('origin','copy')),
+    owner_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    what TEXT NOT NULL,
+    when_text TEXT,
+    file BLOB,
+    quote TEXT NOT NULL,
+    runs_json TEXT NOT NULL,
+    model TEXT,
+    stale INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS skill_act_owner ON skill_act(owner_kind, owner_id, version);
+CREATE UNIQUE INDEX IF NOT EXISTS skill_act_unique ON skill_act(owner_kind, owner_id, version, file, quote);
+CREATE TABLE IF NOT EXISTS skill_act_reject (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    file BLOB,
+    quote TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    UNIQUE (owner_kind, owner_id, version, file, quote, reason)
+);
 ";
 
 const SELECT_ORIGIN: &str = "SELECT id, content_path, source_kind, version, version_label, \
@@ -503,8 +532,12 @@ impl SkillStore {
         };
         let mut conn = self.lock();
         let result = insert_change(&mut conn, &copy, &input, &files, version, &whole_hash, at);
+        drop(conn);
         match result {
-            Ok(change) => Ok(change),
+            Ok(change) => {
+                self.mark_copy_acts_stale(copy_id, change.previous_version, &files)?;
+                Ok(change)
+            }
             Err(error) => {
                 tree::remove_path(&new_snapshot)?;
                 Err(error)

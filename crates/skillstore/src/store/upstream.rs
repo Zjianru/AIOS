@@ -357,7 +357,10 @@ impl SkillStore {
             at,
         );
         match result {
-            Ok(record) => Ok(record),
+            Ok(record) => {
+                self.carry_origin_acts(&origin.id, origin.version, to_version)?;
+                Ok(record)
+            }
             Err(error) => {
                 tree::remove_path(&to_snapshot)?;
                 Err(error)
