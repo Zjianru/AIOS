@@ -1,4 +1,6 @@
 import { test, expect } from '@playwright/test';
+import { readdir, stat } from 'node:fs/promises';
+import path from 'node:path';
 import { startKernelFixture } from './service-fixture';
 
 /** 能力页：真 SkillStore 的列表、详情三标签、文件正文/缺文件/夹外。 */
@@ -22,6 +24,13 @@ test('能力页：列表、三标签、文件正文、缺文件和夹外引用',
     await expect(page.locator('[data-kind="skill-overview"]')).toContainText('还没配给谁');
 
     await page.locator('[data-skill-tab="files"]').click();
+    const skillDir = path.join(fixture.dataDir, 'skills', 'demo');
+    const names = await readdir(skillDir);
+    let total = 0;
+    for (const name of names) total += (await stat(path.join(skillDir, name))).size;
+    await expect(page.locator('[data-kind="skill-file-count"]')).toHaveText(
+      names.length + ' 个文件 · 共 ' + total + ' B',
+    );
     await expect(page.locator('[data-skill-file="SKILL.md"]')).toBeVisible();
     await expect(page.locator('[data-kind="skill-file-text"]')).toContainText('# Demo');
     await expect(page.locator('[data-kind="skill-missing"]')).toContainText('missing.md');

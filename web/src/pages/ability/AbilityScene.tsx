@@ -407,6 +407,8 @@ function SkillFiles({ skill }: { skill: SkillReadView }) {
     return left.path.localeCompare(right.path);
   });
 
+  const totalSize = ordered.reduce((sum, entry) => sum + entry.size, 0);
+
   useEffect(() => {
     if (selected !== null) return;
     const first = ordered.find((entry) => entry.path === 'SKILL.md') ?? ordered[0];
@@ -451,6 +453,9 @@ function SkillFiles({ skill }: { skill: SkillReadView }) {
         {ordered.length === 0 ? <div className="px-3 py-2 text-2 text-ink-3">文件夹是空的。</div> : null}
       </div>
       <div className="min-w-0">
+        <div className="mb-2 text-1 text-ink-3" data-kind="skill-file-count">
+          {ordered.length} 个文件 · 共 {Bytes(totalSize)}
+        </div>
         {skill.missing.length > 0 ? (
           <div className="mb-2 rounded-card border border-line bg-pane/30 p-3 text-2 text-ink-2" data-kind="skill-missing">
             没有：{skill.missing.join('、')}
