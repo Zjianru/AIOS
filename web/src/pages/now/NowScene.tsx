@@ -9,6 +9,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { go } from '@/app/navigate';
+import { subscribeRootFrames } from '@/data/liveRoot';
 import { useProjectStore } from '@/pages/project/projectStore';
 import { deriveGraphs, progressOf } from '@/pages/work/graphModel';
 import type { TaskGraph } from '@/pages/work/graphModel';
@@ -37,6 +38,13 @@ const UPSTREAM_CHOICES = [
 function useSkillUpstreams(): { skills: SkillReadView[]; reload: () => void } {
   const [skills, setSkills] = useState<SkillReadView[]>([]);
   const [reloadKey, setReloadKey] = useState(0);
+  useEffect(() => {
+    return subscribeRootFrames((frame) => {
+      if (frame.type === 'event' && frame.event.type === 'skill/changed') {
+        setReloadKey((value) => value + 1);
+      }
+    });
+  }, []);
   useEffect(() => {
     let alive = true;
     void (async () => {

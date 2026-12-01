@@ -298,12 +298,14 @@ impl RootHost {
                 }
             }
         }
-        Ok(SkillUpstreamDecisionResponse {
+        let response = SkillUpstreamDecisionResponse {
             state: decision_view(&state),
             outcome,
             origin_version,
             needs_merge,
-        })
+        };
+        self.emit_skill_changed(&state.origin_id);
+        Ok(response)
     }
 
     fn skill_store(&self) -> Result<SkillStore, ServiceError> {

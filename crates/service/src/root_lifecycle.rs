@@ -883,6 +883,18 @@ impl RootHost {
         let _delivered = self.events.send(event).unwrap_or(0);
     }
 
+    /// 技能内容/记录变了：seq=0 的合成事件，能力页/现在页收到重读。
+    pub(crate) fn emit_skill_changed(&self, skill_id: &str) {
+        let event = ServiceEvent {
+            seq: 0,
+            time: 0,
+            event_type: "skill/changed".to_owned(),
+            data: serde_json::json!({ "skillId": skill_id }),
+            cause: None,
+        };
+        let _delivered = self.events.send(event).unwrap_or(0);
+    }
+
     /// 读做梦设置。
     pub fn dream_settings(&self) -> Result<memory::types::DreamSettings, String> {
         self.memory

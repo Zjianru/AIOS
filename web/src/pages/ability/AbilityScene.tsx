@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
 import { listBuiltinFlows, listFlowIndex } from '@/data/api';
+import { subscribeRootFrames } from '@/data/liveRoot';
 import { setPendingDraft } from '@/lib/pendingDraft';
 import { skillFileRead, skillList, skillRead, skillUpstreamDecide } from '@/data/service';
 import type { SkillFileReadView } from '@/data/generated/SkillFileReadView';
@@ -138,6 +139,15 @@ function AbilityLibrary() {
   const [skills, setSkills] = useState<SkillRowView[] | null>(null);
   const [flows, setFlows] = useState<FlowIndexEntry[] | null>(null);
   const [builtin, setBuiltin] = useState<BuiltinFlow[] | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    return subscribeRootFrames((frame) => {
+      if (frame.type === 'event' && frame.event.type === 'skill/changed') {
+        setReloadKey((value) => value + 1);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -155,7 +165,7 @@ function AbilityLibrary() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [reloadKey]);
 
   return (
     <div className="h-full overflow-y-auto">
@@ -571,6 +581,16 @@ function SkillDetail({ skillId }: { skillId: string }) {
   const [tab, setTab] = useState<SkillTab>('overview');
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+
+  useEffect(() => {
+    return subscribeRootFrames((frame) => {
+      if (frame.type !== 'event' || frame.event.type !== 'skill/changed') return;
+      const changed = (frame.event.data as { skillId?: string } | undefined)?.skillId;
+      if (changed === undefined || changed === skillId) {
+        setReloadKey((value) => value + 1);
+      }
+    });
+  }, [skillId]);
 
   useEffect(() => {
     let alive = true;
