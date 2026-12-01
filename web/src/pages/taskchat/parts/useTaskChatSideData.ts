@@ -27,6 +27,7 @@ export function useTaskChatSideData(options: {
   stopTurn: () => void;
 }): {
   paused: boolean;
+  turnRunning: boolean;
   views: ReturnType<typeof deriveTurnViews>;
   upstreamResults: { task_id: string; title: string; requirement_version: number; summary: string }[];
   queuedVisible: {
@@ -124,5 +125,5 @@ export function useTaskChatSideData(options: {
  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task?.running, turnRunning, taskId]);
 
-  return { paused, views, upstreamResults, queuedVisible };
+  return { paused, turnRunning, views, upstreamResults, queuedVisible };
 }

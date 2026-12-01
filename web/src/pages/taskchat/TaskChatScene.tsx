@@ -380,7 +380,7 @@ export function TaskChatScene() {
     return () => observer.disconnect();
   }, [phase, pinToLatest]);
 
-  const { paused, views, upstreamResults, queuedVisible } = useTaskChatSideData({
+  const { paused, turnRunning, views, upstreamResults, queuedVisible } = useTaskChatSideData({
     events,
     task,
     taskId,
@@ -558,6 +558,9 @@ export function TaskChatScene() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector('[role="dialog"],[role="menu"]')) return;
+      // 有一轮在流式输出时，单 Esc 是「停下这一轮」，留给旁路数据的监听处理；
+      // 这里不抢事件，也不弹「再按一次」的提示。
+      if (turnRunning) return;
       event.preventDefault();
       window.clearTimeout(timer);
       const now = Date.now();
@@ -576,7 +579,7 @@ export function TaskChatScene() {
       window.clearTimeout(timer);
       window.removeEventListener('keydown', onKey);
     };
-  }, [openRewind]);
+  }, [openRewind, turnRunning]);
 
   /**
    * 刷新页头事实：running/stopped/interrupted/reportedAt 一律以任务库为准，页面不自己猜。
