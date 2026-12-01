@@ -14,6 +14,17 @@ fn hex(bytes: &[u8]) -> String {
     text
 }
 
+/// 照抄对照取证：打印样例的 AIOS 整份 hash（不跟内容无关的数）。
+#[test]
+#[ignore = "取证：打印样例整份 hash"]
+fn print_sample_tree_hash_for_comparison() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/skill-samples");
+    for name in ["script-heavy", "wechat-layout"] {
+        let hash = skillstore::tree::tree_hash(&root.join(name)).unwrap();
+        println!("{name} {hash}");
+    }
+}
+
 #[test]
 fn sample_fixtures_match_their_manifest() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/skill-samples");

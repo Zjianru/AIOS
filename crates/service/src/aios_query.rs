@@ -16,7 +16,7 @@ use tools::{Tool, ToolCall, ToolCondition, ToolContext, ToolFailure, ToolFuture,
 use crate::protocol::WorkResponse;
 use crate::work::{TaskFact, WaitItem};
 
-/// 查询的八个主题。
+/// 查询的九个主题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Topic {
     Settings,
@@ -27,6 +27,7 @@ enum Topic {
     Calendar,
     Work,
     Project,
+    Skill,
 }
 
 impl Topic {
@@ -40,6 +41,7 @@ impl Topic {
             "calendar" => Some(Self::Calendar),
             "work" => Some(Self::Work),
             "project" => Some(Self::Project),
+            "skill" => Some(Self::Skill),
             _ => None,
         }
     }
@@ -69,10 +71,10 @@ impl QueryTool {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["settings", "connections", "models", "usage", "product", "calendar", "work", "project"],
-                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id."
+                        "enum": ["settings", "connections", "models", "usage", "product", "calendar", "work", "project", "skill"],
+                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream. id is the skill id."
                     },
-                    "id": {"type": "string", "description": "Project id, required with topic=project. Use an id from the fixed block's project list; never invent one."}
+                    "id": {"type": "string", "description": "Project id with topic=project, or skill id with topic=skill. Use ids from the fixed block / ability page; never invent one."}
                 },
                 "required": ["topic"]
             }),
@@ -99,7 +101,125 @@ impl QueryTool {
             Topic::Calendar => self.calendar(),
             Topic::Work => self.work(context),
             Topic::Project => self.project(project_id),
+            Topic::Skill => self.skill(project_id),
         }
+    }
+
+    /// 技能主题：和 #{ability} 页同一份 SkillStore 事实（列表；带 id 时一个技能的概况/文件数/
+    /// 版本/复制版/动作/新版）。只读，不取包、不安装。
+    fn skill(&self, id: Option<&str>) -> Result<Value, ToolFailure> {
+        let store = crate::skill_read::open_skill_store(&self.data_dir)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let Some(id) = id else {
+            let mut rows = Vec::new();
+            for origin in store
+                .list_origins()
+                .map_err(|error| ToolFailure::plain(error.to_string()))?
+            {
+                let copies = store
+                    .list_copies(&origin.id)
+                    .map_err(|error| ToolFailure::plain(error.to_string()))?
+                    .len();
+                let usage = store
+                    .skill_usage(&origin.id)
+                    .map_err(|error| ToolFailure::plain(error.to_string()))?;
+                rows.push(json!({
+                    "id": origin.id,
+                    "when": skill_when(&origin),
+                    "sourceKind": origin.source_kind.as_str(),
+                    "managed": origin.managed,
+                    "copies": copies,
+                    "uses": usage.uses,
+                    "returned": usage.returned,
+                    "hasUpstream": store
+                        .pending_upstream(&origin.id)
+                        .map_err(|error| ToolFailure::plain(error.to_string()))?
+                        .is_some(),
+                }));
+            }
+            return Ok(json!({ "skills": rows }));
+        };
+        let origin = store
+            .origin(id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?
+            .ok_or_else(|| ToolFailure::plain(format!("技能不存在: {id}")))?;
+        let usage = store
+            .skill_usage(&origin.id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let manifest = skillstore::tree::tree_manifest(&origin.content_path)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let files = manifest.entries.len();
+        let bytes: u64 = manifest.entries.iter().map(|entry| entry.kind.size()).sum();
+        let acts = store
+            .acts(
+                &skillstore::ActOwner::Origin(origin.id.clone()),
+                origin.version,
+            )
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let copies = store
+            .list_copies(&origin.id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let copy_rows: Vec<Value> = copies
+            .iter()
+            .map(|copy| {
+                json!({
+                    "id": copy.id,
+                    "place": match &copy.place {
+                        skillstore::Place::Personal => "personal".to_owned(),
+                        skillstore::Place::Project(project) => format!("project:{project}"),
+                    },
+                    "version": copy.version,
+                    "baseOriginVersion": copy.base_origin_version,
+                })
+            })
+            .collect();
+        let upstream = store
+            .pending_upstream(&origin.id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let upstream_view = match &upstream {
+            Some(record) => {
+                let state = store
+                    .upstream_decisions(record.id)
+                    .map_err(|error| ToolFailure::plain(error.to_string()))?;
+                json!({
+                    "id": record.id,
+                    "title": record.title,
+                    "release": record.release,
+                    "tag": record.tag,
+                    "toVersion": record.to_version,
+                    "risky": record.risky,
+                    "files": record.files.len(),
+                    "touches": record.touches.len(),
+                    "resolved": state.resolved,
+                    "places": state.places.iter().map(|place| json!({
+                        "place": place.kind(),
+                        "label": place.label(),
+                        "choice": state.decisions.iter().find(|decision| &decision.place == place).map(|decision| decision.choice.as_str()),
+                    })).collect::<Vec<_>>(),
+                })
+            }
+            None => Value::Null,
+        };
+        Ok(json!({
+            "id": origin.id,
+            "when": skill_when(&origin),
+            "sourceKind": origin.source_kind.as_str(),
+            "version": origin.version,
+            "versionLabel": origin.version_label,
+            "managed": origin.managed,
+            "wholeHash": origin.whole_hash,
+            "entryFile": origin.entry_file,
+            "files": files,
+            "bytes": bytes,
+            "stats": { "uses": usage.uses, "returned": usage.returned, "copies": copies.len() },
+            "copies": copy_rows,
+            "acts": acts.acts.iter().map(|act| json!({
+                "kind": act.kind, "what": act.what, "file": act.file.display().to_string(),
+                "quote": act.quote, "stale": act.stale,
+            })).collect::<Vec<_>>(),
+            "rejectedActs": acts.rejected_count,
+            "upstream": upstream_view,
+        }))
     }
 
     fn calendar(&self) -> Result<Value, ToolFailure> {
@@ -185,9 +305,7 @@ impl QueryTool {
             && let Ok(waits) = crate::work::calendar_pause_waits(&calendar)
         {
             crate::work::merge_waits(&mut response, waits, &store, &settings, &usage, now)
-                .map_err(|error| {
-                    ToolFailure::plain(format!("等你排序读不出来：{error}"))
-                })?;
+                .map_err(|error| ToolFailure::plain(format!("等你排序读不出来：{error}")))?;
         }
         Ok(project_work(&response, now))
     }
@@ -236,8 +354,7 @@ impl QueryTool {
                     .chain(view.notes.iter())
                     .chain(view.about_you.iter())
                 {
-                    if item.belongs_to_project(project_id)
-                    {
+                    if item.belongs_to_project(project_id) {
                         rows.push(json!({
                             "id": item.id,
                             "title": item.title,
@@ -633,6 +750,21 @@ fn project_work(response: &WorkResponse, now_ms: i64) -> Value {
     })
 }
 
+fn skill_when(origin: &skillstore::Origin) -> String {
+    if let Some(when) = origin.when_text.as_deref()
+        && !when.trim().is_empty()
+    {
+        return when.to_owned();
+    }
+    let entry = origin.entry_file.as_deref().unwrap_or("SKILL.md");
+    let Ok(raw) = std::fs::read_to_string(origin.content_path.join(entry)) else {
+        return String::new();
+    };
+    tools::parse_skill_frontmatter(&raw)
+        .map(|frontmatter| frontmatter.description)
+        .unwrap_or_default()
+}
+
 fn tool_can(tool: &str) -> &'static str {
     match tool {
         "read" => "读文件内容。",
@@ -642,7 +774,7 @@ fn tool_can(tool: &str) -> &'static str {
         "todo_write" => "给这一轮列待办。",
         "ask_user_question" => "问你问题。",
         "canvas" => "把代码/文档/网页画成可看的画布。",
-        "aios_query" => "读 AIOS 自己的设置、连接、模型、用量、工作页和日历。",
+        "aios_query" => "读 AIOS 自己的设置、连接、模型、用量、工作页、技能和日历。",
         "propose_action" => "出确认卡；改设置、建项目、派任务图都等你在卡上点。",
         "project_create" => "用户直接说要建项目时，当场建并回执。",
         "web_search" => "搜网页（要你在设置页存 Exa key）。",
@@ -696,7 +828,7 @@ impl Tool for QueryTool {
     }
 
     fn description(&self) -> &str {
-        "Read AIOS's own current settings, connections, models, this conversation's usage, or what AIOS can and cannot do. Read-only: it never changes anything and never returns API keys."
+        "Read AIOS's own current settings, connections, models, this conversation's usage, skills, or what AIOS can and cannot do. Read-only: it never changes anything and never returns API keys."
     }
 
     fn parameters(&self) -> &Value {
@@ -1054,5 +1186,37 @@ mod tests {
         assert_eq!(ids("queue"), vec!["problem-1", "queue-1"]);
         assert_eq!(projected["counts"]["queue"], 2);
         assert_eq!(projected["columns"]["queue"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn skill_topic_reads_the_same_store_as_the_ability_page() {
+        use std::sync::Arc;
+        let data = tempfile::tempdir().unwrap();
+        let skill = data.path().join("skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: 演示\n---\n\n# Demo\n",
+        )
+        .unwrap();
+        std::fs::write(skill.join("notes.md"), "notes\n").unwrap();
+        let tool = QueryTool::new(data.path(), None);
+        let context = ToolContext::with_session(
+            data.path(),
+            Arc::new(tools::ToolSessionState::new(data.path(), "test")),
+        );
+        let list = tool.skill(None).unwrap();
+        let rows = list["skills"].as_array().unwrap();
+        let demo = rows
+            .iter()
+            .find(|row| row["id"] == "demo")
+            .expect("列表里有 demo");
+        assert_eq!(demo["when"], "演示");
+        let one = tool.skill(Some("demo")).unwrap();
+        assert_eq!(one["id"], "demo");
+        assert_eq!(one["files"], 2);
+        assert_eq!(one["stats"]["copies"], 0);
+        assert!(one["acts"].as_array().unwrap().is_empty());
+        assert!(one["upstream"].is_null());
     }
 }
