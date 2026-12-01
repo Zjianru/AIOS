@@ -31,14 +31,14 @@ test('派任务→任务对话点「停下这一轮」→回 Kind：卡状态变
     await expect(cardOf(page)).toHaveCount(1, { timeout: 30_000 });
     await expect(taskStateOf(page)).toContainText('进行中', { timeout: 30_000 });
 
-    // 进任务对话，点「停下这一轮」。
+    // 进任务对话，点输入框旁的「停下这一轮」（只中断当前轮、不发 relay）。
     await cardOf(page).getByRole('button', { name: '打开任务对话' }).click();
     const pane = page.locator('[data-pane="task-conversation"]');
     await expect(pane).toBeVisible({ timeout: 20_000 });
     await expect(pane.locator('[data-kind="task-state"]')).toContainText('执行中', {
       timeout: 30_000,
     });
-    await page.keyboard.press('Escape');
+    await pane.getByRole('button', { name: '停下这一轮' }).click();
     await expect(pane.getByText(/停下了这一轮/)).toBeVisible({ timeout: 20_000 });
     await pane.getByRole('button', { name: /回 Kind 对话/ }).click();
     await expect(page).toHaveURL(/#kind/);

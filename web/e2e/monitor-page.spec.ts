@@ -622,6 +622,26 @@ test('监控排行副行与项目筛选：模型 tokens、工具最近一次、�
     await expect(page.locator('[data-page="monitor"]')).toBeVisible({ timeout: 30_000 });
     await page.locator('[data-tab="cost"]').getByRole('button', { name: '本月', exact: true }).click();
 
+    // 模型请求写监控有一拍延迟：等这个项目的 5 次请求都进了快照再断言，别抢跑。
+    await expect
+      .poll(
+        async () => {
+          const response = await apiPost(request, fixture, {
+            method: 'monitor-snapshot',
+            range: 'month',
+            timezone: 'Asia/Shanghai',
+          });
+          const body = (await response.json()) as {
+            models: { projectId?: string | null; inputTokens: number }[];
+          };
+          return body.models
+            .filter((row) => row.projectId === projectId)
+            .reduce((sum, row) => sum + row.inputTokens, 0);
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(50);
+
     const snapshotResponse = await apiPost(request, fixture, {
       method: 'monitor-snapshot',
       range: 'month',
