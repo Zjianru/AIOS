@@ -1,0 +1,163 @@
+//! 任务结束收进程：进程组收不到的 setsid 后代，按跟踪补收；在跑的 job 不误杀。
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tools::{BashTool, JobStatus, OrphanScope, ToolContext};
+
+use crate::common::{run, session_context};
+
+fn extract_job_id(content: &str) -> String {
+    let start = content.find("bash-").expect("文本里有 bash-<id>");
+    let rest = &content[start..];
+    let end = rest
+        .find(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].to_owned()
+}
+
+fn read_pids(path: &Path) -> Vec<u32> {
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let pids: Vec<u32> = text
+                .lines()
+                .filter_map(|line| line.trim().parse().ok())
+                .collect();
+            if pids.len() == 2 {
+                return pids;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("pid 文件没写出来：{}", path.display());
+}
+
+fn alive(pid: u32) -> bool {
+    std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+async fn start_tree(context: &ToolContext, dir: &Path) -> (String, Vec<u32>) {
+    let pid_file = dir.join("pids");
+    let command = format!(
+        "sleep 300 >/dev/null 2>&1 & echo $! > {file}; python3 -c 'import os,time; os.setsid(); time.sleep(300)' >/dev/null 2>&1 & echo $! >> {file}; sleep 0.2",
+        file = pid_file.display()
+    );
+    let started = run(
+        &BashTool::new(),
+        json!({
+            "description": "task tree",
+            "command": command,
+            "run_in_background": true
+        }),
+        context,
+    )
+    .await;
+    assert!(!started.is_error, "{}", started.content);
+    (extract_job_id(&started.content), read_pids(&pid_file))
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn settled_job_descendants_are_reaped_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let context = session_context(dir.path(), data.path());
+    let (job_id, pids) = start_tree(&context, dir.path()).await;
+    let registry = context.session().tasks();
+    // 等 job 结算：shell 退出后两个后代都还在。
+    let read = registry
+        .wait_async(&job_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(read.view.status.is_terminal(), "{read:?}");
+    assert!(pids.iter().all(|pid| alive(*pid)), "后代应还在跑");
+
+    let sweep = registry.reap_orphans(OrphanScope::Settled);
+    assert!(sweep.leftovers.is_empty(), "{sweep:?}");
+    assert_eq!(sweep.killed.len(), 2, "{sweep:?}");
+    for pid in &pids {
+        assert!(
+            sweep.killed.iter().any(|process| process.pid == *pid),
+            "应杀掉 {pid}：{sweep:?}"
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pids.iter().any(|pid| alive(*pid)) {
+        assert!(Instant::now() < deadline, "后代还活着：{pids:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn settled_scope_leaves_a_running_job_alone_and_all_scope_reaps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let context = session_context(dir.path(), data.path());
+    let registry = context.session().tasks();
+    let pid_file = dir.path().join("child-pid");
+    let command = format!(
+        "sleep 300 >/dev/null 2>&1 & echo $! > {file}; wait",
+        file = pid_file.display()
+    );
+    let started = run(
+        &BashTool::new(),
+        json!({
+            "description": "running tree",
+            "command": command,
+            "run_in_background": true
+        }),
+        &context,
+    )
+    .await;
+    assert!(!started.is_error, "{}", started.content);
+    let job_id = extract_job_id(&started.content);
+    let mut child_pid = 0;
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse()
+        {
+            child_pid = pid;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(child_pid != 0, "子进程 pid 没写出来");
+    let mut unrelated = std::process::Command::new("sleep")
+        .arg("300")
+        .spawn()
+        .expect("起无关进程");
+
+    let sweep = registry.reap_orphans(OrphanScope::Settled);
+    assert!(sweep.is_empty(), "在跑的 job 不该被收：{sweep:?}");
+    assert!(alive(child_pid), "在跑 job 的子进程不该被杀");
+    assert!(
+        registry
+            .output(&job_id)
+            .is_ok_and(|read| read.view.status == JobStatus::Running),
+        "job 应还在跑"
+    );
+
+    let sweep = registry.reap_orphans(OrphanScope::All);
+    assert!(sweep.leftovers.is_empty(), "{sweep:?}");
+    assert!(
+        sweep.killed.iter().any(|process| process.pid == child_pid),
+        "All 范围应杀掉子进程：{sweep:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while alive(child_pid) {
+        assert!(Instant::now() < deadline, "子进程还活着");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        unrelated.try_wait().unwrap().is_none(),
+        "任务外面的进程被误杀"
+    );
+    unrelated.kill().unwrap();
+    unrelated.wait().unwrap();
+}

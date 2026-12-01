@@ -950,6 +950,14 @@ impl Inner {
             .await;
     }
 
+    /// 任务结束/停下时收进程组漏掉的 Setsid 后代（照 Bun 的跟踪）；返回收掉的和没收掉的。
+    pub(crate) fn reap_background_processes(
+        &self,
+        scope: tools::OrphanScope,
+    ) -> tools::OrphanSweep {
+        self.job_session().tasks().reap_orphans(scope)
+    }
+
     pub(crate) async fn stop_background_jobs(&self, reason: &str) {
         let tasks = self.job_session().tasks();
         let running: Vec<String> = tasks

@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::CommandSandbox;
 use crate::ToolContext;
 use crate::ToolFailure;
+use crate::orphans::{OrphanCallback, OrphanRegistry, OrphanScope, OrphanSweep};
 use crate::session::SpillStore;
 use crate::spill::SpillFile;
 use tokio::sync::Notify;
@@ -260,6 +261,8 @@ pub struct TaskRegistry {
     registered_pending: Mutex<Vec<JobRegistered>>,
     /// DSH tool-jobs 的 killedByModel 集合（跨层共享；判定在通知投递方，不进 session 事件）。
     killed_by_model: Mutex<HashSet<String>>,
+    /// 每个 job 的子进程树（进程组之外的后代也记着）；任务结束/停下时收。
+    orphans: OrphanRegistry,
 }
 
 impl std::fmt::Debug for TaskRegistry {
@@ -288,6 +291,9 @@ impl Drop for TaskRegistry {
             drop(state);
             Self::signal_group(record, "-KILL");
         }
+        drop(jobs);
+        // 进程组收不到的 setsid 后代再按跟踪收一遍；会话结束前全部收掉。
+        let _ = self.orphans.reap_all();
     }
 }
 
@@ -306,6 +312,7 @@ impl TaskRegistry {
             on_notify: Mutex::new(None),
             registered_pending: Mutex::new(Vec::new()),
             killed_by_model: Mutex::new(HashSet::new()),
+            orphans: OrphanRegistry::new(),
         }
     }
 
@@ -322,6 +329,7 @@ impl TaskRegistry {
             on_notify: Mutex::new(None),
             registered_pending: Mutex::new(Vec::new()),
             killed_by_model: Mutex::new(HashSet::new()),
+            orphans: OrphanRegistry::new(),
         }
     }
 
@@ -361,6 +369,31 @@ impl TaskRegistry {
 
     pub fn set_on_notify(&self, callback: JobNotifyCallback) {
         *self.on_notify.lock().expect("jobs 回调锁被毒化") = Some(callback);
+    }
+
+    /// 任务结束/停下时收进程组漏掉的后代：Settled 只收已结束的 job（报告收尾），
+    /// All 连还在跑的一起收（停下、退出）。收不掉的进 OrphanSweep 的 leftovers。
+    pub fn reap_orphans(&self, scope: OrphanScope) -> OrphanSweep {
+        let active: HashSet<String> = {
+            let jobs = self.jobs.lock().expect("jobs 表锁被毒化");
+            jobs.iter()
+                .filter(|(_, record)| {
+                    !record
+                        .state
+                        .lock()
+                        .expect("job 状态锁被毒化")
+                        .status
+                        .is_terminal()
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        self.orphans.reap(scope, &active)
+    }
+
+    /// 运维事件接点：收进程的扫描结果交给回调（ops 接线用）。
+    pub fn set_on_orphans(&self, callback: OrphanCallback) {
+        self.orphans.set_on_orphans(callback);
     }
 
     /// 取走并清除标记（DSH 在结算事件处理时 `killedByModel.delete(id)`）。
@@ -492,12 +525,13 @@ impl TaskRegistry {
             ),
             None => (None, None),
         };
+        let child_pid = child.id();
         let record = Arc::new(JobRecord {
             id: id.clone(),
             kind: "bash",
             label: spec.label,
             turn: spec.turn,
-            pid: child.id(),
+            pid: child_pid,
             child: Mutex::new(Some(child)),
             kill_signals: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             state: Mutex::new(JobState {
@@ -534,6 +568,8 @@ impl TaskRegistry {
             .lock()
             .expect("jobs 表锁被毒化")
             .insert(id.clone(), Arc::clone(&record));
+        // 跟踪紧跟 spawn：要在根退出前读到它的 uniqueid，才能把 setsid 出去的后代也找回来。
+        self.orphans.register(&id, child_pid);
         let registered = {
             let state = record.state.lock().expect("job 状态锁被毒化");
             JobRegistered {

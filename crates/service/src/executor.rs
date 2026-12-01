@@ -676,6 +676,7 @@ impl TaskRuntime {
             agent
                 .stop_background_jobs("AIOS 退出，后台命令一起停")
                 .await;
+            let _ = agent.reap_background_processes(tools::OrphanScope::All);
             host.shutdown().await;
         }
         self.session_relinquished.notify_waiters();
@@ -6200,6 +6201,9 @@ Kind 的补充（不算用户要求）：{note_text}"
         agent.cancel_with(session::AbortCause::User);
         // 开了 bash 的任务：后台命令也一起停，收到 SIGTERM 而不是留到任务结束之后（D85）。
         agent.stop_background_jobs(STOPPED_JOB_REASON).await;
+        // 进程组收不到的 setsid 后代再按跟踪收一遍；收不掉的挂到最近一份交付报告上。
+        let sweep = agent.reap_background_processes(tools::OrphanScope::All);
+        self.record_leftovers_on_delivery(&id, &sweep);
         self.cancel_background_limit(attempt_id);
         self.forget_running(running.host.agent().id().as_str());
         self.release_seat(task_id);

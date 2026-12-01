@@ -811,6 +811,13 @@ impl Agent {
         self.inner.stop_background_jobs(reason).await;
     }
 
+    /// 任务结束/停下时收进程组漏掉的 setsid 后代（照 Bun 的跟踪）。
+    ///
+    /// Settled 只收已结束的 job；All 连还在跑的后台任务一起收（停下、退出）。
+    pub fn reap_background_processes(&self, scope: tools::OrphanScope) -> tools::OrphanSweep {
+        self.inner.reap_background_processes(scope)
+    }
+
     /// 收尾停：给这个会话打收尾标记，下一次工具调用只放行 task_report。
     ///
     /// 标记只活这个 Agent 实例（一次 Attempt）；下一次 Attempt 开的是新会话，不带标记。

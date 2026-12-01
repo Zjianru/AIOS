@@ -178,9 +178,14 @@ impl TaskRuntime {
                 })
                 .collect::<Vec<_>>()
         };
+        let task_key = TaskId::from(task_id.clone());
         for (conversation, host, attempt_id) in hosts {
             host.agent().cancel_with(session::AbortCause::User);
             host.agent().stop_background_jobs(STOPPED_JOB_REASON).await;
+            let sweep = host
+                .agent()
+                .reap_background_processes(tools::OrphanScope::All);
+            self.record_leftovers_on_delivery(&task_key, &sweep);
             self.cancel_background_limit(attempt_id);
             self.forget_running(&conversation);
             self.release_seat(task_id.as_str());
@@ -719,6 +724,8 @@ impl TaskRuntime {
         }
         let labels = agent.background_labels(turn);
         agent.kill_turn(turn, "跑了 30 分钟被停").await;
+        // 这一轮被停的 job 已经结算；收掉它们进程组之外的后代，其余在跑的 job 不动。
+        let _ = agent.reap_background_processes(tools::OrphanScope::Settled);
         let note = if labels.is_empty() {
             BACKGROUND_STOPPED_NOTE.to_owned()
         } else {
@@ -836,6 +843,64 @@ impl TaskRuntime {
         self.wake();
     }
 
+    /// 收进程组漏掉的后代，把没收掉的挂到这份报告的交付事实上。
+    fn reap_and_record_leftovers(
+        &self,
+        task_id: &TaskId,
+        report_id: &ReportId,
+        running: Option<&RunningThin>,
+        scope: tools::OrphanScope,
+    ) {
+        let sweep = running
+            .map(|entry| entry.host.agent().reap_background_processes(scope))
+            .unwrap_or_default();
+        self.record_leftover_processes(task_id, report_id, &sweep);
+    }
+
+    /// 停下时任务可能已经交过结果：把这次没收掉的进程挂到最近一份 ready 报告上。
+    pub(crate) fn record_leftovers_on_delivery(
+        &self,
+        task_id: &TaskId,
+        sweep: &tools::OrphanSweep,
+    ) {
+        if sweep.leftovers.is_empty() {
+            return;
+        }
+        let Ok(Some(task)) = self.store.task(task_id) else {
+            return;
+        };
+        let Some(report) = task.reports.iter().rev().find(|report| {
+            report.state == ReportState::Ready && report.origin == ReportOrigin::Agent
+        }) else {
+            return;
+        };
+        self.record_leftover_processes(task_id, &report.id, sweep);
+    }
+
+    fn record_leftover_processes(
+        &self,
+        task_id: &TaskId,
+        report_id: &ReportId,
+        sweep: &tools::OrphanSweep,
+    ) {
+        if sweep.leftovers.is_empty() {
+            return;
+        }
+        let processes = sweep
+            .leftovers
+            .iter()
+            .map(|process| tasks::LeftoverProcess {
+                pid: process.pid,
+                command: process.command.clone(),
+            })
+            .collect();
+        best_effort(
+            "没收掉的进程没写进交付事实",
+            self.store
+                .set_report_leftover_processes(task_id, report_id, processes),
+        );
+    }
+
     /// ThinAgent 会话里最后一段助手文字（turn 结束时的最后回复）。
     pub(crate) fn last_assistant_text(&self, conversation: &SessionId) -> String {
         let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
@@ -935,6 +1000,19 @@ impl TaskRuntime {
             );
             // 报告时还有后台命令就保留宿主；否则照旧移除。
             let retained = self.retain_after_report(conversation);
+            // 任务结束：进程组已经由 stop_background_jobs 收过；这里再收跟踪到的 setsid 后代。
+            // 保留宿主时只收已结束的 job，还在跑的后台命令留着让用户回来看输出。
+            let running = self.running_for(task_id, attempt_id);
+            self.reap_and_record_leftovers(
+                task_id,
+                &id,
+                running.as_ref(),
+                if retained {
+                    tools::OrphanScope::Settled
+                } else {
+                    tools::OrphanScope::All
+                },
+            );
             if !retained {
                 self.forget_running(conversation);
             }

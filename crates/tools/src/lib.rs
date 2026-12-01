@@ -11,6 +11,7 @@ pub mod diff;
 pub mod file_references;
 mod fs;
 mod jobs;
+mod orphans;
 pub mod plugins;
 pub mod sandbox;
 mod session;
@@ -39,6 +40,7 @@ pub use jobs::{
     JobSettled, JobSettledCallback, JobSpec, JobStatus, JobToolCall, JobView, KILL_GRACE,
     MAX_WAIT_MS, RunningJob, TaskRegistry, command_env, render_model_delta,
 };
+pub use orphans::{OrphanCallback, OrphanProcess, OrphanScope, OrphanSweep};
 pub use plugins::{PluginId, PluginSwitches};
 pub use sandbox::CommandSandbox;
 pub use session::{

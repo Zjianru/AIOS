@@ -11,8 +11,8 @@ use serde_json::Value;
 use service::{
     AttachmentPutRequest, Call, CardActRequest, CardVerb, DeliveryMode, DisabledModelsSetRequest,
     GateJudgeConclusion, GateJudgeRequest, Response, RootHost, SendAttachment, SendRequest,
-    SessionModelSelectRequest, SettingsUpdateRequest, StopMode, TaskInterruptRequest,
-    TaskReadRequest, TaskSayRequest, TaskStopRequest,
+    SessionModelSelectRequest, SettingsUpdateRequest, StopMode, TaskDeliveryRequest,
+    TaskInterruptRequest, TaskReadRequest, TaskSayRequest, TaskStopRequest,
 };
 use tasks::{
     AttemptEnd, ConversationId, EffectKind, EffectState, ModelChoice, NewReport, NewTask,
@@ -41,6 +41,7 @@ mod checks_tests;
 mod dialog_tests;
 mod misc_tests;
 mod ops_state_tests;
+mod orphan_tests;
 mod pause_tests;
 mod project_tests;
 mod report_tests;

@@ -9,6 +9,7 @@ mod diff_meta;
 mod file_references;
 mod fs_tools;
 mod jobs;
+mod orphans;
 mod plugins;
 mod sandbox;
 mod skills;
