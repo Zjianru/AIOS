@@ -172,6 +172,7 @@ async fn accepts_valid_non_default_values() {
         extra_write_scope: None,
         command_sandbox: None,
         before_write_snapshot: None,
+        tool_result_hook: None,
         memory_context: None,
         pre_compaction: None,
         pre_compaction_instruction: None,
