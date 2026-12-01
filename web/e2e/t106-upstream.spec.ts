@@ -3,9 +3,9 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startKernelFixture } from './service-fixture';
 
-/** T106.7：复制版改过后导入同名新版（作为新版本）→ 页面四选一；
+/** 上游与复制版：复制版改过后导入同名新版（作为新版本）→ 页面四选一；
  * update_keep 走三路合并，复制版保留 notes.md、原件换新版。 */
-test('T106.7 上游新版：update_keep 合并落盘', async ({ page, request }) => {
+test('上游新版：update_keep 合并落盘', async ({ page, request }) => {
   const fixture = await startKernelFixture({ skillUpstream: true });
   try {
     const url = fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token);

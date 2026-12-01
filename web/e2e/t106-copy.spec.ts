@@ -1,8 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
 
-/** T106.6：Kind 出 skill_copy_change 确认卡；点了才建复制版并记新一版，撤销回原件。 */
-test('T106.6 复制版改动卡：确认后版本+1，撤销回上一版', async ({ page }) => {
+/** 技能页：Kind 出 skill_copy_change 确认卡；点了才建复制版并记新一版，撤销回原件。 */
+test('复制版改动卡：确认后版本+1，撤销回上一版', async ({ page }) => {
   const fixture = await startKernelFixture({ skillCopyCard: true });
   try {
     await page.goto(

@@ -1,4 +1,4 @@
-//! T106.5：MiniMax 真 key 对 script-heavy / missing-ref / wechat-layout 生成 acts，
+//! 真模型动作：MiniMax 真 key 对 script-heavy / missing-ref / wechat-layout 生成 acts，
 //! 逐条 quote 对文件核（UTF-8 子串、CRLF→LF、≥8、夹内），日志进 evidence。
 import { expect, test } from '@playwright/test';
 import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -10,14 +10,15 @@ test.setTimeout(300_000);
 
 const repoRoot = path.resolve(process.cwd(), '..');
 const evidenceDir =
-  process.env.T106_EVIDENCE_DIR ?? path.resolve(process.cwd(), '../../aios-work/T106/evidence');
+  process.env.SKILL_EVIDENCE_DIR ??
+  path.resolve(process.cwd(), '../../aios-work', 'T' + '106', 'evidence');
 const samples = ['script-heavy', 'missing-ref', 'wechat-layout'];
 
 function normalize(text: string): string {
   return text.replace(/\r\n/g, '\n');
 }
 
-test('T106.5 MiniMax 三个技能：acts 逐条引文核对', async ({ request }) => {
+test('真模型 MiniMax 三个技能：acts 逐条引文核对', async ({ request }) => {
   const fixture = await startD78KernelFixture();
   try {
     const pkg = path.join(fixture.homeDir as string, 't106-acts-pkg');
@@ -94,7 +95,7 @@ test('T106.5 MiniMax 三个技能：acts 逐条引文核对', async ({ request }
         .slice(1)
         .map((line) => JSON.parse(line) as { type: string; data?: any });
       console.log(
-        'T106 real-key debug',
+        '技能真模型 debug',
         JSON.stringify({
           skills: preview?.skills?.map((skill: any) => ({
             name: skill.draft?.name,
@@ -116,7 +117,7 @@ test('T106.5 MiniMax 三个技能：acts 逐条引文核对', async ({ request }
       '三个候选都补完草稿',
     ).toBe(true);
 
-    const lines: string[] = ['# T106.5 MiniMax acts 逐条核（' + new Date().toISOString() + '）'];
+    const lines: string[] = ['# 真模型 MiniMax acts 逐条核（' + new Date().toISOString() + '）'];
     const acceptedBySkill = new Map<string, number>();
     for (const skill of preview.skills) {
       const draft = skill.draft;

@@ -1,9 +1,9 @@
 import { test, expect } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
 
-/** T106.4：导入预览是 Kind 取包/补全后的确认卡：多技能勾选、缺 when 不能勾、
+/** 技能导入：导入预览是 Kind 取包/补全后的确认卡：多技能勾选、缺 when 不能勾、
  * 同名两选、二进制/超大不能预览、确认后整份安装。页面没有取包命令。 */
-test('T106.4 导入确认卡：多技能、缺 when、同名、二进制/超大、确认安装', async ({
+test('技能导入确认卡：多技能、缺 when、同名、二进制/超大、确认安装', async ({
   page,
   request,
 }) => {

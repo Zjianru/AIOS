@@ -223,7 +223,7 @@ export async function startKernelFixture(
   }
 
   if (options.skillImport) {
-    // T106.4：一个本地技能包 + 一条回放，让 Kind 真调用取包/草稿工具。
+    // 技能导入：一个本地技能包 + 一条回放，让 Kind 真调用取包/草稿工具。
     const pkg = path.join(dataDir, 'import-src');
     const alpha = path.join(pkg, 'alpha');
     const beta = path.join(pkg, 'beta');
@@ -294,7 +294,7 @@ export async function startKernelFixture(
   }
 
   if (options.skillSamples) {
-    // T106.6：12 个样例包逐个走 Kind 的取包/草稿工具；页面只负责确认安装和看详情。
+    // 技能页：12 个样例包逐个走 Kind 的取包/草稿工具；页面只负责确认安装和看详情。
     const samples = [
       'binary',
       'cursor-mdc',

@@ -1,8 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
 
-/** T106.7：钉旧版是用户的判断：卡第一行写明，点了才建复制版。 */
-test('T106.7 钉旧版卡：第一行「这是你的判断」，确认后出现复制版', async ({ page }) => {
+/** 上游与复制版：钉旧版是用户的判断：卡第一行写明，点了才建复制版。 */
+test('钉旧版卡：第一行「这是你的判断」，确认后出现复制版', async ({ page }) => {
   const fixture = await startKernelFixture({ skillPinCard: true });
   try {
     await page.goto(

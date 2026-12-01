@@ -3,7 +3,7 @@ import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startKernelFixture } from './service-fixture';
 
-/** T106.6：12 个样例逐个导入安装，#ability:<id> 三标签、文件数/总大小=磁盘、
+/** 技能页：12 个样例逐个导入安装，#ability:<id> 三标签、文件数/总大小=磁盘、
  * 缺文件、夹外、二进制/超大不能预览。 */
 
 async function diskCounts(dir: string): Promise<{ files: number; bytes: number }> {
@@ -32,7 +32,7 @@ function bytesLabel(size: number): string {
   return (size / 1024 / 1024).toFixed(1) + ' MiB';
 }
 
-test('T106.6 12 个样例：三标签、文件数/总大小=磁盘、缺文件、夹外、二进制/超大', async ({
+test('12 个样例：三标签、文件数/总大小=磁盘、缺文件、夹外、二进制/超大', async ({
   page,
   request,
 }) => {
@@ -79,7 +79,7 @@ test('T106.6 12 个样例：三标签、文件数/总大小=磁盘、缺文件�
         .slice(1)
         .map((line) => JSON.parse(line) as { type: string; data?: any });
       console.log(
-        'T106 samples debug',
+        '技能样例 debug',
         JSON.stringify({
           lastSeen,
           calls: events.filter((event) => event.type === 'tool/call').map((event) => event.data?.name),
