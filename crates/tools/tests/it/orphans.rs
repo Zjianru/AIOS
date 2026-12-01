@@ -161,3 +161,79 @@ async fn settled_scope_leaves_a_running_job_alone_and_all_scope_reaps_it() {
     unrelated.kill().unwrap();
     unrelated.wait().unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn reaping_one_session_does_not_touch_another_sessions_job() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let data_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let data_b = tempfile::tempdir().unwrap();
+    let context_a = session_context(dir_a.path(), data_a.path());
+    let context_b = crate::common::session_context_with_id(dir_b.path(), data_b.path(), "sess-2");
+    let pid_file_a = dir_a.path().join("child.pid");
+    let command_a = format!(
+        "python3 -c 'import time; time.sleep(300)' >/dev/null 2>&1 & echo $! > {file}",
+        file = pid_file_a.display()
+    );
+    let started_a = run(
+        &BashTool::new(),
+        json!({
+            "description": "session a tree",
+            "command": command_a,
+            "run_in_background": true
+        }),
+        &context_a,
+    )
+    .await;
+    assert!(!started_a.is_error, "{}", started_a.content);
+    let pid_file_b = dir_b.path().join("child.pid");
+    let command_b = format!(
+        "python3 -c 'import time; time.sleep(300)' >/dev/null 2>&1 & echo $! > {file}; wait",
+        file = pid_file_b.display()
+    );
+    let started_b = run(
+        &BashTool::new(),
+        json!({
+            "description": "session b tree",
+            "command": command_b,
+            "run_in_background": true
+        }),
+        &context_b,
+    )
+    .await;
+    assert!(!started_b.is_error, "{}", started_b.content);
+
+    let mut child_a = 0;
+    let mut child_b = 0;
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&pid_file_a)
+            && let Ok(pid) = text.trim().parse()
+        {
+            child_a = pid;
+        }
+        if let Ok(text) = std::fs::read_to_string(&pid_file_b)
+            && let Ok(pid) = text.trim().parse()
+        {
+            child_b = pid;
+        }
+        if child_a != 0 && child_b != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(child_a != 0 && child_b != 0, "两个会话的子进程都要写 pid");
+
+    let sweep = context_a.session().tasks().reap_orphans(OrphanScope::All);
+    assert!(sweep.leftovers.is_empty(), "{sweep:?}");
+    assert!(
+        sweep.killed.iter().any(|process| process.pid == child_a),
+        "本会话的后代应被收掉：{sweep:?}"
+    );
+    assert!(
+        alive(child_b),
+        "另一个会话的任务进程被误杀（pid {child_b}）"
+    );
+    // 收掉另一个会话，别把 300 秒的进程留到测试进程退出。
+    let _ = context_b.session().tasks().reap_orphans(OrphanScope::All);
+}
