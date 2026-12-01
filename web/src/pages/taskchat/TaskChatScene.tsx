@@ -558,9 +558,10 @@ export function TaskChatScene() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector('[role="dialog"],[role="menu"]')) return;
-      // 有一轮在流式输出时，单 Esc 是「停下这一轮」，留给旁路数据的监听处理；
-      // 这里不抢事件，也不弹「再按一次」的提示。
-      if (turnRunning) return;
+      // 任务还在跑、又有一轮在流式输出时，单 Esc 是「停下这一轮」，留给旁路数据的监听
+      // 处理；这里不抢事件，也不弹「再按一次」的提示。任务已经结束时，turnRunning 可能
+      // 停在最后一轮（没有 turn/end），双 Esc 的恢复照样要能开。
+      if (task?.running && turnRunning) return;
       event.preventDefault();
       window.clearTimeout(timer);
       const now = Date.now();
@@ -579,7 +580,7 @@ export function TaskChatScene() {
       window.clearTimeout(timer);
       window.removeEventListener('keydown', onKey);
     };
-  }, [openRewind, turnRunning]);
+  }, [openRewind, task?.running, turnRunning]);
 
   /**
    * 刷新页头事实：running/stopped/interrupted/reportedAt 一律以任务库为准，页面不自己猜。
