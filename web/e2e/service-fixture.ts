@@ -14,6 +14,82 @@ import { seedT111ProjectCarries } from './fixtures/t111-seed.mjs';
 
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
+function replayToolCall(
+  seq: number,
+  turn: number,
+  step: number,
+  id: string,
+  name: string,
+  args: string,
+  time: number,
+): Record<string, unknown> {
+  const content = { type: 'tool-call', id, name, arguments: args };
+  return {
+    type: 'assistant/message',
+    seq,
+    time,
+    data: {
+      turn,
+      step,
+      usage: { inputTokens: 10, outputTokens: 2 },
+      message: {
+        id: 'msg-' + id,
+        role: 'assistant',
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-flash' },
+        content: [content],
+      },
+      stream: [
+        { type: 'chunk', time, chunk: { type: 'block-start', index: 0, blockType: 'tool-call' } },
+        { type: 'tool-call-chunks', time0: time, index: 0, dt: [], id, name, args: [args] },
+        {
+          type: 'chunk',
+          time,
+          chunk: { type: 'block-end', index: 0, block: content },
+        },
+        { type: 'chunk', time, chunk: { type: 'usage', usage: { inputTokens: 10, outputTokens: 2 } } },
+        { type: 'chunk', time, chunk: { type: 'finish', reason: { kind: 'tool-calls' } } },
+      ],
+    },
+  };
+}
+
+function replayText(
+  seq: number,
+  turn: number,
+  step: number,
+  text: string,
+  time: number,
+): Record<string, unknown> {
+  return {
+    type: 'assistant/message',
+    seq,
+    time,
+    data: {
+      turn,
+      step,
+      usage: { inputTokens: 10, outputTokens: 3 },
+      message: {
+        id: 'msg-text-' + String(seq),
+        role: 'assistant',
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-flash' },
+        content: [{ type: 'text', text }],
+      },
+      stream: [
+        { type: 'chunk', time, chunk: { type: 'block-start', index: 0, blockType: 'text' } },
+        { type: 'chunk', time, chunk: { type: 'text-delta', index: 0, text } },
+        {
+          type: 'chunk',
+          time,
+          chunk: { type: 'block-end', index: 0, block: { type: 'text', text } },
+        },
+        { type: 'chunk', time, chunk: { type: 'usage', usage: { inputTokens: 10, outputTokens: 3 } } },
+        { type: 'chunk', time, chunk: { type: 'finish', reason: { kind: 'stop' } } },
+      ],
+    },
+  };
+}
+
+
 /** 用 /connect 换到的 cookie 调 /api（e2e 不再带 query token）。 */
 export async function apiPost(
   request: any,
@@ -143,6 +219,77 @@ export async function startKernelFixture(
     await writeFile(
       path.join(dataDir, 'kind-root.json'),
       JSON.stringify({ version: 1, sessionId: header.id }),
+    );
+  }
+
+  if (options.skillImport) {
+    // T106.4：一个本地技能包 + 一条回放，让 Kind 真调用取包/草稿工具。
+    const pkg = path.join(dataDir, 'import-src');
+    const alpha = path.join(pkg, 'alpha');
+    const beta = path.join(pkg, 'beta');
+    const gamma = path.join(pkg, 'gamma');
+    await mkdir(path.join(alpha, 'scripts'), { recursive: true });
+    await mkdir(beta, { recursive: true });
+    await mkdir(gamma, { recursive: true });
+    await writeFile(
+      path.join(alpha, 'SKILL.md'),
+      '---\nname: alpha\ndescription: 演示导入\n---\n\n# Alpha\n\n用 \u{60}scripts/run.sh\u{60} 跑。\n',
+    );
+    await writeFile(path.join(alpha, 'scripts/run.sh'), '#!/bin/sh\necho alpha\n');
+    await writeFile(path.join(alpha, 'big.md'), 'x'.repeat(300 * 1024));
+    await writeFile(path.join(alpha, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
+    await writeFile(
+      path.join(beta, 'SKILL.md'),
+      '---\nname: beta\ndescription: 同名演示\n---\n\n# Beta\n',
+    );
+    await writeFile(
+      path.join(gamma, 'SKILL.md'),
+      '---\nname: gamma\ndescription: 没补草稿\n---\n\n# Gamma\n',
+    );
+    // 同名判断用：已有 demo。
+    const demo = path.join(dataDir, 'skills', 'demo');
+    await mkdir(demo, { recursive: true });
+    await writeFile(
+      path.join(demo, 'SKILL.md'),
+      '---\nname: demo\ndescription: 演示技能\n---\n\n# Demo\n',
+    );
+    const startedAt = Date.now();
+    const rows: Record<string, unknown>[] = [
+      { type: 'session', version: 18, id: randomUUID(), createdAt: startedAt, cwd: await realpath(dataDir) },
+      replayToolCall(1, 1, 1, 'call-import-fetch', 'skill_import_fetch', JSON.stringify({ path: pkg }), startedAt + 1),
+      replayToolCall(2, 1, 2, 'call-import-draft-a', 'skill_import_draft', JSON.stringify({
+        importId: 1,
+        skillId: 1,
+        name: 'alpha-import',
+        when: '演示导入',
+        acts: [
+          {
+            kind: 'run',
+            what: '跑脚本',
+            file: 'SKILL.md',
+            quote: '用 \u{60}scripts/run.sh\u{60} 跑。',
+            runs: ['bash scripts/run.sh'],
+          },
+          {
+            kind: 'read',
+            what: '读一段不存在的原文',
+            file: 'SKILL.md',
+            quote: '这段原文在文件里根本找不到',
+          },
+        ],
+      }), startedAt + 2),
+      replayToolCall(3, 1, 3, 'call-import-draft-b', 'skill_import_draft', JSON.stringify({
+        importId: 1,
+        skillId: 2,
+        name: 'demo',
+        when: '同名演示',
+      }), startedAt + 3),
+      replayText(4, 1, 4, '取好了，去能力页确认。', startedAt + 4),
+    ];
+    replayFile = path.join(dataDir, 'replay-skill-import.jsonl');
+    await writeFile(
+      replayFile,
+      rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
     );
   }
   const replay = startReplay(options, replayFile);

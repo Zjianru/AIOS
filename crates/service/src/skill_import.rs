@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use skillstore::{ImportDraft, ImportPreview, SkillStore, SourceKind, SourceSpec};
+use skillstore::{
+    ImportChoice, ImportDraft, ImportPreview, ImportSelection, ImportSkill, SkillStore, SourceKind,
+    SourceSpec,
+};
 use tools::{Tool, ToolCall, ToolCondition, ToolContext, ToolFailure, ToolFuture, ToolResult};
 
 pub(crate) struct SkillImportFetchTool {
@@ -207,6 +210,9 @@ impl Tool for SkillImportDraftTool {
                 "entry": args.get("entry").cloned().unwrap_or(Value::Null),
                 "added": args.get("added").cloned().unwrap_or_else(|| json!([])),
             });
+            if let Err(reason) = validate_acts(&body["acts"]) {
+                return ToolResult::error(call.id, ToolFailure::plain(reason));
+            }
             let store = match SkillStore::open(&self.data_dir) {
                 Ok(store) => store,
                 Err(error) => {
@@ -239,6 +245,351 @@ impl Tool for SkillImportDraftTool {
             }
         })
     }
+}
+
+use crate::error::ServiceError;
+use crate::protocol::{
+    SkillActView, SkillImportDraftView, SkillImportFileEntryView, SkillImportFileReadRequest,
+    SkillImportFileReadResponse, SkillImportFileView, SkillImportInstallRequest,
+    SkillImportInstallResponse, SkillImportReadRequest, SkillImportReadResponse,
+    SkillImportSkillView, SkillImportView, SkillInstalledView,
+};
+use crate::root_lifecycle::RootHost;
+use serde::de::DeserializeOwned;
+
+impl RootHost {
+    /// 读一条待确认的导入预览：带 id 读那条，不带就读最近一条还没装的。
+    pub(crate) fn skill_import_read(
+        &self,
+        request: SkillImportReadRequest,
+    ) -> Result<SkillImportReadResponse, ServiceError> {
+        let store = self.skill_store()?;
+        let import_id = match request.import_id {
+            Some(id) => Some(id),
+            None => store.latest_pending_import()?,
+        };
+        let preview = match import_id {
+            Some(id) => store.import_preview(id)?,
+            None => None,
+        };
+        let preview = match preview {
+            Some(preview) => Some(import_view(&store, &preview)?),
+            None => None,
+        };
+        Ok(SkillImportReadResponse { preview })
+    }
+
+    pub(crate) fn skill_import_file_read(
+        &self,
+        request: SkillImportFileReadRequest,
+    ) -> Result<SkillImportFileReadResponse, ServiceError> {
+        let store = self.skill_store()?;
+        let file = store
+            .import_file_preview(
+                request.import_id,
+                request.skill_id,
+                std::path::Path::new(&request.path),
+            )
+            .map_err(skill_error)?;
+        Ok(SkillImportFileReadResponse {
+            file: SkillImportFileView {
+                path: file.path.display().to_string(),
+                size: file.size,
+                executable: file.executable,
+                binary: file.binary,
+                symlink: file.symlink,
+                previewable: file.previewable,
+                text: file.text,
+            },
+        })
+    }
+
+    /// 安装用户在确认卡上勾选的候选；requestId 幂等。
+    pub(crate) fn skill_import_install(
+        &self,
+        request: SkillImportInstallRequest,
+    ) -> Result<SkillImportInstallResponse, ServiceError> {
+        let store = self.skill_store()?;
+        let request_id = request.request_id.trim();
+        if request_id.is_empty() {
+            return Err(ServiceError::SkillUnavailable(
+                "安装要带 requestId".to_owned(),
+            ));
+        }
+        if let Some(response) = replay::<SkillImportInstallResponse>(&store, request_id)? {
+            return Ok(response);
+        }
+        let preview = store
+            .import_preview(request.import_id)?
+            .ok_or_else(|| ServiceError::SkillUnavailable("导入预览不存在".to_owned()))?;
+        if preview.installed {
+            return Err(ServiceError::SkillUnavailable(
+                "这次导入已经装过了".to_owned(),
+            ));
+        }
+        if request.selections.is_empty() {
+            return Err(ServiceError::SkillUnavailable(
+                "没有勾选要装的技能".to_owned(),
+            ));
+        }
+        let mut selections = Vec::with_capacity(request.selections.len());
+        for selection in &request.selections {
+            let choice = ImportChoice::parse(&selection.choice).ok_or_else(|| {
+                ServiceError::SkillUnavailable(format!("不认识的同名处理: {}", selection.choice))
+            })?;
+            selections.push(ImportSelection {
+                skill_id: selection.skill_id,
+                choice,
+                final_name: selection.final_name.clone(),
+            });
+        }
+        let installed = store
+            .install_import(request.import_id, &selections, now_ms())
+            .map_err(skill_error)?;
+        let mut views = Vec::with_capacity(installed.len());
+        for (index, item) in installed.iter().enumerate() {
+            // install_import 按 selections 的顺序回结果，同一位置就是同一个候选。
+            let skill_id = selections
+                .get(index)
+                .map(|selection| selection.skill_id)
+                .unwrap_or(0);
+            let acts = preview
+                .skills
+                .iter()
+                .find(|skill| skill.id == skill_id)
+                .and_then(|skill| skill.draft.as_ref())
+                .map(draft_acts)
+                .unwrap_or_default();
+            if !acts.is_empty() {
+                apply_import_acts(&store, item, &acts);
+            }
+            views.push(SkillInstalledView {
+                origin_id: item.origin_id.clone(),
+                version: item.version,
+                choice: item.choice.as_str().to_owned(),
+                copy_id: item.copy_id.clone(),
+                pending_upstream_id: item.pending_upstream_id,
+            });
+        }
+        let response = SkillImportInstallResponse { installed: views };
+        let json = serde_json::to_string(&response)
+            .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
+        store.remember_write(request_id, "skill-import-install", &json, now_ms())?;
+        let mut changed = std::collections::BTreeSet::new();
+        for item in &response.installed {
+            changed.insert(item.origin_id.clone());
+        }
+        for skill_id in changed {
+            self.emit_skill_changed(&skill_id);
+        }
+        Ok(response)
+    }
+}
+
+fn import_view(
+    store: &SkillStore,
+    preview: &ImportPreview,
+) -> Result<SkillImportView, ServiceError> {
+    let mut skills = Vec::with_capacity(preview.skills.len());
+    for skill in &preview.skills {
+        let draft = skill.draft.as_ref().map(draft_view);
+        let name_taken = skill
+            .draft
+            .as_ref()
+            .and_then(|draft| draft.name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(|name| store.origin(name).map(|origin| origin.is_some()))
+            .transpose()
+            .map_err(skill_error)?
+            .unwrap_or(false);
+        skills.push(import_skill_view(skill, draft, name_taken));
+    }
+    Ok(SkillImportView {
+        import_id: preview.id,
+        source_kind: preview.source.kind.as_str().to_owned(),
+        repo: preview.source.repo.clone(),
+        path: preview.source.path.clone(),
+        git_ref: preview.source.git_ref.clone(),
+        commit: preview.source.commit.clone(),
+        license: preview.source.license.clone(),
+        package_path: preview.package_path.display().to_string(),
+        created_at: preview.created_at,
+        installed: preview.installed,
+        skills,
+    })
+}
+
+fn import_skill_view(
+    skill: &ImportSkill,
+    draft: Option<SkillImportDraftView>,
+    name_taken: bool,
+) -> SkillImportSkillView {
+    SkillImportSkillView {
+        skill_id: skill.id,
+        scope_path: skill.scope_path.display().to_string(),
+        entry_file: skill.entry_file.display().to_string(),
+        entry_kind: skill.kind.as_str().to_owned(),
+        suggested_name: skill.suggested_name.clone(),
+        total_bytes: skill.total_bytes,
+        files: skill
+            .files
+            .iter()
+            .map(|file| SkillImportFileEntryView {
+                path: file.path.display().to_string(),
+                size: file.size,
+                executable: file.executable,
+                binary: file.binary,
+                symlink: file.symlink,
+                previewable: file.previewable,
+            })
+            .collect(),
+        draft,
+        name_taken,
+    }
+}
+
+fn draft_view(draft: &ImportDraft) -> SkillImportDraftView {
+    let value: serde_json::Value =
+        serde_json::from_str(&draft.json).unwrap_or(serde_json::Value::Null);
+    SkillImportDraftView {
+        name: draft.name.clone(),
+        when_text: draft.when_text.clone(),
+        acts: value
+            .get("acts")
+            .and_then(serde_json::Value::as_array)
+            .map(|acts| acts.iter().filter_map(act_view).collect())
+            .unwrap_or_default(),
+        notes: strings(value.get("notes")),
+        refs: strings(value.get("refs")),
+        entry: value
+            .get("entry")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        added: strings(value.get("added")),
+    }
+}
+
+fn act_view(value: &serde_json::Value) -> Option<SkillActView> {
+    Some(SkillActView {
+        kind: value.get("kind")?.as_str()?.to_owned(),
+        what: value.get("what")?.as_str()?.to_owned(),
+        when_text: value
+            .get("when")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        file: value.get("file")?.as_str()?.to_owned(),
+        quote: value.get("quote")?.as_str()?.to_owned(),
+        runs: strings(value.get("runs")),
+        stale: false,
+    })
+}
+
+fn strings(value: Option<&serde_json::Value>) -> Vec<String> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    serde_json::Value::String(text) => Some(text.clone()),
+                    serde_json::Value::Null => None,
+                    other => Some(other.to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn draft_acts(draft: &ImportDraft) -> Vec<skillstore::ActInput> {
+    let value: serde_json::Value =
+        serde_json::from_str(&draft.json).unwrap_or(serde_json::Value::Null);
+    let Some(acts) = value.get("acts").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    acts.iter()
+        .filter_map(|act| {
+            Some(skillstore::ActInput {
+                kind: act.get("kind")?.as_str()?.to_owned(),
+                what: act.get("what")?.as_str()?.to_owned(),
+                when_text: act
+                    .get("when")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                file: std::path::PathBuf::from(act.get("file")?.as_str()?),
+                quote: act.get("quote")?.as_str()?.to_owned(),
+                runs: strings(act.get("runs")),
+            })
+        })
+        .collect()
+}
+
+fn replay<T: DeserializeOwned>(
+    store: &SkillStore,
+    request_id: &str,
+) -> Result<Option<T>, ServiceError> {
+    match store.write_response(request_id).map_err(skill_error)? {
+        Some(raw) => serde_json::from_str(&raw).map(Some).map_err(|error| {
+            ServiceError::SkillUnavailable(format!("写命令的旧结果读不出来：{error}"))
+        }),
+        None => Ok(None),
+    }
+}
+
+fn skill_error(error: skillstore::SkillStoreError) -> ServiceError {
+    ServiceError::SkillUnavailable(error.to_string())
+}
+
+/// 把导入草稿里的动作存到装好的原件/复制版上；引文逐条核，核不上的进 reject。
+fn apply_import_acts(
+    store: &SkillStore,
+    item: &skillstore::InstalledImport,
+    acts: &[skillstore::ActInput],
+) {
+    let owner = skillstore::ActOwner::Origin(item.origin_id.clone());
+    if let Err(error) = store.save_acts(&owner, item.version, acts, None, now_ms()) {
+        eprintln!("导入后的动作没存进原件 {}：{error}", item.origin_id);
+    }
+    if let Some(copy_id) = item.copy_id.as_deref() {
+        let owner = skillstore::ActOwner::Copy(copy_id.to_owned());
+        if let Err(error) = store.save_acts(&owner, 1, acts, None, now_ms()) {
+            eprintln!("导入后的动作没存进复制版 {copy_id}：{error}");
+        }
+    }
+}
+
+fn validate_acts(value: &Value) -> Result<(), String> {
+    let Some(acts) = value.as_array() else {
+        return Err("acts 必须是数组".to_owned());
+    };
+    for (index, act) in acts.iter().enumerate() {
+        let Some(act) = act.as_object() else {
+            return Err(format!("acts[{index}] 必须是对象"));
+        };
+        for field in ["kind", "what", "file", "quote"] {
+            if act
+                .get(field)
+                .and_then(Value::as_str)
+                .is_none_or(|text| text.trim().is_empty())
+            {
+                return Err(format!("acts[{index}] 缺 {field}"));
+            }
+        }
+        if let Some(runs) = act.get("runs") {
+            let Some(runs) = runs.as_array() else {
+                return Err(format!("acts[{index}].runs 必须是数组"));
+            };
+            if runs.iter().any(|run| !run.is_string()) {
+                return Err(format!("acts[{index}].runs 只能放字符串"));
+            }
+        }
+        if let Some(when) = act.get("when")
+            && !when.is_string()
+        {
+            return Err(format!("acts[{index}].when 必须是字符串"));
+        }
+    }
+    Ok(())
 }
 
 fn preview_json(preview: &ImportPreview) -> Value {
@@ -581,6 +932,166 @@ mod tests {
         let saved = preview.skills[0].draft.as_ref().unwrap();
         assert_eq!(saved.name.as_deref(), Some("foo"));
         assert_eq!(saved.when_text.as_deref(), Some("演示"));
+    }
+
+    #[test]
+    fn draft_acts_shape_is_checked_before_saving() {
+        let good = json!([{
+            "kind": "run",
+            "what": "跑脚本",
+            "file": "SKILL.md",
+            "quote": "十一个字以上的原文引用",
+            "runs": ["bash scripts/run.sh"]
+        }]);
+        assert!(validate_acts(&good).is_ok());
+        let missing = json!([{"kind": "run", "what": "跑脚本", "file": "SKILL.md"}]);
+        assert!(validate_acts(&missing).is_err());
+        let bad_runs = json!([{
+            "kind": "run", "what": "跑脚本", "file": "SKILL.md",
+            "quote": "十一个字以上的原文引用", "runs": [1]
+        }]);
+        assert!(validate_acts(&bad_runs).is_err());
+        assert!(validate_acts(&json!({})).is_err());
+    }
+
+    #[test]
+    fn the_page_has_no_import_fetch_command() {
+        let value = json!({"method": "skill-import-fetch"});
+        assert!(serde_json::from_value::<crate::protocol::Call>(value).is_err());
+        let install = json!({
+            "method": "skill-import-install",
+            "requestId": "r1",
+            "importId": 1,
+            "selections": [{"skillId": 2, "choice": "new"}]
+        });
+        assert!(serde_json::from_value::<crate::protocol::Call>(install).is_ok());
+    }
+
+    #[tokio::test]
+    async fn import_acts_are_saved_to_origin_and_copy_with_rejects() {
+        let data = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        fs::create_dir_all(package.path().join("foo")).unwrap();
+        fs::write(
+            package.path().join("foo/SKILL.md"),
+            "---\nname: foo\ndescription: 演示\n---\n\n# Foo\n\n用 \u{60}scripts/run.sh\u{60} 跑。\n",
+        )
+        .unwrap();
+        fs::create_dir_all(package.path().join("foo/scripts")).unwrap();
+        fs::write(
+            package.path().join("foo/scripts/run.sh"),
+            "#!/bin/sh\necho ok\n",
+        )
+        .unwrap();
+        let fetch = SkillImportFetchTool::new(data.path().to_path_buf());
+        let result = fetch
+            .execute(
+                ToolCall {
+                    id: "fetch".to_owned(),
+                    name: "skill_import_fetch".to_owned(),
+                    arguments: json!({"path": package.path().display().to_string()}).to_string(),
+                },
+                &context(data.path()),
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        let preview: Value = serde_json::from_str(&result.content).unwrap();
+        let import_id = preview["importId"].as_i64().unwrap();
+        let skill_id = preview["skills"][0]["skillId"].as_i64().unwrap();
+        let draft = SkillImportDraftTool::new(data.path().to_path_buf());
+        let result = draft
+            .execute(
+                ToolCall {
+                    id: "draft".to_owned(),
+                    name: "skill_import_draft".to_owned(),
+                    arguments: json!({
+                        "importId": import_id,
+                        "skillId": skill_id,
+                        "name": "foo",
+                        "when": "演示导入",
+                        "acts": [
+                            {"kind": "run", "what": "跑脚本", "file": "SKILL.md",
+                             "quote": "用 \u{60}scripts/run.sh\u{60} 跑。", "runs": ["bash scripts/run.sh"]},
+                            {"kind": "read", "what": "读不存在的", "file": "SKILL.md",
+                             "quote": "这段原文根本找不到", "runs": []}
+                        ]
+                    })
+                    .to_string(),
+                },
+                &context(data.path()),
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.content);
+        let store = SkillStore::open(data.path()).unwrap();
+        let preview = store.import_preview(import_id).unwrap().unwrap();
+        let installed = store
+            .install_import(
+                import_id,
+                &[ImportSelection {
+                    skill_id,
+                    choice: ImportChoice::SaveAs,
+                    final_name: Some("foo-copy".to_owned()),
+                }],
+                2_000,
+            )
+            .unwrap();
+        assert_eq!(installed.len(), 1);
+        assert!(installed[0].copy_id.is_some());
+        let acts = preview.skills[0].draft.as_ref().map(draft_acts).unwrap();
+        assert_eq!(acts.len(), 2);
+        apply_import_acts(&store, &installed[0], &acts);
+        let origin = store.origin("foo-copy").unwrap().unwrap();
+        let origin_acts = store
+            .acts(
+                &skillstore::ActOwner::Origin(origin.id.clone()),
+                origin.version,
+            )
+            .unwrap();
+        assert_eq!(origin_acts.acts.len(), 1);
+        assert_eq!(origin_acts.rejected_count, 1);
+        let copy_id = installed[0].copy_id.as_deref().unwrap();
+        let copy_acts = store
+            .acts(&skillstore::ActOwner::Copy(copy_id.to_owned()), 1)
+            .unwrap();
+        assert_eq!(copy_acts.acts.len(), 1);
+        assert_eq!(copy_acts.rejected_count, 1);
+    }
+
+    #[test]
+    fn import_view_marks_missing_when_and_binary_or_oversized_files() {
+        let data = tempfile::tempdir().unwrap();
+        let package = tempfile::tempdir().unwrap();
+        fs::create_dir_all(package.path().join("a")).unwrap();
+        fs::create_dir_all(package.path().join("b")).unwrap();
+        fs::write(package.path().join("a/SKILL.md"), "# A\n").unwrap();
+        fs::write(package.path().join("b/SKILL.md"), "# B\n").unwrap();
+        fs::write(package.path().join("b/bin.dat"), [0u8, 1, 2, 3]).unwrap();
+        fs::write(package.path().join("b/big.md"), "x".repeat(300 * 1024)).unwrap();
+        let store = SkillStore::open(data.path()).unwrap();
+        let source = SourceSpec {
+            kind: SourceKind::Local,
+            repo: None,
+            path: None,
+            git_ref: None,
+            commit: None,
+            license: None,
+        };
+        let preview = store.start_import(source, package.path(), 1_000).unwrap();
+        assert!(preview.id > 0);
+        let view = import_view(&store, &preview).unwrap();
+        assert_eq!(view.skills.len(), 2);
+        assert!(view.skills.iter().all(|skill| skill.draft.is_none()));
+        let b = view
+            .skills
+            .iter()
+            .find(|skill| skill.scope_path == "b")
+            .unwrap();
+        let binary = b.files.iter().find(|file| file.path == "bin.dat").unwrap();
+        assert!(binary.binary);
+        assert!(!binary.previewable);
+        let big = b.files.iter().find(|file| file.path == "big.md").unwrap();
+        assert!(!big.previewable);
+        assert!(big.size > 256 * 1024);
     }
 
     #[tokio::test]

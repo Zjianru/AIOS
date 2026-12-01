@@ -77,6 +77,18 @@ impl SkillStore {
         result
     }
 
+    /// 最近一条还没装完的导入；页面打开时用它接上 Kind 取来的预览。
+    pub fn latest_pending_import(&self) -> Result<Option<i64>, SkillStoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id FROM skill_import WHERE status = 'preview' ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(SkillStoreError::from)
+    }
+
     /// 读一次预览。
     pub fn import_preview(&self, import_id: i64) -> Result<Option<ImportPreview>, SkillStoreError> {
         let conn = self.lock();
@@ -740,7 +752,7 @@ fn scan_dir(
                 path: child,
                 size: metadata.len(),
                 executable: metadata.permissions().mode() & 0o111 != 0,
-                binary: std::str::from_utf8(&bytes).is_err(),
+                binary: bytes.contains(&0) || std::str::from_utf8(&bytes).is_err(),
                 symlink: false,
             });
         }

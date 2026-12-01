@@ -5,8 +5,22 @@ import { useRouteStore } from '@/app/routeStore';
 import { listBuiltinFlows, listFlowIndex } from '@/data/api';
 import { subscribeRootFrames } from '@/data/liveRoot';
 import { setPendingDraft } from '@/lib/pendingDraft';
-import { skillFileRead, skillList, skillRead, skillUpstreamDecide } from '@/data/service';
+import {
+  skillCopyChange,
+  skillCopyUndo,
+  skillFileRead,
+  skillImportFileRead,
+  skillImportInstall,
+  skillImportRead,
+  skillList,
+  skillRead,
+  skillUpstreamDecide,
+} from '@/data/service';
 import type { SkillFileReadView } from '@/data/generated/SkillFileReadView';
+import type { SkillImportFileView } from '@/data/generated/SkillImportFileView';
+import type { SkillImportSkillView } from '@/data/generated/SkillImportSkillView';
+import type { SkillImportView } from '@/data/generated/SkillImportView';
+import type { SkillCopyView } from '@/data/generated/SkillCopyView';
 import type { SkillReadView } from '@/data/generated/SkillReadView';
 import type { SkillRowView } from '@/data/generated/SkillRowView';
 import type { BuiltinFlow, FlowIndexEntry } from '@/data/fixtures/abilities';
@@ -139,6 +153,7 @@ function AbilityLibrary() {
   const [skills, setSkills] = useState<SkillRowView[] | null>(null);
   const [flows, setFlows] = useState<FlowIndexEntry[] | null>(null);
   const [builtin, setBuiltin] = useState<BuiltinFlow[] | null>(null);
+  const [pendingImport, setPendingImport] = useState<SkillImportView | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
@@ -152,15 +167,17 @@ function AbilityLibrary() {
   useEffect(() => {
     let alive = true;
     void (async () => {
-      const [skillRows, flowList, builtinList] = await Promise.all([
+      const [skillRows, flowList, builtinList, importResponse] = await Promise.all([
         skillList(),
         listFlowIndex(),
         listBuiltinFlows(),
+        skillImportRead(),
       ]);
       if (!alive) return;
       setSkills(skillRows.skills);
       setFlows(flowList);
       setBuiltin(builtinList);
+      setPendingImport(importResponse.preview ?? null);
     })();
     return () => {
       alive = false;
@@ -189,6 +206,15 @@ function AbilityLibrary() {
             装技能（和 Kind 说）
           </button>
         </div>
+
+        {pendingImport ? (
+          <SkillImportCard
+            key={pendingImport.importId}
+            preview={pendingImport}
+            skillNames={(skills ?? []).map((skill) => skill.name)}
+            onDone={() => setReloadKey((value) => value + 1)}
+          />
+        ) : null}
 
         <section className="mt-4" data-skill-group="true">
           <h2 className="flex items-center gap-2 text-3 font-medium text-ink">
@@ -237,6 +263,252 @@ function AbilityLibrary() {
             {flows && flows.length === 0 ? <div className="px-4 py-3 text-2 text-ink-3">还没有流程。</div> : null}
           </div>
         </section>
+      </div>
+    </div>
+  );
+}
+
+
+function SkillImportCard({
+  preview,
+  skillNames,
+  onDone,
+}: {
+  preview: SkillImportView;
+  skillNames: string[];
+  onDone: () => void;
+}) {
+  const [checked, setChecked] = useState<Record<number, boolean>>({});
+  const [choices, setChoices] = useState<Record<number, 'save_as' | 'new_version'>>({});
+  const [names, setNames] = useState<Record<number, string>>({});
+  const [open, setOpen] = useState<{ skillId: number; path: string } | null>(null);
+  const [file, setFile] = useState<SkillImportFileView | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  function taken(skill: SkillImportSkillView): boolean {
+    const name = skill.draft?.name?.trim();
+    return Boolean(name && (skill.nameTaken || skillNames.includes(name)));
+  }
+
+  function ready(skill: SkillImportSkillView): boolean {
+    return Boolean(skill.draft?.name?.trim() && skill.draft?.when?.trim());
+  }
+
+  async function openFile(skillId: number, path: string) {
+    setOpen({ skillId, path });
+    setFile(null);
+    setFileError(null);
+    try {
+      const response = await skillImportFileRead(preview.importId, skillId, path);
+      setFile(response.file);
+    } catch (cause) {
+      setFileError(cause instanceof Error ? cause.message : String(cause));
+    }
+  }
+
+  async function install() {
+    const selections = preview.skills
+      .filter((skill) => checked[skill.skillId] && ready(skill))
+      .map((skill) => {
+        const same = taken(skill);
+        const choice = same ? (choices[skill.skillId] ?? 'save_as') : 'new';
+        const name = skill.draft?.name?.trim() ?? '';
+        const finalName =
+          same && choice === 'save_as' ? (names[skill.skillId] ?? '').trim() || name + '-copy' : undefined;
+        return {
+          skillId: skill.skillId,
+          choice,
+          ...(finalName ? { finalName } : {}),
+        };
+      });
+    if (selections.length === 0) {
+      setNotice('先勾一个补好名字和什么时候用的技能。');
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const response = await skillImportInstall({
+        importId: preview.importId,
+        selections,
+      });
+      setNotice(
+        response.installed.map((item) => item.originId + ' v' + item.version).join('、') + ' 装好了。',
+      );
+      onDone();
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-4 rounded-card border border-wait/60 bg-pane/30 p-3" data-kind="skill-import">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-3 text-ink">导入预览 · {preview.skills.length} 个候选</div>
+        <div className="text-1 text-ink-3">
+          {preview.sourceKind}
+          {preview.repo ? ' · ' + preview.repo : ''}
+          {preview.gitRef ? ' · ' + preview.gitRef : ''}
+          {preview.license ? ' · ' + preview.license : ''}
+        </div>
+      </div>
+      <div className="mt-1 text-1 text-ink-3">
+        Kind 取到本地包了。勾要装的技能；没补「什么时候用」的不能勾。装的时候整份复制，原件 hash 不变。
+      </div>
+      <div className="mt-3 space-y-3">
+        {preview.skills.map((skill) => {
+          const draft = skill.draft;
+          const canCheck = ready(skill);
+          const same = taken(skill);
+          return (
+            <div key={skill.skillId} data-import-skill={skill.skillId} className="rounded-card border border-line bg-pane/30 p-3">
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  data-import-check={skill.skillId}
+                  checked={Boolean(checked[skill.skillId])}
+                  disabled={!canCheck}
+                  onChange={(event) =>
+                    setChecked((value) => ({ ...value, [skill.skillId]: event.target.checked }))
+                  }
+                  className="mt-1"
+                />
+                <span className="min-w-0">
+                  <span className="block text-2 text-ink">
+                    {draft?.name?.trim() || skill.suggestedName || '还没名字'}
+                    <span className="ml-2 text-1 text-ink-3">
+                      {skill.entryKind === 'skill_md'
+                        ? 'SKILL.md'
+                        : '没有 SKILL.md，正文是 ' + skill.entryFile}
+                    </span>
+                  </span>
+                  <span className="mt-1 block text-1 text-ink-2">
+                    {draft?.when?.trim() || '还没补什么时候用'}
+                  </span>
+                  <span className="mt-1 block text-1 text-ink-3">
+                    {skill.files.length} 个文件 · 共 {Bytes(skill.totalBytes)}
+                  </span>
+                  {!canCheck ? (
+                    <span className="mt-1 block text-1 text-wait" data-import-when-missing={skill.skillId}>
+                      缺名字或什么时候用，不能装。
+                    </span>
+                  ) : null}
+                  {draft?.acts?.length ? (
+                    <span className="mt-2 block space-y-1" data-import-acts={skill.skillId}>
+                      <span className="block text-1 text-ink-3">它会让 Kind 做什么（装时逐条核原文）</span>
+                      {draft.acts.map((act, index) => (
+                        <span key={index} className="block text-1 text-ink-2">
+                          {act.what} · {act.file}：{act.quote}
+                          {act.runs.length > 0 ? ' · 会跑 ' + act.runs.join('、') : ''}
+                        </span>
+                      ))}
+                    </span>
+                  ) : null}
+                </span>
+              </label>
+              {same ? (
+                <div className="mt-2 rounded-btn border border-line p-2" data-import-same-name={skill.skillId}>
+                  <div className="text-1 text-ink-2">
+                    已经有同名技能。选一个：
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-3 text-2 text-ink-2">
+                    <label className="flex items-center gap-1">
+                      <input
+                        type="radio"
+                        name={'skill-import-choice-' + skill.skillId}
+                        data-import-choice={'save_as'}
+                        checked={(choices[skill.skillId] ?? 'save_as') === 'save_as'}
+                        onChange={() =>
+                          setChoices((value) => ({ ...value, [skill.skillId]: 'save_as' }))
+                        }
+                      />
+                      另存一份
+                    </label>
+                    <input
+                      type="text"
+                      data-import-name={skill.skillId}
+                      value={names[skill.skillId] ?? ''}
+                      placeholder={draft?.name ? draft.name + '-copy' : '新名字'}
+                      onChange={(event) =>
+                        setNames((value) => ({ ...value, [skill.skillId]: event.target.value }))
+                      }
+                      className="rounded-btn border border-line bg-transparent px-2 py-1 text-2 text-ink"
+                    />
+                    <label className="flex items-center gap-1">
+                      <input
+                        type="radio"
+                        name={'skill-import-choice-' + skill.skillId}
+                        data-import-choice={'new_version'}
+                        checked={choices[skill.skillId] === 'new_version'}
+                        onChange={() =>
+                          setChoices((value) => ({ ...value, [skill.skillId]: 'new_version' }))
+                        }
+                      />
+                      作为新版本
+                    </label>
+                  </div>
+                  <div className="mt-1 text-1 text-ink-3">
+                    作为新版本会先进「等你决定」；另存一份会在个人份建一份改名复制版。
+                  </div>
+                </div>
+              ) : null}
+              <div className="mt-2 space-y-1">
+                {skill.files.map((entry) => (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    data-import-file={skill.skillId + ':' + entry.path}
+                    onClick={() => void openFile(skill.skillId, entry.path)}
+                    className="flex w-full items-center justify-between gap-2 rounded-btn border border-line px-2 py-1 text-left text-1 text-ink-2 hover:bg-hover"
+                  >
+                    <span className="truncate">{entry.path}</span>
+                    <span className="shrink-0 text-ink-3">
+                      {Bytes(entry.size)}
+                      {!entry.previewable ? ' · 不能预览' : ''}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              {open && open.skillId === skill.skillId ? (
+                <div className="mt-2 rounded-btn border border-line bg-pane/30 p-2" data-import-preview={open.path}>
+                  <div className="text-1 text-ink-3">{open.path}</div>
+                  {fileError ? <div className="mt-1 text-1 text-red-600">{fileError}</div> : null}
+                  {file ? (
+                    file.text !== undefined && file.text !== null ? (
+                      <pre className="mt-1 max-h-[40vh] overflow-auto whitespace-pre-wrap text-1 leading-4 text-ink-2">
+                        {file.text}
+                      </pre>
+                    ) : (
+                      <div className="mt-1 text-1 text-ink-2" data-import-file-meta="true">
+                        不能预览（{file.binary ? '二进制' : '超过 256KiB'}）；{Bytes(file.size)}
+                      </div>
+                    )
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          data-import-install="true"
+          disabled={busy}
+          onClick={() => void install()}
+          className="rounded-btn border border-ink px-3 py-1.5 text-2 text-ink disabled:opacity-40"
+        >
+          装勾选的技能
+        </button>
+        {notice ? (
+          <span className="text-1 text-ink-2" data-import-notice="true">
+            {notice}
+          </span>
+        ) : null}
       </div>
     </div>
   );
@@ -504,7 +776,139 @@ function SkillFiles({
   );
 }
 
-function SkillVersions({ skill }: { skill: SkillReadView }) {
+
+function SkillCopyEditor({
+  skill,
+  copy,
+  onDone,
+}: {
+  skill: SkillReadView;
+  copy: SkillCopyView;
+  onDone: () => void;
+}) {
+  const paths = skill.files.filter((entry) => !entry.binary && entry.previewable).map((entry) => entry.path);
+  const [path, setPath] = useState(paths[0] ?? 'SKILL.md');
+  const [text, setText] = useState('');
+  const [what, setWhat] = useState('');
+  const [why, setWhy] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const response = await skillFileRead(skill.id, path, copy.place, copy.version);
+        if (alive) {
+          setText(response.file.text ?? '');
+          setNotice(response.file.previewable ? null : '这个文件不能预览，也不能在页面里改。');
+        }
+      } catch (cause) {
+        if (alive) setNotice(cause instanceof Error ? cause.message : String(cause));
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [skill.id, copy.place, copy.version, path]);
+
+  async function save() {
+    setBusy(true);
+    setNotice(null);
+    try {
+      const response = await skillCopyChange(copy.id, path, text, what, why);
+      setNotice('已记成 v' + response.version + '。');
+      setWhat('');
+      setWhy('');
+      onDone();
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="mt-2 space-y-2 rounded-btn border border-line bg-pane/20 p-2" data-copy-editor="true">
+      <div className="flex flex-wrap items-center gap-2">
+        <select
+          data-copy-edit-path="true"
+          value={path}
+          onChange={(event) => setPath(event.target.value)}
+          className="rounded-btn border border-line bg-pane px-2 py-1 text-1 text-ink-2"
+        >
+          {paths.map((entry) => (
+            <option key={entry} value={entry}>
+              {entry}
+            </option>
+          ))}
+        </select>
+        <span className="text-1 text-ink-3">改复制版的这一份；原件不动。</span>
+      </div>
+      <textarea
+        data-copy-edit-text="true"
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+        rows={8}
+        className="w-full rounded-btn border border-line bg-pane px-2 py-1 font-mono text-1 text-ink-2"
+      />
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          data-copy-edit-what="true"
+          value={what}
+          placeholder="改了什么"
+          onChange={(event) => setWhat(event.target.value)}
+          className="rounded-btn border border-line bg-transparent px-2 py-1 text-1 text-ink"
+        />
+        <input
+          data-copy-edit-why="true"
+          value={why}
+          placeholder="为什么改"
+          onChange={(event) => setWhy(event.target.value)}
+          className="rounded-btn border border-line bg-transparent px-2 py-1 text-1 text-ink"
+        />
+        <button
+          type="button"
+          data-copy-edit-save="true"
+          disabled={busy || what.trim() === '' || why.trim() === ''}
+          onClick={() => void save()}
+          className="rounded-btn border border-ink px-2 py-1 text-1 text-ink disabled:opacity-40"
+        >
+          记成新一版
+        </button>
+      </div>
+      {notice ? (
+        <div className="text-1 text-ink-2" data-copy-edit-notice="true">
+          {notice}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function SkillVersions({ skill, onRefresh }: { skill: SkillReadView; onRefresh: () => void }) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const [undoBusy, setUndoBusy] = useState<string | null>(null);
+  const [undoNotice, setUndoNotice] = useState<string | null>(null);
+
+  async function undo(copy: SkillCopyView) {
+    setUndoBusy(copy.id);
+    setUndoNotice(null);
+    try {
+      const response = await skillCopyUndo(copy.id);
+      setUndoNotice(
+        response.copyRemoved
+          ? '撤到没有改动，复制版删掉了，回去用原件。'
+          : '撤销了；回到 v' + response.toVersion + '。',
+      );
+      onRefresh();
+    } catch (cause) {
+      setUndoNotice(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setUndoBusy(null);
+    }
+  }
+
   return (
     <div className="space-y-4" data-kind="skill-versions">
       <div className="rounded-card border border-line bg-pane/30 p-3">
@@ -532,7 +936,26 @@ function SkillVersions({ skill }: { skill: SkillReadView }) {
               <div className="text-2 text-ink">
                 {copy.place} · v{copy.version} · base v{copy.baseOriginVersion}
               </div>
-              <div className="text-1 text-ink-3">{copy.wholeHash.slice(0, 12)}</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-copy-edit={copy.id}
+                  onClick={() => setEditing(editing === copy.id ? null : copy.id)}
+                  className="rounded-btn border border-line px-2 py-[2px] text-1 text-ink-2 hover:bg-hover"
+                >
+                  改一个文件
+                </button>
+                <button
+                  type="button"
+                  data-copy-undo={copy.id}
+                  disabled={copy.changes.length === 0 || undoBusy === copy.id}
+                  onClick={() => void undo(copy)}
+                  className="rounded-btn border border-line px-2 py-[2px] text-1 text-ink-2 hover:bg-hover disabled:opacity-40"
+                >
+                  撤销最近一次改动
+                </button>
+                <span className="text-1 text-ink-3">{copy.wholeHash.slice(0, 12)}</span>
+              </div>
             </div>
             {copy.changes.length === 0 ? (
               <div className="mt-1 text-1 text-ink-3">还没有改动。</div>
@@ -556,9 +979,17 @@ function SkillVersions({ skill }: { skill: SkillReadView }) {
                 </div>
               ))}
             </div>
+            {editing === copy.id ? (
+              <SkillCopyEditor skill={skill} copy={copy} onDone={onRefresh} />
+            ) : null}
           </div>
         ))
       )}
+      {undoNotice ? (
+        <div className="rounded-card border border-line bg-pane/30 p-3 text-2 text-ink-2" data-copy-undo-notice="true">
+          {undoNotice}
+        </div>
+      ) : null}
       {skill.upstream ? (
         <div className="rounded-card border border-wait/60 bg-pane/30 p-3" data-kind="skill-upstream-versions">
           <div className="text-2 text-ink">
@@ -670,7 +1101,9 @@ function SkillDetail({ skillId }: { skillId: string }) {
                   onSelect={setSelectedFile}
                 />
               ) : null}
-              {tab === 'versions' ? <SkillVersions skill={skill} /> : null}
+              {tab === 'versions' ? (
+                  <SkillVersions skill={skill} onRefresh={() => setReloadKey((value) => value + 1)} />
+                ) : null}
             </div>
           </>
         ) : null}

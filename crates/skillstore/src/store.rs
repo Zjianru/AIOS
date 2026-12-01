@@ -40,7 +40,7 @@ pub const COPY_RECORDS_DIR: &str = "copy";
 /// 技能入口文件名。
 pub const SKILL_FILE: &str = "SKILL.md";
 /// 库结构版本；只增，旧程序不打开新库。
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const CREATE_TABLES: &str = "
 CREATE TABLE IF NOT EXISTS skill_origin (
@@ -278,6 +278,20 @@ CREATE TABLE IF NOT EXISTS skill_upstream_never (
     at INTEGER NOT NULL,
     UNIQUE (origin_id, place_kind, project_id)
 );
+CREATE TABLE IF NOT EXISTS skill_write (
+    request_id TEXT PRIMARY KEY,
+    method TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS skill_copy_pin (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    origin_id TEXT NOT NULL,
+    copy_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
 ";
 
 const SELECT_ORIGIN: &str = "SELECT id, content_path, source_kind, version, version_label, \
@@ -454,17 +468,86 @@ impl SkillStore {
         at: i64,
     ) -> Result<Copy, SkillStoreError> {
         let origin = self.origin_required(origin_id)?;
+        self.ensure_origin_snapshot(&origin)?;
+        let source = origin.content_path.clone();
+        self.create_copy_from(&origin, place, &source, origin.version, at)
+    }
+
+    /// 给某处钉一份旧版复制版（D176）：内容取自指定版本快照，记一条原因。
+    ///
+    /// 只有 Kind 在用户说了「这一处要留旧版」后调用；原件不因此改变，也不改待决定。
+    pub fn pin_copy(
+        &self,
+        origin_id: &str,
+        place: Place,
+        version: u32,
+        reason: &str,
+        at: i64,
+    ) -> Result<Copy, SkillStoreError> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(SkillStoreError::InvalidChange("钉旧版要给原因".to_owned()));
+        }
+        let origin = self.origin_required(origin_id)?;
+        let snapshot = self.origin_snapshot_path(origin_id, version);
+        if !snapshot.is_dir() {
+            return Err(SkillStoreError::MissingSnapshot {
+                version,
+                path: snapshot,
+            });
+        }
+        let copy = self.create_copy_from(&origin, place, &snapshot, version, at)?;
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO skill_copy_pin (origin_id, copy_id, version, reason, at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![origin_id, copy.id, i64::from(version), reason, at],
+        )?;
+        Ok(copy)
+    }
+
+    /// 一个原件上钉旧版的记录，新的在前。
+    pub fn copy_pins(
+        &self,
+        origin_id: &str,
+    ) -> Result<Vec<(String, u32, String, i64)>, SkillStoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT copy_id, version, reason, at FROM skill_copy_pin \
+             WHERE origin_id = ?1 ORDER BY at DESC, id DESC",
+        )?;
+        let rows = statement.query_map(params![origin_id], |row| {
+            let version: i64 = row.get(1)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                u32::try_from(version).unwrap_or(0),
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn create_copy_from(
+        &self,
+        origin: &Origin,
+        place: Place,
+        source: &Path,
+        base_origin_version: u32,
+        at: i64,
+    ) -> Result<Copy, SkillStoreError> {
         if let Place::Project(project) = &place
             && project.trim().is_empty()
         {
             return Err(SkillStoreError::InvalidPlace);
         }
         if !origin.managed && place.is_personal() {
-            return Err(SkillStoreError::ExternalPersonalCopy(origin_id.to_owned()));
+            return Err(SkillStoreError::ExternalPersonalCopy(origin.id.clone()));
         }
-        if fs::metadata(&origin.content_path)?.is_file() {
-            return Err(SkillStoreError::NotDirectory(origin.content_path.clone()));
+        if fs::metadata(source)?.is_file() {
+            return Err(SkillStoreError::NotDirectory(source.to_path_buf()));
         }
+        let origin_id = origin.id.as_str();
         let copy_id = copy_id_for(origin_id, &place);
         if self.copy(&copy_id)?.is_some() {
             return Err(SkillStoreError::CopyExists {
@@ -479,8 +562,7 @@ impl SkillStore {
                 place: place.label(),
             });
         }
-        self.ensure_origin_snapshot(&origin)?;
-        if let Err(error) = tree::copy_tree(&origin.content_path, &content_path) {
+        if let Err(error) = tree::copy_tree(source, &content_path) {
             tree::remove_path(&content_path)?;
             return Err(error);
         }
@@ -499,7 +581,7 @@ impl SkillStore {
             content_path: content_path.clone(),
             version: 1,
             next_version: 2,
-            base_origin_version: origin.version,
+            base_origin_version,
             created_at: at,
         };
         let snapshot_path = self.copy_snapshot_path(&copy_id, 1);
@@ -517,6 +599,35 @@ impl SkillStore {
                 Err(error)
             }
         }
+    }
+
+    /// 一次写命令已有的结果（requestId 幂等）。没有就 None。
+    pub fn write_response(&self, request_id: &str) -> Result<Option<String>, SkillStoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT response_json FROM skill_write WHERE request_id = ?1",
+            params![request_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(SkillStoreError::from)
+    }
+
+    /// 记一次写命令的结果；同一个 requestId 先到先得。
+    pub fn remember_write(
+        &self,
+        request_id: &str,
+        method: &str,
+        response: &str,
+        at: i64,
+    ) -> Result<(), SkillStoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO skill_write (request_id, method, response_json, at) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![request_id, method, response, at],
+        )?;
+        Ok(())
     }
 
     /// 把复制版现在的磁盘内容记成一版改动；没有变化就拒绝。

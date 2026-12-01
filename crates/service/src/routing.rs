@@ -437,6 +437,21 @@ impl RootHost {
             Call::SkillUpstreamDecide(request) => self
                 .skill_upstream_decide(request)
                 .map(Response::SkillUpstreamDecide),
+            Call::SkillImportRead(request) => self
+                .skill_import_read(request)
+                .map(Response::SkillImportRead),
+            Call::SkillImportFileRead(request) => self
+                .skill_import_file_read(request)
+                .map(Response::SkillImportFileRead),
+            Call::SkillImportInstall(request) => self
+                .skill_import_install(request)
+                .map(Response::SkillImportInstall),
+            Call::SkillCopyChange(request) => self
+                .skill_copy_change(request)
+                .map(Response::SkillCopyChange),
+            Call::SkillCopyUndo(request) => {
+                self.skill_copy_undo(request).map(Response::SkillCopyUndo)
+            }
             other => {
                 let guard = self.inner.lock().await;
                 match guard.as_ref() {

@@ -187,6 +187,8 @@ export interface FixtureOptions {
   t105TwoLayer?: 4 | 5;
   /// 能力页夹具：data-dir/skills 下一个真技能（SKILL.md + 脚本 + 缺文件/夹外引用）。
   skillStore?: boolean;
+  /// T106.4：回放 Kind 取本地包 + 补全草稿；能力页出现待确认的导入预览。
+  skillImport?: boolean;
   /// T132.8：任务对话双 Esc 恢复文件（Kind 派写任务，ThinAgent 删掉 sub 后报 ready）。
   t132Rewind?: boolean;
   /// T132.6：交付里世界外一条 +「去做」（Kind 的下一轮按回放派一件写集为该路径的任务）。

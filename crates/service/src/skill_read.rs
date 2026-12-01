@@ -274,6 +274,20 @@ impl RootHost {
         request: SkillUpstreamDecideRequest,
     ) -> Result<SkillUpstreamDecisionResponse, ServiceError> {
         let store = self.skill_store()?;
+        let request_id = request
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(request_id) = request_id
+            && let Some(raw) = store
+                .write_response(request_id)
+                .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?
+        {
+            return serde_json::from_str::<SkillUpstreamDecisionResponse>(&raw).map_err(|error| {
+                ServiceError::SkillUnavailable(format!("写命令的旧结果读不出来：{error}"))
+            });
+        }
         let place = parse_upstream_place(&request.place)?;
         let choice = UpstreamChoice::parse(&request.choice).ok_or_else(|| {
             ServiceError::SkillUnavailable(format!("不认识的选项: {}", request.choice))
@@ -304,11 +318,18 @@ impl RootHost {
             origin_version,
             needs_merge,
         };
+        if let Some(request_id) = request_id {
+            let json = serde_json::to_string(&response)
+                .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
+            store
+                .remember_write(request_id, "skill-upstream-decide", &json, now_ms())
+                .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
+        }
         self.emit_skill_changed(&state.origin_id);
         Ok(response)
     }
 
-    fn skill_store(&self) -> Result<SkillStore, ServiceError> {
+    pub(crate) fn skill_store(&self) -> Result<SkillStore, ServiceError> {
         let store = SkillStore::open(&self.options.data_dir)
             .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
         // 第一次读时登记现有原件：data-dir/skills 是 AIOS 管的；~/.agents/skills 是外部只读，
@@ -604,6 +625,33 @@ fn referenced_paths(root: &Path, entry: &str) -> (Vec<String>, Vec<String>) {
     (missing.into_iter().collect(), outside.into_iter().collect())
 }
 
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+fn looks_like_file(token: &str) -> bool {
+    matches!(
+        Path::new(token)
+            .extension()
+            .and_then(|extension| extension.to_str()),
+        Some(
+            "md" | "mdc"
+                | "sh"
+                | "py"
+                | "js"
+                | "ts"
+                | "json"
+                | "txt"
+                | "csv"
+                | "mjs"
+                | "cjs"
+                | "toml"
+                | "yaml"
+                | "yml"
+        )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::referenced_paths;
@@ -635,31 +683,4 @@ mod tests {
             "scores.tsv 应该标没有: {missing:?}"
         );
     }
-}
-
-fn is_binary(bytes: &[u8]) -> bool {
-    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
-}
-
-fn looks_like_file(token: &str) -> bool {
-    matches!(
-        Path::new(token)
-            .extension()
-            .and_then(|extension| extension.to_str()),
-        Some(
-            "md" | "mdc"
-                | "sh"
-                | "py"
-                | "js"
-                | "ts"
-                | "json"
-                | "txt"
-                | "csv"
-                | "mjs"
-                | "cjs"
-                | "toml"
-                | "yaml"
-                | "yml"
-        )
-    )
 }

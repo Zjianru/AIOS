@@ -67,6 +67,12 @@ import type { SkillListResponse } from './generated/SkillListResponse';
 import type { SkillReadResponse } from './generated/SkillReadResponse';
 import type { SkillFileReadResponse } from './generated/SkillFileReadResponse';
 import type { SkillUpstreamDecisionResponse } from './generated/SkillUpstreamDecisionResponse';
+import type { SkillImportReadResponse } from './generated/SkillImportReadResponse';
+import type { SkillImportFileReadResponse } from './generated/SkillImportFileReadResponse';
+import type { SkillImportInstallRequest } from './generated/SkillImportInstallRequest';
+import type { SkillImportInstallResponse } from './generated/SkillImportInstallResponse';
+import type { SkillCopyChangeResponse } from './generated/SkillCopyChangeResponse';
+import type { SkillCopyUndoResponse } from './generated/SkillCopyUndoResponse';
 import type { WebSearchReadResponse } from './generated/WebSearchReadResponse';
 
 // 页面从这里按名字取线上类型；类型本体只有 Rust 一份。
@@ -763,13 +769,56 @@ export async function skillRead(
   });
 }
 
-/** 能力页：按一版读一个文件；大文件/二进制只回元数据。 */
+/** 能力页：上游新版选一处；requestId 让重复点击不重复执行。 */
 export async function skillUpstreamDecide(
   upstreamId: number,
   place: string,
   choice: string,
+  requestId: string = crypto.randomUUID(),
 ): Promise<SkillUpstreamDecisionResponse> {
-  return post({ method: 'skill-upstream-decide', upstreamId, place, choice });
+  return post({ method: 'skill-upstream-decide', requestId, upstreamId, place, choice });
+}
+
+/** 能力页：最近一条待确认的导入预览；带 id 读那一条。 */
+export async function skillImportRead(importId?: number): Promise<SkillImportReadResponse> {
+  return post({ method: 'skill-import-read', ...(importId !== undefined ? { importId } : {}) });
+}
+
+/** 能力页：读导入预览里的一个文件；二进制/超大只回元数据。 */
+export async function skillImportFileRead(
+  importId: number,
+  skillId: number,
+  path: string,
+): Promise<SkillImportFileReadResponse> {
+  return post({ method: 'skill-import-file-read', importId, skillId, path });
+}
+
+/** 能力页：确认安装勾选的候选；requestId 幂等。 */
+export async function skillImportInstall(
+  input: Omit<SkillImportInstallRequest, 'requestId'>,
+  requestId: string = crypto.randomUUID(),
+): Promise<SkillImportInstallResponse> {
+  return post({ method: 'skill-import-install', requestId, ...input });
+}
+
+/** 能力页：改一份复制版的一个文本文件；requestId 幂等。 */
+export async function skillCopyChange(
+  copyId: string,
+  path: string,
+  text: string,
+  what: string,
+  why: string,
+  requestId: string = crypto.randomUUID(),
+): Promise<SkillCopyChangeResponse> {
+  return post({ method: 'skill-copy-change', requestId, copyId, path, text, what, why });
+}
+
+/** 能力页：撤销一份复制版最近一次改动；requestId 幂等。 */
+export async function skillCopyUndo(
+  copyId: string,
+  requestId: string = crypto.randomUUID(),
+): Promise<SkillCopyUndoResponse> {
+  return post({ method: 'skill-copy-undo', requestId, copyId });
 }
 
 export async function skillFileRead(

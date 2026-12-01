@@ -239,7 +239,12 @@ impl ServiceHost {
             Call::SkillList(_)
             | Call::SkillRead(_)
             | Call::SkillFileRead(_)
-            | Call::SkillUpstreamDecide(_) => Err(ServiceError::SkillUnavailable(
+            | Call::SkillUpstreamDecide(_)
+            | Call::SkillImportRead(_)
+            | Call::SkillImportFileRead(_)
+            | Call::SkillImportInstall(_)
+            | Call::SkillCopyChange(_)
+            | Call::SkillCopyUndo(_) => Err(ServiceError::SkillUnavailable(
                 "能力页只能由根宿主提供".to_owned(),
             )),
             // 日历库在根宿主的任务执行者手里。
