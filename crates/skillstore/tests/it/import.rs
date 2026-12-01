@@ -163,6 +163,38 @@ fn a_no_frontmatter_sample_installs_with_the_kind_draft() {
 }
 
 #[test]
+fn a_multi_skill_sample_installs_only_the_checked_entry() {
+    let (_data, store) = open_data();
+    let preview = store
+        .start_import(local_source(), &sample("multi-skill"), 1_000)
+        .unwrap();
+    assert_eq!(preview.skills.len(), 2);
+    let first = preview.skills[0].clone();
+    let second = preview.skills[1].clone();
+    store
+        .save_import_draft(
+            preview.id,
+            first.id,
+            draft("brainstorming", "开始做新东西之前"),
+            1_100,
+        )
+        .unwrap();
+    store
+        .install_import(
+            preview.id,
+            &[select(first.id, ImportChoice::New, Some("brainstorming"))],
+            1_200,
+        )
+        .unwrap();
+    assert!(store.origin("brainstorming").unwrap().is_some());
+    let second_name = second.suggested_name.clone().unwrap();
+    assert!(
+        store.origin(&second_name).unwrap().is_none(),
+        "没勾的 {second_name} 不该装"
+    );
+}
+
+#[test]
 fn readme_and_the_only_markdown_are_nonstandard_entries() {
     let package = tempfile::tempdir().unwrap();
     write(&package.path().join("README.md"), b"readme body");
