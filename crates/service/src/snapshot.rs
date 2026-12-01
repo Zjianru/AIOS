@@ -401,6 +401,64 @@ mod tests {
     }
 
     #[test]
+    fn restore_before_turn_brings_back_a_removed_directory_byte_for_byte() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let sub = root.path().join("sub");
+        std::fs::create_dir_all(sub.join("nested")).unwrap();
+        std::fs::write(sub.join("a.txt"), b"one\n").unwrap();
+        std::fs::write(sub.join("nested/b.bin"), [0u8, 1, 2, 255]).unwrap();
+        std::fs::write(sub.join(".gitignore"), b"ignored.txt\n").unwrap();
+        std::fs::write(sub.join("ignored.txt"), b"not in snapshot\n").unwrap();
+        let store = tasks::Store::open(data.path().join("tasks.db")).unwrap();
+        let task = store
+            .create_task_with(
+                tasks::NewTask {
+                    title: "删了再退".to_owned(),
+                    requirement: "删掉 sub 再恢复".to_owned(),
+                    dod: "文件逐字节回来".to_owned(),
+                    cwd: root.path().to_path_buf(),
+                    conversation: tasks::ConversationId::new("rewind-test"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    authorized: None,
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                },
+                tasks::TaskPolicy {
+                    write_scope: Some("sub".to_owned()),
+                    worktree: false,
+                    bash: true,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        // 开始拍一次，这一轮动手前再拍一次。
+        begin(data.path(), &task).expect("开始快照");
+        touch(data.path(), &task, 1).expect("第一拍");
+        std::fs::remove_dir_all(&sub).unwrap();
+        let report = restore_before_turn(data.path(), &task, 1).expect("恢复");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(sub.join("a.txt")).unwrap(), b"one\n");
+        assert_eq!(
+            std::fs::read(sub.join("nested/b.bin")).unwrap(),
+            [0u8, 1, 2, 255]
+        );
+        assert!(
+            !sub.join("ignored.txt").exists(),
+            "被忽略的文件不进快照，恢复也不回来"
+        );
+        assert!(!root.path().join(".git").exists(), "不碰项目自己的 .git");
+    }
+
+    #[test]
     fn start_snapshot_uses_a_shadow_git_dir_and_mentions_command_edits() {
         let data = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
