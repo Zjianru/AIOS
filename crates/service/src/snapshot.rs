@@ -460,7 +460,14 @@ fn write_delivery(
         "failure": failure,
     });
     let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-    let tmp = path.with_file_name(format!("roots.json.{}.tmp", std::process::id()));
+    // report 和 relay 可能同时第一次拍同一份报告：临时文件不能同名，否则并发写会
+    // 把 manifest 写坏；换个唯一名字再 rename，最后完整落盘的那份说了算。
+    static TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(
+        "roots.json.{}.{}.tmp",
+        std::process::id(),
+        TMP.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
     std::fs::write(&tmp, text).map_err(|error| format!("{}：{error}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|error| format!("{}：{error}", path.display()))
 }
