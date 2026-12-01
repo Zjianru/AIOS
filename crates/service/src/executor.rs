@@ -3900,11 +3900,18 @@ impl TaskRuntime {
                     return false;
                 }
             };
-        self.record_attempt_trace(&task, attempt_id, &trigger);
+        let attempt_trace = self.record_attempt_trace(&task, attempt_id, &trigger);
         self.record_attempt_rules(&task.id, attempt_id);
         // 任务开始拍一次影子快照（只读任务没有根，返回空）；失败照实记，不挡开跑。
         if let Err(error) = crate::snapshot::begin(&self.data_dir, &task) {
             eprintln!("任务 {} 的开始快照没拍成：{error}", task.id);
+            crate::sandbox_ops::snapshot_failed_at_attempt(
+                &task.id,
+                attempt_id,
+                &attempt_trace,
+                "begin",
+                &error,
+            );
         }
         let assignment = self.assignment_text(&task, false);
         let opened = self
@@ -4330,18 +4337,47 @@ impl TaskRuntime {
             sandbox = sandbox.with_temp_dir(temp);
         }
         agent_config.command_sandbox = Some(sandbox);
-        // 写类工具/bash/起后台 job 之前补拍一次快照；失败只记日志，不挡执行。
+        // 写类工具/bash/起后台 job 之前补拍一次快照；失败只记日志和 ops，不挡执行。
+        // 会话 id 在 Agent::open 之后填进来：ops 的 trace 要挂到这次 Attempt 的会话树上。
+        let session_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         {
             let data_dir = self.data_dir.clone();
             let snapshot_task = task.clone();
             let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+            let session_slot = Arc::clone(&session_slot);
             agent_config.before_write_snapshot = Some(std::sync::Arc::new(move |turn| {
                 let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Err(error) = crate::snapshot::touch(&data_dir, &snapshot_task, turn) {
                     eprintln!("任务 {} 的写前快照没拍成：{error}", snapshot_task.id);
+                    let session = session_slot
+                        .lock()
+                        .map(|slot| slot.clone())
+                        .unwrap_or_default();
+                    crate::sandbox_ops::snapshot_failed_for_turn(
+                        snapshot_task.id.as_str(),
+                        session.as_deref(),
+                        turn,
+                        attempt_id,
+                        "touch",
+                        &error,
+                    );
                 }
                 drop(guard);
             }));
+        }
+        // 进程内写工具被程序拒绝（WRITE_OUT_OF_SCOPE）→ aios.sandbox.write_denied。
+        {
+            let task_id = task.id.clone();
+            agent_config.tool_result_hook =
+                Some(std::sync::Arc::new(move |session, turn, call, result| {
+                    crate::sandbox_ops::on_tool_result(
+                        task_id.as_str(),
+                        session,
+                        turn,
+                        call,
+                        result,
+                    );
+                }));
         }
         agent_config.identity_prompt = Some(
             "You are AIOS's executor: you investigate and implement the task Kind hands you."
@@ -4434,6 +4470,9 @@ impl TaskRuntime {
         .await
         .map_err(|error| error.to_string())?;
         register_attempt_session(&self.store, task, attempt_id, agent.id().as_str());
+        if let Ok(mut slot) = session_slot.lock() {
+            *slot = Some(agent.id().as_str().to_owned());
+        }
         // 任务对话的恢复连文件一起退（按这之前每一拍的快照）。
         let data_dir = self.data_dir.clone();
         let rewind_task = task.clone();

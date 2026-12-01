@@ -224,3 +224,153 @@ async fn kind_dispatch_and_task_command_share_one_trace_and_resume_opens_a_new_o
         serde_json::Value::Null
     );
 }
+
+/// T132.9 ①：进程内写工具被拒 → aios.sandbox.write_denied（带 trace，不带文件内容）。
+#[tokio::test]
+async fn a_refused_write_records_write_denied_with_trace() {
+    let fixture = Fixture::new().await;
+    let monitor = monitor::Monitor::open(fixture.data()).expect("监控");
+    let outside = fixture.data().join("outside.py");
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        crate::common::tool_use_sse(
+            1,
+            "call-outside",
+            "write",
+            &serde_json::json!({
+                "file_path": outside.to_string_lossy(),
+                "content": "CANARY-CONTENT\n"
+            })
+            .to_string(),
+        ),
+    );
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        report_sse(2, "call-report", "ready", "改好了", None),
+    );
+    fixture
+        .router
+        .push_thin_for_title("改一下判重", crate::common::text_sse("done"));
+    let task = fixture.accept_args(false, write_task_args(), 1).await;
+    wait_until("报告落库", || {
+        tasks_store(fixture.data())
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_report().cloned())
+            .is_some_and(|report| report.state == ReportState::Ready)
+    })
+    .await;
+    fixture.host.shutdown().await;
+    monitor.shutdown();
+
+    let records = monitor_records(fixture.data());
+    let denied: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|record| record["attributes"]["telemetry.op"] == "aios.sandbox.write_denied")
+        .collect();
+    assert_eq!(denied.len(), 1, "{records:?}");
+    let record = denied[0];
+    let store = tasks_store(fixture.data());
+    let stored = store.task(&task.id).unwrap().unwrap();
+    let attempt = stored.latest_attempt().expect("Attempt");
+    let conversation = attempt.conversation.as_ref().expect("会话");
+    let link = store
+        .attempt_trace(&task.id, attempt.id)
+        .unwrap()
+        .expect("Attempt trace");
+    assert_eq!(record["attributes"]["trace_id"], link.trace_id);
+    assert_eq!(
+        record["attributes"]["span_id"],
+        monitor::span_id_for_call("call-outside")
+    );
+    assert_eq!(
+        record["attributes"]["parent_span_id"],
+        monitor::span_id_for_turn(conversation.as_str(), 1)
+    );
+    assert_eq!(record["attributes"]["aios.task.id"], task.id.as_str());
+    assert_eq!(record["attributes"]["aios.tool.name"], "write", "{record}");
+    assert_eq!(
+        record["attributes"]["aios.sandbox.path"],
+        outside.to_string_lossy().as_ref()
+    );
+    assert!(
+        !record.to_string().contains("CANARY-CONTENT"),
+        "不记文件正文：{record}"
+    );
+    assert!(!outside.exists(), "被拒的写不能落盘");
+}
+
+/// T132.9 ②：开始快照失败（数据目录不可写）→ aios.sandbox.snapshot_failed（phase=begin）。
+#[tokio::test]
+async fn a_failed_start_snapshot_records_snapshot_failed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new().await;
+    let monitor = monitor::Monitor::open(fixture.data()).expect("监控");
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        report_sse(1, "call-report", "ready", "改好了", None),
+    );
+    fixture
+        .router
+        .push_thin_for_title("改一下判重", crate::common::text_sse("done"));
+    let task = fixture.accept_args(true, write_task_args(), 1).await;
+    let snapshot_dir = fixture
+        .data()
+        .join("tasks")
+        .join(task.id.as_str())
+        .join("snapshot");
+    std::fs::create_dir_all(&snapshot_dir).unwrap();
+    std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(false);
+    wait_until("任务报出结果（快照失败不挡开跑）", || {
+        tasks_store(fixture.data())
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_report().cloned())
+            .is_some_and(|report| report.state == ReportState::Ready)
+    })
+    .await;
+    std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o755)).ok();
+    fixture.host.shutdown().await;
+    monitor.shutdown();
+
+    let records = monitor_records(fixture.data());
+    let failed: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|record| record["attributes"]["telemetry.op"] == "aios.sandbox.snapshot_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{records:?}");
+    let record = failed[0];
+    assert_eq!(record["attributes"]["aios.sandbox.phase"], "begin");
+    let store = tasks_store(fixture.data());
+    let stored = store.task(&task.id).unwrap().unwrap();
+    let attempt = stored.latest_attempt().expect("Attempt");
+    let link = store
+        .attempt_trace(&task.id, attempt.id)
+        .unwrap()
+        .expect("Attempt trace");
+    assert_eq!(record["attributes"]["trace_id"], link.trace_id);
+    assert!(
+        record["attributes"]["span_id"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()),
+        "{record}"
+    );
+    assert_eq!(
+        record["attributes"]["parent_span_id"],
+        link.dispatch_call_id
+            .as_deref()
+            .map(monitor::span_id_for_call)
+            .map(serde_json::Value::String)
+            .unwrap_or(serde_json::Value::Null)
+    );
+    assert_eq!(record["attributes"]["aios.task.id"], task.id.as_str());
+    assert_eq!(record["body"]["result"], "照实记，不假装有快照", "{record}");
+}

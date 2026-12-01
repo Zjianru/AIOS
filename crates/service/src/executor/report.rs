@@ -916,6 +916,45 @@ impl TaskRuntime {
             self.store
                 .set_report_leftover_processes(task_id, report_id, processes),
         );
+        // 同一个扫描结果进运维日志（T132.9）：挂在这份报告那次 Attempt 的 trace 上。
+        let attempt_id = self.store.task(task_id).ok().flatten().and_then(|task| {
+            task.reports
+                .iter()
+                .find(|report| report.id == *report_id)
+                .map(|report| report.attempt_id)
+        });
+        let link = attempt_id.and_then(|id| self.store.attempt_trace(task_id, id).ok().flatten());
+        let fields = match link {
+            Some(link) => monitor::TraceFields {
+                trace_id: link.trace_id,
+                span_id: monitor::span_id_for_call(&format!(
+                    "sandbox-orphans:{}:{}",
+                    task_id.as_str(),
+                    report_id.as_str()
+                )),
+                parent_span_id: link
+                    .dispatch_call_id
+                    .as_deref()
+                    .map(monitor::span_id_for_call),
+                task_id: Some(task_id.as_str().to_owned()),
+                origin_trace_id: link.origin_trace_id,
+            },
+            None => monitor::TraceFields {
+                trace_id: monitor::trace_id_for_attempt(
+                    task_id.as_str(),
+                    attempt_id.unwrap_or(tasks::AttemptId(0)).0,
+                ),
+                span_id: monitor::span_id_for_call(&format!(
+                    "sandbox-orphans:{}:{}",
+                    task_id.as_str(),
+                    report_id.as_str()
+                )),
+                parent_span_id: None,
+                task_id: Some(task_id.as_str().to_owned()),
+                origin_trace_id: None,
+            },
+        };
+        crate::sandbox_ops::orphans_left(task_id.as_str(), &fields, sweep);
     }
 
     /// ThinAgent 会话里最后一段助手文字（turn 结束时的最后回复）。

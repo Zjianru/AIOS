@@ -113,6 +113,7 @@ mod result_cards;
 mod rewind;
 mod root_lifecycle;
 mod routing;
+mod sandbox_ops;
 mod session_host;
 mod session_select;
 mod settings_surface;
