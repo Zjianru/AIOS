@@ -749,6 +749,7 @@ async fn task_delivery_reads_the_same_record_and_refuses_unknown_tasks() {
         .host
         .dispatch(Call::TaskDelivery(TaskDeliveryRequest {
             task_id: task.id.as_str().to_owned(),
+            include_diff: false,
         }))
         .await
         .expect("查询成功");
@@ -776,6 +777,7 @@ async fn task_delivery_reads_the_same_record_and_refuses_unknown_tasks() {
         .host
         .dispatch(Call::TaskDelivery(TaskDeliveryRequest {
             task_id: task.id.as_str().to_owned(),
+            include_diff: false,
         }))
         .await
         .expect("查询成功");
@@ -792,6 +794,7 @@ async fn task_delivery_reads_the_same_record_and_refuses_unknown_tasks() {
         .host
         .dispatch(Call::TaskDelivery(TaskDeliveryRequest {
             task_id: "not-a-task".to_owned(),
+            include_diff: false,
         }))
         .await
         .expect_err("不存在的任务要拒");
