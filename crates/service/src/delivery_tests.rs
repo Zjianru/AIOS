@@ -679,7 +679,7 @@ fn delivery_diff_is_frozen_at_the_delivery_commit() {
 
 #[test]
 fn a_report_without_a_delivery_commit_still_compares_the_worktree() {
-    // 旧报告（本票之前写的、或手工落库没有交付提交）：照旧拿开始快照和当前工作树比。
+    // 旧报告（这次改动之前写的、或手工落库没有交付提交）：照旧拿开始快照和当前工作树比。
     let (dir, store) = open();
     let cwd = dir.path().join("world");
     std::fs::create_dir_all(&cwd).unwrap();
