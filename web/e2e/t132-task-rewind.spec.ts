@@ -1,0 +1,171 @@
+import { test, expect, type Page } from '@playwright/test';
+import { readFile, mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+
+/**
+ * T132.8：任务对话的双 Esc 连文件一起退。
+ *
+ * 真 serve + 按请求体路由的回放：Kind 派一个开 bash 的写任务，ThinAgent 先等用户说一句，
+ * 再 rm -rf sub、报 ready。任务结束后在任务对话里双 Esc 选那句，文件逐字节回来；
+ * 任务不因恢复开新 Attempt，状态不变。
+ */
+
+const TITLE = '删掉 sub 再恢复';
+const USER_LINE = '把 sub 删掉，然后我退回这一步之前';
+
+const urlOf = (fixture: KernelFixture, hash = '#kind') =>
+  fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + hash;
+
+function taskPane(page: Page) {
+  return page.locator('[data-pane="task-conversation"]');
+}
+
+const input = (page: Page) => taskPane(page).locator('[data-kind="composer-input"]');
+const menu = (page: Page) => page.locator('[data-kind="rewind-menu"]');
+
+async function sendKind(page: Page, text: string) {
+  await page.getByPlaceholder('和 Kind 说…').fill(text);
+  await page.getByRole('button', { name: '发送', exact: true }).click();
+}
+
+async function waitFor<T>(label: string, check: () => Promise<T | null | false>): Promise<T> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 600; attempt += 1) {
+    try {
+      const value = await check();
+      if (value) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('等不到：' + label + (lastError ? '（最后错误：' + String(lastError) + '）' : ''));
+}
+
+async function taskIdOf(fixture: KernelFixture): Promise<string> {
+  const root = JSON.parse(
+    await readFile(path.join(fixture.dataDir, 'kind-root.json'), 'utf8'),
+  ) as { sessionId: string };
+  const log = path.join(fixture.dataDir, 'sessions', root.sessionId + '.jsonl');
+  return waitFor('Kind 日志里派出任务', async () => {
+    const match = /已派出任务 ([0-9a-f]+)。/.exec(await readFile(log, 'utf8'));
+    return match ? match[1] : null;
+  });
+}
+
+interface TaskHeader {
+  attempts: number;
+  running: boolean;
+  stopped: boolean;
+}
+
+async function taskHeader(
+  request: Parameters<typeof apiPost>[0],
+  fixture: KernelFixture,
+  taskId: string,
+): Promise<TaskHeader> {
+  const response = await apiPost(request, fixture, { method: 'task-read', taskId });
+  if (!response.ok()) {
+    throw new Error('task-read ' + response.status() + '：' + (await response.text()));
+  }
+  return (await response.json()).task as TaskHeader;
+}
+
+async function doubleEsc(page: Page): Promise<void> {
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(120);
+  await page.keyboard.press('Escape');
+  await expect(menu(page)).toBeVisible({ timeout: 10_000 });
+  await expect(menu(page)).toHaveAttribute('data-phase', 'list');
+}
+
+test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务状态不变、没有新 Attempt', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const fixture = await startKernelFixture({ t132Rewind: true });
+  try {
+    const sub = path.join(fixture.dataDir, 'sub');
+    await mkdir(sub, { recursive: true });
+    await writeFile(path.join(sub, 'a.txt'), 'one\n');
+    await writeFile(path.join(sub, 'nested.bin'), Buffer.from([0, 1, 2, 255]));
+
+    // 开 bash：任务才有 rm 的能力。
+    const saved = await apiPost(request, fixture, { method: 'settings-update', bash: true });
+    expect(saved.ok()).toBe(true);
+
+    await page.goto(urlOf(fixture));
+    await sendKind(page, USER_LINE);
+    const taskId = await taskIdOf(fixture);
+
+    // 打开任务对话；ThinAgent 第一步停 12 秒，给用户说话留出时间。
+    await page.goto(urlOf(fixture, '#taskchat:' + taskId));
+    const pane = taskPane(page);
+    await expect(pane.locator('[data-kind="task-full-title"]')).toHaveText(TITLE, {
+      timeout: 20_000,
+    });
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+      timeout: 20_000,
+    });
+
+    // 在跑时在任务对话里说一句：这句落在第 1 轮里，就是恢复要退到的地方。
+    await input(page).fill(USER_LINE);
+    await input(page).press('Enter');
+    await expect(
+      pane.locator('[data-kind="user-bubble"]').filter({ hasText: USER_LINE }),
+    ).toHaveCount(1, { timeout: 20_000 });
+
+    // 等删掉、报出结果；任务结束后宿主撤掉，恢复走「结束了也能退」那条路。
+    await waitFor('sub 被删掉', async () => {
+      try {
+        await readFile(path.join(sub, 'a.txt'));
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText(/待你核|有结果/, {
+      timeout: 30_000,
+    });
+    const before = await waitFor('任务结束（宿主撤掉）', async () => {
+      const header = await taskHeader(request, fixture, taskId);
+      return header.running ? null : header;
+    });
+    const attemptsBefore = before.attempts;
+
+    // 双 Esc → 选那句 → 恢复对话和文件。
+    await doubleEsc(page);
+    const row = menu(page).locator('[data-kind="rewind-row"]').filter({ hasText: USER_LINE }).first();
+    await expect(row).toHaveCount(1);
+    await row.click();
+    await expect(menu(page)).toHaveAttribute('data-phase', 'actions');
+    const restore = menu(page).locator('[data-kind="rewind-action"][data-action="restore"]');
+    await expect(restore).toContainText('恢复对话和文件');
+    await restore.click();
+    await expect(menu(page)).toHaveCount(0, { timeout: 20_000 });
+
+    // 文件逐字节回来；这一句从对话里收起。
+    await expect
+      .poll(async () => readFile(path.join(sub, 'a.txt'), 'utf8'))
+      .toBe('one\n');
+    const nested = await readFile(path.join(sub, 'nested.bin'));
+    expect([...nested]).toEqual([0, 1, 2, 255]);
+    await expect(
+      pane.locator('[data-kind="user-bubble"]').filter({ hasText: USER_LINE }),
+    ).toHaveCount(0, { timeout: 20_000 });
+
+    // 任务状态不变、没有新 Attempt（恢复不开新的一轮）。
+    const after = await taskHeader(request, fixture, taskId);
+    expect(after.attempts).toBe(attemptsBefore);
+    expect(after.running).toBe(false);
+    expect(after.stopped).toBe(false);
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText(/待你核|有结果/);
+    expect(errors).toEqual([]);
+  } finally {
+    await fixture.close();
+  }
+});

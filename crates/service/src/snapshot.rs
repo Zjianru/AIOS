@@ -165,12 +165,77 @@ fn manifest_path(data_dir: &Path, task: &Task) -> PathBuf {
     snapshot_dir(data_dir, task).join("roots.json")
 }
 
+/// AIOS 自己的数据目录可能落在任务的世界里（任务 cwd 就是数据目录、或项目在数据目录下面）。
+/// 那些文件是内核状态，不是任务的产物：快照不拍、恢复不碰，否则 git clean 会把会话日志、
+/// 任务库一起删掉。用影子 git 的 info/exclude 标出来；git clean -fd 不删忽略文件。
+fn write_excludes(git_dir: &Path, root: &Path, data_dir: &Path) {
+    // 数据目录正好是世界的根时，按内核自己的落盘名字逐项排除；用户文件照旧进快照。
+    const STATE: &[&str] = &[
+        "sessions",
+        "tasks.sqlite",
+        "tasks.sqlite-wal",
+        "tasks.sqlite-shm",
+        "memory.sqlite",
+        "memory.sqlite-wal",
+        "memory.sqlite-shm",
+        "calendar.sqlite",
+        "calendar.sqlite-wal",
+        "calendar.sqlite-shm",
+        "monitor",
+        "tasks",
+        "library",
+        "attachments",
+        "jobs",
+        "vision",
+        "keyring.age",
+        "keyring.lock",
+        "identity.txt",
+        "moved-identity.txt",
+        "config.json",
+        "settings.json",
+        "rules",
+        "rules.json",
+        "packages",
+        "skills",
+        "skills-home",
+        "agents-home",
+        "user-work",
+        "worktrees",
+        "logs",
+        "catalog",
+        "spill",
+        "test-home",
+        "lock-ready",
+    ];
+    let root_c = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let data_c = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let mut lines = Vec::new();
+    if data_c == root_c {
+        lines.extend(STATE.iter().map(|name| format!("/{name}")));
+    } else if let Ok(relative) = data_c.strip_prefix(&root_c) {
+        // 数据目录在世界里面：整个目录都是内核状态。
+        if let Some(relative) = relative.to_str().filter(|text| !text.is_empty()) {
+            lines.push(format!("/{}", relative.trim_end_matches('/')));
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let info = git_dir.join("info");
+    if std::fs::create_dir_all(&info).is_err() {
+        return;
+    }
+    let _ = std::fs::write(info.join("exclude"), lines.join("
+") + "
+");
+}
+
 /// 每次写之前那一拍的记录（追加写）：轮号、时间和各根的 commit。
 fn steps_path(data_dir: &Path, task: &Task) -> PathBuf {
     snapshot_dir(data_dir, task).join("steps.jsonl")
 }
 
-fn start_snapshot(root: &Path, git_dir: &Path) -> Result<String, String> {
+fn start_snapshot(root: &Path, git_dir: &Path, data_dir: Option<&Path>) -> Result<String, String> {
     if !git_dir.exists() {
         std::fs::create_dir_all(git_dir).map_err(|error| error.to_string())?;
         // --bare 与 GIT_WORK_TREE 同时给会被 git 拒；init 只给 GIT_DIR。
@@ -178,6 +243,9 @@ fn start_snapshot(root: &Path, git_dir: &Path) -> Result<String, String> {
         init.env("GIT_DIR", git_dir)
             .args(["init", "--bare", "--quiet"]);
         run(&mut init)?;
+    }
+    if let Some(data_dir) = data_dir {
+        write_excludes(git_dir, root, data_dir);
     }
     let index = git_dir.join("index");
     let mut add = git_command(git_dir, root);
@@ -213,7 +281,7 @@ pub fn begin(data_dir: &Path, task: &Task) -> Result<Vec<RootSnapshot>, String> 
             continue;
         }
         let git_dir = dir.join(format!("{}.git", root_hash(&root)));
-        let start = start_snapshot(&root, &git_dir)?;
+        let start = start_snapshot(&root, &git_dir, Some(data_dir))?;
         snapshots.push(RootSnapshot {
             root,
             git_dir,
@@ -378,7 +446,7 @@ pub fn touch(data_dir: &Path, task: &Task, turn: u64) -> Result<(), String> {
         if !snapshot.root.exists() || !snapshot.git_dir.exists() {
             continue;
         }
-        let commit = start_snapshot(&snapshot.root, &snapshot.git_dir)?;
+        let commit = start_snapshot(&snapshot.root, &snapshot.git_dir, Some(data_dir))?;
         roots.push(serde_json::json!({
             "root": snapshot.root,
             "gitDir": snapshot.git_dir,
@@ -587,7 +655,7 @@ mod tests {
         )
         .unwrap();
         let git_dir = data.path().join("shadow.git");
-        let start = start_snapshot(root.path(), &git_dir).expect("开始快照");
+        let start = start_snapshot(root.path(), &git_dir, None).expect("开始快照");
         // 命令改的（echo >>）和写工具改的都从工作树差异里来。
         std::fs::write(
             root.path().join("a.txt"),
@@ -716,6 +784,72 @@ two
                 .collect::<Vec<_>>(),
             vec![("created.txt", 1, 0)],
             "新文件只算一条：{diff:?}"
+        );
+    }
+
+    #[test]
+    fn restore_never_touches_the_aios_data_dir_inside_the_world() {
+        // 任务世界正好是整个 AIOS 数据目录：会话日志、任务库不能被快照/恢复当成任务产物。
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("sessions")).unwrap();
+        std::fs::write(data.path().join("sessions/root.jsonl"), "session\n").unwrap();
+        std::fs::write(data.path().join("tasks.sqlite"), "db").unwrap();
+        std::fs::write(data.path().join("hello.txt"), "one\n").unwrap();
+        std::fs::write(data.path().join("gone.txt"), "gone\n").unwrap();
+        let store = tasks::Store::open(data.path().join("tasks.db")).unwrap();
+        let task = store
+            .create_task_with(
+                tasks::NewTask {
+                    title: "世界就是数据目录".to_owned(),
+                    requirement: "恢复别删会话".to_owned(),
+                    dod: "会话还在".to_owned(),
+                    cwd: data.path().to_path_buf(),
+                    conversation: tasks::ConversationId::new("data-dir-world-test"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    authorized: None,
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                },
+                tasks::TaskPolicy {
+                    write_scope: Some(data.path().to_string_lossy().into_owned()),
+                    worktree: false,
+                    bash: true,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        begin(data.path(), &task).expect("开始快照");
+        touch(data.path(), &task, 1).expect("这一拍");
+        // 任务删用户文件、新建文件；同时内核自己在写会话日志。
+        std::fs::remove_file(data.path().join("hello.txt")).unwrap();
+        std::fs::remove_file(data.path().join("gone.txt")).unwrap();
+        std::fs::write(data.path().join("created.txt"), "new\n").unwrap();
+        std::fs::write(data.path().join("sessions/root.jsonl"), "session\nmore\n").unwrap();
+        let report = restore_before_turn(data.path(), &task, 1).expect("恢复");
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(std::fs::read(data.path().join("hello.txt")).unwrap(), b"one\n");
+        assert_eq!(std::fs::read(data.path().join("gone.txt")).unwrap(), b"gone\n");
+        assert!(
+            !data.path().join("created.txt").exists(),
+            "任务新建的文件照样清掉"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("sessions/root.jsonl")).unwrap(),
+            "session\nmore\n",
+            "内核自己的会话日志不被恢复改写/删掉"
+        );
+        assert_eq!(
+            std::fs::read(data.path().join("tasks.sqlite")).unwrap(),
+            b"db",
+            "任务库不被恢复碰"
         );
     }
 }

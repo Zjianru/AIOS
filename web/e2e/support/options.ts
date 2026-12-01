@@ -185,6 +185,8 @@ export interface FixtureOptions {
   t062TaskGraphs?: boolean;
   /// 两层图夹具（4 个叶子关 1 个 / 再拆一个后 5 个叶子）+ 一个单派在跑任务。
   t105TwoLayer?: 4 | 5;
+  /// T132.8：任务对话双 Esc 恢复文件（Kind 派写任务，ThinAgent 删掉 sub 后报 ready）。
+  t132Rewind?: boolean;
   /// 对象说明夹具：一个有 Kind 写的说明、一个没有（看板卡/任务对话头部正文槽用例）。
   t118TaskNote?: boolean;
   /// 等你顺序夹具：红线已过的接受项 + 没线的接受项（右栏平铺顺序用例）。

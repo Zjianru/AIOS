@@ -13,6 +13,7 @@ import {
   t073RouteFile,
   t078RouteFile,
   t030RouteFile,
+  t132RouteFile,
   officeGenRouteFile,
   t052RouteFile,
   t053RouteFile,
@@ -40,6 +41,7 @@ export function startReplay(
   const routeFile =
     routesFile === undefined
       ? (t078RouteFile(options) ??
+        t132RouteFile(options) ??
         t030RouteFile(options) ??
         officeGenRouteFile(options) ??
         restartRouteFile(options) ??
