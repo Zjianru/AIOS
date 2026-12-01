@@ -26,6 +26,10 @@ pub struct FileDiff {
     pub additions: i64,
     pub deletions: i64,
     pub binary: bool,
+    /// 开始快照里有、现在工作树里没有（被删掉）。
+    pub deleted: bool,
+    /// 开始快照里就有，现在整个内容被换掉（旧的行一条不剩）。
+    pub overwritten: bool,
 }
 
 /// 开始快照和当前工作树的差异汇总。
@@ -54,6 +58,15 @@ impl DiffSummary {
             self.total_additions(),
             self.total_deletions()
         ))
+    }
+
+    /// 结果卡提醒行的来源：开始快照里就有的文件被删掉、或整个内容被换掉。
+    /// 新建、追加、局部修改都不算。
+    pub fn removed_or_overwritten(&self) -> Vec<&FileDiff> {
+        self.files
+            .iter()
+            .filter(|file| file.deleted || file.overwritten)
+            .collect()
     }
 }
 
@@ -216,12 +229,45 @@ pub fn load_manifest(data_dir: &Path, task: &Task) -> Vec<RootSnapshot> {
         .unwrap_or_default()
 }
 
+/// 开始那一版有几行；读不到就返回 None（不猜）。
+fn start_line_count(snapshot: &RootSnapshot, path: &Path) -> Option<i64> {
+    let spec = format!("{}:{}", snapshot.start, path.to_string_lossy());
+    let mut command = git_command(&snapshot.git_dir, &snapshot.root);
+    command.args(["show", &spec]);
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    if output.stdout.is_empty() {
+        return Some(0);
+    }
+    let lines = output.stdout.split(|byte| *byte == b'\n').count();
+    Some(if output.stdout.ends_with(b"\n") {
+        lines.saturating_sub(1) as i64
+    } else {
+        lines as i64
+    })
+}
+
 /// 交付时：开始快照 vs 当前工作树；每个文件一行 +/−，Office 只标改了。
 pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
     let mut summary = DiffSummary::default();
     for snapshot in load_manifest(data_dir, task) {
         if !snapshot.root.exists() || !snapshot.git_dir.exists() {
             continue;
+        }
+        // name-status 判「开始快照里有没有」；numstat 给 +/−。
+        let mut statuses = git_command(&snapshot.git_dir, &snapshot.root);
+        statuses.args(["diff", "--name-status", "--no-renames", &snapshot.start, "--"]);
+        let Ok(status_text) = run(&mut statuses) else {
+            continue;
+        };
+        let mut status_by_path = std::collections::HashMap::new();
+        for line in status_text.lines() {
+            let mut parts = line.split('\t');
+            if let (Some(status), Some(path)) = (parts.next(), parts.next()) {
+                status_by_path.insert(path.to_owned(), status.chars().next().unwrap_or('M'));
+            }
         }
         let mut command = git_command(&snapshot.git_dir, &snapshot.root);
         command.args(["diff", "--numstat", &snapshot.start, "--"]);
@@ -240,6 +286,22 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
             let path = Path::new(path);
             let binary = additions == "-" || deletions == "-";
             let office = office_like(path);
+            let status = status_by_path
+                .get(path.to_string_lossy().as_ref())
+                .copied()
+                .unwrap_or('M');
+            let lines_deleted = if binary || office {
+                0
+            } else {
+                deletions.parse::<i64>().unwrap_or(0)
+            };
+            // 整个覆盖：开始那一版有几行，这次就删掉几行，且内容有增。
+            let overwritten = status == 'M'
+                && !binary
+                && !office
+                && lines_deleted > 0
+                && additions != "0"
+                && start_line_count(&snapshot, path) == Some(lines_deleted);
             summary.files.push(FileDiff {
                 path: path.to_string_lossy().into_owned(),
                 additions: if binary || office {
@@ -247,12 +309,10 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
                 } else {
                     additions.parse().unwrap_or(0)
                 },
-                deletions: if binary || office {
-                    0
-                } else {
-                    deletions.parse().unwrap_or(0)
-                },
+                deletions: lines_deleted,
                 binary: binary || office,
+                deleted: status == 'D',
+                overwritten,
             });
         }
     }
@@ -382,12 +442,16 @@ mod tests {
                     additions: 2,
                     deletions: 1,
                     binary: false,
+                    deleted: false,
+                    overwritten: false,
                 },
                 FileDiff {
                     path: "book.xlsx".to_owned(),
                     additions: 0,
                     deletions: 0,
                     binary: true,
+                    deleted: false,
+                    overwritten: false,
                 },
             ],
         };
@@ -501,4 +565,60 @@ two
         assert!(git_dir.exists(), "影子 git 在任务数据目录下");
         assert!(!root.path().join(".git").exists(), "不碰工作树自己的 .git");
     }
+
+    #[test]
+    fn diff_marks_files_removed_or_fully_rewritten_since_the_start_snapshot() {
+        let data = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let cwd = base.path().join("cwd");
+        let world = base.path().join("world");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&world).unwrap();
+        std::fs::write(world.join("gone.txt"), "old\n").unwrap();
+        std::fs::write(world.join("full.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(world.join("keep.txt"), "one\ntwo\n").unwrap();
+        let store = tasks::Store::open(data.path().join("tasks.db")).unwrap();
+        let task = store
+            .create_task_with(
+                tasks::NewTask {
+                    title: "提醒行".to_owned(),
+                    requirement: "删、整篇覆盖、追加、新建".to_owned(),
+                    dod: "只有前两样出提醒".to_owned(),
+                    cwd: cwd.clone(),
+                    conversation: tasks::ConversationId::new("attention-test"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    authorized: None,
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                },
+                tasks::TaskPolicy {
+                    write_scope: Some(world.to_string_lossy().into_owned()),
+                    worktree: false,
+                    bash: true,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        begin(data.path(), &task).expect("开始快照");
+        std::fs::remove_file(world.join("gone.txt")).unwrap();
+        std::fs::write(world.join("full.txt"), "three\nfour\nfive\n").unwrap();
+        std::fs::write(world.join("keep.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(world.join("new.txt"), "new\n").unwrap();
+        let diff = diff_from_start(data.path(), &task);
+        let attention: Vec<&str> = diff
+            .removed_or_overwritten()
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        assert_eq!(attention, vec!["full.txt", "gone.txt"]);
+    }
 }
+
