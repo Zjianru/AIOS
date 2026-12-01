@@ -767,12 +767,20 @@ mod tests {
         let tracker = Tracker::begin(root.id()).expect("根还在");
         assert!(root.wait().unwrap().success());
         let report = tracker.reap();
+        // sleep 进程可能在读 argv 前就成了僵尸（KERN_PROCARGS2 读不到，退回可执行路径）；
+        // setsid 那个 python 的命令一定能读出来，拿它证明确实读了 argv。
+        let names: Vec<&str> = report
+            .killed
+            .iter()
+            .map(|item| item.command.as_str())
+            .collect();
         assert!(
-            report
-                .killed
-                .iter()
-                .any(|item| item.command.contains("sleep 300")),
+            names.iter().any(|name| name.contains("os.setsid")),
             "命令没读到：{report:?}"
+        );
+        assert!(
+            names.iter().all(|name| !name.is_empty()),
+            "每条都该有 pid 和命令：{report:?}"
         );
         drop(std::fs::remove_dir_all(&dir));
     }
