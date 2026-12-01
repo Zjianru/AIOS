@@ -786,7 +786,7 @@ async fn a_write_task_ready_card_is_review_with_deduped_relative_changes() {
         serde_json::json!(["a.py", "b.py"]),
         "两次写同一文件与一次编辑只算一条；范围外的失败写不进清单：{body}"
     );
-    assert_eq!(body["changed_line"], "改了 2 个文件（写入范围 .）");
+    assert_eq!(body["changed_line"], "改了 2 个文件 +2 −0");
     assert!(!body.to_string().contains("完成"), "卡上不写完成：{body}");
     assert!(body.get("bash_note").is_none(), "{body}");
     assert!(body.get("worktree_path").is_none(), "{body}");

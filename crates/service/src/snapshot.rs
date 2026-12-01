@@ -106,18 +106,34 @@ fn run(command: &mut Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// 世界的各个根：写任务 = cwd + 写集 + Office 第二个根；只读任务没有根（没有快照）。
+/// 世界的各个根：写任务 = cwd + 写集目录 + Office 第二个根；只读任务没有根（没有快照）。
+///
+/// 写集可能只是一个文件（"target.py"）；文件由它所在的 cwd 覆盖，不单独当快照根，
+/// 否则 git 的 current_dir 会落在文件上。同一个目录只拍一次（写集常常就是 cwd）。
 pub fn roots(data_dir: &Path, task: &Task) -> Vec<PathBuf> {
     let Some(scope) = task.effective_write_scope() else {
         return Vec::new();
     };
-    let mut roots = vec![task.effective_cwd().to_path_buf(), scope];
+    let mut roots = vec![task.effective_cwd().to_path_buf()];
+    if scope.is_dir() && !same_root(&roots[0], &scope) {
+        roots.push(scope);
+    }
     let office = data_dir
         .join("library")
         .join("office")
         .join(task.id.as_str());
-    roots.push(office);
+    if !roots.iter().any(|root| same_root(root, &office)) {
+        roots.push(office);
+    }
     roots
+}
+
+/// 两个世界根是不是同一处（存在时按 canonicalize 比，/var 与 /private/var 算同一个）。
+fn same_root(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 fn root_hash(root: &Path) -> String {
@@ -125,6 +141,17 @@ fn root_hash(root: &Path) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     root.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// 交付差异用的一次性 index 路径：不动快照自己的 index；同一任务并发跑也各有各的。
+fn scratch_index(git_dir: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    git_dir.join(format!(
+        ".diff-index-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ))
 }
 
 fn snapshot_dir(data_dir: &Path, task: &Task) -> PathBuf {
@@ -250,16 +277,42 @@ fn start_line_count(snapshot: &RootSnapshot, path: &Path) -> Option<i64> {
 }
 
 /// 交付时：开始快照 vs 当前工作树；每个文件一行 +/−，Office 只标改了。
+///
+/// 直接 `git diff <commit>` 只看 index 里认识的路径：任务新建的文件（没 add 过）不会出现。
+/// 这里用一份一次性的 index 把当前工作树 add 进来，再和开始 commit 比——新建、删掉、
+/// 命令改的都在；用完删掉这份 index，不动快照自己的 index（恢复还要用它）。
 pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
     let mut summary = DiffSummary::default();
     for snapshot in load_manifest(data_dir, task) {
         if !snapshot.root.exists() || !snapshot.git_dir.exists() {
             continue;
         }
+        let index = scratch_index(&snapshot.git_dir);
+        let _ = std::fs::remove_file(&index);
+        let mut add = git_command(&snapshot.git_dir, &snapshot.root);
+        add.env("GIT_INDEX_FILE", &index).args(["add", "-A", "--", "."]);
+        if run(&mut add).is_err() {
+            let _ = std::fs::remove_file(&index);
+            continue;
+        }
         // name-status 判「开始快照里有没有」；numstat 给 +/−。
         let mut statuses = git_command(&snapshot.git_dir, &snapshot.root);
-        statuses.args(["diff", "--name-status", "--no-renames", &snapshot.start, "--"]);
-        let Ok(status_text) = run(&mut statuses) else {
+        statuses.env("GIT_INDEX_FILE", &index).args([
+            "diff",
+            "--cached",
+            "--name-status",
+            "--no-renames",
+            &snapshot.start,
+            "--",
+        ]);
+        let status_text = run(&mut statuses);
+        let mut command = git_command(&snapshot.git_dir, &snapshot.root);
+        command
+            .env("GIT_INDEX_FILE", &index)
+            .args(["diff", "--cached", "--numstat", &snapshot.start, "--"]);
+        let output = run(&mut command);
+        let _ = std::fs::remove_file(&index);
+        let (Ok(status_text), Ok(output)) = (status_text, output) else {
             continue;
         };
         let mut status_by_path = std::collections::HashMap::new();
@@ -269,11 +322,6 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
                 status_by_path.insert(path.to_owned(), status.chars().next().unwrap_or('M'));
             }
         }
-        let mut command = git_command(&snapshot.git_dir, &snapshot.root);
-        command.args(["diff", "--numstat", &snapshot.start, "--"]);
-        let Ok(output) = run(&mut command) else {
-            continue;
-        };
         for line in output.lines() {
             let mut parts = line.split('\t');
             let Some(additions) = parts.next() else {
@@ -619,6 +667,56 @@ two
             .map(|file| file.path.as_str())
             .collect();
         assert_eq!(attention, vec!["full.txt", "gone.txt"]);
+    }
+
+    #[test]
+    fn diff_includes_a_file_created_after_the_start_snapshot() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("kept.txt"), "one\n").unwrap();
+        let store = tasks::Store::open(data.path().join("tasks.db")).unwrap();
+        let task = store
+            .create_task_with(
+                tasks::NewTask {
+                    title: "新建文件".to_owned(),
+                    requirement: "命令新建一个文件".to_owned(),
+                    dod: "差异里有它".to_owned(),
+                    cwd: root.path().to_path_buf(),
+                    conversation: tasks::ConversationId::new("new-file-test"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    authorized: None,
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                },
+                tasks::TaskPolicy {
+                    // 写集就是 cwd：只拍一次根，不重复算两遍。
+                    write_scope: Some(root.path().to_string_lossy().into_owned()),
+                    worktree: false,
+                    bash: true,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        begin(data.path(), &task).expect("开始快照");
+        // 没在快照 index 里出现过的新文件也要算进交付差异（git diff <commit> 本身不会列它）。
+        std::fs::write(root.path().join("created.txt"), "new\n").unwrap();
+        let diff = diff_from_start(data.path(), &task);
+        assert_eq!(
+            diff.files
+                .iter()
+                .map(|file| (file.path.as_str(), file.additions, file.deletions))
+                .collect::<Vec<_>>(),
+            vec![("created.txt", 1, 0)],
+            "新文件只算一条：{diff:?}"
+        );
     }
 }
 

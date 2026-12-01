@@ -613,7 +613,7 @@ async fn a_worktree_task_runs_in_the_worktree_and_writes_only_there() {
         "清单相对工作树里的 cwd：{ready}"
     );
     assert_eq!(
-        ready["changed_line"], "改了 1 个文件（写入范围 app.py）",
+        ready["changed_line"], "改了 1 个文件 +1 −1",
         "{ready}"
     );
 }
@@ -778,7 +778,7 @@ async fn a_bash_write_task_card_notes_bash_and_lists_the_changes() {
     );
     assert_eq!(body["changed"], serde_json::json!(["a.py"]), "{body}");
     assert_eq!(
-        body["changed_line"], "改了 1 个文件（写入范围 .）",
+        body["changed_line"], "改了 1 个文件 +1 −0",
         "{body}"
     );
     assert_eq!(body["card_state"], "review", "{body}");
