@@ -36,6 +36,9 @@ pub struct FileDiff {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffSummary {
     pub files: Vec<FileDiff>,
+    /// 有一个根比不出来。files 可能为空或不全；调用方不能当「没有改动」，
+    /// 也不能据此出删掉/覆盖的提醒行。
+    pub failure: Option<String>,
 }
 
 impl DiffSummary {
@@ -64,9 +67,28 @@ impl DiffSummary {
         ))
     }
 
+    /// 结果卡/交付记录那一行：比不出来时先写「改动没比出来」；没有快照写「没有记录到改动的快照」。
+    /// 这两句不能互相顶替：前者是出错，后者是没拍过。
+    pub fn delivery_line(&self, has_start_snapshot: bool) -> String {
+        if self.failure.is_some() {
+            return "改动没比出来".to_owned();
+        }
+        if let Some(line) = self.changed_line() {
+            return line;
+        }
+        if has_start_snapshot {
+            "没有改动".to_owned()
+        } else {
+            "没有记录到改动的快照".to_owned()
+        }
+    }
+
     /// 结果卡提醒行的来源：开始快照里就有的文件被删掉、或整个内容被换掉。
-    /// 新建、追加、局部修改都不算。
+    /// 新建、追加、局部修改都不算。比不出来时不知道删没删，返回空。
     pub fn removed_or_overwritten(&self) -> Vec<&FileDiff> {
+        if self.failure.is_some() {
+            return Vec::new();
+        }
         self.files
             .iter()
             .filter(|file| file.deleted || file.overwritten)
@@ -386,14 +408,63 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
     let mut summary = DiffSummary::default();
     for snapshot in load_manifest(data_dir, task) {
         if !snapshot.root.exists() || !snapshot.git_dir.exists() {
+            summary.failure = Some(format!(
+                "{} 的快照或工作树不在了，比不出来",
+                snapshot.root.display()
+            ));
             continue;
         }
-        let index = scratch_index(&snapshot.git_dir);
-        drop(std::fs::remove_file(&index));
-        if add_all(&snapshot.git_dir, &snapshot.root, &index).is_err() {
-            drop(std::fs::remove_file(&index));
+        match compare_root(&snapshot, false) {
+            Ok(diff) => summary.files.extend(diff.files),
+            Err(error) => summary.failure = Some(error),
+        }
+    }
+    if summary.failure.is_some() {
+        summary.files.clear();
+    }
+    summary
+        .files
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    summary
+}
+
+/// 结果卡浮框：同一份开始快照对比，额外带每个文件的差异行。
+///
+/// 和交付记录用同一遍 add_all/name-status/numstat，只在浮框要时多跑一次 git diff 拿 patch。
+/// 有一个根比不出来就整份当失败：不拿半份差异糊弄，也不让调用方读成「没有改动」。
+pub fn diff_view_from_start(data_dir: &Path, task: &Task) -> crate::protocol::TaskDeliveryDiff {
+    let mut view = crate::protocol::TaskDeliveryDiff::default();
+    for snapshot in load_manifest(data_dir, task) {
+        if !snapshot.root.exists() || !snapshot.git_dir.exists() {
+            view.failure = Some(format!(
+                "{} 的快照或工作树不在了，比不出来",
+                snapshot.root.display()
+            ));
             continue;
         }
+        match compare_root(&snapshot, true) {
+            Ok(diff) => view.files.extend(diff.view_files),
+            Err(error) => view.failure = Some(error),
+        }
+    }
+    if view.failure.is_some() {
+        view.files.clear();
+    }
+    view.files.sort_by(|left, right| left.path.cmp(&right.path));
+    view
+}
+
+struct RootDiff {
+    files: Vec<FileDiff>,
+    view_files: Vec<crate::protocol::TaskDeliveryDiffFile>,
+}
+
+/// 一个根的一次对比；with_patch 时多拿 patch 给浮框用。
+fn compare_root(snapshot: &RootSnapshot, with_patch: bool) -> Result<RootDiff, String> {
+    let index = scratch_index(&snapshot.git_dir);
+    drop(std::fs::remove_file(&index));
+    let compared = (|| -> Result<(String, String, Option<String>), String> {
+        add_all(&snapshot.git_dir, &snapshot.root, &index)?;
         // name-status 判「开始快照里有没有」；numstat 给 +/−。
         let mut statuses = git_command(&snapshot.git_dir, &snapshot.root);
         statuses.env("GIT_INDEX_FILE", &index).args([
@@ -404,7 +475,7 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
             &snapshot.start,
             "--",
         ]);
-        let status_text = run(&mut statuses);
+        let status_text = run(&mut statuses)?;
         let mut command = git_command(&snapshot.git_dir, &snapshot.root);
         command.env("GIT_INDEX_FILE", &index).args([
             "diff",
@@ -413,64 +484,208 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
             &snapshot.start,
             "--",
         ]);
-        let output = run(&mut command);
-        drop(std::fs::remove_file(&index));
-        let (Ok(status_text), Ok(output)) = (status_text, output) else {
-            continue;
+        let output = run(&mut command)?;
+        let patch = if with_patch {
+            let mut command = git_command(&snapshot.git_dir, &snapshot.root);
+            command.env("GIT_INDEX_FILE", &index).args([
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-renames",
+                "--unified=3",
+                &snapshot.start,
+                "--",
+            ]);
+            Some(run(&mut command)?)
+        } else {
+            None
         };
-        let mut status_by_path = std::collections::HashMap::new();
-        for line in status_text.lines() {
-            let mut parts = line.split('\t');
-            if let (Some(status), Some(path)) = (parts.next(), parts.next()) {
-                status_by_path.insert(path.to_owned(), status.chars().next().unwrap_or('M'));
-            }
-        }
-        for line in output.lines() {
-            let mut parts = line.split('\t');
-            let Some(additions) = parts.next() else {
-                continue;
-            };
-            let Some(deletions) = parts.next() else {
-                continue;
-            };
-            let Some(path) = parts.next() else { continue };
-            let path = Path::new(path);
-            let binary = additions == "-" || deletions == "-";
-            let office = office_like(path);
-            let status = status_by_path
-                .get(path.to_string_lossy().as_ref())
-                .copied()
-                .unwrap_or('M');
-            let lines_deleted = if binary || office {
-                0
-            } else {
-                deletions.parse::<i64>().unwrap_or(0)
-            };
-            // 整个覆盖：开始那一版有几行，这次就删掉几行，且内容有增。
-            let overwritten = status == 'M'
-                && !binary
-                && !office
-                && lines_deleted > 0
-                && additions != "0"
-                && start_line_count(&snapshot, path) == Some(lines_deleted);
-            summary.files.push(FileDiff {
-                path: path.to_string_lossy().into_owned(),
-                additions: if binary || office {
-                    0
-                } else {
-                    additions.parse().unwrap_or(0)
-                },
-                deletions: lines_deleted,
-                binary: binary || office,
-                deleted: status == 'D',
-                overwritten,
-            });
+        Ok((status_text, output, patch))
+    })();
+    drop(std::fs::remove_file(&index));
+    let (status_text, output, patch) = compared?;
+    let mut status_by_path = std::collections::HashMap::new();
+    for line in status_text.lines() {
+        let mut parts = line.split('\t');
+        if let (Some(status), Some(path)) = (parts.next(), parts.next()) {
+            status_by_path.insert(path.to_owned(), status.chars().next().unwrap_or('M'));
         }
     }
-    summary
-        .files
-        .sort_by(|left, right| left.path.cmp(&right.path));
-    summary
+    let mut patches = patch.as_deref().map(parse_patch).unwrap_or_default();
+    let mut root = RootDiff {
+        files: Vec::new(),
+        view_files: Vec::new(),
+    };
+    for line in output.lines() {
+        let mut parts = line.split('\t');
+        let Some(additions) = parts.next() else {
+            continue;
+        };
+        let Some(deletions) = parts.next() else {
+            continue;
+        };
+        let Some(path) = parts.next() else { continue };
+        let path = Path::new(path);
+        let binary = additions == "-" || deletions == "-";
+        let office = office_like(path);
+        let status = status_by_path
+            .get(path.to_string_lossy().as_ref())
+            .copied()
+            .unwrap_or('M');
+        let lines_deleted = if binary || office {
+            0
+        } else {
+            deletions.parse::<i64>().unwrap_or(0)
+        };
+        // 整个覆盖：开始那一版有几行，这次就删掉几行，且内容有增。
+        let overwritten = status == 'M'
+            && !binary
+            && !office
+            && lines_deleted > 0
+            && additions != "0"
+            && start_line_count(snapshot, path) == Some(lines_deleted);
+        let file = FileDiff {
+            path: path.to_string_lossy().into_owned(),
+            additions: if binary || office {
+                0
+            } else {
+                additions.parse().unwrap_or(0)
+            },
+            deletions: lines_deleted,
+            binary: binary || office,
+            deleted: status == 'D',
+            overwritten,
+        };
+        if with_patch {
+            let lines = if file.binary {
+                Vec::new()
+            } else {
+                patches.remove(&file.path).unwrap_or_default()
+            };
+            root.view_files.push(crate::protocol::TaskDeliveryDiffFile {
+                path: file.path.clone(),
+                is_new: status == 'A',
+                deleted: file.deleted,
+                binary: file.binary,
+                added: file.additions,
+                removed: file.deletions,
+                lines,
+            });
+        }
+        root.files.push(file);
+    }
+    Ok(root)
+}
+
+/// 把统一 diff 拆成每个文件的逐行差异；只给浮框画，不参与 +/− 和提醒行判断。
+fn parse_patch(
+    text: &str,
+) -> std::collections::HashMap<String, Vec<crate::protocol::TaskDeliveryDiffLine>> {
+    let mut files: std::collections::HashMap<String, Vec<crate::protocol::TaskDeliveryDiffLine>> =
+        std::collections::HashMap::new();
+    let mut current: Option<String> = None;
+    let mut old_path: Option<String> = None;
+    let mut old_line = 0i64;
+    let mut new_line = 0i64;
+    for raw in text.split('\n') {
+        if raw.starts_with("diff --git ") {
+            current = None;
+            old_path = None;
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix("--- ") {
+            old_path = (rest != "/dev/null").then(|| patch_path(rest));
+            continue;
+        }
+        if let Some(rest) = raw.strip_prefix("+++ ") {
+            let path = if rest == "/dev/null" {
+                old_path.clone()
+            } else {
+                Some(patch_path(rest))
+            };
+            if let Some(path) = path {
+                files.entry(path.clone()).or_default();
+                current = Some(path);
+            }
+            continue;
+        }
+        let Some(path) = current.as_ref() else {
+            continue;
+        };
+        if raw.starts_with("@@ ") {
+            if let Some((old, new)) = hunk_start(raw) {
+                old_line = old;
+                new_line = new;
+            }
+            files
+                .entry(path.clone())
+                .or_default()
+                .push(diff_line("hunk", raw.to_owned(), None));
+            continue;
+        }
+        if raw.starts_with('\\') {
+            continue;
+        }
+        let Some(prefix) = raw.as_bytes().first().copied() else {
+            continue;
+        };
+        let text = &raw[1..];
+        let entry = files.entry(path.clone()).or_default();
+        match prefix {
+            b'+' => {
+                entry.push(diff_line("add", text.to_owned(), Some(new_line)));
+                new_line += 1;
+            }
+            b'-' => {
+                entry.push(diff_line("del", text.to_owned(), Some(old_line)));
+                old_line += 1;
+            }
+            b' ' => {
+                entry.push(diff_line("ctx", text.to_owned(), Some(new_line)));
+                old_line += 1;
+                new_line += 1;
+            }
+            _ => {}
+        }
+    }
+    files
+}
+
+fn diff_line(
+    kind: &str,
+    text: String,
+    number: Option<i64>,
+) -> crate::protocol::TaskDeliveryDiffLine {
+    crate::protocol::TaskDeliveryDiffLine {
+        kind: kind.to_owned(),
+        text,
+        number,
+    }
+}
+
+fn hunk_start(header: &str) -> Option<(i64, i64)> {
+    let mut parts = header.split(' ');
+    parts.next()?;
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    Some((
+        old.split(',').next()?.parse().ok()?,
+        new.split(',').next()?.parse().ok()?,
+    ))
+}
+
+fn patch_path(value: &str) -> String {
+    let value = value.trim_end_matches('\t');
+    let value = value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(value);
+    value
+        .strip_prefix("a/")
+        .or_else(|| value.strip_prefix("b/"))
+        .unwrap_or(value)
+        .to_owned()
 }
 
 /// 写类工具/bash/后台 job 之前补拍一次，记下这一拍属于哪一轮。
@@ -605,6 +820,7 @@ mod tests {
                     overwritten: false,
                 },
             ],
+            ..DiffSummary::default()
         };
         assert_eq!(
             summary.changed_line().as_deref(),
@@ -622,6 +838,7 @@ mod tests {
                     deleted: false,
                     overwritten: false,
                 }],
+                ..DiffSummary::default()
             }
             .changed_line()
             .as_deref(),
@@ -835,6 +1052,72 @@ two
                 .collect::<Vec<_>>(),
             vec![("created.txt", 1, 0)],
             "新文件只算一条：{diff:?}"
+        );
+    }
+
+    #[test]
+    fn diff_view_lists_each_changed_line_with_its_line_number() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let store = tasks::Store::open(data.path().join("tasks.db")).unwrap();
+        let task = store
+            .create_task_with(
+                tasks::NewTask {
+                    title: "逐行差异".to_owned(),
+                    requirement: "改 a.txt".to_owned(),
+                    dod: "浮框看得到行".to_owned(),
+                    cwd: root.path().to_path_buf(),
+                    conversation: tasks::ConversationId::new("diff-view-test"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    authorized: None,
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                },
+                tasks::TaskPolicy {
+                    write_scope: Some(root.path().to_string_lossy().into_owned()),
+                    worktree: false,
+                    bash: true,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        begin(data.path(), &task).expect("开始快照");
+        std::fs::write(root.path().join("a.txt"), "one\nchanged\n").unwrap();
+        let view = diff_view_from_start(data.path(), &task);
+        assert!(view.failure.is_none(), "{view:?}");
+        assert_eq!(view.files.len(), 1, "{view:?}");
+        let file = &view.files[0];
+        assert_eq!(
+            (file.path.as_str(), file.added, file.removed),
+            ("a.txt", 1, 1)
+        );
+        assert!(
+            file.lines
+                .iter()
+                .any(|line| line.kind == "del" && line.text == "two" && line.number == Some(2)),
+            "{:?}",
+            file.lines
+        );
+        assert!(
+            file.lines.iter().any(|line| {
+                line.kind == "add" && line.text == "changed" && line.number == Some(2)
+            }),
+            "{:?}",
+            file.lines
+        );
+        assert!(
+            file.lines.iter().any(|line| line.kind == "hunk"),
+            "浮框要看得出分块：{:?}",
+            file.lines
         );
     }
 

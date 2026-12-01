@@ -311,15 +311,10 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
             .map(|file| file.path.clone())
             .collect::<Vec<_>>()
     });
-    let changed_line = task.write_scope.as_ref().map(|_| {
-        diff.changed_line().unwrap_or_else(|| {
-            if crate::snapshot::has_start_snapshot(data_dir, task) {
-                "没有改动".to_owned()
-            } else {
-                "没有记录到改动的快照".to_owned()
-            }
-        })
-    });
+    let changed_line = task
+        .write_scope
+        .as_ref()
+        .map(|_| diff.delivery_line(crate::snapshot::has_start_snapshot(data_dir, task)));
     let mut attention = if task.write_scope.is_some() {
         attention_of(&diff)
     } else {

@@ -265,16 +265,22 @@ impl TaskRuntime {
                 body["rule"] = json!(TASK_REPORT_RULE);
                 // 写任务的结果卡：写入范围、改动清单和固定一行。只有当前版本的 ready 报告
                 // 才给「待你核」的卡状态（阶段仍由 task.stage 报待检查）。
-                if let Some(scope) = crate::result_cards::write_scope_display(&task) {
-                    // 交付差异按开始快照和当前工作树比；命令改的也算。
-                    let diff = crate::snapshot::diff_from_start(&self.data_dir, &task);
-                    body["changed_line"] = json!(diff.changed_line().unwrap_or_else(|| {
-                        if crate::snapshot::has_start_snapshot(&self.data_dir, &task) {
-                            "没有改动".to_owned()
-                        } else {
-                            "没有记录到改动的快照".to_owned()
-                        }
-                    }));
+                // 交付差异按开始快照和当前工作树比；命令改的也算。只算一遍，浮框读同一份。
+                let diff = task
+                    .write_scope
+                    .as_ref()
+                    .map(|_| crate::snapshot::diff_from_start(&self.data_dir, &task));
+                if let Some(error) = diff.as_ref().and_then(|diff| diff.failure.as_deref()) {
+                    self.record_diff_failure(&task, report, error);
+                }
+                if let Some(scope) = crate::result_cards::write_scope_display(&task)
+                    && let Some(diff) = diff.as_ref()
+                {
+                    body["changed_line"] =
+                        json!(diff.delivery_line(crate::snapshot::has_start_snapshot(
+                            &self.data_dir,
+                            &task
+                        )));
                     body["changed"] = json!(
                         diff.files
                             .iter()
@@ -287,11 +293,13 @@ impl TaskRuntime {
                     }
                 }
                 // 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件（D197 ④），
-                // 加 task_report 的 outside（世界外没改、带建议）。卡上不列文件清单。
+                // 加 task_report 的 outside（世界外没改、带建议）。卡上不列文件清单；
+                // 差异比不出来时不知道删没删，removed_or_overwritten 返回空。
                 let mut attention = Vec::new();
-                if task.write_scope.is_some() {
-                    let diff = crate::snapshot::diff_from_start(&self.data_dir, &task);
-                    attention.extend(crate::delivery::attention_of(&diff));
+                if task.write_scope.is_some()
+                    && let Some(diff) = diff.as_ref()
+                {
+                    attention.extend(crate::delivery::attention_of(diff));
                 }
                 for change in &report.outside {
                     attention.push(crate::delivery::DeliveryAttention {
@@ -955,6 +963,37 @@ impl TaskRuntime {
             },
         };
         crate::sandbox_ops::orphans_left(task_id.as_str(), &fields, sweep);
+    }
+
+    /// 交付差异比不出来：照实记 ops（phase=diff），挂在这次 Attempt 的 trace 下。
+    /// 结果卡只说「改动没比出来」，不写「没有改动」，也不出删/覆盖提醒行。
+    fn record_diff_failure(&self, task: &Task, report: &Report, error: &str) {
+        let link = self
+            .store
+            .attempt_trace(&task.id, report.attempt_id)
+            .ok()
+            .flatten();
+        let span = format!("sandbox-diff:{}:{}", task.id.as_str(), report.id.as_str());
+        let fields = match link {
+            Some(link) => monitor::TraceFields {
+                trace_id: link.trace_id,
+                span_id: monitor::span_id_for_call(&span),
+                parent_span_id: link
+                    .dispatch_call_id
+                    .as_deref()
+                    .map(monitor::span_id_for_call),
+                task_id: Some(task.id.as_str().to_owned()),
+                origin_trace_id: link.origin_trace_id,
+            },
+            None => monitor::TraceFields {
+                trace_id: monitor::trace_id_for_attempt(task.id.as_str(), report.attempt_id.0),
+                span_id: monitor::span_id_for_call(&span),
+                parent_span_id: None,
+                task_id: Some(task.id.as_str().to_owned()),
+                origin_trace_id: None,
+            },
+        };
+        crate::sandbox_ops::snapshot_failed(task.id.as_str(), &fields, "diff", error);
     }
 
     /// ThinAgent 会话里最后一段助手文字（turn 结束时的最后回复）。

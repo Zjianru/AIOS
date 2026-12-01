@@ -421,9 +421,9 @@ test('bash 开关：打开后刷新还在；写任务 26 件、卡上说明；�
     await expect(section).toBeVisible({ timeout: 20_000 });
     const toggle = section.locator('[data-kind="bash-toggle"]');
     await expect(toggle).toHaveAttribute('aria-checked', 'false');
-    // 提醒照 spec 原文。
+    // 提醒照原型：任务的世界 + D85 的自担后果。
     await expect(section).toContainText(
-      '打开以后，写任务的 ThinAgent 能跑任意命令；命令也只写得到任务的世界（自己的目录或项目工作树，加写集），读不受限，想改世界外的写进交付的 outside。',
+      '打开以后，写任务的 ThinAgent 能跑任意命令；命令也只写得到任务的世界（自己的目录或项目工作树，加写集），读不受限，想改世界外的写进交付的 outside。改动和后果由你自己承担。',
     );
     await toggle.click();
     await expect(toggle).toHaveAttribute('aria-checked', 'true');

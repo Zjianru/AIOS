@@ -44,6 +44,18 @@ test('Office 生成：任务出 xlsx，结果卡和交付记录可点开预览�
     await expect(card.locator('[data-kind="office-deliverable"]')).toBeVisible({ timeout: 30_000 });
     await expect(card.locator('[data-kind="no-visual-check"]')).toContainText('未做视觉自检');
 
+    // 改动浮框里 Office 只写「改了」，不出逐行差异。
+    const changed = card.locator('[data-kind="task-diff"]');
+    await expect(changed).toContainText(/改了 \d+ 个文件/);
+    await changed.click();
+    const pop = page.locator('[data-kind="task-diff-pop"]');
+    await expect(pop).toBeVisible();
+    await expect(pop.locator('[data-kind="task-diff-office"]')).toHaveCount(1);
+    await expect(pop.locator('[data-kind="task-diff-office"]')).toContainText(
+      'Office 文件，只说改了',
+    );
+    await expect(pop.locator('[data-kind="task-diff-file"]')).toHaveCount(0);
+
     const task = taskRow(fixture, '给 hello.txt 旁边的团队做一张水果表');
     const generated = path.join(
       fixture.dataDir,

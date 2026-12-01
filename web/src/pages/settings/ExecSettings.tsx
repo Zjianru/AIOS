@@ -206,7 +206,7 @@ export function ExecSettings() {
       </Row>
       <Row
         title="默认角色可以跑命令（bash）"
-        hint="默认关。打开以后，写任务的 ThinAgent 能跑任意命令；命令也只写得到任务的世界（自己的目录或项目工作树，加写集），读不受限，想改世界外的写进交付的 outside。只影响以后派的任务。"
+        hint="默认关。打开以后，写任务的 ThinAgent 能跑任意命令；命令也只写得到任务的世界（自己的目录或项目工作树，加写集），读不受限，想改世界外的写进交付的 outside。改动和后果由你自己承担。只影响以后派的任务。"
       >
         <Switch
           checked={bash}

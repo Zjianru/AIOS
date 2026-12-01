@@ -19,8 +19,12 @@ impl TaskRuntime {
             .store
             .guarding_gate(&task.id)
             .map_err(|error| ServiceError::TaskUnavailable(format!("门任务读不出来：{error}")))?;
+        let diff = request
+            .include_diff
+            .then(|| crate::snapshot::diff_view_from_start(&self.data_dir, &task));
         Ok(crate::protocol::TaskDeliveryResponse {
             delivery: crate::delivery::delivery_for(&self.data_dir, &task, gate.as_ref()),
+            diff,
         })
     }
 

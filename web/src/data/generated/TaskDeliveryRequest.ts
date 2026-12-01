@@ -3,4 +3,8 @@
 /**
  * T058：读一份交付记录；不挂 TaskRead，因为它只在需要时读一次。
  */
-export type TaskDeliveryRequest = { taskId: string, };
+export type TaskDeliveryRequest = { taskId: string,
+/**
+ * 结果卡浮框要逐文件差异时才读；交付记录和页面轮询不带它。
+ */
+includeDiff: boolean, };

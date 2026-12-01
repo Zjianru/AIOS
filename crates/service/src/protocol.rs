@@ -1121,6 +1121,9 @@ pub struct TaskReadResponse {
 pub struct TaskDeliveryRequest {
     #[serde(rename = "taskId")]
     pub task_id: String,
+    /// 结果卡浮框要逐文件差异时才读；交付记录和页面轮询不带它。
+    #[serde(rename = "includeDiff", default)]
+    pub include_diff: bool,
 }
 
 /// T058：交付记录；门任务、总任务、还没交过 Ready 的任务返回 None。
@@ -1128,6 +1131,42 @@ pub struct TaskDeliveryRequest {
 pub struct TaskDeliveryResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<crate::delivery::DeliveryRecord>,
+    /// includeDiff 时的逐文件差异；交付记录类型和页面那块不变。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<TaskDeliveryDiff>,
+}
+
+/// 结果卡浮框的差异：和交付记录同一份开始快照对比，前端只画不另算。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDeliveryDiff {
+    pub files: Vec<TaskDeliveryDiffFile>,
+    /// 有一处比不出来：只写这句话，不写「没有改动」，也不出提醒行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+/// 一个文件的差异；Office/二进制只标「改了」，没有行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDeliveryDiffFile {
+    pub path: String,
+    pub is_new: bool,
+    pub deleted: bool,
+    pub binary: bool,
+    pub added: i64,
+    pub removed: i64,
+    pub lines: Vec<TaskDeliveryDiffLine>,
+}
+
+/// 差异的一行：add / del / ctx / hunk；number 是旧/新文件里的行号。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDeliveryDiffLine {
+    pub kind: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<i64>,
 }
 
 /// T055：读一份工作快照；没有参数（窗口用浏览器本地时间算）。
@@ -3026,18 +3065,22 @@ pub struct SkillFileReadView {
 ///   lastFailure（只增字段，旧页忽略）。
 /// - 56：里程碑门检查事实（D183/D184）——TaskReadGate.checks 版本链、检查项；
 ///   TaskReadGateCheck 加 kind/text/passed（只增可选字段，旧页忽略）。
+/// - 57：file-reveal 请求/响应；MonitorSnapshotResponse 加 project_rings（只增字段，旧页忽略）。
+/// - 58：MonitorSnapshotResponse 加 personalRings（个人任务的环；只增字段，旧页忽略）。
 /// - 59：RewindApplied 加 files（恢复文件后的照实说明；只增可选字段，旧页忽略）。
 /// - 60：RewindRequest 加 taskId（任务对话的双 Esc 恢复连文件一起退；只增可选字段，
 ///   旧页忽略，根会话不带它）。
-/// - 61：能力页读口——skill-list / skill-read / skill-file-read；只增，旧页忽略。
-/// - 62：能力页上游决定——skill-upstream-decide；只增，旧页忽略。
-/// - 63：能力页导入/复制版写命令——skill-import-read / skill-import-file-read /
+/// - 61：TaskDeliveryRequest 加 includeDiff、TaskDeliveryResponse 加 diff（结果卡浮框读同一份
+///   开始快照的逐文件差异；只增可选字段，旧页忽略）。
+/// - 62：能力页读口——skill-list / skill-read / skill-file-read；只增，旧页忽略。
+/// - 63：能力页上游决定——skill-upstream-decide；只增，旧页忽略。
+/// - 64：能力页导入/复制版写命令——skill-import-read / skill-import-file-read /
 ///   skill-import-install / skill-copy-change / skill-copy-undo；skill-upstream-decide
 ///   加 requestId 幂等和 needs_pin 结果。只增，旧页忽略。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 63;
+pub const PROTOCOL_VERSION: u64 = 64;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
