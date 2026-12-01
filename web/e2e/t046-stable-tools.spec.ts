@@ -26,6 +26,8 @@ const KIND_FULL = [
   'aios_query',
   'propose_action',
   'project_create',
+  'skill_import_fetch',
+  'skill_import_draft',
   'vision_describe',
   'vision_bootstrap',
   'vision_ground',
@@ -77,6 +79,8 @@ const KIND_FULL_WITH_KEY = [
   'aios_query',
   'propose_action',
   'project_create',
+  'skill_import_fetch',
+  'skill_import_draft',
   'web_search_sources',
   'web_search',
   'web_fetch',
@@ -196,7 +200,7 @@ async function allToolNames(
   );
 }
 
-test('Kind：无 Exa key 时全量 45（不含 web_* / write / edit / bash / job_*）', async ({ page, request }) => {
+test('Kind：无 Exa key 时全量 47（不含 web_* / write / edit / bash / job_*）', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ routeModel: 'replay-uncatalogued-model' });
   try {
@@ -250,7 +254,7 @@ test('ThinAgent：无 Exa key 时只读全量 23（不含 web_*），跨请求�
   }
 });
 
-test('存了 Exa key：Kind 48 / ThinAgent 26，含 web_*（D73 key 后出现）', async ({ page, request }) => {
+test('存了 Exa key：Kind 50 / ThinAgent 26，含 web_*（D73 key 后出现）', async ({ page, request }) => {
   test.setTimeout(180_000);
   const fixture = await startKernelFixture({
     taskResult: 'live',
