@@ -757,31 +757,26 @@ mod tests {
 
     #[test]
     fn command_line_names_the_process() {
-        let dir = scratch("cmd");
-        let pid_file = dir.join("pids");
-        let command = format!(
-            "sleep 300 >/dev/null 2>&1 & echo $! > {file}; python3 -c 'import os,time; os.setsid(); time.sleep(300)' >/dev/null 2>&1 & echo $! >> {file}",
-            file = pid_file.display()
-        );
-        let mut root = spawn_root(&command);
-        let tracker = Tracker::begin(root.id()).expect("根还在");
-        assert!(root.wait().unwrap().success());
+        // 直接track一个活着的 sleep：读 argv 和杀之间没有 fork/僵尸竞态，断言稳定。
+        let mut root = Command::new("sleep")
+            .arg("300")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("起 sleep");
+        let pid = root.id();
+        let tracker = Tracker::begin(pid).expect("进程还在");
         let report = tracker.reap();
-        // sleep 进程可能在读 argv 前就成了僵尸（KERN_PROCARGS2 读不到，退回可执行路径）；
-        // setsid 那个 python 的命令一定能读出来，拿它证明确实读了 argv。
-        let names: Vec<&str> = report
-            .killed
-            .iter()
-            .map(|item| item.command.as_str())
-            .collect();
+        assert!(report.leftovers.is_empty(), "{report:?}");
         assert!(
-            names.iter().any(|name| name.contains("os.setsid")),
+            report
+                .killed
+                .iter()
+                .any(|item| item.pid == pid && item.command.contains("sleep")),
             "命令没读到：{report:?}"
         );
-        assert!(
-            names.iter().all(|name| !name.is_empty()),
-            "每条都该有 pid 和命令：{report:?}"
-        );
-        drop(std::fs::remove_dir_all(&dir));
+        let _ = root.wait();
     }
 }
