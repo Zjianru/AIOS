@@ -552,6 +552,7 @@ async fn executable_checks_run_by_program_before_the_reviewer() {
     let Response::TaskDelivery(read) = host
         .dispatch(Call::TaskDelivery(service::TaskDeliveryRequest {
             task_id: guarded.id.as_str().to_owned(),
+            include_diff: false,
         }))
         .await
         .expect("交付记录")

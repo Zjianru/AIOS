@@ -50,6 +50,7 @@ async fn delivery_of(fixture: &Fixture, task: &Task) -> Option<service::Delivery
         .host
         .dispatch(Call::TaskDelivery(TaskDeliveryRequest {
             task_id: task.id.as_str().to_owned(),
+            include_diff: false,
         }))
         .await
         .expect("task-delivery");

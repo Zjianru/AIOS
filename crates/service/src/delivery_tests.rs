@@ -581,6 +581,56 @@ fn delivery_attention_names_removed_and_fully_overwritten_files() {
 }
 
 #[test]
+fn a_failed_diff_never_reads_as_no_change_or_a_removal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, store) = open();
+    let cwd = dir.path().join("world");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("gone.txt"), "gone\n").unwrap();
+    let task = first_child(&store, &cwd, true);
+    let snapshots = crate::snapshot::begin(dir.path(), &task).expect("开始快照");
+    // 正常情况下，删掉开始就有的文件会出一条「删掉了」提醒。
+    std::fs::remove_file(cwd.join("gone.txt")).unwrap();
+    record(
+        &store,
+        &task,
+        ReportState::Ready,
+        ReportOrigin::Agent,
+        "改完了",
+        T0 + 2,
+    );
+
+    // 造一次 add_all 失败：影子 git 只读，一次性 index 建不出来。
+    let mut permissions = Vec::new();
+    for snapshot in &snapshots {
+        let original = std::fs::metadata(&snapshot.git_dir).unwrap().permissions();
+        std::fs::set_permissions(&snapshot.git_dir, std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        permissions.push((snapshot.git_dir.clone(), original));
+    }
+    let task = store.task(&task.id).unwrap().unwrap();
+    let record = delivery_for(dir.path(), &task, None).expect("有交付记录");
+    for (git_dir, original) in permissions {
+        std::fs::set_permissions(git_dir, original).unwrap();
+    }
+
+    assert_eq!(
+        record.what.changed_line.as_deref(),
+        Some("改动没比出来"),
+        "差异比不出来不能写「没有改动」"
+    );
+    assert!(
+        record.what.attention.is_empty(),
+        "比不出来就不知道删没删，不能出提醒行：{:?}",
+        record.what.attention
+    );
+    assert!(!record.text().contains("删掉了"), "{}", record.text());
+    assert!(!record.text().contains("整个覆盖了"), "{}", record.text());
+    assert!(!record.text().contains("没有改动"), "{}", record.text());
+}
+
+#[test]
 fn gate_tasks_and_tasks_without_ready_have_no_delivery() {
     let (dir, store) = open();
     let (guarded, gate) = gate_graph(&store, dir.path(), false);

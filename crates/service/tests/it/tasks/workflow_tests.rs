@@ -246,6 +246,7 @@ async fn task_report_outside_is_stored_with_path_and_suggestion() {
         .host
         .dispatch(Call::TaskDelivery(TaskDeliveryRequest {
             task_id: task.id.as_str().to_owned(),
+            include_diff: false,
         }))
         .await
         .expect("task-delivery");
