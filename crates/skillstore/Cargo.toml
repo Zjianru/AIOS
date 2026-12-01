@@ -1,0 +1,19 @@
+[package]
+name = "skillstore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+# 整份 sha256 与项目目录名。ring 已在 Cargo.lock（tools 用它算 spill 目录名），
+# Apache-2.0/ISC，macOS 与 Linux 都能用，不引新锁。
+ring = "0.17"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
