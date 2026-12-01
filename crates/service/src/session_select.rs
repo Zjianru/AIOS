@@ -99,17 +99,17 @@ impl RootHost {
                     .map(|elapsed| elapsed.as_millis())
                     .unwrap_or(0);
                 let rpc = format!("model-selection:{stamp}");
-                let appended = host
-                    .agent()
-                    .append_event(session::EventKind::UserMessage {
-                        turn: 1,
-                        step: 0,
-                        message: model::UserMessage::text_with_request_id(&text, &rpc)
-                            .as_program("follow-up")
-                            .into_message(),
-                    })
+                // T131.1：走生产发送路径（和别的程序消息同一条路），不手填 turn；
+                // turn 由 agent 按真实轮次记，trace 父落在当轮。Inject 不唤醒回复。
+                let sent = host
+                    .send_message(
+                        &rpc,
+                        model::UserMessage::text_with_request_id(&text, &rpc)
+                            .as_program("inject"),
+                        crate::protocol::DeliveryMode::Inject,
+                    )
                     .await;
-                if let Err(error) = appended {
+                if let Err(error) = sent {
                     eprintln!("模型选择备注没追加进 Kind 会话：{error}");
                 }
             }

@@ -59,7 +59,7 @@ pub(crate) fn build(
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_file() {
+                if !packable_log(&path) {
                     continue;
                 }
                 let Ok(meta) = entry.metadata() else { continue };
@@ -106,6 +106,16 @@ fn add(
     zip.write_all(&bytes).map_err(zip_error)?;
     files.push(entry);
     Ok(())
+}
+
+/// T131.1：能进诊断包的监控文件——端点令牌文件一律不进（正常已挪出 monitor，
+/// 旧版本留下的也挡一层）。
+fn packable_log(path: &Path) -> bool {
+    path.is_file()
+        && !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("endpoint-"))
 }
 
 fn zip_error(error: impl std::fmt::Display) -> ServiceError {
@@ -230,5 +240,24 @@ mod reveal_tests {
         let file = directory.path().join("deliverable.md");
         std::fs::write(&file, b"x").unwrap();
         assert_eq!(validated_reveal_path(file.to_str().unwrap()).unwrap(), file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_packing_skips_the_ops_endpoint_token_file() {
+        let data = tempfile::tempdir().unwrap();
+        let logs = data.path().join("monitor");
+        std::fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("2026-12-01-1.jsonl");
+        std::fs::write(&log, "{}\n").unwrap();
+        let endpoint = logs.join("endpoint-123.json");
+        std::fs::write(&endpoint, "{\"token\":\"secret\"}").unwrap();
+        assert!(packable_log(&log), "普通监控日志进包");
+        assert!(!packable_log(&endpoint), "端点令牌文件不进包");
+        assert!(!packable_log(&logs), "目录不当文件");
     }
 }

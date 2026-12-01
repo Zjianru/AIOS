@@ -419,3 +419,71 @@ fn repeated_session_model_emits_model_select_event() {
         true
     );
 }
+
+#[test]
+fn otel_usage_fields_and_core_cost_follow_the_contract() {
+    let data = tempfile::tempdir().expect("数据目录");
+    let cwd = tempfile::tempdir().expect("工作目录");
+    let (mut store, _session_id) = kind_session(data.path(), cwd.path());
+    let monitor = monitor::Monitor::open_with_capacity(data.path(), 1024).expect("监控");
+    wire_ledger(&monitor, &mut store);
+    monitor::set_usage_cost_fn(Some(std::sync::Arc::new(
+        |_provider: &str, _model: &str, _usage: &serde_json::Value| Some(0.25),
+    )));
+    store
+        .append(&[
+            EventKind::TurnStart { turn: 1 },
+            EventKind::StepStart { turn: 1, step: 1 },
+            assistant(
+                1,
+                1,
+                Some(Usage {
+                    input_tokens: Some(1_000),
+                    output_tokens: Some(10),
+                    cache_read_input_tokens: Some(400),
+                    cache_creation_input_tokens: Some(100),
+                }),
+                Some(500),
+            ),
+            EventKind::StepEnd { turn: 1, step: 1 },
+            EventKind::TurnEnd {
+                turn: 1,
+                reason: TurnEndReason::Completed,
+            },
+        ])
+        .expect("带花费的一轮");
+    // 内核没给价（未知）时记录不带 aios.cost.usd，不补 0。
+    monitor::set_usage_cost_fn(None);
+    store
+        .append(&[
+            EventKind::TurnStart { turn: 2 },
+            EventKind::StepStart { turn: 2, step: 1 },
+            assistant(2, 1, None, None),
+            EventKind::StepEnd { turn: 2, step: 1 },
+            EventKind::TurnEnd {
+                turn: 2,
+                reason: TurnEndReason::Completed,
+            },
+        ])
+        .expect("无价的一轮");
+    monitor.shutdown();
+    let records = read_monitor(data.path());
+    let chat: Vec<_> = ledger(&records)
+        .into_iter()
+        .filter(|record| record["attributes"]["gen_ai.operation.name"] == "chat")
+        .collect();
+    assert_eq!(chat.len(), 2, "{chat:?}");
+    let attrs = &chat[0]["attributes"];
+    // input_tokens 含缓存读写；缓存两项照旧分列。
+    assert_eq!(attrs["gen_ai.usage.input_tokens"], 1_500, "{attrs}");
+    assert_eq!(attrs["gen_ai.usage.cache_read.input_tokens"], 400);
+    assert_eq!(attrs["gen_ai.usage.cache_creation.input_tokens"], 100);
+    // 非 OTel 字段用 aios.*；response.model 来自响应消息的模型。
+    assert_eq!(attrs["aios.request.at"], 500);
+    assert!(attrs.get("aios.request.duration_ms").is_some(), "{attrs}");
+    assert!(attrs.get("requestAt").is_none(), "{attrs}");
+    assert_eq!(attrs["gen_ai.response.model"], "MiniMax-M2");
+    // 花费只由内核算好带进来；未知不带字段。
+    assert_eq!(attrs["aios.cost.usd"], 0.25);
+    assert!(chat[1]["attributes"].get("aios.cost.usd").is_none(), "未知不带");
+}

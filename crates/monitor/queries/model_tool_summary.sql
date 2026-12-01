@@ -1,7 +1,7 @@
 -- SQL 查询 3：按模型和工具汇总耗时与花费。
--- 用法：AIOS_MONITOR_DIR=<数据目录>/monitor AIOS_CATALOG=crates/model/src/catalog/snapshot.json duckdb < model_tool_summary.sql
--- 价来自 crates/model/src/catalog/snapshot.json（models.dev 快照；美元/百万 token）。
--- catalog 没有这个模型的价格、或工具行（工具没有价格）时，花费列写「未知」，不补 0。
+-- 用法：AIOS_MONITOR_DIR=<数据目录>/monitor duckdb < model_tool_summary.sql
+-- T131.1：花费只由内核（统计时按用户单价/目录价）算好，记录带 aios.cost.usd；
+-- 这里只求和。未知（没有字段/没价）写「未知」，不补 0。工具行没有价格。
 WITH events AS (
   SELECT *
   FROM read_json(
@@ -15,11 +15,13 @@ chat AS (
   SELECT
     json_extract_string(attributes, '$."gen_ai.provider.name"') AS provider,
     json_extract_string(attributes, '$."gen_ai.request.model"') AS model,
+    -- OTel：input_tokens 是输入合计，含缓存读/写；缓存两项照旧分列。
     CAST(json_extract(attributes, '$."gen_ai.usage.input_tokens"') AS BIGINT) AS input_tokens,
     CAST(json_extract(attributes, '$."gen_ai.usage.output_tokens"') AS BIGINT) AS output_tokens,
     CAST(json_extract(attributes, '$."gen_ai.usage.cache_read.input_tokens"') AS BIGINT) AS cache_read_tokens,
     CAST(json_extract(attributes, '$."gen_ai.usage.cache_creation.input_tokens"') AS BIGINT) AS cache_write_tokens,
-    CAST(json_extract(attributes, '$."gen_ai.request.duration_ms"') AS BIGINT) AS duration_ms
+    CAST(json_extract(attributes, '$."aios.request.duration_ms"') AS BIGINT) AS duration_ms,
+    CAST(json_extract(attributes, '$."aios.cost.usd"') AS DOUBLE) AS cost_usd
   FROM events
   WHERE json_extract_string(attributes, '$."gen_ai.operation.name"') = 'chat'
 ),
@@ -32,21 +34,10 @@ models AS (
     sum(output_tokens) AS output_tokens,
     sum(cache_read_tokens) AS cache_read_tokens,
     sum(cache_write_tokens) AS cache_write_tokens,
-    sum(duration_ms) AS duration_ms
+    sum(duration_ms) AS duration_ms,
+    sum(cost_usd) AS cost_usd
   FROM chat
   GROUP BY provider, model
-),
-catalog AS (
-  SELECT
-    p.key AS provider,
-    m.key AS model,
-    CAST(json_extract(m.value, '$.cost.input') AS DOUBLE) AS price_input,
-    CAST(json_extract(m.value, '$.cost.output') AS DOUBLE) AS price_output,
-    CAST(json_extract(m.value, '$.cost.cache_read') AS DOUBLE) AS price_cache_read,
-    CAST(json_extract(m.value, '$.cost.cache_write') AS DOUBLE) AS price_cache_write
-  FROM read_json(getenv('AIOS_CATALOG')) t,
-       json_each(t.providers) p,
-       json_each(p.value->'models') m
 ),
 model_rows AS (
   SELECT
@@ -60,17 +51,10 @@ model_rows AS (
     m.cache_write_tokens,
     m.duration_ms,
     CASE
-      WHEN c.model IS NULL OR c.price_input IS NULL OR c.price_output IS NULL THEN '未知'
-      ELSE printf(
-        '%.6f',
-        coalesce(m.input_tokens, 0) / 1000000.0 * c.price_input
-        + coalesce(m.output_tokens, 0) / 1000000.0 * c.price_output
-        + coalesce(m.cache_read_tokens, 0) / 1000000.0 * coalesce(c.price_cache_read, 0)
-        + coalesce(m.cache_write_tokens, 0) / 1000000.0 * coalesce(c.price_cache_write, 0)
-      )
+      WHEN m.cost_usd IS NULL THEN '未知'
+      ELSE printf('%.6f', m.cost_usd)
     END AS cost_usd
   FROM models m
-  LEFT JOIN catalog c ON c.provider = m.provider AND c.model = m.model
 ),
 tool_rows AS (
   SELECT

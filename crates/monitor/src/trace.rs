@@ -471,18 +471,32 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
             if let Some((provider, model)) = &model_names {
                 attributes.insert("gen_ai.provider.name".to_owned(), json!(provider));
                 attributes.insert("gen_ai.request.model".to_owned(), json!(model));
-                attributes.insert("gen_ai.response.model".to_owned(), json!(model));
+            }
+            // T131.1（OTel）：response.model 只在响应真的给了模型时填。
+            if let Some((_, response_model)) = message_model(&event.kind) {
+                attributes.insert("gen_ai.response.model".to_owned(), json!(response_model));
             }
             if let Some(request_at) = request_at {
-                attributes.insert("requestAt".to_owned(), json!(request_at));
+                attributes.insert("aios.request.at".to_owned(), json!(request_at));
                 attributes.insert(
-                    "gen_ai.request.duration_ms".to_owned(),
+                    "aios.request.duration_ms".to_owned(),
                     json!(event.time.saturating_sub(*request_at)),
                 );
             }
             if let Some(usage) = usage {
+                // T131.1（OTel）：input_tokens 是输入合计，含缓存读/写；缓存两项照旧分列。
+                let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+                let cache_write = usage.cache_creation_input_tokens.unwrap_or(0);
+                let total_input = usage
+                    .input_tokens
+                    .map(|input| input + cache_read + cache_write)
+                    .or_else(|| {
+                        (cache_read + cache_write > 0).then_some(cache_read + cache_write)
+                    });
+                if let Some(tokens) = total_input {
+                    attributes.insert("gen_ai.usage.input_tokens".to_owned(), json!(tokens));
+                }
                 for (otel, value) in [
-                    ("gen_ai.usage.input_tokens", usage.input_tokens),
                     ("gen_ai.usage.output_tokens", usage.output_tokens),
                     (
                         "gen_ai.usage.cache_read.input_tokens",
@@ -497,6 +511,14 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
                         attributes.insert(otel.to_owned(), json!(tokens));
                     }
                 }
+                // T131.1：花费只由内核算（用户单价/目录价在内核），未知不带。
+                if let Some((provider, model)) = &model_names {
+                    if let Ok(usage_value) = serde_json::to_value(usage) {
+                        if let Some(cost) = crate::usage_cost(provider, model, &usage_value) {
+                            attributes.insert("aios.cost.usd".to_owned(), json!(cost));
+                        }
+                    }
+                }
             }
             if let Some(effort) = effort {
                 attributes.insert("gen_ai.request.reasoning_effort".to_owned(), json!(effort));
@@ -509,9 +531,9 @@ pub fn enrich(session_id: &str, event: &session::Event, attributes: &mut Map<Str
                 attributes.insert("gen_ai.request.model".to_owned(), json!(model));
             }
             if let Some(request_at) = request_at {
-                attributes.insert("requestAt".to_owned(), json!(request_at));
+                attributes.insert("aios.request.at".to_owned(), json!(request_at));
                 attributes.insert(
-                    "gen_ai.request.duration_ms".to_owned(),
+                    "aios.request.duration_ms".to_owned(),
                     json!(event.time.saturating_sub(*request_at)),
                 );
             }

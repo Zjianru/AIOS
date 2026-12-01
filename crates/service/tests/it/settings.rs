@@ -1306,13 +1306,12 @@ async fn 换模型在会话末尾追加当前模型和强度且旧前缀不变()
     assert!(after.len() > before.len(), "换选择要在会话末尾追加");
     assert_eq!(&after[..before.len()], before.as_slice(), "旧消息前缀不动");
     let last = after.last().expect("最后一条");
-    let session::EventKind::UserMessage { message, .. } = &last.kind else {
-        panic!("末条应是程序消息，实际 {:?}", last.kind);
+    // T131.1：走真实发送路径后，日志里是 InboxSpliced（投递由 agent 按真实轮次记账），
+    // 不再是手填 turn=1 的 UserMessage。消息带本次请求的 rpcId，投递方式是 inject（不唤醒）。
+    let session::EventKind::InboxSpliced { inserted, .. } = &last.kind else {
+        panic!("末条应是发送路径的 inbox 事件，实际 {:?}", last.kind);
     };
-    assert!(
-        agent::is_program_message(message),
-        "备注是程序消息，不画成用户气泡"
-    );
+    let message = inserted.first().expect("一条消息");
     let text = message
         .content
         .iter()
@@ -1322,6 +1321,18 @@ async fn 换模型在会话末尾追加当前模型和强度且旧前缀不变()
     assert!(
         text.contains("low") || text.contains("低"),
         "带实际档：{text}"
+    );
+    let model::MessageSource::User { rpc_id } = &message.source else {
+        panic!("发送路径的消息来源是 user，实际 {:?}", message.source);
+    };
+    assert!(
+        rpc_id.as_deref().is_some_and(|id| id.starts_with("model-selection:")),
+        "rpcId 是模型选择的请求 id：{rpc_id:?}"
+    );
+    assert!(
+        matches!(&message.origin, model::MessageOrigin::Program { delivery } if delivery == "inject"),
+        "投递方式是 inject，不触发回复：{:?}",
+        message.origin
     );
 }
 

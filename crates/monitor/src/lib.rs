@@ -28,6 +28,26 @@ pub use trace::{
 /// 队列上限（T011.7 写进开发规范）。
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4096;
 
+/// T131.1：花费只在服务侧算一次（用户单价/目录价都在那边），监控只拿算好的美元数。
+/// 参数：连接 id、模型、用量 JSON。返回 None = 未知价格，不写字段。
+pub type UsageCostFn = Arc<dyn Fn(&str, &str, &Value) -> Option<f64> + Send + Sync>;
+
+static USAGE_COST: LazyLock<Mutex<Option<UsageCostFn>>> = LazyLock::new(|| Mutex::new(None));
+
+/// 装上/清掉内核算花费的钩子；每条模型请求记录会带 aios.cost.usd（未知不带）。
+pub fn set_usage_cost_fn(cost: Option<UsageCostFn>) {
+    *USAGE_COST.lock().expect("usage cost 锁被毒化") = cost;
+}
+
+pub(crate) fn usage_cost(provider: &str, model: &str, usage: &Value) -> Option<f64> {
+    let cost = USAGE_COST
+        .lock()
+        .expect("usage cost 锁被毒化")
+        .as_ref()
+        .cloned()?;
+    cost(provider, model, usage)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
