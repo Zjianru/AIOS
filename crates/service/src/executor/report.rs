@@ -265,24 +265,38 @@ impl TaskRuntime {
                 body["rule"] = json!(TASK_REPORT_RULE);
                 // 写任务的结果卡：写入范围、改动清单和固定一行。只有当前版本的 ready 报告
                 // 才给「待你核」的卡状态（阶段仍由 task.stage 报待检查）。
-                // 交付差异按开始快照和当前工作树比；命令改的也算。只算一遍，浮框读同一份。
-                let diff = task
-                    .write_scope
+                // 交付时把当时的工作树定成一份（开始快照 vs 交付提交）：卡片、交付记录和
+                // 浮框都读这一份，读的时候不碰工作树；命令改的也算。
+                if report.state == ReportState::Ready
+                    && report.origin == ReportOrigin::Agent
+                    && task.write_scope.is_some()
+                    && let Err(error) =
+                        crate::snapshot::capture_delivery(&self.data_dir, &task, &report.id)
+                {
+                    eprintln!("交付提交没定下来：{error}");
+                }
+                let diff = task.write_scope.as_ref().map(|_| {
+                    crate::snapshot::delivery_diff(&self.data_dir, &task, Some(&report.id), false)
+                });
+                if let Some(error) = diff
                     .as_ref()
-                    .map(|_| crate::snapshot::diff_from_start(&self.data_dir, &task));
-                if let Some(error) = diff.as_ref().and_then(|diff| diff.failure.as_deref()) {
+                    .and_then(|diff| diff.summary.failure.as_deref())
+                {
                     self.record_diff_failure(&task, report, error);
                 }
                 if let Some(scope) = crate::result_cards::write_scope_display(&task)
                     && let Some(diff) = diff.as_ref()
                 {
-                    body["changed_line"] =
-                        json!(diff.delivery_line(crate::snapshot::has_start_snapshot(
-                            &self.data_dir,
-                            &task
-                        )));
+                    body["changed_line"] = json!(
+                        diff.summary
+                            .delivery_line(crate::snapshot::has_start_snapshot(
+                                &self.data_dir,
+                                &task
+                            ))
+                    );
                     body["changed"] = json!(
-                        diff.files
+                        diff.summary
+                            .files
                             .iter()
                             .map(|file| file.path.clone())
                             .collect::<Vec<_>>()
@@ -299,7 +313,7 @@ impl TaskRuntime {
                 if task.write_scope.is_some()
                     && let Some(diff) = diff.as_ref()
                 {
-                    attention.extend(crate::delivery::attention_of(diff));
+                    attention.extend(crate::delivery::attention_of(&diff.summary));
                 }
                 for change in &report.outside {
                     attention.push(crate::delivery::DeliveryAttention {
@@ -1064,6 +1078,7 @@ impl TaskRuntime {
         checks: Vec<GateCheck>,
     ) -> Result<(ReportId, bool), TaskError> {
         let state = report.state;
+        let origin = report.origin;
         let duplicate = self
             .store
             .task(task_id)?
@@ -1081,6 +1096,16 @@ impl TaskRuntime {
                 Self::now(),
             )?
         };
+        // 交付时先把当时的工作树定成一份（D197 ④）：任务页/Kind 读交付记录时不再碰工作树。
+        // relay 之前还会再调一次（幂等），兜住这一步和 relay 之间进程停掉的情况。
+        if state == ReportState::Ready
+            && origin == ReportOrigin::Agent
+            && let Ok(Some(task)) = self.store.task(task_id)
+            && task.write_scope.is_some()
+            && let Err(error) = crate::snapshot::capture_delivery(&self.data_dir, &task, &id)
+        {
+            eprintln!("交付提交没定下来：{error}");
+        }
         self.fill_report_changed_count(task_id, attempt_id, &id);
         if matches!(
             state,

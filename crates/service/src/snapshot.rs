@@ -1,15 +1,17 @@
 //! 任务的影子 git 快照与交付差异。
 //!
 //! GIT_DIR 放在任务自己的 AIOS 数据目录下（data/tasks/<id>/snapshot/<root hash>.git），
-//! 工作树指向任务的世界的各个根；不碰项目自己的 .git。任务开始时拍一次；交付时拿开始
-//! 快照和当前工作树比，命令改的也算。被 git 忽略的文件不进快照；Office 这类文件只记
-//! 「改了」（不逐行比）。`changed_files` 从写类工具事件取改动的旧路径由这里取代。
+//! 工作树指向任务的世界的各个根；不碰项目自己的 .git。任务开始时拍一次；交付时用
+//! 一次性 index `write-tree` + `commit-tree` 把当时的工作树定成「交付提交」，按报告 id
+//! 记进 manifest。那一行数字、提醒行、交付记录和浮框都拿「开始快照 vs 交付提交」比，
+//! 读的时候不碰工作树，命令改的也算；没有交付提交的旧报告照旧拿开始快照和当前工作树比。
+//! 被 git 忽略的文件不进快照；Office 这类文件只记「改了」（不逐行比）。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tasks::Task;
+use tasks::{ReportId, Task};
 
 /// 一个根的影子仓库。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,15 +111,22 @@ fn office_like(path: &Path) -> bool {
     )
 }
 
+/// 需要工作树的 git（拍快照、比开始快照和当前工作树）。
 fn git_command(git_dir: &Path, root: &Path) -> Command {
+    let mut command = git_dir_command(git_dir);
+    command.current_dir(root).env("GIT_WORK_TREE", root);
+    command
+}
+
+/// 不需要工作树的 git（交付提交之间的 diff / `show`）：工作树临时不在也读得出来。
+fn git_dir_command(git_dir: &Path) -> Command {
     let mut command = Command::new("git");
     // 中文/空格文件名原样输出，不按 core.quotePath 包成 "\346..."；
     // 交付差异的路径要和实际路径逐字对得上（Office 预览按扩展名认文件）。
     command.args(["-c", "core.quotePath=false"]);
     command
-        .current_dir(root)
+        .current_dir(git_dir)
         .env("GIT_DIR", git_dir)
-        .env("GIT_WORK_TREE", root)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_AUTHOR_NAME", "AIOS")
@@ -379,10 +388,148 @@ pub fn load_manifest(data_dir: &Path, task: &Task) -> Vec<RootSnapshot> {
         .unwrap_or_default()
 }
 
-/// 开始那一版有几行；读不到就返回 None（不猜）。
-fn start_line_count(snapshot: &RootSnapshot, path: &Path) -> Option<i64> {
-    let spec = format!("{}:{}", snapshot.start, path.to_string_lossy());
-    let mut command = git_command(&snapshot.git_dir, &snapshot.root);
+/// manifest 里一份报告的交付提交：开始 commit、交付 commit、影子 git 目录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeliveryRoot {
+    root: PathBuf,
+    git_dir: PathBuf,
+    start: String,
+    commit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeliveryRecord {
+    roots: Vec<DeliveryRoot>,
+    failure: Option<String>,
+}
+
+/// 读 manifest 里这份报告的交付提交；没有（旧报告、只读任务）返回 None。
+fn load_delivery(data_dir: &Path, task: &Task, report_id: &ReportId) -> Option<DeliveryRecord> {
+    let text = std::fs::read_to_string(manifest_path(data_dir, task)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let entry = value.get("deliveries")?.get(report_id.as_str())?;
+    let mut failure = entry
+        .get("failure")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let roots = entry.get("roots").and_then(serde_json::Value::as_array);
+    if failure.is_none() && roots.is_none() {
+        failure = Some(format!("报告 {report_id} 的交付提交记录不完整"));
+    }
+    let roots = roots
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    Some(DeliveryRoot {
+                        root: PathBuf::from(row.get("root")?.as_str()?),
+                        git_dir: PathBuf::from(row.get("gitDir")?.as_str()?),
+                        start: row.get("start")?.as_str()?.to_owned(),
+                        commit: row.get("commit")?.as_str()?.to_owned(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(DeliveryRecord { roots, failure })
+}
+
+/// 把一份报告的交付提交写进 manifest（保留 roots 和别的报告）；先写临时文件再改名。
+fn write_delivery(
+    data_dir: &Path,
+    task: &Task,
+    report_id: &ReportId,
+    roots: Vec<serde_json::Value>,
+    failure: Option<String>,
+) -> Result<(), String> {
+    let path = manifest_path(data_dir, task);
+    let text =
+        std::fs::read_to_string(&path).map_err(|error| format!("{}：{error}", path.display()))?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("{}：{error}", path.display()))?;
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| format!("{} 不是对象", path.display()))?;
+    let deliveries = object
+        .entry("deliveries")
+        .or_insert_with(|| serde_json::json!({}));
+    if !deliveries.is_object() {
+        *deliveries = serde_json::json!({});
+    }
+    deliveries[report_id.as_str()] = serde_json::json!({
+        "roots": roots,
+        "failure": failure,
+    });
+    let text = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    let tmp = path.with_file_name(format!("roots.json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|error| format!("{}：{error}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|error| format!("{}：{error}", path.display()))
+}
+
+/// 交付时把当时的工作树定成一份：一次性 index write-tree，再挂到开始 commit 上
+/// commit-tree 成交付提交。同一报告只定一次（relay 重试读到已有记录就跳过）。
+pub fn capture_delivery(data_dir: &Path, task: &Task, report_id: &ReportId) -> Result<(), String> {
+    let snapshots = load_manifest(data_dir, task);
+    if snapshots.is_empty() {
+        return Ok(());
+    }
+    if load_delivery(data_dir, task, report_id).is_some() {
+        return Ok(());
+    }
+    let mut roots = Vec::new();
+    let mut failure: Option<String> = None;
+    for snapshot in &snapshots {
+        if !snapshot.root.exists() || !snapshot.git_dir.exists() {
+            failure.get_or_insert_with(|| {
+                format!(
+                    "{} 的快照或工作树不在了，交付提交没定下来",
+                    snapshot.root.display()
+                )
+            });
+            continue;
+        }
+        match delivery_commit(snapshot, report_id) {
+            Ok(commit) => roots.push(serde_json::json!({
+                "root": snapshot.root,
+                "gitDir": snapshot.git_dir,
+                "start": snapshot.start,
+                "commit": commit,
+            })),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    write_delivery(data_dir, task, report_id, roots, failure)
+}
+
+/// 一个根的交付提交：当前工作树 → 一次性 index → tree → 以开始 commit 为父的 commit。
+fn delivery_commit(snapshot: &RootSnapshot, report_id: &ReportId) -> Result<String, String> {
+    let index = scratch_index(&snapshot.git_dir);
+    drop(std::fs::remove_file(&index));
+    let commit = (|| -> Result<String, String> {
+        add_all(&snapshot.git_dir, &snapshot.root, &index)?;
+        let mut tree = git_command(&snapshot.git_dir, &snapshot.root);
+        tree.env("GIT_INDEX_FILE", &index).args(["write-tree"]);
+        let tree_id = run(&mut tree)?;
+        let mut commit = git_dir_command(&snapshot.git_dir);
+        commit.args([
+            "commit-tree",
+            &tree_id,
+            "-p",
+            &snapshot.start,
+            "-m",
+            &format!("task delivery {report_id}"),
+        ]);
+        run(&mut commit)
+    })();
+    drop(std::fs::remove_file(&index));
+    commit
+}
+
+/// 开始那一版有几行；读不到就返回 None（不猜）。只读影子 git，不碰工作树。
+fn start_line_count(git_dir: &Path, start: &str, path: &Path) -> Option<i64> {
+    let spec = format!("{start}:{}", path.to_string_lossy());
+    let mut command = git_dir_command(git_dir);
     command.args(["show", &spec]);
     let output = command.output().ok()?;
     if !output.status.success() {
@@ -399,59 +546,78 @@ fn start_line_count(snapshot: &RootSnapshot, path: &Path) -> Option<i64> {
     })
 }
 
-/// 交付时：开始快照 vs 当前工作树；每个文件一行 +/−，Office 只标改了。
-///
-/// 直接 `git diff <commit>` 只看 index 里认识的路径：任务新建的文件（没 add 过）不会出现。
-/// 这里用一份一次性的 index 把当前工作树 add 进来，再和开始 commit 比——新建、删掉、
-/// 命令改的都在；用完删掉这份 index，不动快照自己的 index（恢复还要用它）。
-pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
+/// 交付差异（D197 ④、D181）：开始快照 vs 这份报告的交付提交；没有交付提交的旧报告
+/// 照旧拿开始快照和当前工作树比。with_patch 只决定要不要逐行差异（浮框）；
+/// 数字和提醒行永远是同一遍 name-status/numstat。有交付提交时只读影子 git。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeliveryDiff {
+    pub summary: DiffSummary,
+    /// with_patch 时为浮框要的逐文件差异；否则 None。
+    pub view: Option<crate::protocol::TaskDeliveryDiff>,
+}
+
+pub fn delivery_diff(
+    data_dir: &Path,
+    task: &Task,
+    report_id: Option<&ReportId>,
+    with_patch: bool,
+) -> DeliveryDiff {
     let mut summary = DiffSummary::default();
-    for snapshot in load_manifest(data_dir, task) {
-        if !snapshot.root.exists() || !snapshot.git_dir.exists() {
-            summary.failure = Some(format!(
-                "{} 的快照或工作树不在了，比不出来",
-                snapshot.root.display()
-            ));
-            continue;
+    let mut view_files = Vec::new();
+    let delivery = report_id.and_then(|id| load_delivery(data_dir, task, id));
+    if let Some(record) = delivery {
+        if let Some(failure) = record.failure {
+            summary.failure = Some(failure);
+        } else {
+            for root in &record.roots {
+                if !root.git_dir.exists() {
+                    summary.failure = Some(format!(
+                        "{} 的影子快照不在了，比不出来",
+                        root.root.display()
+                    ));
+                    continue;
+                }
+                match compare_root_at_commit(root, with_patch) {
+                    Ok(diff) => {
+                        summary.files.extend(diff.files);
+                        view_files.extend(diff.view_files);
+                    }
+                    Err(error) => summary.failure = Some(error),
+                }
+            }
         }
-        match compare_root(&snapshot, false) {
-            Ok(diff) => summary.files.extend(diff.files),
-            Err(error) => summary.failure = Some(error),
+    } else {
+        // 旧报告没有交付提交：照旧拿开始快照和当前工作树比（读的时候碰工作树）。
+        for snapshot in load_manifest(data_dir, task) {
+            if !snapshot.root.exists() || !snapshot.git_dir.exists() {
+                summary.failure = Some(format!(
+                    "{} 的快照或工作树不在了，比不出来",
+                    snapshot.root.display()
+                ));
+                continue;
+            }
+            match compare_root_worktree(&snapshot, with_patch) {
+                Ok(diff) => {
+                    summary.files.extend(diff.files);
+                    view_files.extend(diff.view_files);
+                }
+                Err(error) => summary.failure = Some(error),
+            }
         }
     }
     if summary.failure.is_some() {
         summary.files.clear();
+        view_files.clear();
     }
     summary
         .files
         .sort_by(|left, right| left.path.cmp(&right.path));
-    summary
-}
-
-/// 结果卡浮框：同一份开始快照对比，额外带每个文件的差异行。
-///
-/// 和交付记录用同一遍 add_all/name-status/numstat，只在浮框要时多跑一次 git diff 拿 patch。
-/// 有一个根比不出来就整份当失败：不拿半份差异糊弄，也不让调用方读成「没有改动」。
-pub fn diff_view_from_start(data_dir: &Path, task: &Task) -> crate::protocol::TaskDeliveryDiff {
-    let mut view = crate::protocol::TaskDeliveryDiff::default();
-    for snapshot in load_manifest(data_dir, task) {
-        if !snapshot.root.exists() || !snapshot.git_dir.exists() {
-            view.failure = Some(format!(
-                "{} 的快照或工作树不在了，比不出来",
-                snapshot.root.display()
-            ));
-            continue;
-        }
-        match compare_root(&snapshot, true) {
-            Ok(diff) => view.files.extend(diff.view_files),
-            Err(error) => view.failure = Some(error),
-        }
-    }
-    if view.failure.is_some() {
-        view.files.clear();
-    }
-    view.files.sort_by(|left, right| left.path.cmp(&right.path));
-    view
+    view_files.sort_by(|left, right| left.path.cmp(&right.path));
+    let view = with_patch.then(|| crate::protocol::TaskDeliveryDiff {
+        files: view_files,
+        failure: summary.failure.clone(),
+    });
+    DeliveryDiff { summary, view }
 }
 
 struct RootDiff {
@@ -459,13 +625,58 @@ struct RootDiff {
     view_files: Vec<crate::protocol::TaskDeliveryDiffFile>,
 }
 
-/// 一个根的一次对比；with_patch 时多拿 patch 给浮框用。
-fn compare_root(snapshot: &RootSnapshot, with_patch: bool) -> Result<RootDiff, String> {
+/// 一个根的交付提交对比：两份 commit 之间，不读工作树，也不建 index。
+fn compare_root_at_commit(root: &DeliveryRoot, with_patch: bool) -> Result<RootDiff, String> {
+    // name-status 判「开始快照里有没有」；numstat 给 +/−。
+    let mut statuses = git_dir_command(&root.git_dir);
+    statuses.args([
+        "diff",
+        "--name-status",
+        "--no-renames",
+        &root.start,
+        &root.commit,
+        "--",
+    ]);
+    let status_text = run(&mut statuses)?;
+    let mut command = git_dir_command(&root.git_dir);
+    command.args(["diff", "--numstat", &root.start, &root.commit, "--"]);
+    let output = run(&mut command)?;
+    let patch = if with_patch {
+        let mut command = git_dir_command(&root.git_dir);
+        command.args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-renames",
+            "--unified=3",
+            &root.start,
+            &root.commit,
+            "--",
+        ]);
+        Some(run(&mut command)?)
+    } else {
+        None
+    };
+    Ok(root_diff(
+        &root.git_dir,
+        &root.start,
+        &status_text,
+        &output,
+        patch.as_deref(),
+        with_patch,
+    ))
+}
+
+/// 一个根的开始快照 vs 当前工作树（旧报告照旧现算）。
+///
+/// 直接 git diff <commit> 只看 index 里认识的路径：任务新建的文件（没 add 过）不会出现。
+/// 这里用一份一次性的 index 把当前工作树 add 进来，再和开始 commit 比——新建、删掉、
+/// 命令改的都在；用完删掉这份 index，不动快照自己的 index（恢复还要用它）。
+fn compare_root_worktree(snapshot: &RootSnapshot, with_patch: bool) -> Result<RootDiff, String> {
     let index = scratch_index(&snapshot.git_dir);
     drop(std::fs::remove_file(&index));
     let compared = (|| -> Result<(String, String, Option<String>), String> {
         add_all(&snapshot.git_dir, &snapshot.root, &index)?;
-        // name-status 判「开始快照里有没有」；numstat 给 +/−。
         let mut statuses = git_command(&snapshot.git_dir, &snapshot.root);
         statuses.env("GIT_INDEX_FILE", &index).args([
             "diff",
@@ -505,6 +716,25 @@ fn compare_root(snapshot: &RootSnapshot, with_patch: bool) -> Result<RootDiff, S
     })();
     drop(std::fs::remove_file(&index));
     let (status_text, output, patch) = compared?;
+    Ok(root_diff(
+        &snapshot.git_dir,
+        &snapshot.start,
+        &status_text,
+        &output,
+        patch.as_deref(),
+        with_patch,
+    ))
+}
+
+/// 两份 commit 或开始快照 vs 工作树共用的解析：每个文件一行，Office 只标改了。
+fn root_diff(
+    git_dir: &Path,
+    start: &str,
+    status_text: &str,
+    output: &str,
+    patch: Option<&str>,
+    with_patch: bool,
+) -> RootDiff {
     let mut status_by_path = std::collections::HashMap::new();
     for line in status_text.lines() {
         let mut parts = line.split('\t');
@@ -512,7 +742,7 @@ fn compare_root(snapshot: &RootSnapshot, with_patch: bool) -> Result<RootDiff, S
             status_by_path.insert(path.to_owned(), status.chars().next().unwrap_or('M'));
         }
     }
-    let mut patches = patch.as_deref().map(parse_patch).unwrap_or_default();
+    let mut patches = patch.map(parse_patch).unwrap_or_default();
     let mut root = RootDiff {
         files: Vec::new(),
         view_files: Vec::new(),
@@ -544,7 +774,7 @@ fn compare_root(snapshot: &RootSnapshot, with_patch: bool) -> Result<RootDiff, S
             && !office
             && lines_deleted > 0
             && additions != "0"
-            && start_line_count(snapshot, path) == Some(lines_deleted);
+            && start_line_count(git_dir, start, path) == Some(lines_deleted);
         let file = FileDiff {
             path: path.to_string_lossy().into_owned(),
             additions: if binary || office {
@@ -575,7 +805,7 @@ fn compare_root(snapshot: &RootSnapshot, with_patch: bool) -> Result<RootDiff, S
         }
         root.files.push(file);
     }
-    Ok(root)
+    root
 }
 
 /// 把统一 diff 拆成每个文件的逐行差异；只给浮框画，不参与 +/− 和提醒行判断。
@@ -996,7 +1226,7 @@ two
         std::fs::write(world.join("full.txt"), "three\nfour\nfive\n").unwrap();
         std::fs::write(world.join("keep.txt"), "one\ntwo\nthree\n").unwrap();
         std::fs::write(world.join("new.txt"), "new\n").unwrap();
-        let diff = diff_from_start(data.path(), &task);
+        let diff = delivery_diff(data.path(), &task, None, false).summary;
         let attention: Vec<&str> = diff
             .removed_or_overwritten()
             .iter()
@@ -1044,7 +1274,7 @@ two
         begin(data.path(), &task).expect("开始快照");
         // 没在快照 index 里出现过的新文件也要算进交付差异（git diff <commit> 本身不会列它）。
         std::fs::write(root.path().join("created.txt"), "new\n").unwrap();
-        let diff = diff_from_start(data.path(), &task);
+        let diff = delivery_diff(data.path(), &task, None, false).summary;
         assert_eq!(
             diff.files
                 .iter()
@@ -1092,7 +1322,9 @@ two
             .unwrap();
         begin(data.path(), &task).expect("开始快照");
         std::fs::write(root.path().join("a.txt"), "one\nchanged\n").unwrap();
-        let view = diff_view_from_start(data.path(), &task);
+        let view = delivery_diff(data.path(), &task, None, true)
+            .view
+            .expect("带 patch");
         assert!(view.failure.is_none(), "{view:?}");
         assert_eq!(view.files.len(), 1, "{view:?}");
         let file = &view.files[0];
@@ -1196,7 +1428,7 @@ two
             .unwrap();
         begin(data.path(), &task).expect("开始快照");
         std::fs::write(root.path().join("水果表.xlsx"), b"xlsx").unwrap();
-        let diff = diff_from_start(data.path(), &task);
+        let diff = delivery_diff(data.path(), &task, None, false).summary;
         assert_eq!(
             diff.files
                 .iter()

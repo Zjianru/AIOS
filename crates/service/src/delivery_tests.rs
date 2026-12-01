@@ -631,6 +631,82 @@ fn a_failed_diff_never_reads_as_no_change_or_a_removal() {
 }
 
 #[test]
+fn delivery_diff_is_frozen_at_the_delivery_commit() {
+    let (dir, store) = open();
+    let cwd = dir.path().join("world");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("a.txt"), "one\n").unwrap();
+    let task = first_child(&store, &cwd, true);
+    crate::snapshot::begin(dir.path(), &task).expect("开始快照");
+    std::fs::write(cwd.join("a.txt"), "one\ntwo\n").unwrap();
+    let report_id = record(
+        &store,
+        &task,
+        ReportState::Ready,
+        ReportOrigin::Agent,
+        "改完了",
+        T0 + 2,
+    );
+    let task = store.task(&task.id).unwrap().unwrap();
+    // 交付时定下当时的工作树（生产里由 report/relay 调，这里直接调同一个入口）。
+    crate::snapshot::capture_delivery(dir.path(), &task, &report_id).expect("交付提交");
+    let before = crate::snapshot::delivery_diff(dir.path(), &task, Some(&report_id), true);
+    assert_eq!(
+        before.summary.changed_line().as_deref(),
+        Some("改了 1 个文件 +1 −0"),
+        "{before:?}"
+    );
+
+    // 交付之后：改交付时改过的文件、再退回去，还新建一个文件。
+    std::fs::write(cwd.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    let after_change = crate::snapshot::delivery_diff(dir.path(), &task, Some(&report_id), true);
+    assert_eq!(after_change, before, "交付后改工作树，浮框和行都不变");
+    std::fs::write(cwd.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(cwd.join("later.txt"), "later\n").unwrap();
+    let after_revert = crate::snapshot::delivery_diff(dir.path(), &task, Some(&report_id), true);
+    assert_eq!(after_revert, before, "退文件、再新建文件，浮框和行仍不变");
+
+    let record = delivery_for(dir.path(), &task, None).expect("有交付记录");
+    assert_eq!(
+        record.what.changed_line.as_deref(),
+        Some("改了 1 个文件 +1 −0")
+    );
+    assert_eq!(
+        record.what.changed.as_deref(),
+        Some(&["a.txt".to_owned()][..])
+    );
+}
+
+#[test]
+fn a_report_without_a_delivery_commit_still_compares_the_worktree() {
+    // 旧报告（本票之前写的、或手工落库没有交付提交）：照旧拿开始快照和当前工作树比。
+    let (dir, store) = open();
+    let cwd = dir.path().join("world");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("a.txt"), "one\n").unwrap();
+    let task = first_child(&store, &cwd, true);
+    crate::snapshot::begin(dir.path(), &task).expect("开始快照");
+    std::fs::write(cwd.join("a.txt"), "one\ntwo\n").unwrap();
+    record(
+        &store,
+        &task,
+        ReportState::Ready,
+        ReportOrigin::Agent,
+        "改完了",
+        T0 + 2,
+    );
+    let task = store.task(&task.id).unwrap().unwrap();
+    // 没有 capture_delivery：报告之后工作树再被改，旧口径仍然看得到。
+    std::fs::write(cwd.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+    let record = delivery_for(dir.path(), &task, None).expect("有交付记录");
+    assert_eq!(
+        record.what.changed_line.as_deref(),
+        Some("改了 1 个文件 +2 −0"),
+        "没有交付提交的旧报告照旧现算"
+    );
+}
+
+#[test]
 fn gate_tasks_and_tasks_without_ready_have_no_delivery() {
     let (dir, store) = open();
     let (guarded, gate) = gate_graph(&store, dir.path(), false);

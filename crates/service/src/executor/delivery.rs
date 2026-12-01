@@ -19,9 +19,17 @@ impl TaskRuntime {
             .store
             .guarding_gate(&task.id)
             .map_err(|error| ServiceError::TaskUnavailable(format!("门任务读不出来：{error}")))?;
+        // 浮框读交付记录同一个锚点报告的那份差异（开始快照 vs 交付提交）；
+        // 没有交付记录的旧报告照旧现算工作树。
+        let report_id = crate::delivery::delivery_report(&task)
+            .or_else(|| task.latest_report())
+            .map(|report| report.id.clone());
         let diff = request
             .include_diff
-            .then(|| crate::snapshot::diff_view_from_start(&self.data_dir, &task));
+            .then(|| {
+                crate::snapshot::delivery_diff(&self.data_dir, &task, report_id.as_ref(), true).view
+            })
+            .flatten();
         Ok(crate::protocol::TaskDeliveryResponse {
             delivery: crate::delivery::delivery_for(&self.data_dir, &task, gate.as_ref()),
             diff,
