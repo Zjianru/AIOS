@@ -25,6 +25,18 @@ pub struct DeliveryLine {
     pub at: Option<i64>,
 }
 
+/// 交付第二层的一行：程序按后果挑，不按数量（D197 ④）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryAttention {
+    /// removed / overwritten / outside
+    pub kind: String,
+    pub path: String,
+    /// 世界外的建议；其余两种没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
 /// 交了什么。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +45,8 @@ pub struct DeliveryWhat {
     pub at: i64,
     pub attempt: u64,
     pub version: u32,
+    /// 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件（世界外那条在 T132.6 接）。
+    pub attention: Vec<DeliveryAttention>,
     /// None = 只读调查任务；Some(空数组) = 写任务但没记录到改动（旧字段，保留兼容）。
     pub changed: Option<Vec<String>>,
     /// 交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
@@ -70,6 +84,36 @@ fn leftover_line(processes: &[tasks::LeftoverProcess]) -> Option<String> {
         processes.len(),
         parts.join("；")
     ))
+}
+
+/// 第二层一行给 Kind 读的固定说法（和结果卡、交付记录同一句）。
+fn attention_text(item: &DeliveryAttention) -> String {
+    match item.kind.as_str() {
+        "overwritten" => format!("整个覆盖了 {}（不是这个任务建的）", item.path),
+        "outside" => format!(
+            "{} 在任务的世界外面，没改。它建议：{}",
+            item.path,
+            item.suggestion.as_deref().unwrap_or("")
+        ),
+        _ => format!("删掉了 {}（不是这个任务建的）", item.path),
+    }
+}
+
+/// 从交付差异挑第二层：开始快照里就有的文件被删掉、或整个内容被换掉。
+pub(crate) fn attention_of(diff: &crate::snapshot::DiffSummary) -> Vec<DeliveryAttention> {
+    diff.removed_or_overwritten()
+        .into_iter()
+        .map(|file| DeliveryAttention {
+            kind: if file.deleted {
+                "removed"
+            } else {
+                "overwritten"
+            }
+            .to_owned(),
+            path: file.path.clone(),
+            suggestion: None,
+        })
+        .collect()
 }
 
 /// 程序门的逐条检查。
@@ -145,6 +189,9 @@ impl DeliveryRecord {
             self.what.attempt,
             clock(self.what.at)
         ));
+        for item in &self.what.attention {
+            out.push(attention_text(item));
+        }
         match &self.what.changed_line {
             Some(line) => out.push(line.clone()),
             None if self.what.changed.is_none() => {
@@ -273,6 +320,11 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
             }
         })
     });
+    let attention = if task.write_scope.is_some() {
+        attention_of(&diff)
+    } else {
+        Vec::new()
+    };
     let history = history_for(task, gate, anchor);
     Some(DeliveryRecord {
         attempt,
@@ -283,6 +335,7 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
             at: sec(anchor.at),
             attempt,
             version,
+            attention,
             changed,
             changed_line,
             leftover_line: leftover_line(&anchor.leftover_processes),

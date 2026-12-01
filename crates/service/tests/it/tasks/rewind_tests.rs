@@ -19,13 +19,14 @@ fn user_message_turn(events: &[session::Event], text: &str) -> u64 {
     events
         .iter()
         .find_map(|event| match &event.kind {
-            session::EventKind::UserMessage { turn, message, .. } if message
-                .content
-                .iter()
-                .filter_map(model::ContentBlock::as_text)
-                .collect::<Vec<_>>()
-                .join("")
-                .contains(text) =>
+            session::EventKind::UserMessage { turn, message, .. }
+                if message
+                    .content
+                    .iter()
+                    .filter_map(model::ContentBlock::as_text)
+                    .collect::<Vec<_>>()
+                    .join("")
+                    .contains(text) =>
             {
                 Some(*turn)
             }
@@ -159,7 +160,12 @@ async fn a_finished_task_rewinds_files_without_a_new_attempt() {
     fixture
         .router
         .push_thin_for_title("改一下判重", crate::common::text_sse("done"));
-    say_to_task(&fixture, task.id.as_str(), "把 sub 删掉，然后我退回这一步之前").await;
+    say_to_task(
+        &fixture,
+        task.id.as_str(),
+        "把 sub 删掉，然后我退回这一步之前",
+    )
+    .await;
     wait_until("sub 删掉并报出第二份", || {
         !sub.exists()
             && tasks_store(fixture.data())
@@ -283,7 +289,12 @@ async fn a_retained_host_rewinds_files_through_the_task_id() {
     fixture
         .router
         .push_thin_for_title("改一下判重", crate::common::text_sse("done"));
-    say_to_task(&fixture, task.id.as_str(), "把 sub 删掉，然后我退回这一步之前").await;
+    say_to_task(
+        &fixture,
+        task.id.as_str(),
+        "把 sub 删掉，然后我退回这一步之前",
+    )
+    .await;
     wait_until("sub 删掉且宿主保留", || {
         !sub.exists()
             && fixture

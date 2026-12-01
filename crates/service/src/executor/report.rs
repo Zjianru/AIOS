@@ -281,6 +281,9 @@ impl TaskRuntime {
                             .map(|file| file.path.clone())
                             .collect::<Vec<_>>()
                     );
+                    // 第二层提醒行：只有「删掉/整个覆盖了开始快照里就有的文件」才出；
+                    // 世界外那条在 T132.6 接。卡上不列文件清单，就这一行和改动行。
+                    body["attention"] = json!(crate::delivery::attention_of(&diff));
                     body["write_scope"] = json!(scope);
                     if is_review_report(&task, report) {
                         body["card_state"] = json!("review");

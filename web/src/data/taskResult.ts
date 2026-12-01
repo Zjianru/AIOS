@@ -145,8 +145,20 @@ export type TaskCardState = (typeof TASK_CARD_STATES)[number];
 export const TASK_REPORT_ORIGINS = ['package', 'agent', 'executor', 'program'] as const;
 export type TaskReportOrigin = (typeof TASK_REPORT_ORIGINS)[number];
 
+export type TaskAttentionKind = 'removed' | 'overwritten' | 'outside';
+
+/** 交付第二层的一行：删掉/整个覆盖了不是任务建的文件，或世界外面没改的路径。 */
+export interface TaskAttentionFact {
+  kind: TaskAttentionKind;
+  path: string;
+  /** 世界外那条的建议；其余两种没有。 */
+  suggestion?: string;
+}
+
 /** relay 解出来的事实：程序给的状态和文字都从这里来。 */
 export interface TaskResultFact {
+  /** 第二层提醒行；没有就空数组。 */
+  attention?: TaskAttentionFact[];
   /** relay 的 request id（也是卡片的 id，日志里稳定）。 */
   id: string;
   taskId: string;
@@ -228,8 +240,10 @@ export interface TaskResultSlots {
   write: boolean;
   /** 写入范围（服务显示用，相对任务 cwd）；只读任务为空串。 */
   writeScope: string;
-  /** 改过的文件（服务去重后给）；只读任务为空。 */
+  /** 改过的文件（服务去重后给）；只读任务为空。卡上不列清单，留给旧数据。 */
   changed: string[];
+  /** 第二层提醒行；没有就空数组。 */
+  attention: TaskAttentionFact[];
   /** 固定一行；只读任务为空串。 */
   changedLine: string;
   /** 开了 bash 的固定说明；没开为空串。 */
@@ -298,6 +312,15 @@ export const taskResultSlotsSchema = z.object({
   write: z.boolean().catch(false),
   writeScope: textSlot,
   changed: z.array(z.string()).catch([]),
+  attention: z
+    .array(
+      z.object({
+        kind: z.enum(['removed', 'overwritten', 'outside']).catch('removed'),
+        path: textSlot,
+        suggestion: textSlot.optional(),
+      }),
+    )
+    .catch([]),
   changedLine: textSlot,
   bashNote: textSlot,
   worktreePath: textSlot,
@@ -391,6 +414,7 @@ const TASK_RESULT_FALLBACK_SLOTS: TaskResultSlots = {
   write: false,
   writeScope: '',
   changed: [],
+  attention: [],
   changedLine: '',
   bashNote: '',
   worktreePath: '',
@@ -563,6 +587,7 @@ export function taskResultCardOf(
     write: writeScope !== '',
     writeScope,
     changed,
+    attention: fact.attention ?? [],
     // 服务给的固定行优先；旧数据没有就按同一句话拼。
     changedLine:
       writeScope === '' ? '' : (fact.changedLine ?? changedLineOf(changed.length, writeScope)),
@@ -662,6 +687,7 @@ export function parseTaskRelay(
     ? body.changed.filter((path): path is string => typeof path === 'string')
     : undefined;
   const changedLine = typeof body.changed_line === 'string' ? body.changed_line : undefined;
+  const attention = parseAttention(body.attention);
   const bashNote = typeof body.bash_note === 'string' ? body.bash_note : undefined;
   const worktreePath =
     typeof body.worktree_path === 'string' ? body.worktree_path : undefined;
@@ -705,6 +731,7 @@ export function parseTaskRelay(
     ...(writeScope === undefined ? {} : { writeScope }),
     ...(changed === undefined ? {} : { changed }),
     ...(changedLine === undefined ? {} : { changedLine }),
+    ...(attention === undefined ? {} : { attention }),
     ...(bashNote === undefined ? {} : { bashNote }),
     ...(worktreePath === undefined ? {} : { worktreePath }),
     ...(autoStarted === undefined ? {} : { autoStarted }),
@@ -718,6 +745,22 @@ export function parseTaskRelay(
     ...(typeof seq === 'number' && Number.isFinite(seq) ? { seq } : {}),
     ...(cardState === undefined ? {} : { cardState }),
   };
+}
+
+/** relay 的第二层提醒行：坏项丢掉，不整卡退回文本。 */
+function parseAttention(value: unknown): TaskAttentionFact[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items: TaskAttentionFact[] = [];
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.path !== 'string' || item.path === '') continue;
+    const kind =
+      item.kind === 'removed' || item.kind === 'overwritten' || item.kind === 'outside'
+        ? item.kind
+        : 'removed';
+    const suggestion = typeof item.suggestion === 'string' && item.suggestion !== '' ? item.suggestion : undefined;
+    items.push({ kind, path: item.path, ...(suggestion === undefined ? {} : { suggestion }) });
+  }
+  return items;
 }
 
 /** D115：结果卡上的用户原话；坏字段当没有。 */

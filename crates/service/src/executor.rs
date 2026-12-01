@@ -279,7 +279,7 @@ const AFTER_REPORT_STOP: &str =
 const HANDBACK_QUESTION: &str = "这超出了任务范围，要不要改任务？";
 
 /// 开了 bash 的写任务，结果卡上的固定说明（spec 故事 7；原文进卡数据，由结果卡渲染）。
-const BASH_NOTE: &str = "这个任务开了 bash，bash 的改动不在清单里";
+const BASH_NOTE: &str = "这个任务开了 bash：命令的改动也算在差异里";
 
 /// cwd 不是 git 仓库时开不了工作树的固定说明（卡上照实写）。
 const WORKTREE_NOT_A_REPO: &str = "这个目录不是 git 仓库，开不了工作树";
@@ -4550,10 +4550,14 @@ impl TaskRuntime {
     }
 
     /// 读一个已结束 Attempt 的会话日志（只读，不抢写锁）。
-    fn attempt_session_events(&self, attempt: &Attempt) -> Result<Vec<session::Event>, ServiceError> {
-        let conversation = attempt.conversation.as_ref().ok_or_else(|| {
-            ServiceError::TaskUnavailable("这个任务没有可退的会话".to_owned())
-        })?;
+    fn attempt_session_events(
+        &self,
+        attempt: &Attempt,
+    ) -> Result<Vec<session::Event>, ServiceError> {
+        let conversation = attempt
+            .conversation
+            .as_ref()
+            .ok_or_else(|| ServiceError::TaskUnavailable("这个任务没有可退的会话".to_owned()))?;
         let session_id = SessionId::parse(conversation.as_str()).map_err(|error| {
             ServiceError::TaskUnavailable(format!("任务对话的会话 id 不合法：{error}"))
         })?;
@@ -4569,7 +4573,11 @@ impl TaskRuntime {
         task: &Task,
         attempt: &Attempt,
     ) -> Result<Arc<ServiceHost>, ServiceError> {
-        let conversation = attempt.conversation.as_ref().map(|id| id.as_str()).unwrap_or_default();
+        let conversation = attempt
+            .conversation
+            .as_ref()
+            .map(|id| id.as_str())
+            .unwrap_or_default();
         let resume = SessionId::parse(conversation).map_err(|error| {
             ServiceError::TaskUnavailable(format!("任务对话的会话 id 不合法：{error}"))
         })?;

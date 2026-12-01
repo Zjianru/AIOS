@@ -415,7 +415,7 @@ async fn a_bash_task_card_carries_the_fixed_note() {
     let body = &relays[0].1;
     assert_eq!(body["task"]["id"], task.id.as_str(), "{body}");
     assert_eq!(
-        body["bash_note"], "这个任务开了 bash，bash 的改动不在清单里",
+        body["bash_note"], "这个任务开了 bash：命令的改动也算在差异里",
         "说明原文进卡数据"
     );
 }
@@ -612,10 +612,7 @@ async fn a_worktree_task_runs_in_the_worktree_and_writes_only_there() {
         serde_json::json!(["app.py"]),
         "清单相对工作树里的 cwd：{ready}"
     );
-    assert_eq!(
-        ready["changed_line"], "改了 1 个文件 +1 −1",
-        "{ready}"
-    );
+    assert_eq!(ready["changed_line"], "改了 1 个文件 +1 −1", "{ready}");
 }
 
 /// cwd 不是 git 仓库：不开会话，进待补足条件，卡上写固定的说明。
@@ -773,14 +770,11 @@ async fn a_bash_write_task_card_notes_bash_and_lists_the_changes() {
 
     let (_, body) = ready_relay(&fixture).await;
     assert_eq!(
-        body["bash_note"], "这个任务开了 bash，bash 的改动不在清单里",
+        body["bash_note"], "这个任务开了 bash：命令的改动也算在差异里",
         "{body}"
     );
     assert_eq!(body["changed"], serde_json::json!(["a.py"]), "{body}");
-    assert_eq!(
-        body["changed_line"], "改了 1 个文件 +1 −0",
-        "{body}"
-    );
+    assert_eq!(body["changed_line"], "改了 1 个文件 +1 −0", "{body}");
     assert_eq!(body["card_state"], "review", "{body}");
 }
 

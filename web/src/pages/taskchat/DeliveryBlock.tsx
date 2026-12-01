@@ -105,6 +105,25 @@ export function DeliveryBlock({ delivery }: { delivery: DeliveryRecord | null })
             <div className="text-ink-3">
               第 {what.attempt} 次结果 · {clockOf(what.at)}
             </div>
+            {what.attention.length > 0 ? (
+              <div className="mt-0.5 space-y-0.5 text-wait" data-kind="delivery-attention">
+                {what.attention.map((item) => (
+                  <div key={item.kind + item.path} data-kind={'delivery-attention-' + item.kind}>
+                    {item.kind === 'outside' ? (
+                      <>
+                        <span className="process-path">{item.path}</span> 在任务的世界外面，没改。它建议：
+                        {item.suggestion ?? ''}
+                      </>
+                    ) : (
+                      <>
+                        {item.kind === 'overwritten' ? '整个覆盖了' : '删掉了'}{' '}
+                        <span className="process-path">{item.path}</span>（不是这个任务建的）
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : null}
             {what.changedLine ? (
               <div className="mt-0.5" data-kind="delivery-changed">
                 <span>{what.changedLine}</span>

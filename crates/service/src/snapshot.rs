@@ -225,9 +225,7 @@ fn write_excludes(git_dir: &Path, root: &Path, data_dir: &Path) {
     if std::fs::create_dir_all(&info).is_err() {
         return;
     }
-    let _ = std::fs::write(info.join("exclude"), lines.join("
-") + "
-");
+    let _ = std::fs::write(info.join("exclude"), lines.join("\n") + "\n");
 }
 
 /// 每次写之前那一拍的记录（追加写）：轮号、时间和各根的 commit。
@@ -358,7 +356,8 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
         let index = scratch_index(&snapshot.git_dir);
         let _ = std::fs::remove_file(&index);
         let mut add = git_command(&snapshot.git_dir, &snapshot.root);
-        add.env("GIT_INDEX_FILE", &index).args(["add", "-A", "--", "."]);
+        add.env("GIT_INDEX_FILE", &index)
+            .args(["add", "-A", "--", "."]);
         if run(&mut add).is_err() {
             let _ = std::fs::remove_file(&index);
             continue;
@@ -375,9 +374,13 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
         ]);
         let status_text = run(&mut statuses);
         let mut command = git_command(&snapshot.git_dir, &snapshot.root);
-        command
-            .env("GIT_INDEX_FILE", &index)
-            .args(["diff", "--cached", "--numstat", &snapshot.start, "--"]);
+        command.env("GIT_INDEX_FILE", &index).args([
+            "diff",
+            "--cached",
+            "--numstat",
+            &snapshot.start,
+            "--",
+        ]);
         let output = run(&mut command);
         let _ = std::fs::remove_file(&index);
         let (Ok(status_text), Ok(output)) = (status_text, output) else {
@@ -835,8 +838,14 @@ two
         std::fs::write(data.path().join("sessions/root.jsonl"), "session\nmore\n").unwrap();
         let report = restore_before_turn(data.path(), &task, 1).expect("恢复");
         assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(std::fs::read(data.path().join("hello.txt")).unwrap(), b"one\n");
-        assert_eq!(std::fs::read(data.path().join("gone.txt")).unwrap(), b"gone\n");
+        assert_eq!(
+            std::fs::read(data.path().join("hello.txt")).unwrap(),
+            b"one\n"
+        );
+        assert_eq!(
+            std::fs::read(data.path().join("gone.txt")).unwrap(),
+            b"gone\n"
+        );
         assert!(
             !data.path().join("created.txt").exists(),
             "任务新建的文件照样清掉"
@@ -853,4 +862,3 @@ two
         );
     }
 }
-

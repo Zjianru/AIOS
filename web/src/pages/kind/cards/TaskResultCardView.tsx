@@ -25,8 +25,6 @@ import {
   Terminal,
 } from 'lucide-react';
 import { go } from '@/app/navigate';
-import { officeKindOf } from '@/office/format';
-import { OfficeDeliverable } from '@/office/DeliverableList';
 import { usageResumeLine } from '@/data/usageWait.ts';
 import { useKindStore } from '@/pages/kind/kindStore';
 import type { LucideIcon } from 'lucide-react';
@@ -66,29 +64,47 @@ function timeOf(seconds: number): string {
   return String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
 }
 
-/** 写任务的改动清单：清单和固定说明都是服务给的事实，页面不自己数文件。 */
+/**
+ * 写任务交了什么（D197 ④，照 app-v14 5b53163）：第二层提醒行只在有事时出
+ * （删掉/整个覆盖了不是这个任务建的文件；世界外那条在 T132.6 接「去做」），
+ * 第三层一行「改了 N 个文件 +a −b」。卡上不列文件清单、不弹浮框（spec v2.1）；
+ * Office 只记「改了」，不比行数。
+ */
 function Changed({ slots }: { slots: TaskResultSlots }) {
   return (
     <div className="mt-2 text-2 leading-5" data-kind="task-changed">
-      <div className="text-1 text-ink-3">{slots.changedLine}</div>
-      {slots.changed.length > 0 ? (
-        <ul className="mt-0.5">
-          {slots.changed.map((file) =>
-            officeKindOf(file) ? (
-              <li key={file} className="flex items-center gap-1.5 text-ink-2">
-                <OfficeDeliverable path={file} />
-              </li>
-            ) : (
-              <li key={file} className="process-path flex items-center gap-1.5 text-ink-2">
-                <FilePen className="size-3 shrink-0 text-ink-3" />
-                {file}
-              </li>
-            ),
-          )}
+      {slots.attention.length > 0 ? (
+        <ul className="mb-1.5 space-y-1" data-kind="task-attention">
+          {slots.attention.map((item) => (
+            <li
+              key={item.kind + item.path}
+              className="flex min-w-0 items-start gap-1.5 border-l-2 border-wait/60 pl-2"
+              data-kind={'task-attention-' + item.kind}
+            >
+              <div className="min-w-0 flex-1">
+                {item.kind === 'outside' ? (
+                  <>
+                    <span className="process-path text-ink">{item.path}</span>
+                    <span className="text-ink-3"> 在任务的世界外面，没改。它建议：</span>
+                    <span className="text-ink-2">{item.suggestion ?? ''}</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-ink-3">
+                      {item.kind === 'overwritten' ? '整个覆盖了 ' : '删掉了 '}
+                    </span>
+                    <span className="process-path text-ink">{item.path}</span>
+                    <span className="text-ink-3">（不是这个任务建的）</span>
+                  </>
+                )}
+              </div>
+            </li>
+          ))}
         </ul>
-      ) : (
-        <div className="text-ink-3">没有经写类工具改过文件。</div>
-      )}
+      ) : null}
+      <div className="text-1 text-ink-3" data-kind="task-changed-line">
+        {slots.changedLine}
+      </div>
       {slots.bashNote ? (
         <div className="mt-0.5 text-1 text-wait" data-kind="task-bash-note">
           {slots.bashNote}

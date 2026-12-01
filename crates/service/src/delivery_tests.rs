@@ -523,6 +523,64 @@ fn leftover_processes_are_a_delivery_fact_and_not_a_missing_item() {
 }
 
 #[test]
+fn delivery_attention_names_removed_and_fully_overwritten_files() {
+    let (dir, store) = open();
+    let cwd = dir.path().join("world");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("a.txt"), "gone\n").unwrap();
+    std::fs::write(cwd.join("b.txt"), "one\ntwo\n").unwrap();
+    let task = first_child(&store, &cwd, true);
+    crate::snapshot::begin(dir.path(), &task).expect("开始快照");
+    crate::snapshot::touch(dir.path(), &task, 1).expect("这一拍");
+    // 任务删掉开始就有的 a.txt、整个换掉 b.txt，又新建 c.txt。
+    std::fs::remove_file(cwd.join("a.txt")).unwrap();
+    std::fs::write(cwd.join("b.txt"), "three\nfour\nfive\n").unwrap();
+    std::fs::write(cwd.join("c.txt"), "new\n").unwrap();
+    record(
+        &store,
+        &task,
+        ReportState::Ready,
+        ReportOrigin::Agent,
+        "改完了",
+        T0 + 2,
+    );
+    let task = store.task(&task.id).unwrap().unwrap();
+    let record = delivery_for(dir.path(), &task, None).expect("有交付记录");
+    let attention: Vec<(&str, &str)> = record
+        .what
+        .attention
+        .iter()
+        .map(|item| (item.kind.as_str(), item.path.as_str()))
+        .collect();
+    assert_eq!(
+        attention,
+        vec![("removed", "a.txt"), ("overwritten", "b.txt")]
+    );
+    assert!(
+        record.text().contains("删掉了 a.txt（不是这个任务建的）"),
+        "{}",
+        record.text()
+    );
+    assert!(
+        record
+            .text()
+            .contains("整个覆盖了 b.txt（不是这个任务建的）"),
+        "{}",
+        record.text()
+    );
+    assert!(
+        !record.text().contains("c.txt（不是这个任务建的）"),
+        "新建的文件不出提醒行：{}",
+        record.text()
+    );
+    assert_eq!(
+        record.what.changed_line.as_deref(),
+        Some("改了 3 个文件 +4 −3"),
+        "删除、整篇覆盖和新建都算进改动行"
+    );
+}
+
+#[test]
 fn gate_tasks_and_tasks_without_ready_have_no_delivery() {
     let (dir, store) = open();
     let (guarded, gate) = gate_graph(&store, dir.path(), false);
