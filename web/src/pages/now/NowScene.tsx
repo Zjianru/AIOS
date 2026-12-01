@@ -16,7 +16,8 @@ import { WaitRow } from '@/pages/work/WaitList';
 import { advancingOf, boardOf, problemsOf, stageLabel, weekDone } from '@/pages/work/workModel';
 import { useWorkPolling, useWorkStore } from '@/pages/work/workStore';
 import { clockOf, formatCost } from '@/lib/numbers';
-import { monitorSnapshot } from '@/data/service';
+import { monitorSnapshot, skillList, skillRead, skillUpstreamDecide } from '@/data/service';
+import type { SkillReadView } from '@/data/generated/SkillReadView';
 import type { MonitorTaskSummary } from '@/data/generated/MonitorTaskSummary';
 import type { TaskFact } from '@/data/generated/TaskFact';
 import type { LineFact } from '@/data/generated/LineFact';
@@ -25,6 +26,119 @@ import { cn } from '@/lib/utils';
 import { lineUsedText, money } from '@/data/redLines';
 
 const MAX_PER_GROUP = 3;
+
+const UPSTREAM_CHOICES = [
+  ['update_keep', '更新保留改动'],
+  ['replace', '替换'],
+  ['skip', '这次不更新'],
+  ['never', '不再问'],
+] as const;
+
+function useSkillUpstreams(): { skills: SkillReadView[]; reload: () => void } {
+  const [skills, setSkills] = useState<SkillReadView[]>([]);
+  const [reloadKey, setReloadKey] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const list = await skillList();
+        const rows = await Promise.all(
+          list.skills.filter((row) => row.hasUpstream).map((row) => skillRead(row.id)),
+        );
+        if (alive) setSkills(rows.map((row) => row.skill));
+      } catch {
+        // 现在页不因技能库读失败变空；能力页会给具体原因。
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [reloadKey]);
+  return { skills, reload: () => setReloadKey((value) => value + 1) };
+}
+
+function UpstreamCard({ skill, onChanged }: { skill: SkillReadView; onChanged: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const upstream = skill.upstream;
+  if (!upstream) return null;
+
+  async function decide(place: string, choice: string) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const response = await skillUpstreamDecide(upstream!.id, place, choice);
+      setNotice(
+        response.outcome === 'waiting'
+          ? '记下了；其它地方都选完才会动'
+          : response.outcome === 'needs_merge'
+            ? '这处要合并，等 Kind 给合并稿'
+            : response.outcome === 'skipped'
+              ? '这次不更新；原件没动'
+              : '已按新版更新',
+      );
+      onChanged();
+    } catch (cause) {
+      setNotice(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="rounded-card border border-wait/60 bg-pane/40 p-3" data-kind="now-skill-upstream">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-3 text-ink">{skill.name}</span>
+        <span className="rounded-badge border border-line px-1 py-[1px] text-1 text-ink-3">
+          {upstream.release || upstream.tag || upstream.title}
+        </span>
+        <span className="text-1 text-ink-3">
+          {upstream.files.length} 个文件变了 · {upstream.risky} 个要留意 ·{' '}
+          {upstream.touches.length} 处复制版也改过
+        </span>
+      </div>
+      {skill.upstreamDecision ? (
+        <div className="mt-2 space-y-2">
+          {skill.upstreamDecision.places.map((place) => (
+            <div key={place.place} data-skill-place={place.place}>
+              <div className="text-2 text-ink-2">
+                {place.label}
+                {place.choice ? ' · 已选 ' + (UPSTREAM_CHOICES.find(([value]) => value === place.choice)?.[1] ?? place.choice) : ''}
+              </div>
+              <div className="mt-1 flex flex-wrap gap-1">
+                {UPSTREAM_CHOICES.map(([choice, label]) => (
+                  <button
+                    key={choice}
+                    type="button"
+                    data-skill-choice={choice}
+                    disabled={busy || (place.place === 'origin' && choice === 'update_keep')}
+                    onClick={() => void decide(place.place, choice)}
+                    className={cn(
+                      'rounded-btn border px-2 py-[2px] text-1 transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                      place.choice === choice ? 'border-ink text-ink' : 'border-line text-ink-2 hover:bg-hover',
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() => go('ability:' + skill.id)}
+          className="rounded-btn border border-line-2 px-2 py-[2px] text-1 text-ink-2 hover:bg-hover"
+        >
+          看技能
+        </button>
+        {notice ? <span className="text-1 text-ink-3">{notice}</span> : null}
+      </div>
+    </div>
+  );
+}
 
 function greetingOf(hour: number): string {
   if (hour < 6) return '夜深了';
@@ -362,6 +476,7 @@ export function NowScene() {
   const [notifyOpen, setNotifyOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [monitor, setMonitor] = useState<Record<string, MonitorTaskSummary>>({});
+  const upstreams = useSkillUpstreams();
 
   useEffect(() => {
     setNow(Date.now());
@@ -390,7 +505,11 @@ export function NowScene() {
     return <div className="grid h-full place-items-center text-2 text-ink-3">正在取「现在」…</div>;
   }
 
-  const allEmpty = work.wait.length === 0 && problems.length === 0 && advancing.length === 0;
+  const allEmpty =
+    work.wait.length === 0 &&
+    upstreams.skills.length === 0 &&
+    problems.length === 0 &&
+    advancing.length === 0;
   const greeting = greetingOf(new Date().getHours());
   const shown = (key: string, total: number): number => (expanded[key] ? total : Math.min(total, MAX_PER_GROUP));
 
@@ -399,7 +518,7 @@ export function NowScene() {
       <div className="mx-auto w-full max-w-[860px] px-6 py-6">
         <h1 className="text-6 font-semibold leading-8 text-ink">{greeting}</h1>
         <div className="mt-1 flex flex-wrap items-center gap-x-1 text-3 text-ink-2">
-          <span className="brand-type">{work.wait.length}</span> 件等你决定
+          <span className="brand-type">{work.wait.length + upstreams.skills.length}</span> 件等你决定
           <span className="text-ink-3">·</span>
           <span className="brand-type">{problems.length}</span> 个要处理
           <span className="text-ink-3">·</span>
@@ -439,6 +558,22 @@ export function NowScene() {
               )}
               <MoreButton hidden={Boolean(expanded['wait'])} more={work.wait.length - MAX_PER_GROUP} onClick={() => setExpanded((current) => ({ ...current, wait: true }))} />
             </section>
+
+            {upstreams.skills.length > 0 ? (
+              <section className="mt-6" data-kind="now-skill-upstreams">
+                <GroupHeader
+                  tone="var(--wait)"
+                  label="技能上游新版"
+                  count={upstreams.skills.length}
+                  hint="每处都选完才会动；不选就留着"
+                />
+                <div className="space-y-1.5">
+                  {upstreams.skills.map((skill) => (
+                    <UpstreamCard key={skill.id} skill={skill} onChanged={upstreams.reload} />
+                  ))}
+                </div>
+              </section>
+            ) : null}
 
             <section className="mt-6" data-kind="now-problems">
               <GroupHeader tone="var(--fail)" label="出了问题" count={problems.length} hint="Kind 会先自己处理；处理不了的才会变成上面的决定" />
