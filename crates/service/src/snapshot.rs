@@ -105,6 +105,25 @@ fn git_command(git_dir: &Path, root: &Path) -> Command {
     command
 }
 
+/// 把根目录整个加进临时索引；世界里正被删/换的临时文件不让整次快照作废。
+/// 失败再试一次（写者删文件的那一拍过去就好了）；两次都失败才算真失败。
+fn add_all(git_dir: &Path, root: &Path, index: &Path) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..2 {
+        let mut add = git_command(git_dir, root);
+        add.env("GIT_INDEX_FILE", index)
+            .args(["add", "-A", "--ignore-errors", "--", "."]);
+        match run(&mut add) {
+            Ok(_) => return Ok(()),
+            Err(error) => last = error,
+        }
+        if attempt == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    Err(last)
+}
+
 fn run(command: &mut Command) -> Result<String, String> {
     let output = command.output().map_err(|error| error.to_string())?;
     if !output.status.success() {
@@ -256,10 +275,7 @@ fn start_snapshot(root: &Path, git_dir: &Path, data_dir: Option<&Path>) -> Resul
         write_excludes(git_dir, root, data_dir);
     }
     let index = git_dir.join("index");
-    let mut add = git_command(git_dir, root);
-    add.env("GIT_INDEX_FILE", &index)
-        .args(["add", "-A", "--", "."]);
-    run(&mut add)?;
+    add_all(git_dir, root, &index)?;
     let mut commit = git_command(git_dir, root);
     commit.env("GIT_INDEX_FILE", &index).args([
         "commit",
@@ -374,10 +390,7 @@ pub fn diff_from_start(data_dir: &Path, task: &Task) -> DiffSummary {
         }
         let index = scratch_index(&snapshot.git_dir);
         drop(std::fs::remove_file(&index));
-        let mut add = git_command(&snapshot.git_dir, &snapshot.root);
-        add.env("GIT_INDEX_FILE", &index)
-            .args(["add", "-A", "--", "."]);
-        if run(&mut add).is_err() {
+        if add_all(&snapshot.git_dir, &snapshot.root, &index).is_err() {
             drop(std::fs::remove_file(&index));
             continue;
         }
