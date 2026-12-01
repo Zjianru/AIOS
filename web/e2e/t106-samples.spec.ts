@@ -152,6 +152,11 @@ test('12 个样例：三标签、文件数/总大小=磁盘、缺文件、夹外
       );
       await expect(page.locator('[data-kind="skill-detail"]')).toBeVisible({ timeout: 20_000 });
       await expect(page.locator('[data-kind="skill-overview"]')).toBeVisible();
+      if (['readme-only', 'prompt-md', 'cursor-mdc'].includes(name)) {
+        await expect(page.locator('[data-kind="skill-entry"]')).toContainText(
+          '没有 SKILL.md，正文是',
+        );
+      }
       const counts = await diskCounts(path.join(fixture.dataDir, 'skills', name));
       await page.locator('[data-skill-tab="files"]').click();
       await expect(page.locator('[data-kind="skill-file-count"]')).toHaveText(
