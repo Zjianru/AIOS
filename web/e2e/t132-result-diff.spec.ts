@@ -1,4 +1,6 @@
 import { test, expect } from '@playwright/test';
+import { writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { startKernelFixture } from './service-fixture';
 
 /**
@@ -39,6 +41,22 @@ test('结果卡改动行：点开浮框看到文件差异（Office 只说改了�
     await page.keyboard.press('Escape');
     await expect(pop).toBeHidden();
     await expect(card.locator('[data-kind="task-diff"]')).toContainText('改了 1 个文件');
+
+    // 交付后再改工作树：浮框读交付时定下的那份（D197 ④），不跟工作树走。
+    await writeFile(
+      path.join(fixture.dataDir, 'hello.txt'),
+      'hello from fixture\nurl: https://example.com/1\nafter delivery\n',
+    );
+    await writeFile(path.join(fixture.dataDir, 'later.txt'), 'later\n');
+    await changed.click();
+    const frozen = page.locator('[data-kind="task-diff-pop"]');
+    await expect(frozen).toBeVisible();
+    const frozenFiles = frozen.locator('[data-kind="task-diff-file"]');
+    await expect(frozenFiles).toHaveCount(1);
+    await expect(frozenFiles).toHaveAttribute('data-path', 'hello.txt');
+    await expect(frozen).not.toContainText('later.txt');
+    await expect(frozen).not.toContainText('after delivery');
+    await expect(card.locator('[data-kind="task-diff"]')).toContainText('改了 1 个文件 +1 −0');
   } finally {
     await fixture.close();
   }
