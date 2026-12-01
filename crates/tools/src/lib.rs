@@ -89,7 +89,7 @@ pub type ToolFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// 本 crate 里 `session` 是工具会话状态模块，会话日志的 crate 要写全路径 `::session`。
 pub type SessionEventsReader = Arc<dyn Fn() -> Vec<::session::Event> + Send + Sync>;
 
-/// 写前补拍快照（T132.4）：写类工具、bash、起后台 job 之前各调一次，参数是本步的轮号。
+/// 写前补拍快照：写类工具、bash、起后台 job 之前各调一次，参数是本步的轮号。
 /// 钩子自己记失败（不挡执行）；工具层只负责在写之前把它叫上。
 pub type BeforeWriteSnapshot = Arc<dyn Fn(u64) + Send + Sync>;
 
@@ -111,7 +111,7 @@ pub struct ToolContext {
     extra_write_scope: Option<PathBuf>,
     /// 命令沙箱（D197）：Some = 这一步起的命令只写这些根，None = 不套（Kind、CLI、测试）。
     command_sandbox: Option<CommandSandbox>,
-    /// 写前补拍快照（T132.4）；None = 不拍。
+    /// 写前补拍快照；None = 不拍。
     before_write_snapshot: Option<BeforeWriteSnapshot>,
     /// 本步属于哪一轮（后台命令按轮杀）；单独驱动工具时是 0。
     turn: u64,
@@ -219,7 +219,7 @@ impl ToolContext {
         self.command_sandbox.as_ref()
     }
 
-    /// 接上写前补拍钩子（T132.4；服务按任务的影子快照填）。
+    /// 接上写前补拍钩子（服务按任务的影子快照填）。
     pub fn with_before_write_snapshot(mut self, hook: Option<BeforeWriteSnapshot>) -> Self {
         self.before_write_snapshot = hook;
         self

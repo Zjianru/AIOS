@@ -35,7 +35,7 @@ pub struct DeliveryWhat {
     pub version: u32,
     /// None = 只读调查任务；Some(空数组) = 写任务但没记录到改动（旧字段，保留兼容）。
     pub changed: Option<Vec<String>>,
-    /// T132.4：交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
+    /// 交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
     #[serde(
         rename = "changedLine",
         default,
@@ -225,7 +225,7 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
     } else {
         line("等你接受", "wait")
     };
-    // T132.4：交付差异按开始快照和当前工作树比（命令改的也算）；
+    // 交付差异按开始快照和当前工作树比（命令改的也算）；
     // 旧的「从写类工具事件取 changed_files」不再作为来源。
     let diff = crate::snapshot::diff_from_start(data_dir, task);
     let changed = task.write_scope.as_ref().map(|_| {

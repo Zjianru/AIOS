@@ -3901,7 +3901,7 @@ impl TaskRuntime {
             };
         self.record_attempt_trace(&task, attempt_id, &trigger);
         self.record_attempt_rules(&task.id, attempt_id);
-        // T132.4：任务开始拍一次影子快照（只读任务没有根，返回空）；失败照实记，不挡开跑。
+        // 任务开始拍一次影子快照（只读任务没有根，返回空）；失败照实记，不挡开跑。
         if let Err(error) = crate::snapshot::begin(&self.data_dir, &task) {
             eprintln!("任务 {} 的开始快照没拍成：{error}", task.id);
         }
@@ -4312,7 +4312,7 @@ impl TaskRuntime {
             }
         }
         agent_config.command_sandbox = Some(tools::CommandSandbox::new(sandbox_roots));
-        // T132.4：写类工具/bash/起后台 job 之前补拍一次快照；失败只记日志，不挡执行。
+        // 写类工具/bash/起后台 job 之前补拍一次快照；失败只记日志，不挡执行。
         {
             let data_dir = self.data_dir.clone();
             let snapshot_task = task.clone();
@@ -4416,7 +4416,7 @@ impl TaskRuntime {
         .await
         .map_err(|error| error.to_string())?;
         register_attempt_session(&self.store, task, attempt_id, agent.id().as_str());
-        // T132.8：任务对话的恢复连文件一起退（按这之前每一拍的快照）。
+        // 任务对话的恢复连文件一起退（按这之前每一拍的快照）。
         let data_dir = self.data_dir.clone();
         let rewind_task = task.clone();
         Ok(

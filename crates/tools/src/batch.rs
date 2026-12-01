@@ -53,7 +53,7 @@ async fn invoke<'a>(plan: &'a Planned<'_>, context: &'a ToolContext) -> ToolResu
     }
     match plan.tool {
         Some(tool) => {
-            // T132.4：会写盘的调用之前补拍一次快照；钩子自己记失败，不挡执行。
+            // 会写盘的调用之前补拍一次快照；钩子自己记失败，不挡执行。
             if tool.writes() {
                 context.snapshot_before_write();
             }

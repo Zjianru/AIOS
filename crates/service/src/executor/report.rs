@@ -261,7 +261,7 @@ impl TaskRuntime {
                 // 写任务的结果卡：写入范围、改动清单和固定一行。只有当前版本的 ready 报告
                 // 才给「待你核」的卡状态（阶段仍由 task.stage 报待检查）。
                 if let Some(scope) = crate::result_cards::write_scope_display(&task) {
-                    // T132.4：交付差异按开始快照和当前工作树比；命令改的也算。
+                    // 交付差异按开始快照和当前工作树比；命令改的也算。
                     let diff = crate::snapshot::diff_from_start(&self.data_dir, &task);
                     body["changed_line"] = json!(diff.changed_line().unwrap_or_else(|| {
                         if crate::snapshot::has_start_snapshot(&self.data_dir, &task) {

@@ -9,6 +9,6 @@ export type DeliveryWhat = { summary: string, at: number, attempt: number, versi
  */
 changed: Array<string> | null,
 /**
- * T132.4：交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
+ * 交付差异一行「改了 N 个文件 +a −b」；调查任务/旧任务没有。
  */
 changedLine?: string | null, bash: boolean, };
