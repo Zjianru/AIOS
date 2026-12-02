@@ -684,6 +684,40 @@ impl Inner {
             .unwrap_or(0)
     }
 
+    /// 下一轮请求的上下文预算；换模型后、还没开跑时也能读。
+    pub(crate) fn context_budget(&self) -> crate::ContextBudget {
+        let window = self.model.planned_context_window();
+        let max_output = u64::from(self.model.config().max_tokens);
+        let budget =
+            crate::compaction::Budget::resolve_for(window, max_output, self.compaction_policy());
+        crate::ContextBudget {
+            window,
+            compact_at: budget.threshold_tokens,
+            max_output,
+        }
+    }
+
+    /// 最近一次请求的 used + 上下文估算；重开页面恢复 ready 的上下文占用。
+    pub(crate) fn last_request_context(&self) -> Option<(u64, session::ContextParts)> {
+        let store = self.store.lock().expect("agent 会话锁被毒化");
+        store.events().iter().rev().find_map(|event| {
+            let EventKind::AssistantMessage {
+                usage,
+                context_parts: Some(parts),
+                ..
+            } = &event.kind
+            else {
+                return None;
+            };
+            let used = usage.as_ref().map_or(0, |usage| {
+                usage.input_tokens.unwrap_or(0)
+                    + usage.cache_read_input_tokens.unwrap_or(0)
+                    + usage.cache_creation_input_tokens.unwrap_or(0)
+            });
+            Some((used, parts.clone()))
+        })
+    }
+
     /// 真正落日志的发送路径（先写 splice 再唤醒）。
     async fn send_message(
         self: &Arc<Self>,

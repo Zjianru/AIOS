@@ -41,12 +41,16 @@ impl DynamicBlockState {
     pub(crate) fn load(store: &session::SessionStore, source: DynamicBlockSource) -> Self {
         let mut last_seen = None;
         for message in store.derive_messages() {
-            if let MessageSource::User {
-                rpc_id: Some(rpc_id),
-            } = &message.source
-                && let Some(identity) = rpc_id.strip_prefix(RPC_PREFIX)
-            {
-                last_seen = Some(identity.to_owned());
+            match &message.source {
+                MessageSource::DynamicBlock { identity } => last_seen = Some(identity.clone()),
+                MessageSource::User {
+                    rpc_id: Some(rpc_id),
+                } => {
+                    if let Some(identity) = rpc_id.strip_prefix(RPC_PREFIX) {
+                        last_seen = Some(identity.to_owned());
+                    }
+                }
+                _ => {}
             }
         }
         Self {
@@ -104,15 +108,14 @@ impl Capability for DynamicBlockCapability {
             {
                 return Ok(HookOutcome::Continue);
             }
-            let message = Message::user_text_with_request_id(
+            let message = Message::dynamic_block(
                 crate::instructions::frame_system_reminder(&format!(
                     "{}
 {}",
                     block.title, block.text
                 )),
-                RPC_PREFIX.to_owned() + &identity,
-            )
-            .with_origin(model::MessageOrigin::program("direct"));
+                identity.clone(),
+            );
             host.append(&[EventKind::UserMessage {
                 turn: *turn,
                 step: *step,

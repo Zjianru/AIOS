@@ -76,7 +76,12 @@ pub enum MessageSource {
         source_command_id: Option<String>,
     },
     /// 记忆注入的 user 消息：只在回合开始/压缩后出现，surface 替换旧的那条；页面不画成用户气泡。
-    MemoryContext { identity: String },
+    /// count 是这次整份注入里的记忆条数；旧日志没有。
+    MemoryContext {
+        identity: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u64>,
+    },
     /// 工作区指令注入的 user 消息（DSH agent-instructions 的来源，T006.10）：带类型来源、
     /// 完整基线 identity 与逐 scope 的 set/replace/remove 变更对象（内容不进 source）。
     AgentInstructions {
@@ -111,6 +116,12 @@ pub enum MessageSource {
     /// 用户显式 /name 调用注入的 user 消息（DSH tool-skill 的 skill-invocation 来源，T006.11b）：
     /// name 是用户点名的 skill，form 照 DSH 固定是 instructions。
     SkillInvocation { name: String, form: String },
+    /// 程序注入的固定块（页面清单/输出规则等）；identity 是正文哈希，重开时按它认版本。
+    FixedBlock { identity: String },
+    /// 动态固定块（项目清单）；identity 是正文哈希。
+    DynamicBlock { identity: String },
+    /// 确认卡状态回执（system 消息）：内容是已经发生的决定，不是让模型重开的请求。
+    CardReceipt,
 }
 
 /// skill 目录消息的一条持久条目（DSH SkillCatalogSource.entries 的 AIOS 形状）。
@@ -517,7 +528,10 @@ pub struct Message {
 fn origin_for_source(source: &MessageSource) -> MessageOrigin {
     match source {
         MessageSource::Model { .. } => MessageOrigin::Kind,
-        MessageSource::Tool { .. } => MessageOrigin::program("direct"),
+        MessageSource::Tool { .. }
+        | MessageSource::FixedBlock { .. }
+        | MessageSource::DynamicBlock { .. }
+        | MessageSource::CardReceipt => MessageOrigin::program("direct"),
         _ => MessageOrigin::Unknown,
     }
 }
@@ -686,15 +700,59 @@ impl Message {
         )
     }
 
-    /// 记忆上下文注入消息（source=memory-context）。
+    /// 记忆上下文注入消息（source=memory-context）；份数未知时用 None。
     pub fn memory_context(text: impl Into<String>, identity: impl Into<String>) -> Self {
+        Self::memory_context_with_count(text, identity, None)
+    }
+
+    /// 带实际份数的记忆注入消息：count 是这次整份注入里的记忆条数。
+    pub fn memory_context_with_count(
+        text: impl Into<String>,
+        identity: impl Into<String>,
+        count: Option<u64>,
+    ) -> Self {
         Self::with_source(
             MessageId::generate(),
             Role::User,
             vec![ContentBlock::text(text)],
             MessageSource::MemoryContext {
                 identity: identity.into(),
+                count,
             },
+        )
+    }
+
+    /// 固定块注入消息（source=fixed-block）；identity 是正文哈希。
+    pub fn fixed_block(text: impl Into<String>, identity: impl Into<String>) -> Self {
+        Self::with_source(
+            MessageId::generate(),
+            Role::User,
+            vec![ContentBlock::text(text)],
+            MessageSource::FixedBlock {
+                identity: identity.into(),
+            },
+        )
+    }
+
+    /// 动态固定块注入消息（source=dynamic-block）；identity 是正文哈希。
+    pub fn dynamic_block(text: impl Into<String>, identity: impl Into<String>) -> Self {
+        Self::with_source(
+            MessageId::generate(),
+            Role::User,
+            vec![ContentBlock::text(text)],
+            MessageSource::DynamicBlock {
+                identity: identity.into(),
+            },
+        )
+    }
+
+    /// 确认卡状态回执（source=card-receipt，system 角色）。
+    pub fn card_receipt(text: impl Into<String>) -> Self {
+        Self::with_source(
+            MessageId::generate(),
+            Role::System,
+            vec![ContentBlock::text(text)],
+            MessageSource::CardReceipt,
         )
     }
 

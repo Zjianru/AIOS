@@ -50,7 +50,7 @@ impl MemoryCapability {
         for event in events {
             match &event.kind {
                 session::EventKind::UserMessage { message, .. } => {
-                    if let model::MessageSource::MemoryContext { identity } = &message.source
+                    if let model::MessageSource::MemoryContext { identity, .. } = &message.source
                         && !identity.starts_with("flashback:")
                     {
                         last_injection = Some(identity.clone());
@@ -182,7 +182,7 @@ impl Capability for MemoryCapability {
                                             )) && recall.ids.iter().any(|id| {
                                                 matches!(
                                                     &message.source,
-                                                    model::MessageSource::MemoryContext { identity }
+                                                    model::MessageSource::MemoryContext { identity, .. }
                                                         if identity == &format!("flashback:{id}")
                                                 )
                                             })
@@ -190,9 +190,11 @@ impl Capability for MemoryCapability {
                                 })
                                 };
                                 if !already && !recall.ids.is_empty() {
-                                    let message = model::Message::memory_context(
+                                    let count = u64::try_from(recall.ids.len()).unwrap_or(u64::MAX);
+                                    let message = model::Message::memory_context_with_count(
                                         crate::instructions::frame_system_reminder(&recall.text),
                                         format!("flashback:{}", recall.ids.join(",")),
+                                        Some(count),
                                     );
                                     let seqs = host
                                         .append_with_seqs(&[session::EventKind::UserMessage {
@@ -239,7 +241,7 @@ impl Capability for MemoryCapability {
                         let visible = derived.iter().any(|(_, message)| {
                             matches!(
                                 &message.source,
-                                model::MessageSource::MemoryContext { identity }
+                                model::MessageSource::MemoryContext { identity, .. }
                                     if identity == &context.identity && !identity.starts_with("flashback:")
                             )
                         });
@@ -252,7 +254,7 @@ impl Capability for MemoryCapability {
                                     session::EventKind::UserMessage { message, .. }
                                         if matches!(
                                             &message.source,
-                                            model::MessageSource::MemoryContext { identity }
+                                            model::MessageSource::MemoryContext { identity, .. }
                                                 if !identity.starts_with("flashback:")
                                         )
                                 )
@@ -297,9 +299,11 @@ impl Capability for MemoryCapability {
                             context.text
                         )
                     };
-                    let message = model::Message::memory_context(
+                    let count = u64::try_from(context.ids.len()).unwrap_or(u64::MAX);
+                    let message = model::Message::memory_context_with_count(
                         crate::instructions::frame_system_reminder(&text),
                         context.identity,
+                        Some(count),
                     );
                     let seqs = host
                         .append_with_seqs(&[session::EventKind::UserMessage {

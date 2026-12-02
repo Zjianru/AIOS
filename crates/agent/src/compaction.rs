@@ -82,9 +82,15 @@ impl Budget {
     /// 用解析后的策略、模型窗口和输出预留算阈值/保留预算。
     pub(crate) fn resolve(host: &dyn LoopAccess) -> Self {
         let model = host.model();
-        let window = model.context_window();
-        let output = u64::from(model.config().max_tokens);
-        let policy = host.compaction_policy();
+        Self::resolve_for(
+            model.context_window(),
+            u64::from(model.config().max_tokens),
+            host.compaction_policy(),
+        )
+    }
+
+    /// 按给定窗口/输出上限/策略算阈值；服务在请求之外读预算时用同一份公式。
+    pub(crate) fn resolve_for(window: u64, output: u64, policy: CompactionPolicy) -> Self {
         let headroom = policy.headroom_tokens;
         let message_budget = window.saturating_sub(output);
         let ratio_threshold = ((window as f64) * policy.threshold_ratio) as u64;

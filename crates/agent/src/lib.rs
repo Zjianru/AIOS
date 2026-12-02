@@ -85,6 +85,14 @@ pub struct MemoryFlashback {
     pub ids: Vec<String>,
 }
 
+/// 一次请求的上下文预算事实：窗口、压缩点、输出预留。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextBudget {
+    pub window: u64,
+    pub compact_at: u64,
+    pub max_output: u64,
+}
+
 /// T077.2：固定块正文；内容变化靠正文哈希识别，不手写版本号。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FixedBlock {
@@ -634,6 +642,16 @@ impl Agent {
     /// 换模型的上下文窗口（下一轮生效）：压缩阈值按它算，不按装配时的旧模型。
     pub fn set_context_window(&self, window: u64) {
         self.inner.model.set_context_window(window);
+    }
+
+    /// 下一轮请求的上下文预算（窗口/压缩点/输出预留），用和压缩同一条公式。
+    pub fn context_budget(&self) -> ContextBudget {
+        self.inner.context_budget()
+    }
+
+    /// 日志里最近一次请求的上下文事实：used 和逐项估算（重开页面恢复右栏用）。
+    pub fn last_request_context(&self) -> Option<(u64, session::ContextParts)> {
+        self.inner.last_request_context()
     }
 
     /// 记一条确认卡决定（用户点了按钮之后的事实）。决定落日志，下一次请求前由

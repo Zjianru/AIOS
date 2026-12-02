@@ -6,7 +6,7 @@
 //! 只从会话日志推：卡片提议是 propose_action 的 tool/result（meta 带标题），决定是
 //! card/decision 事件；通知自己的 seq 是「报过的界线」。
 
-use model::{ContentBlock, Message, Role};
+use model::{ContentBlock, Message};
 use session::{Event, EventKind};
 
 use crate::capabilities::{
@@ -127,7 +127,7 @@ pub(crate) fn status_notice(events: &[Event]) -> Option<Message> {
         "{STATUS_PREAMBLE} {STATUS_CLOSING}\n{}",
         serde_json::Value::Array(updates)
     );
-    Some(Message::text(Role::System, text))
+    Some(Message::card_receipt(text))
 }
 
 fn starts_with_preamble(message: &Message) -> bool {

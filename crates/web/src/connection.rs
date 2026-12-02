@@ -149,7 +149,7 @@ pub fn opening_frames(info: &HostInfo, follow: FollowResponse) -> Vec<Frame> {
         session_id: info.session_id.clone(),
         protocol_version: PROTOCOL_VERSION,
         root: info.root.clone(),
-        context: info.context,
+        context: info.context.clone(),
         host: info.host.clone(),
     });
     frames.extend(
@@ -386,7 +386,7 @@ async fn ws_monitor_session(socket: &mut WebSocket, state: &AppState, last_seq: 
             session_id: info.session_id.clone(),
             protocol_version: info.protocol_version,
             root: info.root.clone(),
-            context: info.context,
+            context: info.context.clone(),
             host: info.host.clone(),
         },
     )

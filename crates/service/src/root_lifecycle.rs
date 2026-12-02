@@ -211,7 +211,11 @@ impl RootHost {
             context: Arc::new(Mutex::new(ContextUsage {
                 used: 0,
                 window,
+                compact_at: None,
+                max_output: None,
+                estimated: None,
                 blocks: None,
+                sections: None,
             })),
             options,
             events,
@@ -516,6 +520,29 @@ impl RootHost {
         {
             handle.abort();
         }
+        // 装宿主时把上下文事实恢复成日志里的最近一次请求；窗口/压缩点按下一轮预算。
+        let budget = agent.context_budget();
+        let restored = agent.last_request_context();
+        {
+            let mut context = self.context.lock().expect("context 锁被毒化");
+            context.window = budget.window;
+            context.compact_at = Some(budget.compact_at);
+            context.max_output = Some(budget.max_output);
+            if let Some((used, parts)) = restored {
+                context.used = used;
+                context.estimated = parts
+                    .estimated
+                    .or_else(|| parts.blocks.as_ref().map(crate::events::blocks_total));
+                context.blocks = parts
+                    .blocks
+                    .as_ref()
+                    .map(crate::events::context_blocks_view);
+                context.sections = parts
+                    .sections
+                    .as_ref()
+                    .map(|sections| crate::events::context_sections_view(sections));
+            }
+        }
         let conversation_id = agent.id().as_str().to_owned();
         let memory = crate::memory::MemoryRuntime::open(&self.options.data_dir)
             .ok()
@@ -540,6 +567,12 @@ impl RootHost {
                         }
                         if let Some(blocks) = crate::events::context_blocks(&event) {
                             context.lock().expect("context 锁被毒化").blocks = Some(blocks);
+                        }
+                        if let Some(estimated) = crate::events::context_estimated(&event) {
+                            context.lock().expect("context 锁被毒化").estimated = Some(estimated);
+                        }
+                        if let Some(sections) = crate::events::context_sections(&event) {
+                            context.lock().expect("context 锁被毒化").sections = Some(sections);
                         }
                         // 做梦的两个时机：Kind 回合结束、任务报回中继。检查函数自己判条件。
                         if let Some(dream) = &dream {
@@ -823,7 +856,7 @@ impl RootHost {
 
     /// 宿主信息（ready/status 用）：协议版本 + 根状态 + 上下文占用。
     pub fn info(&self) -> HostInfo {
-        let context = *self.context.lock().expect("context 锁被毒化");
+        let context = self.context.lock().expect("context 锁被毒化").clone();
         HostInfo {
             protocol_version: PROTOCOL_VERSION,
             session_id: self.session_id.lock().expect("session id 锁被毒化").clone(),
@@ -1038,7 +1071,11 @@ impl RootHost {
             *self.context.lock().expect("context 锁被毒化") = ContextUsage {
                 used: 0,
                 window,
+                compact_at: None,
+                max_output: None,
+                estimated: None,
                 blocks: None,
+                sections: None,
             };
         }
         // 先放掉旧 Agent（释放会话写锁）再重开同一会话；交换期间一直拿着根会话槽：

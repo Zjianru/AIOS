@@ -82,7 +82,9 @@ fn fill_legacy_origins(kind: &session::EventKind, data: &mut serde_json::Value) 
             .map(|value| vec![(message, value)])
             .unwrap_or_default(),
         session::EventKind::InboxSpliced { inserted, .. } => {
-            let Some(array) = data.get_mut("inserted").and_then(|value| value.as_array_mut())
+            let Some(array) = data
+                .get_mut("inserted")
+                .and_then(|value| value.as_array_mut())
             else {
                 return;
             };
@@ -154,38 +156,78 @@ pub(crate) fn context_blocks(event: &ServiceEvent) -> Option<crate::protocol::Co
         return None;
     }
     let blocks = event.data.get("contextParts")?.get("blocks")?;
-    Some(crate::protocol::ContextBlocksView {
-        basic: blocks
-            .get("basic")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        capability: blocks
-            .get("capability")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        role: blocks
-            .get("role")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        memory: blocks
-            .get("memory")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        material: blocks
-            .get("material")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        annotations: blocks
-            .get("annotations")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        history: blocks
-            .get("history")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        tool_results: blocks
-            .get("toolResults")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-    })
+    let blocks: session::ContextBlocks = serde_json::from_value(blocks.clone()).ok()?;
+    Some(context_blocks_view(&blocks))
+}
+
+/// 从一条服务事件里读八块合计（assistant/message 的 contextParts.estimated）。
+pub(crate) fn context_estimated(event: &ServiceEvent) -> Option<u64> {
+    if event.event_type != "assistant/message" {
+        return None;
+    }
+    event.data.get("contextParts")?.get("estimated")?.as_u64()
+}
+
+/// 从一条服务事件里读八块逐项（assistant/message 的 contextParts.sections）。
+pub(crate) fn context_sections(
+    event: &ServiceEvent,
+) -> Option<Vec<crate::protocol::ContextBlockView>> {
+    if event.event_type != "assistant/message" {
+        return None;
+    }
+    let sections = event.data.get("contextParts")?.get("sections")?;
+    let sections: Vec<session::ContextBlock> = serde_json::from_value(sections.clone()).ok()?;
+    Some(context_sections_view(&sections))
+}
+
+/// 八块合计（估算差额用）；和线上 estimated 同一个口径。
+pub(crate) fn blocks_total(blocks: &session::ContextBlocks) -> u64 {
+    blocks.basic
+        + blocks.capability
+        + blocks.role
+        + blocks.memory
+        + blocks.material
+        + blocks.annotations
+        + blocks.history
+        + blocks.tool_results
+}
+
+/// 会话里的八块估算 → 线上形状。
+pub(crate) fn context_blocks_view(
+    blocks: &session::ContextBlocks,
+) -> crate::protocol::ContextBlocksView {
+    crate::protocol::ContextBlocksView {
+        basic: blocks.basic,
+        capability: blocks.capability,
+        role: blocks.role,
+        memory: blocks.memory,
+        material: blocks.material,
+        annotations: blocks.annotations,
+        history: blocks.history,
+        tool_results: blocks.tool_results,
+    }
+}
+
+/// 会话里的逐项清单 → 线上形状；旧日志 sections=None。
+pub(crate) fn context_sections_view(
+    sections: &[session::ContextBlock],
+) -> Vec<crate::protocol::ContextBlockView> {
+    sections
+        .iter()
+        .map(|section| crate::protocol::ContextBlockView {
+            key: section.key.clone(),
+            tokens: section.tokens,
+            count: section.count,
+            note: section.note.clone(),
+            items: section
+                .items
+                .iter()
+                .map(|item| crate::protocol::ContextBlockItemView {
+                    label: item.label.clone(),
+                    tokens: item.tokens,
+                    note: item.note.clone(),
+                })
+                .collect(),
+        })
+        .collect()
 }

@@ -36,6 +36,22 @@ pub(super) struct RequestFacts {
     pub context_parts: session::ContextParts,
 }
 
+/// 响应 usage 到手后补上这次请求的实际占用；上下文估算本身在发请求前算好。
+pub(super) fn context_parts_with_used(
+    parts: &session::ContextParts,
+    usage: &Option<Usage>,
+) -> session::ContextParts {
+    let mut parts = parts.clone();
+    if let Some(usage) = usage {
+        parts.used = Some(
+            usage.input_tokens.unwrap_or(0)
+                + usage.cache_read_input_tokens.unwrap_or(0)
+                + usage.cache_creation_input_tokens.unwrap_or(0),
+        );
+    }
+    parts
+}
+
 /// 取消时收尾一次已开始的尝试（DSH agent.ts:499-533）：有可见前缀写 interrupted 的
 /// assistant/message；没有可见内容写 assistant/attempt（帧保留，不留空消息）。
 #[allow(clippy::too_many_arguments)]
@@ -66,7 +82,7 @@ pub(super) async fn interrupted_step(
                 usage: usage.clone(),
                 interrupted: Some(true),
                 request_at: Some(facts.request_at),
-                context_parts: Some(facts.context_parts.clone()),
+                context_parts: Some(context_parts_with_used(&facts.context_parts, usage)),
             }])
             .await?;
         emit_usage(inner, usage);

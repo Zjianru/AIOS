@@ -873,7 +873,7 @@ fn current_flashback_ids(context: &ToolContext) -> Vec<String> {
         if *message_turn != turn {
             continue;
         }
-        let model::MessageSource::MemoryContext { identity } = &message.source else {
+        let model::MessageSource::MemoryContext { identity, .. } = &message.source else {
             continue;
         };
         let Some(raw) = identity.strip_prefix("flashback:") else {

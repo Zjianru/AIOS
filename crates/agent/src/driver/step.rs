@@ -246,8 +246,13 @@ pub(super) async fn prepare_step(
         tools: tool_schemas,
         history: tool_history,
     };
-    let context_parts =
-        estimate_context_parts(&messages, &tool_request, inner.identity_prompt.as_deref());
+    let budget = inner.context_budget();
+    let context_parts = estimate_context_parts(
+        &messages,
+        &tool_request,
+        inner.identity_prompt.as_deref(),
+        budget,
+    );
     // 取消令牌共用 agent 的 abort 标志 + Notify：等响应头阶段也能被打断。
     let cancel = CancelToken::new(Arc::clone(abort), Arc::clone(&inner.cancel_notify));
     Ok(Some(StepContext {
@@ -273,66 +278,365 @@ fn is_task_book_rpc(id: &str) -> bool {
     .any(|prefix| id.starts_with(prefix))
 }
 
+/// 八块的固定顺序（D180）；key 同时是前端的颜色/块名索引。
+const BLOCK_KEYS: [&str; 8] = [
+    "basic",
+    "capability",
+    "role",
+    "memory",
+    "material",
+    "annotations",
+    "history",
+    "toolResults",
+];
+const BASIC: usize = 0;
+const CAPABILITY: usize = 1;
+const ROLE: usize = 2;
+const MEMORY: usize = 3;
+const MATERIAL: usize = 4;
+const ANNOTATIONS: usize = 5;
+const HISTORY: usize = 6;
+const TOOL_RESULTS: usize = 7;
+
+/// 逐项最多留几行；多出来的合并成「其余 N」一行，事件大小有界。
+const MAX_ITEM_ROWS: usize = 8;
+/// 工具结果只展开前几种，其余合并。
+const TOOL_ITEM_ROWS: usize = 5;
+
+#[derive(Debug, Default)]
+struct Bucket {
+    tokens: u64,
+    count: Option<u64>,
+    items: Vec<session::ContextBlockItem>,
+}
+
+#[derive(Debug, Default)]
+struct Tally {
+    buckets: [Bucket; 8],
+    tool_names: std::collections::BTreeMap<String, String>,
+}
+
+impl Tally {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 同一个标签的多条消息合成一行，token 相加；标签顺序按第一次出现。
+    fn add(&mut self, block: usize, label: &str, tokens: u64, note: Option<String>) {
+        if tokens == 0 {
+            return;
+        }
+        let bucket = &mut self.buckets[block];
+        bucket.tokens += tokens;
+        if let Some(item) = bucket.items.iter_mut().find(|item| item.label == label) {
+            item.tokens = Some(item.tokens.unwrap_or(0) + tokens);
+            return;
+        }
+        bucket.items.push(session::ContextBlockItem {
+            label: label.to_owned(),
+            tokens: Some(tokens),
+            note,
+        });
+    }
+
+    /// 不合并的一行（每份资料/每条批注）。
+    fn push(&mut self, block: usize, item: session::ContextBlockItem) {
+        if let Some(tokens) = item.tokens {
+            self.buckets[block].tokens += tokens;
+        }
+        self.buckets[block].items.push(item);
+    }
+
+    fn add_count(&mut self, block: usize, count: u64) {
+        let bucket = &mut self.buckets[block];
+        bucket.count = Some(bucket.count.unwrap_or(0) + count);
+    }
+
+    /// 把一块转成逐项清单；资料/批注/工具结果超出上限时合并尾部，token 总和不变。
+    fn sections(mut self) -> Vec<session::ContextBlock> {
+        if self.buckets[TOOL_RESULTS].items.len() > TOOL_ITEM_ROWS {
+            let bucket = &mut self.buckets[TOOL_RESULTS];
+            bucket
+                .items
+                .sort_by_key(|item| std::cmp::Reverse(item.tokens.unwrap_or(0)));
+            let rest = bucket.items.split_off(TOOL_ITEM_ROWS);
+            let rest_tokens: u64 = rest.iter().filter_map(|item| item.tokens).sum();
+            let rest_kinds = rest.len();
+            bucket.items.push(session::ContextBlockItem {
+                label: format!("其余 {rest_kinds} 种"),
+                tokens: Some(rest_tokens),
+                note: None,
+            });
+        }
+        for block in [MATERIAL, ANNOTATIONS] {
+            let bucket = &mut self.buckets[block];
+            if bucket.items.len() <= MAX_ITEM_ROWS {
+                continue;
+            }
+            let rest = bucket.items.split_off(MAX_ITEM_ROWS - 1);
+            let rest_tokens: u64 = rest.iter().filter_map(|item| item.tokens).sum();
+            let rest_count = rest.len();
+            bucket.items.push(session::ContextBlockItem {
+                label: format!("其余 {rest_count} 份"),
+                tokens: Some(rest_tokens),
+                note: None,
+            });
+        }
+        let mut sections = Vec::with_capacity(8);
+        for (index, key) in BLOCK_KEYS.iter().enumerate() {
+            let bucket = &mut self.buckets[index];
+            sections.push(session::ContextBlock {
+                key: (*key).to_owned(),
+                tokens: bucket.tokens,
+                count: bucket.count,
+                note: None,
+                items: std::mem::take(&mut bucket.items),
+            });
+        }
+        sections
+    }
+}
+
+/// 消息按来源落块；固定块/动态块/回执不信角色正文，旧日志只回退前缀。
+fn classify_message(message: &Message) -> (usize, &'static str) {
+    match message.role {
+        model::Role::Assistant => (HISTORY, "Kind 回答和思考"),
+        model::Role::Tool => (TOOL_RESULTS, "工具结果"),
+        model::Role::System | model::Role::Developer => {
+            let label = match &message.source {
+                model::MessageSource::SystemPrompt => "系统提示",
+                model::MessageSource::AgentInstructions { .. } => "工作区指令",
+                model::MessageSource::FixedBlock { .. } => "页面清单与规则",
+                model::MessageSource::DynamicBlock { .. } => "项目清单",
+                model::MessageSource::CardReceipt => "卡片回执",
+                _ => "系统消息",
+            };
+            (BASIC, label)
+        }
+        model::Role::User => match &message.source {
+            model::MessageSource::MemoryContext { .. } => (MEMORY, "记忆"),
+            model::MessageSource::CompactCheckpoint { .. } => (HISTORY, "Kind 回答和思考"),
+            model::MessageSource::SkillCatalog { .. } => (CAPABILITY, "技能目录"),
+            model::MessageSource::SkillInvocation { .. } => (CAPABILITY, "调用技能"),
+            model::MessageSource::FixedBlock { .. } => (BASIC, "页面清单与规则"),
+            model::MessageSource::DynamicBlock { .. } => (BASIC, "项目清单"),
+            model::MessageSource::CardReceipt => (BASIC, "卡片回执"),
+            model::MessageSource::UserQuestionReply { .. } => (HISTORY, "你说的话"),
+            model::MessageSource::User { rpc_id: Some(id) } => {
+                if id.starts_with("fixed-block:") {
+                    (BASIC, "页面清单与规则")
+                } else if id.starts_with("dynamic-block:") {
+                    (BASIC, "项目清单")
+                } else if id.starts_with("date-now:") {
+                    (HISTORY, "时间提示")
+                } else {
+                    (HISTORY, "你说的话")
+                }
+            }
+            _ => (HISTORY, "你说的话"),
+        },
+    }
+}
+
+fn short_label(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut label: String = line.chars().take(60).collect();
+    if line.chars().count() > 60 {
+        label.push('…');
+    }
+    if label.is_empty() {
+        "空白引用".to_owned()
+    } else {
+        label
+    }
+}
+
+/// 资料/批注从消息里拆出来单独计数；返回拆出的 token，主块只拿剩下的部分。
+fn split_specials(tally: &mut Tally, message: &Message) -> u64 {
+    let mut special = 0_u64;
+    for block in &message.content {
+        let tokens = crate::compaction::estimate_block(block);
+        match block {
+            model::ContentBlock::File { name, .. } => {
+                special += tokens;
+                tally.push(
+                    MATERIAL,
+                    session::ContextBlockItem {
+                        label: name.clone(),
+                        tokens: Some(tokens),
+                        note: Some("文件".to_owned()),
+                    },
+                );
+                tally.add_count(MATERIAL, 1);
+            }
+            model::ContentBlock::Image { name, .. } => {
+                special += tokens;
+                tally.push(
+                    MATERIAL,
+                    session::ContextBlockItem {
+                        label: name.clone(),
+                        tokens: Some(tokens),
+                        note: Some("图片".to_owned()),
+                    },
+                );
+                tally.add_count(MATERIAL, 1);
+            }
+            model::ContentBlock::ObjectRef { kind, title, .. } => {
+                special += tokens;
+                tally.push(
+                    MATERIAL,
+                    session::ContextBlockItem {
+                        label: title.clone(),
+                        tokens: Some(tokens),
+                        note: Some(kind.clone()),
+                    },
+                );
+                tally.add_count(MATERIAL, 1);
+            }
+            model::ContentBlock::ResultCard { title, .. } => {
+                special += tokens;
+                tally.push(
+                    MATERIAL,
+                    session::ContextBlockItem {
+                        label: title.clone(),
+                        tokens: Some(tokens),
+                        note: Some("任务结果".to_owned()),
+                    },
+                );
+                tally.add_count(MATERIAL, 1);
+            }
+            model::ContentBlock::Quote { text, source } => {
+                special += tokens;
+                let label = source
+                    .as_ref()
+                    .map(|source| source.title.clone())
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| short_label(text));
+                tally.push(
+                    ANNOTATIONS,
+                    session::ContextBlockItem {
+                        label,
+                        tokens: Some(tokens),
+                        note: Some("引用".to_owned()),
+                    },
+                );
+                tally.add_count(ANNOTATIONS, 1);
+            }
+            _ => {}
+        }
+    }
+    special
+}
+
 fn estimate_context_blocks(
     messages: &[Message],
     tool_request: &model::ToolRequest,
     identity_prompt: Option<&str>,
-) -> session::ContextBlocks {
-    let mut blocks = session::ContextBlocks::default();
+) -> (session::ContextBlocks, Vec<session::ContextBlock>) {
+    let mut tally = Tally::new();
     for message in messages {
-        let cost = crate::compaction::estimate_message(message);
-        match message.role {
-            model::Role::Assistant => blocks.history += cost,
-            model::Role::Tool => blocks.tool_results += cost,
-            model::Role::System | model::Role::Developer => blocks.basic += cost,
-            model::Role::User => match &message.source {
-                model::MessageSource::SystemPrompt
-                | model::MessageSource::AgentInstructions { .. } => blocks.basic += cost,
-                model::MessageSource::MemoryContext { .. } => blocks.memory += cost,
-                model::MessageSource::CompactCheckpoint { .. } => blocks.history += cost,
-                model::MessageSource::SkillCatalog { .. }
-                | model::MessageSource::SkillInvocation { .. } => blocks.capability += cost,
-                model::MessageSource::User { rpc_id: Some(id) } if is_task_book_rpc(id) => {
-                    blocks.history += cost
-                }
-                _ => {
-                    // 同一消息混多种块时分别入桶，不整条重复计。
-                    let mut special = 0_u64;
-                    for block in &message.content {
-                        match block {
-                            model::ContentBlock::File { .. }
-                            | model::ContentBlock::ObjectRef { .. }
-                            | model::ContentBlock::Image { .. } => {
-                                special += crate::compaction::estimate_block(block);
-                                blocks.material += crate::compaction::estimate_block(block);
-                            }
-                            model::ContentBlock::Quote { .. } => {
-                                special += crate::compaction::estimate_block(block);
-                                blocks.annotations += crate::compaction::estimate_block(block);
-                            }
-                            _ => {}
-                        }
-                    }
-                    blocks.history += cost.saturating_sub(special);
-                }
-            },
+        for block in &message.content {
+            if let model::ContentBlock::ToolCall { id, name, .. } = block {
+                tally.tool_names.insert(id.clone(), name.clone());
+            }
         }
     }
-    let role = identity_prompt
+    for message in messages {
+        let cost = crate::compaction::estimate_message(message);
+        let (block, label) = classify_message(message);
+        if let model::MessageSource::MemoryContext { count, .. } = &message.source {
+            let entries = count.unwrap_or(1);
+            tally.add_count(MEMORY, entries);
+            tally.add(MEMORY, label, cost, Some("整块注入，不拆条".to_owned()));
+            continue;
+        }
+        if let model::MessageSource::SkillCatalog { entries, .. } = &message.source {
+            let skills = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+            tally.add_count(CAPABILITY, skills);
+            tally.add(CAPABILITY, label, cost, Some(format!("{skills} 个技能")));
+            continue;
+        }
+        if let model::MessageSource::SkillInvocation { name, .. } = &message.source {
+            tally.add_count(CAPABILITY, 1);
+            tally.add(CAPABILITY, label, cost, Some(name.clone()));
+            continue;
+        }
+        if matches!(&message.source, model::MessageSource::CardReceipt) {
+            tally.add_count(BASIC, 1);
+        }
+        if message.role == model::Role::Tool {
+            let name = message
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| tally.tool_names.get(id))
+                .map_or_else(|| "未知工具".to_owned(), Clone::clone);
+            tally.add(TOOL_RESULTS, &name, cost, None);
+            tally.add_count(TOOL_RESULTS, 1);
+            continue;
+        }
+        let special = split_specials(&mut tally, message);
+        tally.add(block, label, cost.saturating_sub(special), None);
+        if block == HISTORY {
+            tally.add_count(HISTORY, 1);
+        }
+    }
+    let role_tokens = identity_prompt
         .map(|prompt| tools::estimate_text_tokens(prompt) as u64)
         .unwrap_or(0);
-    blocks.role = role;
-    blocks.basic = blocks.basic.saturating_sub(role);
-    blocks.capability += serde_json::to_string(&tool_request.tools)
+    if role_tokens > 0 {
+        let deducted = tally.buckets[BASIC]
+            .items
+            .iter_mut()
+            .find(|item| item.label == "系统提示")
+            .map_or(0, |item| {
+                let current = item.tokens.unwrap_or(0);
+                let deducted = current.min(role_tokens);
+                item.tokens = Some(current - deducted);
+                deducted
+            });
+        tally.buckets[BASIC].tokens = tally.buckets[BASIC].tokens.saturating_sub(deducted);
+        tally.buckets[ROLE].tokens = role_tokens;
+        tally.buckets[ROLE].items.push(session::ContextBlockItem {
+            label: "Kind 身份说明".to_owned(),
+            tokens: Some(role_tokens),
+            note: None,
+        });
+    }
+    let tool_tokens = serde_json::to_string(&tool_request.tools)
         .map(|text| tools::estimate_text_tokens(&text) as u64)
         .unwrap_or(0);
-    blocks
+    let tool_count = u64::try_from(tool_request.tools.len()).unwrap_or(u64::MAX);
+    tally.add_count(CAPABILITY, tool_count);
+    tally.add(
+        CAPABILITY,
+        "工具定义",
+        tool_tokens,
+        Some(format!("{tool_count} 个工具")),
+    );
+    let sections = tally.sections();
+    let mut blocks = session::ContextBlocks::default();
+    for section in &sections {
+        let tokens = section.tokens;
+        match section.key.as_str() {
+            "basic" => blocks.basic = tokens,
+            "capability" => blocks.capability = tokens,
+            "role" => blocks.role = tokens,
+            "memory" => blocks.memory = tokens,
+            "material" => blocks.material = tokens,
+            "annotations" => blocks.annotations = tokens,
+            "history" => blocks.history = tokens,
+            "toolResults" => blocks.tool_results = tokens,
+            _ => {}
+        }
+    }
+    (blocks, sections)
 }
 
 fn estimate_context_parts(
     messages: &[Message],
     tool_request: &model::ToolRequest,
     identity_prompt: Option<&str>,
+    budget: crate::ContextBudget,
 ) -> session::ContextParts {
     let mut parts = session::ContextParts::default();
     for message in messages {
@@ -353,11 +657,22 @@ fn estimate_context_parts(
     parts.tool_definitions = serde_json::to_string(&tool_request.tools)
         .map(|text| tools::estimate_text_tokens(&text) as u64)
         .unwrap_or(0);
-    parts.blocks = Some(estimate_context_blocks(
-        messages,
-        tool_request,
-        identity_prompt,
-    ));
+    let (blocks, sections) = estimate_context_blocks(messages, tool_request, identity_prompt);
+    parts.estimated = Some(
+        blocks.basic
+            + blocks.capability
+            + blocks.role
+            + blocks.memory
+            + blocks.material
+            + blocks.annotations
+            + blocks.history
+            + blocks.tool_results,
+    );
+    parts.blocks = Some(blocks);
+    parts.sections = Some(sections);
+    parts.window = Some(budget.window);
+    parts.compact_at = Some(budget.compact_at);
+    parts.max_output = Some(budget.max_output);
     parts
 }
 
@@ -703,7 +1018,7 @@ pub(super) async fn run_step(
             usage: usage.clone(),
             interrupted: None,
             request_at: Some(facts.request_at),
-            context_parts: Some(facts.context_parts.clone()),
+            context_parts: Some(context_parts_with_used(&facts.context_parts, &usage)),
         }])
         .await?;
     emit_usage(inner, &usage);
@@ -961,6 +1276,14 @@ mod context_parts_tests {
         );
     }
 
+    fn budget() -> crate::ContextBudget {
+        crate::ContextBudget {
+            window: 1_000_000,
+            compact_at: 800_000,
+            max_output: 64_000,
+        }
+    }
+
     fn tool(name: &str, description: &str, parameters: serde_json::Value) -> ToolSchema {
         ToolSchema {
             name: name.to_owned(),
@@ -1013,7 +1336,10 @@ mod context_parts_tests {
             tools,
             history: None,
         };
-        assert_close(&estimate_context_parts(&messages, &request, None), usage);
+        assert_close(
+            &estimate_context_parts(&messages, &request, None, budget()),
+            usage,
+        );
     }
 
     #[test]
@@ -1052,6 +1378,7 @@ mod context_parts_tests {
                 Role::User,
                 MessageSource::MemoryContext {
                     identity: "memory-v1".to_owned(),
+                    count: Some(1),
                 },
                 &"记忆：用户喜欢短结论。".repeat(10),
             ),
@@ -1068,7 +1395,10 @@ mod context_parts_tests {
             tools,
             history: None,
         };
-        assert_close(&estimate_context_parts(&messages, &request, None), usage);
+        assert_close(
+            &estimate_context_parts(&messages, &request, None, budget()),
+            usage,
+        );
     }
 
     #[test]
@@ -1093,6 +1423,7 @@ mod context_parts_tests {
                 Role::User,
                 MessageSource::MemoryContext {
                     identity: "m1".to_owned(),
+                    count: Some(1),
                 },
                 "记忆：".repeat(10).as_str(),
             ),
@@ -1126,8 +1457,8 @@ mod context_parts_tests {
             tools: vec![tool("read", "Read a file", json!({"type": "object"}))],
             history: None,
         };
-        let parts = estimate_context_parts(&messages, &request, Some("You are AIOS."));
-        let blocks = parts.blocks.expect("八块");
+        let parts = estimate_context_parts(&messages, &request, Some("You are AIOS."), budget());
+        let blocks = parts.blocks.clone().expect("八块");
         for value in [
             blocks.basic,
             blocks.role,
@@ -1140,8 +1471,242 @@ mod context_parts_tests {
         ] {
             assert!(value > 0);
         }
-        let no_identity = estimate_context_parts(&messages, &request, None);
+        let no_identity = estimate_context_parts(&messages, &request, None, budget());
         assert_eq!(no_identity.blocks.unwrap().role, 0);
+    }
+
+    fn section<'a>(parts: &'a session::ContextParts, key: &str) -> &'a session::ContextBlock {
+        parts
+            .sections
+            .as_ref()
+            .expect("逐项清单")
+            .iter()
+            .find(|section| section.key == key)
+            .unwrap_or_else(|| panic!("缺 {key} 块"))
+    }
+
+    fn item_tokens(section: &session::ContextBlock) -> u64 {
+        section.items.iter().filter_map(|item| item.tokens).sum()
+    }
+
+    #[test]
+    fn fixed_dynamic_and_card_receipts_stay_in_basic_and_not_history() {
+        let messages = vec![
+            message(Role::System, MessageSource::SystemPrompt, "You are AIOS."),
+            Message::fixed_block("页面清单", "fixed-1"),
+            Message::dynamic_block("项目清单", "dynamic-1"),
+            Message::card_receipt("卡片状态回执"),
+            message(
+                Role::User,
+                MessageSource::User { rpc_id: None },
+                "用户说的话",
+            ),
+            Message::assistant(
+                vec![ContentBlock::text("Kind 的回答")],
+                "deepseek",
+                "deepseek-flash",
+            ),
+        ];
+        let request = model::ToolRequest {
+            tools: Vec::new(),
+            history: None,
+        };
+        let parts = estimate_context_parts(&messages, &request, None, budget());
+        let blocks = parts.blocks.clone().expect("八块");
+        let basic = section(&parts, "basic");
+        let labels: Vec<&str> = basic.items.iter().map(|item| item.label.as_str()).collect();
+        assert!(labels.contains(&"页面清单与规则"), "{labels:?}");
+        assert!(labels.contains(&"项目清单"), "{labels:?}");
+        assert!(labels.contains(&"卡片回执"), "{labels:?}");
+        assert_eq!(basic.count, Some(1), "回执按实际注入条数计");
+        let history = section(&parts, "history");
+        let history_labels: Vec<&str> = history
+            .items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(history_labels, vec!["你说的话", "Kind 回答和思考"]);
+        assert_eq!(history.count, Some(2));
+        assert_eq!(item_tokens(basic), basic.tokens);
+        assert_eq!(item_tokens(history), history.tokens);
+    }
+
+    #[test]
+    fn legacy_program_prefixes_fall_back_to_the_same_blocks() {
+        let messages = vec![
+            Message::user_text_with_request_id("页面清单", "fixed-block:abc")
+                .with_origin(model::MessageOrigin::program("direct")),
+            Message::user_text_with_request_id("项目清单", "dynamic-block:def")
+                .with_origin(model::MessageOrigin::program("direct")),
+            Message::user_text_with_request_id("现在：2026-12-02 20:00", "date-now:1:2")
+                .with_origin(model::MessageOrigin::program("direct")),
+        ];
+        let request = model::ToolRequest {
+            tools: Vec::new(),
+            history: None,
+        };
+        let parts = estimate_context_parts(&messages, &request, None, budget());
+        let blocks = parts.blocks.clone().expect("八块");
+        let basic: Vec<&str> = section(&parts, "basic")
+            .items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(basic, vec!["页面清单与规则", "项目清单"]);
+        let history: Vec<&str> = section(&parts, "history")
+            .items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(history, vec!["时间提示"]);
+    }
+
+    #[test]
+    fn sections_are_ordered_and_every_item_sum_matches_its_block() {
+        let mut content = vec![ContentBlock::text("带附件的消息")];
+        for index in 0..10 {
+            content.push(ContentBlock::File {
+                name: format!("file-{index}.txt"),
+                path: Some(format!("/tmp/file-{index}.txt")),
+                attachment_id: format!("att-{index}"),
+                bytes: 1,
+                mime: None,
+            });
+            content.push(ContentBlock::Quote {
+                text: format!("引用 {index}"),
+                source: None,
+            });
+        }
+        let messages = vec![
+            Message::with_source(
+                model::MessageId::generate(),
+                Role::User,
+                content,
+                MessageSource::User { rpc_id: None },
+            ),
+            Message::assistant(
+                vec![ContentBlock::ToolCall {
+                    id: "c1".to_owned(),
+                    name: "read".to_owned(),
+                    arguments: "{}".to_owned(),
+                }],
+                "deepseek",
+                "deepseek-flash",
+            ),
+            Message::tool_result("c1", "工具结果", false),
+        ];
+        let request = model::ToolRequest {
+            tools: vec![tool("read", "Read a file", json!({"type": "object"}))],
+            history: None,
+        };
+        let parts = estimate_context_parts(&messages, &request, None, budget());
+        let blocks = parts.blocks.clone().expect("八块");
+        let sections = parts.sections.as_ref().expect("逐项清单");
+        let keys: Vec<&str> = sections
+            .iter()
+            .map(|section| section.key.as_str())
+            .collect();
+        assert_eq!(keys, BLOCK_KEYS.to_vec());
+        for section in sections {
+            assert_eq!(
+                item_tokens(section),
+                section.tokens,
+                "{} 的逐项和必须等于块 token",
+                section.key
+            );
+        }
+        let material = section(&parts, "material");
+        assert_eq!(material.count, Some(10));
+        assert_eq!(material.items.len(), MAX_ITEM_ROWS);
+        assert!(
+            material
+                .items
+                .last()
+                .unwrap()
+                .label
+                .starts_with("其余 3 份")
+        );
+        let annotations = section(&parts, "annotations");
+        assert_eq!(annotations.count, Some(10));
+        assert_eq!(annotations.items.len(), MAX_ITEM_ROWS);
+        assert_eq!(
+            parts.estimated,
+            Some(
+                blocks.basic
+                    + blocks.capability
+                    + blocks.role
+                    + blocks.memory
+                    + blocks.material
+                    + blocks.annotations
+                    + blocks.history
+                    + blocks.tool_results
+            )
+        );
+    }
+
+    #[test]
+    fn tool_results_merge_by_tool_name_and_keep_five_rows() {
+        let mut messages = vec![Message::assistant(
+            (0..7)
+                .map(|index| ContentBlock::ToolCall {
+                    id: format!("c{index}"),
+                    name: format!("tool-{index}"),
+                    arguments: "{}".to_owned(),
+                })
+                .collect(),
+            "deepseek",
+            "deepseek-flash",
+        )];
+        for index in 0..7 {
+            messages.push(Message::tool_result(
+                format!("c{index}"),
+                format!("结果 {index} {}", "x".repeat(index * 8)),
+                false,
+            ));
+        }
+        let request = model::ToolRequest {
+            tools: Vec::new(),
+            history: None,
+        };
+        let parts = estimate_context_parts(&messages, &request, None, budget());
+        let blocks = parts.blocks.clone().expect("八块");
+        let tools = section(&parts, "toolResults");
+        assert_eq!(tools.count, Some(7));
+        assert_eq!(tools.items.len(), TOOL_ITEM_ROWS + 1);
+        assert!(tools.items.last().unwrap().label.starts_with("其余 2 种"));
+        assert_eq!(item_tokens(tools), tools.tokens);
+    }
+
+    #[test]
+    fn context_parts_carry_budget_window_and_estimated() {
+        let messages = vec![message(
+            Role::System,
+            MessageSource::SystemPrompt,
+            "You are AIOS.",
+        )];
+        let request = model::ToolRequest {
+            tools: Vec::new(),
+            history: None,
+        };
+        let parts = estimate_context_parts(&messages, &request, None, budget());
+        assert_eq!(parts.window, Some(1_000_000));
+        assert_eq!(parts.compact_at, Some(800_000));
+        assert_eq!(parts.max_output, Some(64_000));
+        assert_eq!(parts.used, None);
+        let blocks = parts.blocks.clone().expect("八块");
+        assert_eq!(
+            parts.estimated,
+            Some(
+                blocks.basic
+                    + blocks.capability
+                    + blocks.role
+                    + blocks.memory
+                    + blocks.material
+                    + blocks.annotations
+                    + blocks.history
+                    + blocks.tool_results
+            )
+        );
     }
 }
 
