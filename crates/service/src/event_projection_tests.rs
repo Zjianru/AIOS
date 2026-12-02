@@ -64,3 +64,71 @@ fn context_used_reads_prompt_tokens_from_usage() {
     };
     assert_eq!(context_used(&non_message), None);
 }
+
+/// 线上逐项从同一份 contextParts.blocks 来；旧日志只有八个总数时 sections 缺省。
+#[test]
+fn context_blocks_carry_itemized_sections_and_degrade_to_totals() {
+    let itemized = ServiceEvent {
+        seq: 1,
+        time: 1,
+        event_type: "assistant/message".to_owned(),
+        data: serde_json::json!({
+            "contextParts": {
+                "estimated": 60,
+                "blocks": {
+                    "basic": 10,
+                    "capability": 20,
+                    "role": 0,
+                    "memory": 0,
+                    "material": 0,
+                    "annotations": 0,
+                    "history": 20,
+                    "toolResults": 10
+                },
+                "sections": [{
+                    "key": "basic",
+                    "tokens": 10,
+                    "count": 1,
+                    "items": [
+                        {"label": "系统提示", "tokens": 10}
+                    ]
+                }]
+            }
+        }),
+        cause: None,
+    };
+    let blocks = crate::events::context_blocks(&itemized).expect("八块");
+    assert_eq!(blocks.basic, 10);
+    assert_eq!(blocks.tool_results, 10);
+    let sections = crate::events::context_sections(&itemized).expect("逐项");
+    assert_eq!(sections[0].key, "basic");
+    assert_eq!(sections[0].items[0].label, "系统提示");
+    assert_eq!(crate::events::context_estimated(&itemized), Some(60));
+
+    let legacy = ServiceEvent {
+        event_type: "assistant/message".to_owned(),
+        data: serde_json::json!({
+            "contextParts": {
+                "blocks": {
+                    "basic": 1,
+                    "capability": 2,
+                    "role": 3,
+                    "memory": 4,
+                    "material": 5,
+                    "annotations": 6,
+                    "history": 7,
+                    "toolResults": 8
+                }
+            }
+        }),
+        ..itemized
+    };
+    let blocks = crate::events::context_blocks(&legacy).expect("旧八块");
+    assert_eq!(blocks.basic, 1);
+    assert_eq!(blocks.history, 7);
+    assert!(
+        crate::events::context_sections(&legacy).is_none(),
+        "旧日志没有逐项"
+    );
+    assert_eq!(crate::events::context_estimated(&legacy), None);
+}

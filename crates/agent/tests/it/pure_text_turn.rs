@@ -64,6 +64,16 @@ async fn pure_text_turn() {
     }
     assert_eq!(streamed, "你好，世界", "流式文本按增量送到订阅者");
     assert_eq!(outcome, Some(TurnOutcome::Completed));
+    // 占用和逐项来自同一次请求：Agent 的内存读面和日志里的 assistant/message 是同一份。
+    let (last_used, last_parts) = agent.last_request_context().expect("最近请求的上下文");
+    assert_eq!(last_used, 12);
+    assert_eq!(last_parts.used, Some(12));
+    assert!(last_parts.estimated.is_some());
+    assert!(last_parts.sections.is_some());
+    let budget = agent.context_budget();
+    assert!(budget.window > 0);
+    assert!(budget.compact_at > 0 && budget.compact_at <= budget.window);
+    assert!(budget.max_output > 0);
     drop(agent);
 
     let reopened = SessionStore::open_read_only(data_dir.path(), &session_id).unwrap();
@@ -166,6 +176,28 @@ async fn pure_text_turn() {
         "toolResults",
     ] {
         assert!(five.get(key).is_some(), "contextParts 缺 {key}：{json}");
+    }
+    assert_eq!(five["used"], 12, "同一份占用：请求 input+cache");
+    for key in ["window", "compactAt", "maxOutput", "estimated"] {
+        assert!(five.get(key).is_some(), "contextParts 缺 {key}：{json}");
+    }
+    let sections = five["sections"]
+        .as_array()
+        .expect("八块逐项在 contextParts.sections");
+    assert_eq!(sections.len(), 8);
+    for section in sections {
+        let block_tokens = section["tokens"].as_u64().unwrap();
+        let item_tokens: u64 = section["items"].as_array().map_or(0, |items| {
+            items
+                .iter()
+                .map(|item| item["tokens"].as_u64().unwrap())
+                .sum()
+        });
+        assert_eq!(
+            item_tokens, block_tokens,
+            "{} 的逐项和等于块 token",
+            section["key"]
+        );
     }
 
     let derived = reopened.derive_messages();

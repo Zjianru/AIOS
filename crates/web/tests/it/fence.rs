@@ -31,7 +31,11 @@ fn info() -> HostInfo {
         context: ContextUsage {
             used: 0,
             window: 1000,
+            compact_at: None,
+            max_output: None,
+            estimated: None,
             blocks: None,
+            sections: None,
         },
         host: service::HostLocation {
             home: std::env::var("HOME").ok().filter(|home| !home.is_empty()),

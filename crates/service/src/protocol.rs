@@ -3077,10 +3077,13 @@ pub struct SkillFileReadView {
 /// - 64：能力页导入/复制版写命令——skill-import-read / skill-import-file-read /
 ///   skill-import-install / skill-copy-change / skill-copy-undo；skill-upstream-decide
 ///   加 requestId 幂等和 needs_pin 结果。只增，旧页忽略。
+/// - 65：上下文事实——ContextUsage 加 compactAt/maxOutput/estimated 和八块逐项 sections；
+///   assistant/message 的 contextParts 带 used/window/同一份逐项。均为只增可选字段，
+///   旧页/旧日志忽略或降级。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 64;
+pub const PROTOCOL_VERSION: u64 = 65;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -3289,17 +3292,54 @@ pub enum RootState {
 }
 
 /// 上下文占用：服务从日志里的 usage + 模型配置的窗口算，页面不推算。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ContextUsage {
     pub used: u64,
     pub window: u64,
+    /// 压缩点（内核预算算的阈值）；旧帧没有时 None，页面不画。
+    #[serde(rename = "compactAt", default, skip_serializing_if = "Option::is_none")]
+    pub compact_at: Option<u64>,
+    /// 输出预留上限；旧帧没有时 None。
+    #[serde(rename = "maxOutput", default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u64>,
+    /// 八块合计；旧帧没有时 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated: Option<u64>,
     /// 八块上下文；旧服务/旧帧没有时 None，页面降级。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<ContextBlocksView>,
+    /// 八块逐项；旧服务/旧帧没有时 None，页面只显示总数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Vec<ContextBlockView>>,
+}
+
+/// 一块上下文里的一条逐项说明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBlockItemView {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 一块上下文的逐项清单；key 决定颜色/块名，数组顺序就是页面顺序。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBlockView {
+    pub key: String,
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ContextBlockItemView>,
 }
 
 /// 八块上下文估算（token；只给页面显示，不进模型请求）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextBlocksView {
     pub basic: u64,

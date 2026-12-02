@@ -267,9 +267,37 @@ pub struct JobToolCallData {
     pub root_call_id: String,
 }
 
-/// 一次请求的八块上下文估算（token；只给页面/监控展示，不进模型请求）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// 一块上下文里的一条逐项说明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ContextBlockItem {
+    pub label: String,
+    /// 这一项估算的 token；口径和块 token 相同。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 一块上下文的逐项清单。key 决定前端颜色和块名，顺序由内核给。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextBlock {
+    pub key: String,
+    pub tokens: u64,
+    /// 这一块里实际有几条（回执/记忆份数/消息条数等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// 逐项；有上限，条目 token 之和等于块 token。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<ContextBlockItem>,
+}
+
+/// 一次请求的八块上下文估算（token；只给页面/监控展示，不进模型请求）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ContextBlocks {
     pub basic: u64,
     pub capability: u64,
@@ -297,6 +325,24 @@ pub struct ContextParts {
     /// 八块；旧日志没有时 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<ContextBlocks>,
+    /// 八块的逐项清单；旧日志没有时 None，页面只显示八个总数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sections: Option<Vec<ContextBlock>>,
+    /// 这次请求实际用了多少输入 token（input + 缓存读写）；旧日志/中断没采到时 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
+    /// 请求时的模型窗口；旧日志没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+    /// 压缩点（内核预算算的阈值）；旧日志没有。
+    #[serde(rename = "compactAt", default, skip_serializing_if = "Option::is_none")]
+    pub compact_at: Option<u64>,
+    /// 输出预留上限（模型配置）；旧日志没有。
+    #[serde(rename = "maxOutput", default, skip_serializing_if = "Option::is_none")]
+    pub max_output: Option<u64>,
+    /// 八块合计；旧日志没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated: Option<u64>,
 }
 
 /// 会话事件。类型集合照 spec「实现决定·会话日志」。

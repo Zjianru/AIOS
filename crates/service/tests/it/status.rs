@@ -4,6 +4,22 @@ use model::DeepSeekConfig;
 use service::{Call, Response, RootHost, StatusRequest};
 use tempfile::tempdir;
 
+/// ready 的上下文占用带同一份预算事实：窗口、压缩点、输出预留都由内核算。
+#[tokio::test]
+async fn ready_context_carries_window_compact_point_and_output_reserve() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let options = crate::common::options(&data);
+    let host = RootHost::open(options, 1_000).await;
+    let context = host.info().context;
+    assert_eq!(context.used, 0, "还没请求时占用是 0");
+    assert_eq!(context.window, 1_000);
+    assert_eq!(context.compact_at, Some(800), "压缩点=窗口 80%");
+    assert_eq!(context.max_output, Some(2_048), "输出预留取模型配置");
+    assert_eq!(context.estimated, None);
+    assert!(context.blocks.is_none());
+}
+
 #[tokio::test]
 async fn status_carries_session_cwd() {
     let dir = tempdir().unwrap();

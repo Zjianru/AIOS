@@ -240,6 +240,15 @@ impl DeepSeek {
             .unwrap_or(self.config.context_window)
     }
 
+    /// 下一轮要用的窗口（换模型的候选优先）；服务在请求之外读预算时用。
+    pub fn planned_context_window(&self) -> u64 {
+        self.next_context_window
+            .lock()
+            .ok()
+            .and_then(|current| *current)
+            .unwrap_or_else(|| self.context_window())
+    }
+
     /// 本轮开始时冻结模型和档；stream 内不再读 next_*（D26）。
     pub fn begin_turn(&self) {
         // 没有待切换的模型时冻结装配时的模型：本轮的实际请求模型就是它。

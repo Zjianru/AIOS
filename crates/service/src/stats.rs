@@ -829,11 +829,17 @@ mod tests {
                 request_at,
                 context_parts: Some(session::ContextParts {
                     blocks: None,
+                    sections: None,
                     fixed_block: 100,
                     tool_definitions: 50,
                     task_book_messages: 0,
                     model_replies: 10,
                     tool_results: 5,
+                    used: None,
+                    window: None,
+                    compact_at: None,
+                    max_output: None,
+                    estimated: None,
                 }),
             },
         )

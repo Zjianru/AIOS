@@ -10,8 +10,9 @@ use model::{AssistantStreamRecord, ContentBlock, Message, Role, StreamChunk, Too
 use serde_json::{Value, json};
 
 use crate::{
-    AbortCause, EventKind, InboxOutcome, InboxTarget, JobToolCallData, LlmFailure, RetryId,
-    RetryMode, SessionStore, ShadowedRange, TodoItem, TodoStatus, ToolError, TurnEndReason,
+    AbortCause, ContextBlock, ContextBlockItem, ContextBlocks, ContextParts, EventKind,
+    InboxOutcome, InboxTarget, JobToolCallData, LlmFailure, RetryId, RetryMode, SessionStore,
+    ShadowedRange, TodoItem, TodoStatus, ToolError, TurnEndReason,
 };
 
 /// session/model 事件的日志形状（type/data/effortWanted）与最近选择折叠。
@@ -1290,4 +1291,75 @@ fn conversation_rewound_roundtrips_and_is_the_only_range_source() {
     assert_eq!(wire["type"], "conversation/rewound");
     assert_eq!(wire["surfaceOp"]["op"], "replace");
     assert_eq!(crate::FORMAT_VERSION, 21);
+}
+
+/// 旧日志的上下文只有八块总数；新日志多带逐项和预算字段，两边都能读回。
+#[test]
+fn context_parts_read_old_totals_and_roundtrip_items() {
+    let old = json!({
+        "fixedBlock": 1,
+        "toolDefinitions": 2,
+        "taskBookMessages": 3,
+        "modelReplies": 4,
+        "toolResults": 5,
+        "blocks": {
+            "basic": 10,
+            "capability": 20,
+            "role": 0,
+            "memory": 30,
+            "material": 0,
+            "annotations": 0,
+            "history": 40,
+            "toolResults": 50
+        }
+    });
+    let parts: ContextParts = serde_json::from_value(old).expect("旧日志要读回");
+    assert_eq!(parts.used, None);
+    assert_eq!(parts.compact_at, None);
+    let blocks = parts.blocks.expect("旧日志有八块");
+    assert_eq!(blocks.basic, 10);
+    assert!(parts.sections.is_none(), "旧日志没有逐项");
+
+    let parts = ContextParts {
+        blocks: Some(ContextBlocks {
+            basic: 10,
+            capability: 20,
+            role: 0,
+            memory: 30,
+            material: 0,
+            annotations: 0,
+            history: 40,
+            tool_results: 50,
+        }),
+        sections: Some(vec![ContextBlock {
+            key: "basic".to_owned(),
+            tokens: 10,
+            count: Some(1),
+            note: None,
+            items: vec![ContextBlockItem {
+                label: "系统提示".to_owned(),
+                tokens: Some(10),
+                note: None,
+            }],
+        }]),
+        fixed_block: 1,
+        tool_definitions: 2,
+        task_book_messages: 3,
+        model_replies: 4,
+        tool_results: 5,
+        used: Some(8),
+        window: Some(1_000_000),
+        compact_at: Some(800_000),
+        max_output: Some(64_000),
+        estimated: Some(150),
+    };
+    let wire = serde_json::to_value(&parts).unwrap();
+    assert_eq!(wire["used"], 8);
+    assert_eq!(wire["compactAt"], 800_000);
+    assert_eq!(wire["maxOutput"], 64_000);
+    assert_eq!(wire["estimated"], 150);
+    assert_eq!(wire["sections"][0]["key"], "basic");
+    assert_eq!(wire["sections"][0]["items"][0]["tokens"], 10);
+    let back: ContextParts = serde_json::from_value(wire).expect("新日志读回");
+    assert_eq!(back, parts);
 }

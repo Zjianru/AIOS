@@ -24,6 +24,7 @@ mod package_installer;
 mod plugins;
 mod rewind;
 mod root;
+mod root_context;
 mod root_hotfix;
 mod root_states;
 mod scripted_sse;

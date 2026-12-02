@@ -80,14 +80,16 @@ impl FixedBlockState {
         let identity = digest(&text);
         let mut last_seen = None;
         for message in store.derive_messages() {
-            let MessageSource::User {
-                rpc_id: Some(rpc_id),
-            } = &message.source
-            else {
-                continue;
-            };
-            if let Some(version) = rpc_id.strip_prefix(RPC_PREFIX) {
-                last_seen = Some(version.to_owned());
+            match &message.source {
+                MessageSource::FixedBlock { identity } => last_seen = Some(identity.clone()),
+                MessageSource::User {
+                    rpc_id: Some(rpc_id),
+                } => {
+                    if let Some(version) = rpc_id.strip_prefix(RPC_PREFIX) {
+                        last_seen = Some(version.to_owned());
+                    }
+                }
+                _ => {}
             }
         }
         Self {
@@ -203,15 +205,14 @@ impl FixedBlockCapability {
         {
             return Ok(HookOutcome::Continue);
         }
-        let message = Message::user_text_with_request_id(
+        let message = Message::fixed_block(
             crate::instructions::frame_system_reminder(&format!(
                 "AIOS 固定块（内容有变化时只补这一条；不是新任务）：
 {}",
                 self.state.text
             )),
-            RPC_PREFIX.to_owned() + &self.state.identity,
-        )
-        .with_origin(model::MessageOrigin::program("direct"));
+            self.state.identity.clone(),
+        );
         host.append(&[EventKind::UserMessage {
             turn,
             step,
