@@ -1636,21 +1636,29 @@ pub(crate) fn domain_filter(id: &str) -> Option<DomainFilter> {
 }
 
 pub(crate) fn capability_labels(id: &str) -> &'static [&'static str] {
+    // 上游布尔表（Zjianru/web-search-pro @ a45f42a5，providers.mjs:40-446）：
+    // newsSearch → 新闻，domainFilterMode≠none → 限制网站，timeRange → 限制时间，
+    // localeFiltering → 地区和语言，extract → 读正文；顺序照 T112 spec §7。
     match id {
-        "exa" | "tavily" | "firecrawl" | "parallel" => &[
-            "网页",
-            "新闻",
-            "限制网站",
-            "限制时间",
-            "地区和语言",
-            "读正文",
-        ],
-        "brave" | "serper" | "searchapi" | "serpkite" | "serply" => {
+        "exa" => &["网页", "读正文", "限制网站", "限制时间"],
+        "brave" => &["网页", "限制网站", "限制时间", "地区和语言"],
+        "serper" => &["网页", "新闻", "限制网站", "限制时间", "地区和语言"],
+        "tavily" => &["网页", "新闻", "限制网站", "限制时间", "读正文"],
+        "querit" => &["网页", "限制网站", "限制时间", "地区和语言"],
+        "searxng" => &["网页", "新闻", "限制网站", "限制时间"],
+        "duckduckgo" => &["网页", "限制网站"],
+        // 上游表没有这几家：按实现/文档单列，不并进上面任何一组。
+        "jina" => &["网页", "读正文"],
+        "deepseek" => &["网页"],
+        // Firecrawl/Parallel 的请求只带 query，没有域名/时间参数，也没有正文提取证据；
+        // 不沿用 Exa/Tavily 的新闻、地区和语言，读正文不补。
+        "firecrawl" | "parallel" => &["网页"],
+        "exa-mcp" => &["网页", "读正文"],
+        "bocha" | "zhipu" | "yuanbao" | "stepfun" | "desearch" => &["网页"],
+        // 上游表没有 SearchApi/SerpKite/Serply；保持原有的通用搜索标签，不按别家补新能力。
+        "searchapi" | "serpkite" | "serply" => {
             &["网页", "新闻", "限制网站", "限制时间", "地区和语言"]
         }
-        "bocha" | "zhipu" | "deepseek" | "yuanbao" | "stepfun" | "querit" | "desearch" => &["网页"],
-        "exa-mcp" | "jina" => &["网页", "读正文"],
-        "searxng" | "duckduckgo" => &["网页", "限制网站", "地区"],
         _ => &["网页"],
     }
 }
@@ -1717,15 +1725,43 @@ mod capability_and_site_tests {
     use super::*;
 
     #[test]
-    fn domain_filter_names_and_capabilities_are_registered() {
+    fn domain_filter_names_and_prices_are_registered() {
         assert_eq!(domain_filter("tavily").unwrap().include, "include_domains");
         assert_eq!(domain_filter("exa").unwrap().exclude, "excludeDomains");
         assert!(domain_filter("brave").is_none());
-        assert!(capability_labels("exa").contains(&"新闻"));
-        assert!(capability_labels("duckduckgo").contains(&"网页"));
-        assert!(!capability_labels("duckduckgo").contains(&"新闻"));
         assert_eq!(price_per_search("exa"), "unknown");
         assert_eq!(price_per_search("duckduckgo"), "0");
+    }
+
+    /// 标签按上游布尔表逐家拆开，不能带错同组（spec §7/DoD11）。
+    #[test]
+    fn capability_labels_match_upstream_boolean_table() {
+        let cases: &[(&str, &[&str])] = &[
+            ("exa", &["网页", "读正文", "限制网站", "限制时间"]),
+            ("brave", &["网页", "限制网站", "限制时间", "地区和语言"]),
+            ("serper", &["网页", "新闻", "限制网站", "限制时间", "地区和语言"]),
+            ("tavily", &["网页", "新闻", "限制网站", "限制时间", "读正文"]),
+            ("querit", &["网页", "限制网站", "限制时间", "地区和语言"]),
+            ("searxng", &["网页", "新闻", "限制网站", "限制时间"]),
+            ("duckduckgo", &["网页", "限制网站"]),
+            // 上游表没有、按实现/文档单列的两家。
+            ("jina", &["网页", "读正文"]),
+            ("deepseek", &["网页"]),
+            // 不沿用 Exa/Tavily 的新闻/地区语言，读正文没证据。
+            ("firecrawl", &["网页"]),
+            ("parallel", &["网页"]),
+        ];
+        for (id, expected) in cases {
+            assert_eq!(
+                capability_labels(id),
+                *expected,
+                "{id} 的标签和上游布尔表不一致"
+            );
+        }
+        // 同组不能互相带错：Exa 没有新闻，DuckDuckGo 没有地区和语言。
+        assert!(!capability_labels("exa").contains(&"新闻"));
+        assert!(!capability_labels("duckduckgo").contains(&"地区和语言"));
+        assert!(!capability_labels("firecrawl").contains(&"读正文"));
     }
 
     #[test]

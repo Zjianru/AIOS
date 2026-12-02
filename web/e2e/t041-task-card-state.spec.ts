@@ -35,7 +35,7 @@ test('派任务→任务对话点「停下这一轮」→回 Kind：卡状态变
     await cardOf(page).getByRole('button', { name: '打开任务对话' }).click();
     const pane = page.locator('[data-pane="task-conversation"]');
     await expect(pane).toBeVisible({ timeout: 20_000 });
-    await expect(pane.locator('[data-kind="task-state"]')).toContainText('执行中', {
+    await expect(pane.locator('[data-kind="task-state"]')).toContainText('进行中', {
       timeout: 30_000,
     });
     await pane.getByRole('button', { name: '停下这一轮' }).click();
@@ -65,7 +65,7 @@ test('立即停：走任务菜单停，Kind 卡状态变已停止', async ({ pag
     await cardOf(page).getByRole('button', { name: '打开任务对话' }).click();
     const pane = page.locator('[data-pane="task-conversation"]');
     await expect(pane).toBeVisible({ timeout: 20_000 });
-    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('进行中', {
       timeout: 30_000,
     });
     await pane.locator('[data-kind="task-menu"]').click();

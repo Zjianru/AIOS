@@ -9,6 +9,8 @@
  */
 
 import { z } from 'zod';
+import type { TaskReadReportOrigin } from './generated/TaskReadReportOrigin.ts';
+import type { TaskReadReportState } from './generated/TaskReadReportState.ts';
 import type { TaskReadUsageWait } from './generated/TaskReadUsageWait.ts';
 import type {
   BodySlot,
@@ -460,6 +462,39 @@ export function taskStatusOf(
       // 包缺项是没开跑；其余 blocked（agent 卡住、执行者派发失败）都算卡住了。
       return origin === 'package' ? '没开跑' : '卡住了';
   }
+}
+
+/**
+ * 任务对话页头的状态词：和 Kind 任务卡同一张表（taskStatusOf）。
+ *
+ * 页头只有 task-read 的头部事实：在跑/停了/被打断，或最近一份报告的 state+origin；
+ * 还在跑时多一个「收尾」后缀（卡片没有这个中间态）。
+ */
+export function taskHeadStatusOf(args: {
+  running: boolean;
+  winding: boolean;
+  stopped: boolean;
+  interrupted: boolean;
+  report: { state: TaskReadReportState; origin: TaskReadReportOrigin } | null;
+  review?: boolean;
+  accepted?: boolean;
+  usageWait?: TaskReadUsageWait | null;
+}): string {
+  if (args.running) {
+    return taskStatusOf('dispatched', 'executor') + (args.winding ? ' · 收尾' : '');
+  }
+  if (args.stopped) return taskStatusOf('stopped', 'executor');
+  if (args.interrupted) return taskStatusOf('interrupted', 'executor');
+  if (args.report) {
+    return taskStatusOf(
+      args.report.state,
+      args.report.origin,
+      args.review ? 'review' : undefined,
+      args.accepted,
+      args.usageWait,
+    );
+  }
+  return taskStatusOf('pending', 'executor');
 }
 
 /** 卡片信封的状态：只影响外框颜色，按程序事实给。 */

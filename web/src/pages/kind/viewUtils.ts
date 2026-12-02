@@ -19,12 +19,8 @@ export function dayKeyOf(seconds: number | null): string {
 }
 
 
-/** 一次性算好日期分隔与「上次查看之后」的位置，列表渲染时只查索引，不在数组里找。 */
-export function decorate(views: TurnViewData[]): {
-  dayLabels: Map<string, string>;
-  lastSeenId: string | null;
-  lastSeenCounts: { moved: number; waiting: number };
-} {
+/** 一次性算好日期分隔的位置，列表渲染时只查索引，不在数组里找。 */
+export function decorate(views: TurnViewData[]): { dayLabels: Map<string, string> } {
   const dayLabels = new Map<string, string>();
   let previous = '';
   for (const view of views) {
@@ -34,8 +30,7 @@ export function decorate(views: TurnViewData[]): {
       previous = key;
     }
   }
-  const lastSeenId = views.length > 4 ? views[views.length - 4].id : null;
-  return { dayLabels, lastSeenId, lastSeenCounts: { moved: 3, waiting: 5 } };
+  return { dayLabels };
 }
 
 

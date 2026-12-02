@@ -81,8 +81,8 @@ test('在跑任务立即停：页头已停止，Kind 卡已停止，过程还在
     await waitUntilTaskReadable(request, fixture, taskId);
     const pane = await openTaskChat(page, fixture, taskId);
 
-    // 等它真的跑起来：页头显示执行中，菜单两项都能点。
-    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+    // 等它真的跑起来：页头显示进行中，菜单两项都能点。
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('进行中', {
       timeout: 20_000,
     });
     const menu = await openTaskMenu(page, pane);
@@ -178,7 +178,7 @@ test('收尾停：点完提示「收尾停已插进去」', async ({ page, reque
     const taskId = await taskIdOf(fixture);
     await waitUntilTaskReadable(request, fixture, taskId);
     const pane = await openTaskChat(page, fixture, taskId);
-    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('进行中', {
       timeout: 20_000,
     });
     const menu = await openTaskMenu(page, pane);

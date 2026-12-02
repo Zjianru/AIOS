@@ -50,8 +50,6 @@ export interface KindState {
   atBottom: boolean;
   streamingTurnId: string | null;
   dayLabels: Map<string, string>;
-  lastSeenId: string | null;
-  lastSeenCounts: { moved: number; waiting: number };
  /** ：还没有接模型（空库）；true 时 Kind 首屏是第一次填 key。 */
   firstUse: boolean;
  /** 根会话不可用时的整页说明；ok = 正常对话。 */

@@ -93,7 +93,7 @@ test('任务在跑时断网、期间任务被停掉，恢复网络后页头自�
     await page.goto(urlOf(fixture, '#taskchat:' + taskA));
     await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
     const state = page.locator('[data-pane="task-conversation"] [data-kind="task-state"]');
-    await expect(state).toContainText('执行中', { timeout: 30_000 });
+    await expect(state).toContainText('进行中', { timeout: 30_000 });
     await expect(page.locator('[data-kind="task-stop-turn"]')).toBeVisible();
 
     // 断网（页面 WS 断开），期间任务被停掉。
