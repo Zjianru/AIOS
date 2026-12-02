@@ -3089,10 +3089,12 @@ pub struct SkillFileReadView {
 /// - 65：上下文事实——ContextUsage 加 compactAt/maxOutput/estimated 和八块逐项 sections；
 ///   assistant/message 的 contextParts 带 used/window/同一份逐项。均为只增可选字段，
 ///   旧页/旧日志忽略或降级。
+/// - 66：能力页「最近用到」——SkillUseView 加 taskTitle/projectName/result（只增可选字段，
+///   旧页忽略；页面照原型一个 Attempt 一行）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 65;
+pub const PROTOCOL_VERSION: u64 = 66;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
