@@ -64,15 +64,16 @@ impl RootHost {
                 if !sent.duplicate {
                     let mut modified = Vec::new();
                     if let Some(card) = request.result_card.as_ref() {
-                        modified.push(card.task_id.as_str());
+                        modified.push((card.task_id.as_str(), card.version));
                     }
                     for card in &request.result_cards {
-                        modified.push(card.task_id.as_str());
+                        modified.push((card.task_id.as_str(), card.version));
                     }
-                    for task_id in modified {
-                        crate::skill_usage::record_returned_for_task(
+                    for (task_id, version) in modified {
+                        crate::skill_usage::record_returned_for_card(
                             &self.options.data_dir,
                             task_id,
+                            version,
                             skillstore::JudgedBy::User,
                         );
                     }

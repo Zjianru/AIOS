@@ -119,6 +119,7 @@ mod settings_surface;
 mod skill_import;
 mod skill_merge;
 mod skill_read;
+mod skill_recent;
 mod skill_upstream;
 mod skill_usage;
 mod skill_write;
