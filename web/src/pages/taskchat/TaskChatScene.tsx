@@ -46,7 +46,7 @@ import { ProgramSection, ProgramState } from './parts/program';
 import { ReviewSection } from './parts/review';
 import { TaskState } from './parts/state';
 import { TaskProjectPicker } from './parts/project';
-import { NO_CANVAS, NO_COUNTS, reasonOf } from './parts/helpers';
+import { NO_CANVAS, reasonOf } from './parts/helpers';
 import { subscribeRootFrames } from '@/data/liveRoot';
 import { usageResumeLine } from '@/data/usageWait.ts';
 import { reconnectDelayMs } from '@/data/reconnect';
@@ -1052,8 +1052,6 @@ export function TaskChatScene() {
                 key={view.id}
                 view={view}
                 dayLabel={null}
-                showLastSeen={false}
-                lastSeenCounts={NO_COUNTS}
                 actor="ThinAgent"
                 readOnly
                 cwd={task.cwd}

@@ -21,6 +21,7 @@
     "test:task-cards": "node scripts/task-cards.test.mjs",
     "test:usage-wait": "node --experimental-strip-types scripts/usage-wait.test.mjs",
     "test:context-facts": "node --experimental-strip-types scripts/context-facts.test.mjs",
+    "test:kind-copy": "node --experimental-strip-types scripts/kind-copy.test.mjs",
     "test:plain-text": "node --experimental-strip-types scripts/plain-text.test.mjs",
     "test:inbox-pages": "node --experimental-strip-types scripts/inbox-pages.test.mjs",
     "test:read-quote": "node --experimental-strip-types scripts/read-quote-source.test.mjs",

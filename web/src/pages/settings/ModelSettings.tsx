@@ -299,6 +299,17 @@ function parseTokens(text: string): number | undefined {
   return Math.round(m[2] === 'M' ? base * 1000000 : m[2] === 'K' ? base * 1000 : base);
 }
 
+/** token 输入框显示原数（1048576 就是 1048576），不缩写成 M/K。 */
+function tokenInputText(value?: number): string {
+  return value === undefined ? '' : String(value);
+}
+
+/** 失焦时只有数真变了才写回；没改（含空着继承）不碰模型行。null = 不写。 */
+function changedTokens(current: number | undefined, text: string): number | undefined | null {
+  const next = parseTokens(text);
+  return next === current ? null : next;
+}
+
 /* ───────────────────────── 模型目录 ───────────────────────── */
 
 function ModelCatalog({ models, onChange, defaults, discover, required, connectionId, masked, onMask }: {
@@ -437,7 +448,7 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
 
       {models.length ? (
         <div className="mt-2 space-y-1.5">
-          <div className="grid grid-cols-[1fr_1fr_64px_64px_112px_88px_24px] gap-1.5 px-0.5 text-1 text-ink-3">
+          <div className="grid grid-cols-[1fr_1fr_76px_76px_112px_88px_24px] gap-1.5 px-0.5 text-1 text-ink-3">
             <span>模型 ID</span>
             <span>显示名称</span>
             <span>上下文</span>
@@ -451,7 +462,7 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
           </div>
           {models.map((row, index) => (
             <div key={index}>
-            <div className="grid grid-cols-[1fr_1fr_64px_64px_112px_88px_24px] items-center gap-1.5">
+            <div className="grid grid-cols-[1fr_1fr_76px_76px_112px_88px_24px] items-center gap-1.5">
               <input
                 className={cn(inputClass, 'brand-type', blockedBy(row.id) && 'text-ink-3 line-through')}
                 value={row.id}
@@ -459,8 +470,26 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
                 onChange={(e) => setRow(index, { id: e.target.value })}
               />
               <input className={inputClass} value={row.name ?? ''} placeholder="可不填" onChange={(e) => setRow(index, { name: e.target.value || undefined })} />
-              <input key={'cw' + index + ':' + row.contextWindow} className={inputClass} defaultValue={formatModelTokens(row.contextWindow)} placeholder="继承" onBlur={(e) => setRow(index, { contextWindow: parseTokens(e.target.value) })} />
-              <input key={'mt' + index + ':' + row.maxTokens} className={inputClass} defaultValue={formatModelTokens(row.maxTokens)} placeholder="继承" onBlur={(e) => setRow(index, { maxTokens: parseTokens(e.target.value) })} />
+              <input
+                key={'cw' + index + ':' + row.contextWindow}
+                className={inputClass}
+                defaultValue={tokenInputText(row.contextWindow)}
+                placeholder="继承"
+                onBlur={(e) => {
+                  const next = changedTokens(row.contextWindow, e.target.value);
+                  if (next !== null) setRow(index, { contextWindow: next });
+                }}
+              />
+              <input
+                key={'mt' + index + ':' + row.maxTokens}
+                className={inputClass}
+                defaultValue={tokenInputText(row.maxTokens)}
+                placeholder="继承"
+                onBlur={(e) => {
+                  const next = changedTokens(row.maxTokens, e.target.value);
+                  if (next !== null) setRow(index, { maxTokens: next });
+                }}
+              />
               <button
                 type="button"
                 data-settings="model-price"

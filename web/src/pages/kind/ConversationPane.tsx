@@ -42,8 +42,6 @@ export function ConversationPane() {
   const views = useKindStore((state) => state.views);
   const firstItemIndex = useKindStore((state) => state.firstItemIndex);
   const dayLabels = useKindStore((state) => state.dayLabels);
-  const lastSeenId = useKindStore((state) => state.lastSeenId);
-  const lastSeenCounts = useKindStore((state) => state.lastSeenCounts);
   const atBottom = useKindStore((state) => state.atBottom);
   const initialLoading = useKindStore((state) => state.initialLoading);
   const setAtBottom = useKindStore((state) => state.setAtBottom);
@@ -527,8 +525,6 @@ export function ConversationPane() {
                 <TurnRow
                   view={view}
                   dayLabel={dayLabels.get(view.id) ?? null}
-                  showLastSeen={lastSeenId === view.id}
-                  lastSeenCounts={lastSeenCounts}
                   onCanvasMessage={onCanvasMessage}
                 />
               </div>

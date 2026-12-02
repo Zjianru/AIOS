@@ -155,8 +155,6 @@ export function PageKind({
                       key={view.id}
                       view={view}
                       dayLabel={null}
-                      showLastSeen={false}
-                      lastSeenCounts={{ moved: 0, waiting: 0 }}
                       onCanvasMessage={() => {}}
                     />
                   ))

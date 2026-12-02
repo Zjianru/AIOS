@@ -108,7 +108,7 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
     await expect(pane.locator('[data-kind="task-full-title"]')).toHaveText(TITLE, {
       timeout: 20_000,
     });
-    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('进行中', {
       timeout: 20_000,
     });
 

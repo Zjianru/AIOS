@@ -76,7 +76,7 @@ const RUNNING_TEXT: Record<Category | 'thinking', string> = {
   edit: '正在编辑文件',
   commands: '正在运行命令',
   questions: '等待你的操作',
-  plan: '正在更新计划',
+  plan: '正在更新待办',
   tools: '正在调用工具',
 };
 
@@ -88,7 +88,7 @@ const DONE_TEXT: Record<Category | 'thinking', string> = {
   edit: '修改了文件',
   commands: '执行了命令',
   questions: '向用户提出了问题',
-  plan: '更新了计划',
+  plan: '更新了待办',
   tools: '已调用工具',
 };
 
@@ -145,13 +145,14 @@ const TITLES: Record<string, string> = {
   grep: '搜索文件内容',
   glob: '搜索文件',
   ask_user_question: '提问',
-  todo_write: '计划',
-  skill: '能力',
+  todo_write: '待办',
+  skill: '加载能力',
   aios_query: '查 AIOS',
   job_list: '任务列表',
   job_output: '任务输出',
   job_kill: '结束任务',
   web_search: '搜网页',
+  web_search_sources: '看联网来源',
   web_fetch: '读网页',
   task_ledger_note: '记账本',
   task_ledger_history: '查账本历史',

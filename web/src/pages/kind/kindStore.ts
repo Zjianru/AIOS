@@ -536,8 +536,6 @@ export const useKindStore = create<KindState>()((set, get) => ({
   atBottom: true,
   streamingTurnId: null,
   dayLabels: new Map(),
-  lastSeenId: null,
-  lastSeenCounts: { moved: 0, waiting: 0 },
   firstUse: false,
   gate: 'ok',
   gateDetail: null,

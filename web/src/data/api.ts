@@ -12,8 +12,6 @@ import { kindSource, taskRunSource, getKindLog, inProgressProjects } from './gen
 import type { TurnSource } from './generate';
 import { abilities, builtinFlows, flowIndex } from './fixtures/abilities';
 import type { BuiltinFlow } from './fixtures/abilities';
-import { kindContext } from './fixtures/context';
-import type { KindContextFixture } from './fixtures/context';
 import { COMPACTION_SUMMARY, DEMO_SCRIPTS, defaultScript } from './fixtures/kindLive';
 import type { LiveDemo, LiveScript } from './fixtures/kindLive';
 import { DISCOVERED_MODELS, modelSettingsFixture } from './fixtures/settings';
@@ -263,12 +261,6 @@ export async function listInProgressTasks(): Promise<TaskFixture[]> {
   return transmit(inProgressProjects());
 }
 
-/** Kind 右栏「Kind 现在带着」：上下文由什么组成（§6.2）。 */
-export async function getKindContext(): Promise<KindContextFixture> {
-  return transmit(kindContext);
-}
-
-/** 首次使用的 Kind（§四）：提供方 / 三张起手卡片 / 推荐。 */
 /* ───────────────────────── 设置 › 模型与连接（Keyring） ───────────────────────── */
 
 /**

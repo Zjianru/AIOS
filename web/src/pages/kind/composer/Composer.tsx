@@ -1231,7 +1231,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
                 ? '连上之后再发…'
                 : resultCard
                   ? '要改什么？Kind 会按你说的出一版新要求给你确认'
-                  : (placeholder ?? '和 Kind 说…')
+                  : (placeholder ?? '和 Kind 说…　@ 引用文件、任务、报告，拖进文件和图片也行')
             }
             value={text}
             onChange={onInput}

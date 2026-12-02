@@ -42,7 +42,7 @@ test('设置页获取模型：目录窗口和四类价格都在', async ({ page 
     expect(priceTitle).toContain('覆盖价');
     await expect(editor.locator('[data-settings="price-help"]')).toContainText('标价 = 目录价');
     await expect(editor.locator('[data-settings="price-help"]')).toContainText('覆盖价');
-    await expect(editor.locator('input[value="1.048576M"]')).toHaveCount(1);
+    await expect(editor.locator('input[value="1048576"]')).toHaveCount(1);
   } finally {
     await fixture.close();
   }

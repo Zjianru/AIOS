@@ -8,7 +8,7 @@
 
 import { memo, useState } from 'react';
 import { toast } from 'sonner';
-import { ChevronRight, CircleAlert, RotateCw, Square } from 'lucide-react';
+import { CircleAlert, RotateCw, Square } from 'lucide-react';
 import { CopyButton } from './CopyButton';
 import { kindEmojiChar } from './kindOutput';
 import { Markdown } from './Markdown';
@@ -471,9 +471,6 @@ interface TurnProps {
   view: TurnViewData;
   /** 换了一天就在这一轮上面画一条日期分隔。 */
   dayLabel: string | null;
-  /** 「上次查看之后」的分隔线画在这一轮上面。 */
-  showLastSeen: boolean;
-  lastSeenCounts: { moved: number; waiting: number };
   /** 谁在说：Kind 对话默认 Kind；任务对话是 ThinAgent。 */
   actor?: string;
   /** 只读（任务对话）：不画换模型/去设置/再发一次/答题这些会动 Kind 的控件。 */
@@ -487,8 +484,6 @@ interface TurnProps {
 export const TurnRow = memo(function TurnRow({
   view,
   dayLabel,
-  showLastSeen,
-  lastSeenCounts,
   actor = 'Kind',
   readOnly = false,
   cwd: cwdOverride,
@@ -543,14 +538,6 @@ export const TurnRow = memo(function TurnRow({
           <span className="h-px flex-1 bg-line" />
         </div>
       ) : null}
-      {showLastSeen ? (
-        <div className="mb-3 mt-4 flex items-center gap-2 rounded-lg border border-dashed border-line-2 px-3 py-1.5 text-2 text-ink-3">
-          <span className="text-ink-3">◯</span>
-          上次查看之后：{lastSeenCounts.moved} 件推进、{lastSeenCounts.waiting} 件等你
-          <ChevronRight className="ml-auto size-3.5" />
-        </div>
-      ) : null}
-
       {view.user && parseWake(view.user.rpcId, view.user.text) ? (
         <WakeStrip wake={parseWake(view.user.rpcId, view.user.text)!} />
       ) : view.user ? (

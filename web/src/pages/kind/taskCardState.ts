@@ -6,10 +6,10 @@
  * 这里只补「已派出、还没被 relay 更新」的卡：running→进行中、stopped→已停止、
  * interrupted→被打断、reportedAt 有值等 relay 的结果状态、其余→等待中。
  */
-import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
+import type { TaskReadHeader } from '../../data/generated/TaskReadHeader.ts';
 import type { TaskResultFact } from '../../data/taskResult.ts';
 import type { TurnViewData } from './turnViews.ts';
-import { lineHead } from '@/data/redLines';
+import { lineHead } from '../../data/redLines.ts';
 
 /** 派发卡里还需要任务库事实的那几种状态（relay 已给报告状态的卡不补）。 */
 const NON_TERMINAL_STATES: ReadonlySet<string> = new Set(['dispatching', 'dispatched', 'pending']);

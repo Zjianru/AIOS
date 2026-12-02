@@ -135,7 +135,7 @@ test('在跑时在任务对话里说话：任务出现用户气泡，Kind 出现
   try {
     const taskId = await launchTask(page, fixture, request);
     const pane = await openTaskChat(page, fixture, taskId);
-    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('进行中', {
       timeout: 20_000,
     });
     // 固定说明行在输入框下面。
@@ -186,7 +186,7 @@ test('在跑时只发粘贴、没有文字：任务对话出现粘贴卡，日�
   try {
     const taskId = await launchTask(page, fixture, request);
     const pane = await openTaskChat(page, fixture, taskId);
-    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('进行中', {
       timeout: 20_000,
     });
 
@@ -316,7 +316,7 @@ test('没暂停时受理的消息是「发送中…」，不写全局暂停', as
     // （exec.paused 为假；这一行只是在等日志。）
     await page.routeWebSocket(/\/ws\?task=/, () => {});
     const pane = await openTaskChat(page, fixture, taskId);
-    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('进行中', {
       timeout: 20_000,
     });
 
@@ -341,7 +341,7 @@ test('Esc 停下这一轮：任务不算停、不出新卡，输入框还在', a
   try {
     const taskId = await launchTask(page, fixture, request);
     const pane = await openTaskChat(page, fixture, taskId);
-    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('进行中', {
       timeout: 20_000,
     });
     // Esc 只在真的有一轮在流式输出时才是「停下这一轮」；等 turn/start 还没 turn/end 再按。

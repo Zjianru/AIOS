@@ -6,9 +6,6 @@ import type { ServiceEvent } from '@/data/service';
 export const NO_CANVAS = () => {};
 
 
-export const NO_COUNTS = { moved: 0, waiting: 0 };
-
-
 /** 任务会话里的第一条用户消息是执行者写的 assignment；它不算用户气泡。 */
 export const ASSIGNMENT_PREFIX = 'assignment:';
 
