@@ -32,6 +32,8 @@ assert.equal(plainPercentText(100, 0), '');
 // 提醒只看压缩点，不看窗口百分比：80% 压缩点是线。
 const base = { used: 0, window: 1_000_000, compactAt: 800_000, maxOutput: 64_000 };
 assert.equal(nearCompaction(base), false, '没有用过不提醒');
+assert.equal(nearCompaction({ ...base, used: 410_000 }), false, '1M 41% 不变色');
+assert.equal(nearCompaction({ ...base, used: 700_000 }), true, '70% 已提醒');
 assert.equal(nearCompaction({ ...base, used: 639_999 }), false, '不到 80% 不提醒');
 assert.equal(nearCompaction({ ...base, used: 640_000 }), true, '到 80% 提醒');
 assert.equal(nearCompaction({ used: 900_000, window: 1_000_000 }), false, '没有压缩点保持中性');
