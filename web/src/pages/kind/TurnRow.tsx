@@ -24,6 +24,7 @@ import { processStepsOf } from './turnViews';
 import { ProcessView } from './process/ProcessView';
 import { CanvasView } from './CanvasView';
 import { WakeStrip, parseWake } from './WakeStrip';
+import { CompactionDivider } from './CompactionDivider';
 import {
   AttachmentPreview,
   FileCard,
@@ -38,7 +39,7 @@ import {
 import { attachmentGet } from '@/data/service';
 import { imageSentAs, parseImageSentAs } from './visionSentAs';
 import { PresentedImages, ToolImages, presentedImageIds } from './VisionImages';
-import type { CompactionView, TurnUserView, TurnViewData } from './kindStore';
+import type { TurnUserView, TurnViewData } from './kindStore';
 import type { CanvasViewDoc } from './turnViews';
 import { go } from '@/app/navigate';
 import type { TextElement } from '@/data/types';
@@ -441,37 +442,6 @@ function FailureBlock({ view, readOnly }: { view: TurnViewData; readOnly: boolea
         >
           再发一次
         </button>
-      ) : null}
-    </div>
-  );
-}
-
-/** 压缩：对话里一条分隔线，点开看摘要。手动和自动都一样，只是标不同。 */
-function CompactionDivider({ compaction }: { compaction: CompactionView }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="px-6 py-3" data-kind="compaction" data-manual={compaction.manual}>
-      <div className="flex items-center gap-3 text-1 text-ink-3">
-        <span className="h-px flex-1 bg-line" />
-        <button type="button" onClick={() => setOpen((value) => !value)} className="flex items-center gap-1.5 transition-colors hover:text-ink-2">
-          <ChevronRight className={cn('size-3 transition-transform', open && 'rotate-90')} />
-          {compaction.manual
-            ? '已总结 · ' + (compaction.manual === 'from' ? '你选的那句到这里' : '你选的那句之前')
-            : '上下文已压缩 · ' + (compaction.auto ? '快满了，自动' : '你手动')}
-          {compaction.before !== undefined && compaction.after !== undefined ? (
-            <>
-              {' '}· 占用 <span className="brand-type">{compaction.before}%</span> →{' '}
-              <span className="brand-type">{compaction.after}%</span>
-            </>
-          ) : null}
-        </button>
-        <span className="h-px flex-1 bg-line" />
-      </div>
-      {open ? (
-        <div className="mx-auto mt-2 max-w-[560px] rounded-card border border-line bg-pane/60 px-3 py-2 text-2 leading-5 text-ink-2">
-          <div className="mb-1 text-1 text-ink-3">之前的对话由这份摘要代替；原文都还在日志里。</div>
-          <Markdown text={compaction.summary} />
-        </div>
       ) : null}
     </div>
   );

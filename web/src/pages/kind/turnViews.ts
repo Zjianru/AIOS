@@ -10,7 +10,8 @@ import { reasoningTextOf, reasoningTextOfStream } from './reasoning.ts';
 import type { ConfirmCardFact, ConfirmDecision } from './cards/model';
 import { dispatchedTaskIdOf, parseRestartNotice, parseTaskRelay, taskDispatchFactOf } from '../../data/taskResult.ts';
 import { foldedTaskCard } from './taskCardFold.ts';
-import { contextPercent, contextTokens, emptyUsage, mergeUsage, modelLabel, reasoningSpanMs, thinkingSeconds as thinkingSecondsOf } from '../../data/turnUsage.ts';
+import { contextTokens, emptyUsage, mergeUsage, modelLabel, reasoningSpanMs, thinkingSeconds as thinkingSecondsOf } from '../../data/turnUsage.ts';
+import { contextPairFromParts } from './contextFacts';
 
 import type { CanvasViewDoc } from './canvas.ts';
 import { gateVerdictOf, upstreamChangedOf, userRpcIdOf } from './relay.ts';
@@ -260,6 +261,11 @@ export function deriveTurnViews(
   }
   // T010.4：每次压缩摘要等「压缩后第一条响应」来算 after。
   const pendingCompaction = new Map<number, { view: CompactionView; window?: number }>();
+  /** 没有 turn 的手动压缩分隔：等后面第一条 assistant/message 补 after。 */
+  let pendingOrphan: { view: CompactionView; window?: number } | null = null;
+  // 最近一条 assistant/message 的请求窗口（contextParts.window）：压缩前后的 used/window 同源，
+  // 刷新后也按同一份日志重算，不拿模型设置里的窗口现配。
+  let lastWindow: number | undefined;
   /** 没有 turn 的 compaction/summary（手动压缩、两种总结）先收起来，等轮建完再插。 */
   const orphanDividers: { seq: number; view: CompactionView }[] = [];
   let currentSeq = 0;
@@ -547,6 +553,8 @@ export function deriveTurnViews(
     currentSeq = event.seq;
     const data = event.data ?? {};
     if (event.type === 'assistant/message') {
+      const pair = contextPairFromParts((data as { contextParts?: unknown }).contextParts);
+      if (pair) lastWindow = pair.window;
       const id = (data.message as { id?: unknown } | undefined)?.id;
       if (typeof id === 'string') {
         if (seenAssistantMessages.has(id)) continue;
@@ -562,7 +570,14 @@ export function deriveTurnViews(
         const auto = manual
           ? false
           : data.sourceCommandId === undefined || data.sourceCommandId === null;
-        orphanDividers.push({ seq: event.seq, view: compactionViewOf(data, auto, manual) });
+        const view = compactionViewOf(data, auto, manual);
+        const window = lastWindow ?? labels.modelWindows?.[String(data.model ?? '')];
+        view.before =
+          window !== undefined && window > 0
+            ? { used: contextTokens(data.usage), window }
+            : undefined;
+        orphanDividers.push({ seq: event.seq, view });
+        pendingOrphan = { view, window };
       }
       continue;
     }
@@ -655,9 +670,36 @@ export function deriveTurnViews(
         raw.reasoningMs += reasoningSpanMs(data.stream);
         // 正文块里是思考全文；没有块时才退回 stream 的增量（失败/中断的那次尝试）。
         pushReasoning(raw, reasoningTextOf(data.message) || reasoningTextOfStream(data.stream));
+        if (pendingOrphan) {
+          const pair = contextPairFromParts((data as { contextParts?: unknown }).contextParts);
+          const fallback =
+            pendingOrphan.window !== undefined && pendingOrphan.window > 0
+              ? { used: contextTokens(data.usage), window: pendingOrphan.window }
+              : null;
+          const after = pair ?? fallback;
+          if (after) {
+            pendingOrphan.view.after = after;
+            // 前后同一个窗口：分隔条只存 used/window，压缩前后的窗口以这次请求为准。
+            if (pendingOrphan.view.before) {
+              pendingOrphan.view.before = { used: pendingOrphan.view.before.used, window: after.window };
+            }
+          }
+          pendingOrphan = null;
+        }
         const pending = pendingCompaction.get(turn);
         if (pending) {
-          pending.view.after = contextPercent(contextTokens(data.usage), pending.window) ?? undefined;
+          const pair = contextPairFromParts((data as { contextParts?: unknown }).contextParts);
+          const fallback =
+            pending.window !== undefined && pending.window > 0
+              ? { used: contextTokens(data.usage), window: pending.window }
+              : null;
+          const after = pair ?? fallback;
+          if (after) {
+            pending.view.after = after;
+            if (pending.view.before) {
+              pending.view.before = { used: pending.view.before.used, window: after.window };
+            }
+          }
           pendingCompaction.delete(turn);
         }
         raw.status = 'inProgress';
@@ -907,8 +949,8 @@ export function deriveTurnViews(
           ? false
           : data.sourceCommandId === undefined || data.sourceCommandId === null;
         const view = compactionViewOf(data, auto, manual);
-        const window = labels.modelWindows?.[String(data.model ?? '')];
-        view.before = contextPercent(contextTokens(data.usage), window) ?? undefined;
+        const window = lastWindow ?? labels.modelWindows?.[String(data.model ?? '')];
+        view.before = window !== undefined && window > 0 ? { used: contextTokens(data.usage), window } : undefined;
         raw.compaction = view;
         pendingCompaction.set(turn, { view, window });
         break;

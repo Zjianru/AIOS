@@ -15,7 +15,7 @@ import { eventSelectionEffort, serviceSelectionEffort } from './effortSelection'
 
 import { EMPTY_STATS } from './types';
 import type { AgentFrame, KindState } from './types';
-import type { ContextBlocksView } from '@/data/generated/ContextBlocksView';
+import { contextFromParts, contextPairFromParts } from './contextFacts';
 import { applyAcceptEligibility, applyCardSignals, rememberCardSignals } from './cardSignals';
 import { FIRST_INDEX_BASE, canvasTitleOf, decorate, indexOf } from './viewUtils';
 import { addUnsentView, removeView, unsentSends } from './unsent';
@@ -32,7 +32,7 @@ import type { TurnViewData } from './turnViews';
 import { applyTaskCardStates } from './taskCardState';
 import { canvasTracks, compactionViewOf, deriveTurnViews, manualSummaryOf, mergeCanvasTracks, placeManualDividers, prependOlderViews, reconcileTaskCards, taskCcFacts } from './turnViews';
 import { rewindSourceOfMessage } from './rewind.ts';
-import { contextPercent, contextTokens } from '@/data/turnUsage';
+import { contextTokens } from '@/data/turnUsage';
 import { partialKindReactId, partialKindSayParts } from './kindOutput';
 import { getModelSettings } from '@/data/keyring';
 import { go } from '@/app/navigate';
@@ -124,7 +124,6 @@ function closeSocket(): void {
 
 /** /4：本轮已收到的日志事件（首屏页 + live）；实时帧按轮重算 view。 */
 let liveEvents: ServiceEvent[] = [];
-let contextWindow = 0;
 let pendingCompactionAuto = true;
 let livePendingCompaction: { id: string; window?: number } | null = null;
 
@@ -248,8 +247,6 @@ function applyLiveEvent(event: ServiceEvent): void {
     }
     return;
   }
-  const blocks = (event.data as { contextParts?: { blocks?: ContextBlocksView | null } } | undefined)?.contextParts?.blocks;
-  if (blocks) useKindStore.setState({ contextBlocks: blocks });
   if (event.type === 'memory/changed') {
     // 记忆库变了（记忆页里删/改/允许/撤销等）：seq=0 合成事件，不进日志；
     // 让对话里的小卡按 ref 重读状态。
@@ -258,6 +255,12 @@ function applyLiveEvent(event: ServiceEvent): void {
   }
   if (event.seq <= lastSeq) return;
   lastSeq = event.seq;
+  // 这一轮请求的上下文事实：右栏/圆环/分隔条只读这一份，不再各存百分比。
+  if (event.type === 'assistant/message') {
+    const parts = (event.data as { contextParts?: unknown } | undefined)?.contextParts;
+    const context = contextFromParts(parts, useKindStore.getState().context);
+    if (context) useKindStore.setState({ context });
+  }
   rememberCardSignals([event]);
   liveEvents.push(event);
   // 停止清队列的 splice 只带坐标和数量，投影折叠后把被清的消息交给输入框恢复。
@@ -350,8 +353,14 @@ function applyLiveEvent(event: ServiceEvent): void {
         ? pendingCompactionAuto
         : false;
     const compaction = compactionViewOf(event.data, auto, manual);
-    const window = useKindStore.getState().modelWindows[String(event.data.model ?? '')];
-    compaction.before = contextPercent(contextTokens(event.data.usage), window) ?? undefined;
+    // 压缩前占用的窗口取同一条上下文的 window（没有就退回模型设置），只存 used/window。
+    const current = useKindStore.getState();
+    const window =
+      current.context?.window ?? current.modelWindows[String(event.data.model ?? '')];
+    compaction.before =
+      window !== undefined && window > 0
+        ? { used: contextTokens(event.data.usage), window }
+        : undefined;
     const compactionId = String(event.data.compactionId ?? String(event.seq));
     const dividerTurn = turn === null ? null : turn + 0.5;
     useKindStore.setState((state) => {
@@ -398,14 +407,28 @@ function applyLiveEvent(event: ServiceEvent): void {
   if (event.type === 'assistant/message' && livePendingCompaction) {
     const pending = livePendingCompaction;
     livePendingCompaction = null;
-    const after = contextPercent(contextTokens(event.data.usage), pending.window) ?? undefined;
-    useKindStore.setState((state) => {
-      const views = state.views.map((item) => {
-        if (item.id !== pending.id || !item.compaction) return item;
-        return { ...item, compaction: { ...item.compaction, after } };
+    const pair = contextPairFromParts((event.data as { contextParts?: unknown }).contextParts);
+    const fallback =
+      pending.window !== undefined && pending.window > 0
+        ? { used: contextTokens(event.data.usage), window: pending.window }
+        : null;
+    const after = pair ?? fallback;
+    if (after) {
+      useKindStore.setState((state) => {
+        const views = state.views.map((item) => {
+          if (item.id !== pending.id || !item.compaction) return item;
+          // 前后同一个窗口：压缩前只保留 summary 的 used，窗口跟这次请求对齐。
+          const before = item.compaction.before
+            ? { used: item.compaction.before.used, window: after.window }
+            : undefined;
+          return {
+            ...item,
+            compaction: { ...item.compaction, after, ...(before ? { before } : {}) },
+          };
+        });
+        return { views, byId: indexOf(views) };
       });
-      return { views, byId: indexOf(views) };
-    });
+    }
   }
   if (event.type === 'turn/start') {
     liveTurn = turn;
@@ -461,14 +484,6 @@ function applyAgentEvent(event: AgentFrame['event']): void {
     resetLiveStream(liveTurn);
     return;
   }
-  if (event.type === 'usage') {
-    const used =
-      (event.inputTokens ?? 0) + (event.cacheReadTokens ?? 0) + (event.cacheWriteTokens ?? 0);
-    if (contextWindow > 0) {
-      useKindStore.setState({ usage: Math.min(99, Math.round((used / contextWindow) * 100)) });
-    }
-    return;
-  }
   if (event.type !== 'text-delta' || typeof event.text !== 'string') return;
   if (liveTurn === null) return;
   liveStream += event.text;
@@ -483,17 +498,9 @@ function applyFrame(frame: Frame): void {
   if (frame.type === 'ready') {
     // 记住宿主的 home，页面显示路径时缩写成 ~/…。
     setHostHome(frame.host?.home);
-    contextWindow = frame.context.window;
-    const usage =
-      frame.context.window > 0
-        ? Math.round((frame.context.used / frame.context.window) * 100)
-        : 0;
     useKindStore.setState({
       connection: { state: 'online' },
-      usage,
-      contextWindow: frame.context.window,
-      contextUsed: frame.context.used,
-      contextBlocks: frame.context.blocks ?? null,
+      context: frame.context,
     });
     return;
   }
@@ -537,10 +544,7 @@ export const useKindStore = create<KindState>()((set, get) => ({
   connection: { state: 'online' },
   sessionId: null,
   cwd: '',
-  usage: 0,
-  contextWindow: 0,
-  contextUsed: 0,
-  contextBlocks: null,
+  context: null,
   compacting: false,
   modelNames: {},
   modelWindows: {},
@@ -1088,8 +1092,6 @@ export const useKindStore = create<KindState>()((set, get) => ({
             output: stats.outputTokens,
             cost: stats.costUsd ?? null,
             unpriced: stats.unpriced,
-            contextUsed: stats.contextUsed,
-            contextWindow: stats.contextWindow,
           },
         });
       }
