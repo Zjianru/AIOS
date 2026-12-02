@@ -18,7 +18,7 @@ use crate::protocol::{
     SkillListRequest, SkillListResponse, SkillReadRequest, SkillReadResponse, SkillReadView,
     SkillRowView, SkillStatsView, SkillUpstreamDecideRequest, SkillUpstreamDecisionResponse,
     SkillUpstreamDecisionView, SkillUpstreamFileView, SkillUpstreamPlaceView,
-    SkillUpstreamTouchView, SkillUpstreamView, SkillUseView, SkillVersionUsageView,
+    SkillUpstreamTouchView, SkillUpstreamView, SkillVersionUsageView,
 };
 use crate::root_lifecycle::RootHost;
 
@@ -124,20 +124,16 @@ impl RootHost {
                 .collect(),
         });
         let acts = store.acts(&owner, version)?;
-        let recent_uses = store
-            .recent_uses(&origin.id, 8)?
-            .into_iter()
-            .map(|used| SkillUseView {
-                at: used.at,
-                attempt_id: used.attempt_id,
-                task_id: used.task_id,
-                target_kind: used.target_kind,
-                target_id: used.target_id,
-                version: used.version,
-                event: used.event,
-                judged_by: used.judged_by,
-            })
-            .collect();
+        let recent_uses = match self.task_runtime() {
+            Some(runtime) => crate::skill_recent::recent_uses(
+                &store,
+                runtime.store(),
+                self.projects().map(std::convert::AsRef::as_ref),
+                &origin.id,
+            )
+            .map_err(skill_error)?,
+            None => Vec::new(),
+        };
         let opens = tools::bundled_skills()
             .iter()
             .find(|skill| skill.name == origin.id)
