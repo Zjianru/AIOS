@@ -252,14 +252,20 @@ impl DeliveryRecord {
     }
 }
 
+/// 交付记录锚点：最后一份 state=Ready 且 origin=Agent 的报告（交付记录和浮框读同一份）。
+pub(crate) fn delivery_report(task: &Task) -> Option<&Report> {
+    task.reports
+        .iter()
+        .rev()
+        .find(|report| report.state == ReportState::Ready && report.origin == ReportOrigin::Agent)
+}
+
 /// 交付记录唯一的派生处；门任务、总任务、没交过 Ready 的任务返回 None。
 pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option<DeliveryRecord> {
     if task.is_gate() || task.is_graph_root() {
         return None;
     }
-    let anchor = task.reports.iter().rev().find(|report| {
-        report.state == ReportState::Ready && report.origin == ReportOrigin::Agent
-    })?;
+    let anchor = delivery_report(task)?;
     let attempt = anchor.attempt_id.0;
     let version = anchor.version.max(1);
     let current = task.requirement_version().max(1);
@@ -302,9 +308,9 @@ pub fn delivery_for(data_dir: &Path, task: &Task, gate: Option<&Task>) -> Option
     } else {
         line("等你接受", "wait")
     };
-    // 交付差异按开始快照和当前工作树比（命令改的也算）；
-    // 旧的「从写类工具事件取 changed_files」不再作为来源。
-    let diff = crate::snapshot::diff_from_start(data_dir, task);
+    // 交付差异按开始快照和这份报告的交付提交比（命令改的也算）；没有交付提交的旧报告
+    // 照旧拿开始快照和当前工作树比。旧的「从写类工具事件取 changed_files」不再作为来源。
+    let diff = crate::snapshot::delivery_diff(data_dir, task, Some(&anchor.id), false).summary;
     let changed = task.write_scope.as_ref().map(|_| {
         diff.files
             .iter()
