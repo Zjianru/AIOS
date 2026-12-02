@@ -13,10 +13,12 @@ import { ArrowDown, ArrowUp, CircleHelp, Gauge, LoaderCircle, Wallet } from 'luc
 import type { LucideIcon } from 'lucide-react';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
-import { formatCacheHitPercent, formatCost, formatExactTokens, formatPercent, formatTokens } from '@/lib/numbers';
+import { formatCacheHitPercent, formatCost, formatExactTokens, formatTokens } from '@/lib/numbers';
 import { displayedInput, type UsageTotals } from '@/data/turnUsage';
 import { cn } from '@/lib/utils';
 import { useKindStore } from './kindStore';
+import { contextPercentText, contextUsedPercent, nearCompaction } from './contextFacts';
+import type { ContextUsage } from '@/data/generated/ContextUsage';
 
 /** 浅色的悬停卡片：和页面同一套底色、描边、阴影。 */
 export function Hint({
@@ -184,11 +186,9 @@ export function CostPill({ cost, unpriced }: { cost: number | null; unpriced: bo
   );
 }
 
-/** 占用到多少换颜色：70% 起提醒，90% 起要压缩了。 */
-export function meterTone(percent: number): string {
-  if (percent >= 90) return 'text-fail';
-  if (percent >= 70) return 'text-wait';
-  return 'text-ink-2';
+/** 提醒色只看内核给的压缩点：used/compactAt >= 0.8；没有压缩点就中性，不用 70/90。 */
+function meterTone(context: ContextUsage | null): string {
+  return nearCompaction(context) ? 'text-wait' : 'text-ink-2';
 }
 
 /** 上下文圆环（照 DSH ContextMeter：14px 的环，按百分比描一段，从 12 点钟方向开始）。 */
@@ -213,17 +213,19 @@ export function Ring({ percent, className }: { percent: number; className?: stri
 }
 
 function ContextMeter({ running }: { running: boolean }) {
-  // T012.9：占用/窗口都来自服务 status.stats（内核算好），页面不自己算。
-  const stats = useKindStore((state) => state.stats);
+  // 和右栏同一个 ContextUsage：ready / assistant-message 的上下文事实，页面不另算。
+  const context = useKindStore((state) => state.context);
   const compacting = useKindStore((state) => state.compacting);
   const compact = useKindStore((state) => state.compact);
-  const label = useKindStore((state) => state.model.label);
-  const window = stats.contextWindow > 0 ? stats.contextWindow : undefined;
-  const used = stats.contextUsed > 0 ? stats.contextUsed : null;
-  // T013.6：占用 >0 但不到 1% 显示「不到 1%」；圆环/颜色仍用四舍五入后的数字。
-  const usageValue = stats.contextWindow > 0 ? (stats.contextUsed / stats.contextWindow) * 100 : 0;
-  const usage = Math.round(usageValue);
-  const usageText = formatPercent(usageValue);
+  const window = context?.window ?? 0;
+  const used = context?.used ?? 0;
+  const usage = contextUsedPercent(context);
+  const usageText = contextPercentText(context);
+  const tone = meterTone(context);
+  const compactAt = context?.compactAt ?? null;
+  // 压缩点竖线：同一个 compactAt/window，和右栏色条一条线。
+  const compactLine =
+    compactAt !== null && compactAt > 0 && window > 0 ? Math.min(100, (compactAt / window) * 100) : null;
 
   if (compacting) {
     return (
@@ -239,18 +241,24 @@ function ContextMeter({ running }: { running: boolean }) {
         content={
           <>
             上下文已用 <span data-kind="stat-number" className="tabular-nums">{usageText}</span>
-            {used !== null ? (
+            {window > 0 ? (
               <>
                 {' '}
                 · 约 <span data-kind="stat-number" className="tabular-nums">{formatTokens(used)}</span> /{' '}
-                <span data-kind="stat-number" className="tabular-nums">{formatTokens(window!)}</span>
+                <span data-kind="stat-number" className="tabular-nums">{formatTokens(window)}</span>
               </>
             ) : null}
           </>
         }
       >
         <PopoverTrigger asChild>
-          <button type="button" className={cn(pill, meterTone(usage))} data-kind="context-meter">
+          <button
+            type="button"
+            className={cn(pill, tone)}
+            data-kind="context-meter"
+            data-context-percent={usageText}
+            data-context-warning={nearCompaction(context) ? 'true' : 'false'}
+          >
             <Ring percent={usage} />
             <span data-kind="stat-number" className="tabular-nums">
               {usageText}
@@ -264,20 +272,36 @@ function ContextMeter({ running }: { running: boolean }) {
         sideOffset={8}
         onCloseAutoFocus={(event) => event.preventDefault()}
         className="w-64 rounded-card border-line-2 bg-raised p-3 text-2 shadow-[var(--shadow-pop)]"
+        data-kind="context-popover"
       >
         <div className="flex items-baseline justify-between">
           <span className="text-ink">上下文</span>
-          <span className={cn('tabular-nums', meterTone(usage))}>{usageText}</span>
+          <span className={cn('tabular-nums', tone)} data-context-percent>{usageText}</span>
         </div>
-        <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-hover">
+        <div className="relative mt-2 h-1.5 overflow-hidden rounded-full bg-hover" data-context-bar>
           <div
-            className={cn('h-full rounded-full', usage >= 90 ? 'bg-fail' : usage >= 70 ? 'bg-wait' : 'bg-ink-3')}
+            className={cn('h-full rounded-full', nearCompaction(context) ? 'bg-wait' : 'bg-ink-3')}
             style={{ width: usage + '%' }}
           />
+          {compactLine !== null ? (
+            <span
+              data-context-compact-line
+              title={'到这里自动压缩 · ' + formatExactTokens(compactAt ?? 0)}
+              className="absolute inset-y-0 w-px bg-ink"
+              style={{ left: compactLine + '%' }}
+            />
+          ) : null}
         </div>
         <div className="mt-2 space-y-[1px]">
-          {used !== null ? <Row label="已用（约）" value={formatExactTokens(used)} /> : null}
-          {window ? <Row label={label + ' 的窗口'} value={formatExactTokens(window)} /> : <Row label="窗口" value="不知道" />}
+          <div data-context-row="used">
+            <Row label="已用" value={window > 0 ? formatExactTokens(used) : '不知道'} />
+          </div>
+          <div data-context-row="compact-at">
+            <Row label="到这里自动压缩" value={compactAt === null ? '不知道' : formatExactTokens(compactAt)} />
+          </div>
+          <div data-context-row="window">
+            <Row label="窗口" value={window > 0 ? formatExactTokens(window) : '不知道'} />
+          </div>
         </div>
         <p className="mt-2 text-1 leading-4 text-ink-3">
           快满时会自动压缩。也可以现在压：之前的对话换成一份摘要，原文留在日志里。

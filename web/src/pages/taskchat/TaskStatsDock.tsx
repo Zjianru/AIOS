@@ -17,9 +17,15 @@ import {
   Row,
   Ring,
   UsagePill,
-  meterTone,
   pill,
 } from '@/pages/kind/ComposerDock';
+
+/** 任务对话仍按窗口 70/90 提醒；它没有 Kind 的 compactAt 事实，沿用原行为。 */
+function taskMeterTone(percent: number): string {
+  if (percent >= 90) return 'text-fail';
+  if (percent >= 70) return 'text-wait';
+  return 'text-ink-2';
+}
 
 export function TaskStatsDock({
   stats,
@@ -53,7 +59,7 @@ export function TaskStatsDock({
             }
           >
             <span
-              className={cn(pill, meterTone(Math.round(percent)))}
+              className={cn(pill, taskMeterTone(Math.round(percent)))}
               data-kind="context-meter"
             >
               <Ring percent={Math.round(percent)} />

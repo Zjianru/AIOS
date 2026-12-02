@@ -6,6 +6,7 @@ import type { TextElement, TurnStatus } from '@/data/types';
 import type { ConfirmCardFact } from './cards/model';
 import type { TaskResultFact } from '../../data/taskResult.ts';
 import type { CanvasViewDoc } from './canvas.ts';
+import type { ContextPair } from './contextFacts';
 
 export interface ToolStep {
   id: string;
@@ -51,10 +52,10 @@ export interface CompactionView {
   manual?: 'from' | 'upTo';
   /** 总结到这里为止选中的那句 seq（刷新/翻页后按它把分隔放回原位）。 */
   targetSeq?: number;
- /** ：压缩前占窗口的百分比（窗口/前后任一拿不到就不显示）。 */
-  before?: number;
- /** ：压缩后第一条响应占窗口的百分比。 */
-  after?: number;
+ /** 压缩前的 used/window（只存事实；窗口/前后任一拿不到就不显示）。 */
+  before?: ContextPair;
+ /** 压缩后第一条响应的 used/window。 */
+  after?: ContextPair;
   summary: string;
 }
 

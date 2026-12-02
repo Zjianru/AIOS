@@ -1,7 +1,7 @@
 //! Kind 会话的 store 状态与统计类型。
 
 import type { AskAnswer, Frame } from '@/data/service';
-import type { ContextBlocksView } from '@/data/generated/ContextBlocksView';
+import type { ContextUsage } from '@/data/generated/ContextUsage';
 import type { GateDetail, GateState } from './KernelGate';
 import type { CanvasTrack, TurnViewData } from './turnViews';
 import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
@@ -20,9 +20,6 @@ export interface SessionStats {
   output: number;
   cost: number | null;
   unpriced: boolean;
- /** 上下文占用（服务 status.stats 给；页面不自己算）。 */
-  contextUsed: number;
-  contextWindow: number;
 }
 
 
@@ -35,8 +32,6 @@ export const EMPTY_STATS: SessionStats = {
   output: 0,
   cost: null,
   unpriced: false,
-  contextUsed: 0,
-  contextWindow: 0,
 };
 
 
@@ -69,18 +64,13 @@ export interface KindState {
   sessionId: string | null;
  /** 会话工作目录（status 给；空串=旧服务没给，路径照原样显示）。 */
   cwd: string;
- /** 上下文占用（%），底栏悬停可见。 */
-  usage: number;
- /** 上下文窗口 token 数（ready 帧给；0=旧服务没给）。 */
-  contextWindow: number;
- /** 上下文已用 token 数（ready 帧给；0=旧服务没给）。 */
-  contextUsed: number;
-  contextBlocks: ContextBlocksView | null;
+ /** 上下文事实：ready 或 assistant/message 的 context，右栏/圆环/分隔条只读这一份。 */
+  context: ContextUsage | null;
   compacting: boolean;
  /** 演示用：下一条消息送不到。 */
  /** ：模型 id → 显示名（来自模型设置；拿不到就用 id）。 */
   modelNames: Record<string, string>;
- /** ：模型 id → contextWindow（模型设置里的窗口；拿不到就不显示压缩占用）。 */
+ /** ：模型 id → contextWindow（旧压缩分隔条的窗口兜底；拿不到就不显示压缩前后数）。 */
   modelWindows: Record<string, number>;
  /** ：模型 id → 连接显示名（错误原因里用；取不到写「模型服务」）。 */
   connectionNames: Record<string, string>;
