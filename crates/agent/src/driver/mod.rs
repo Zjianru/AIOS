@@ -175,6 +175,9 @@ impl LoopAccess for Inner {
     fn data_dir(&self) -> &Path {
         &self.data_dir
     }
+    fn identity_prompt(&self) -> Option<&str> {
+        self.identity_prompt.as_deref()
+    }
     fn tool_keys(&self) -> std::collections::BTreeSet<tools::ToolKey> {
         self.tool_keys.present()
     }
@@ -695,6 +698,60 @@ impl Inner {
             compact_at: budget.threshold_tokens,
             max_output,
         }
+    }
+
+    /// 压缩完成后的下一轮上下文估算：复用每步请求的同一份估算器（T112.S4）。
+    pub(crate) fn estimate_context_parts_for_compaction(
+        messages: &[Message],
+        tool_request: &model::ToolRequest,
+        identity_prompt: Option<&str>,
+        budget: crate::ContextBudget,
+    ) -> session::ContextParts {
+        step::estimate_context_parts(messages, tool_request, identity_prompt, budget)
+    }
+
+    /// 日志里最近一次请求的上下文事实：先看助手消息，再看压缩完成后的 context。
+    /// 压缩 summary 只有配上成功的 compaction/end 才算数，失败/未收尾的不拿来缩页面。
+    pub(crate) fn latest_context(&self) -> Option<(u64, session::ContextParts)> {
+        let store = self.store.lock().expect("agent 会话锁被毒化");
+        let events = store.events();
+        for (index, event) in events.iter().enumerate().rev() {
+            match &event.kind {
+                EventKind::AssistantMessage {
+                    usage,
+                    context_parts: Some(parts),
+                    ..
+                } => {
+                    let used = usage.as_ref().map_or(0, |usage| {
+                        usage.input_tokens.unwrap_or(0)
+                            + usage.cache_read_input_tokens.unwrap_or(0)
+                            + usage.cache_creation_input_tokens.unwrap_or(0)
+                    });
+                    return Some((used, parts.clone()));
+                }
+                EventKind::CompactionSummary {
+                    compaction_id,
+                    context: Some(parts),
+                    ..
+                } => {
+                    let ended = events[index + 1..].iter().any(|later| {
+                        matches!(
+                            &later.kind,
+                            EventKind::CompactionEnd {
+                                compaction_id: id,
+                                error: None,
+                                ..
+                            } if id == compaction_id
+                        )
+                    });
+                    if ended {
+                        return Some((parts.used.unwrap_or(0), parts.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// 最近一次请求的 used + 上下文估算；重开页面恢复 ready 的上下文占用。

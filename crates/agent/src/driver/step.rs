@@ -632,7 +632,7 @@ fn estimate_context_blocks(
     (blocks, sections)
 }
 
-fn estimate_context_parts(
+pub(super) fn estimate_context_parts(
     messages: &[Message],
     tool_request: &model::ToolRequest,
     identity_prompt: Option<&str>,

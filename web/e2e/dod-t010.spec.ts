@@ -114,10 +114,14 @@ test('DoD2/3/4 真 key：缓存、压缩占用、用量、夹具', async ({ page
     expect(summary, '压缩摘要事件').toBeTruthy();
     const summaryUsage = (summary?.data.usage ?? undefined) as UsageLike | undefined;
     const before = Math.round((contextOf(summaryUsage) / window) * 100);
-    const afterUsage = events
-      .filter((event) => event.type === 'assistant/message' && event.seq > (summary?.seq ?? 0))
-      .at(0)?.data.usage as UsageLike | undefined;
-    const after = Math.round((contextOf(afterUsage) / window) * 100);
+    // T112.S4：压缩后占用来自 summary 带的 context（压缩完成瞬间就有），不等下一条回答。
+    const summaryContext = (
+      summary?.data as { context?: { used?: number; window?: number } } | undefined
+    )?.context;
+    expect(summaryContext, 'summary 带压缩后 context').toBeTruthy();
+    const after = Math.round(
+      ((summaryContext?.used ?? 0) / (summaryContext?.window ?? window)) * 100,
+    );
     const divider = page.locator('[data-kind="compaction"]').last();
     await expect(divider).toContainText('占用 ' + String(before) + '% → ' + String(after) + '%', { timeout: 20_000 });
     await divider.hover();

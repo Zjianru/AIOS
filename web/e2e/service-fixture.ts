@@ -602,6 +602,95 @@ export async function startKernelFixture(
       rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
     );
   }
+  if (options.t112Compress) {
+    // T112.S4：压缩卡/圈按钮。长回答把被替换那段撑到约 7k 估算 token；
+    // summary 的 usage 写 24000，压缩前的圈是 80%（窗口 30000），压缩后由内核按
+    // 「实际用量 − 被替换估算 + checkpoint + tail」算出更小的数。
+    const startedAt = Date.now();
+    const cwd = await realpath(dataDir);
+    const longText = '这一段是压缩前刻意写长的回答，让压缩前后的占用看得出变化。'.repeat(950);
+    const rows: Record<string, unknown>[] = [
+      { type: 'session', version: 18, id: randomUUID(), createdAt: startedAt, cwd },
+    ];
+    let seq = 0;
+    const nextSeq = () => {
+      seq += 1;
+      return seq;
+    };
+    const textRow = (turn: number, step: number, text: string, inputTokens: number) => {
+      const s = nextSeq();
+      const time = startedAt + s * 10;
+      rows.push({
+        type: 'assistant/message',
+        seq: s,
+        time,
+        data: {
+          turn,
+          step,
+          usage: { inputTokens, outputTokens: 10 },
+          message: {
+            id: 'msg-t112-' + String(s),
+            role: 'assistant',
+            source: { kind: 'model', provider: 'deepseek', model: 'deepseek-flash' },
+            content: [{ type: 'text', text }],
+          },
+          stream: [
+            { type: 'chunk', time, chunk: { type: 'block-start', index: 0, blockType: 'text' } },
+            { type: 'text-chunks', time0: time, index: 0, dt: [], texts: [text] },
+            { type: 'chunk', time, chunk: { type: 'block-end', index: 0, block: { type: 'text', text } } },
+            { type: 'chunk', time, chunk: { type: 'usage', usage: { inputTokens, outputTokens: 10 } } },
+            { type: 'chunk', time, chunk: { type: 'finish', reason: { kind: 'stop' } } },
+          ],
+        },
+      });
+    };
+    const summaryRow = () => {
+      const s = nextSeq();
+      const time = startedAt + s * 10;
+      rows.push({
+        type: 'compaction/summary',
+        seq: s,
+        time,
+        data: {
+          compactionId: 'replay-t112-compact-' + String(s),
+          llmStreamCall: true,
+          maxTokens: 65536,
+          model: 'deepseek-flash',
+          provider: 'deepseek',
+          rawOutput: [{ type: 'text', text: '（回放摘要）' }],
+          summary: [{ type: 'text', text: '（回放摘要）' }],
+          shadowedRange: { start: 1, end: 1 },
+          shadowedSeqs: [1],
+          shadowedTokenCount: 1,
+          usage: { inputTokens: 24000, outputTokens: 5 },
+        },
+      });
+    };
+    textRow(1, 1, longText, 24000);
+    if (options.t112Compress === 'card') {
+      const s = nextSeq();
+      rows.push(
+        replayToolCall(
+          s,
+          2,
+          1,
+          'call-t112-compact',
+          'compact_thread',
+          '{}',
+          startedAt + s * 10,
+        ),
+      );
+      textRow(2, 2, '卡在下面；点了才会压。', 24000);
+    } else {
+      textRow(2, 1, '再来一句，准备压缩。', 24000);
+    }
+    summaryRow();
+    replayFile = path.join(dataDir, 'replay-t112-compress.jsonl');
+    await writeFile(
+      replayFile,
+      rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
+    );
+  }
   const replay = startReplay(options, replayFile);
   const replayUrl = await replay.url;
   // T029.3：换路由时再起一个回放进程；老进程继续服务在跑的任务，收尾时一起杀。

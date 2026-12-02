@@ -168,7 +168,7 @@ impl RootSession {
 ///
 /// 写、改、跑命令和三件后台任务不在里面；这些活派给 ThinAgent。任务工具看
 /// `task_runtime` 有没有装配，由 `kind_tool_policy` 追加。
-pub(crate) const KIND_TOOLS: [&str; 43] = [
+pub(crate) const KIND_TOOLS: [&str; 44] = [
     "read",
     "glob",
     "grep",
@@ -179,6 +179,7 @@ pub(crate) const KIND_TOOLS: [&str; 43] = [
     "canvas",
     "aios_query",
     "propose_action",
+    "compact_thread",
     "skill_import_fetch",
     "skill_import_draft",
     "skill_upstream_check",
@@ -379,6 +380,7 @@ pub async fn open_root_session_with(
             options.data_dir.clone(),
             options.identity.clone(),
         )),
+        std::sync::Arc::new(crate::compact_card::CompactThreadTool),
         std::sync::Arc::new(crate::executor::ProjectCreateTool::new(
             options.projects.clone(),
             options.task_runtime.clone(),

@@ -635,6 +635,7 @@ fn all_event_kinds() -> Vec<EventKind> {
             model: "deepseek-flash".to_owned(),
             max_tokens: None,
             usage: None,
+            context: None,
         },
         EventKind::CompactionEnd {
             compaction_id: "c1".to_owned(),
@@ -831,6 +832,7 @@ fn compaction_events_match_dsh() {
                     output_tokens: Some(2),
                     ..Usage::default()
                 }),
+                context: None,
             },
             EventKind::CompactionEnd {
                 compaction_id: "c1".to_owned(),
@@ -949,6 +951,7 @@ fn compaction_replacement_is_logged_message_with_surface_op() {
                 model: "deepseek-flash".to_owned(),
                 max_tokens: None,
                 usage: None,
+                context: None,
             },
         ])
         .unwrap();

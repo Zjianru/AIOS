@@ -16,6 +16,22 @@ use crate::root::{RootError, RootSessionOptions, open_root_session_with, session
 use crate::session_host::ServiceHost;
 use crate::vision_tools::ScreenPermissionProbe;
 
+/// 一份会话上下文事实写入 ready 的 ContextUsage；窗口/压缩点/输出预留不在这里改。
+fn apply_context_parts(context: &mut ContextUsage, used: u64, parts: &session::ContextParts) {
+    context.used = used;
+    context.estimated = parts
+        .estimated
+        .or_else(|| parts.blocks.as_ref().map(crate::events::blocks_total));
+    context.blocks = parts
+        .blocks
+        .as_ref()
+        .map(crate::events::context_blocks_view);
+    context.sections = parts
+        .sections
+        .as_ref()
+        .map(|sections| crate::events::context_sections_view(sections));
+}
+
 impl RootState {
     /// 把打开根会话的错误分类成页面状态（只增：error 的 Debug/说明仍保留）。
     pub fn from_root_error(error: &RootError) -> Self {
@@ -520,27 +536,16 @@ impl RootHost {
         {
             handle.abort();
         }
-        // 装宿主时把上下文事实恢复成日志里的最近一次请求；窗口/压缩点按下一轮预算。
+        // 装宿主时把上下文事实恢复成日志里最近的上下文（助手请求或压缩完成）；窗口/压缩点按下一轮预算。
         let budget = agent.context_budget();
-        let restored = agent.last_request_context();
+        let restored = agent.latest_context();
         {
             let mut context = self.context.lock().expect("context 锁被毒化");
             context.window = budget.window;
             context.compact_at = Some(budget.compact_at);
             context.max_output = Some(budget.max_output);
             if let Some((used, parts)) = restored {
-                context.used = used;
-                context.estimated = parts
-                    .estimated
-                    .or_else(|| parts.blocks.as_ref().map(crate::events::blocks_total));
-                context.blocks = parts
-                    .blocks
-                    .as_ref()
-                    .map(crate::events::context_blocks_view);
-                context.sections = parts
-                    .sections
-                    .as_ref()
-                    .map(|sections| crate::events::context_sections_view(sections));
+                apply_context_parts(&mut context, used, &parts);
             }
         }
         let conversation_id = agent.id().as_str().to_owned();
@@ -557,10 +562,41 @@ impl RootHost {
         let dream = self.dream.clone();
         let calendar_runtime = self.task_runtime.clone();
         let forward_conversation = conversation_id.clone();
+        // 压缩 summary 先落盘、替换和 end 紧随其后：把压缩后 context 暂存到成功的 end
+        // 再写进 ready，失败的压缩（changed/摘要失败）不缩页面。
+        let mut pending_compaction: std::collections::HashMap<String, session::ContextParts> =
+            std::collections::HashMap::new();
         let forward = tokio::spawn(async move {
             loop {
                 match source.recv().await {
                     Ok(event) => {
+                        if event.event_type == "compaction/summary" {
+                            if let Some(parts) = event.data.get("context").and_then(|value| {
+                                serde_json::from_value::<session::ContextParts>(value.clone()).ok()
+                            }) && let Some(id) = event
+                                .data
+                                .get("compactionId")
+                                .and_then(serde_json::Value::as_str)
+                            {
+                                pending_compaction.insert(id.to_owned(), parts);
+                            }
+                        } else if event.event_type == "compaction/end" {
+                            let failed = event.data.get("error").is_some();
+                            if let Some(id) = event
+                                .data
+                                .get("compactionId")
+                                .and_then(serde_json::Value::as_str)
+                                && let Some(parts) = pending_compaction.remove(id)
+                                && !failed
+                            {
+                                let used = parts.used.unwrap_or(0);
+                                apply_context_parts(
+                                    &mut context.lock().expect("context 锁被毒化"),
+                                    used,
+                                    &parts,
+                                );
+                            }
+                        }
                         if let Some(used) = context_used(&event) {
                             // 只更新占用；窗口是换模型时更新的另一个事实，旧事件不能盖回去。
                             context.lock().expect("context 锁被毒化").used = used;

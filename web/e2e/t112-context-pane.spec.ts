@@ -18,6 +18,12 @@ function percentText(used: number, window: number): string {
   return Math.min(100, Math.round(percent)) + '%';
 }
 
+/** 分隔条的口径：不截到 100%（5000 窗口夹具里上下文本就比窗口大）。 */
+function pairPercentText(used: number, window: number): string {
+  if (!(window > 0)) return '0%';
+  return Math.round((used / window) * 100) + '%';
+}
+
 function contextTokens(usage: unknown): number {
   if (!usage || typeof usage !== 'object') return 0;
   const row = usage as Record<string, unknown>;
@@ -226,11 +232,20 @@ test('T112.S2 窗口取内核预算不假报；圆环按压缩点提醒；分隔
     expect(afterWindow).toBe(5000);
 
     // 分隔条前后数来自日志：前 = compaction/summary 的 usage + 同一窗口；
-    // 后 = 压缩后第一条 assistant/message 的 contextParts.used/window。
+    // 后 = summary 自带的压缩后 context（T112.S4：压缩完成瞬间就有，不等下一条 assistant）。
     const events = await eventsOf(request, fixture);
     const summary = [...events].reverse().find((event) => event.type === 'compaction/summary');
     expect(summary).toBeTruthy();
     expect(beforeUsed).toBe(contextTokens(summary!.data.usage));
+    const summaryContext = summary!.data.context as { used: number; window: number } | undefined;
+    expect(summaryContext, 'summary 要带压缩后 context').toBeTruthy();
+    expect(afterUsed).toBe(summaryContext!.used);
+    expect(afterWindow).toBe(summaryContext!.window);
+    await expect(divider.locator('button')).toContainText(
+      '占用 ' + pairPercentText(beforeUsed, beforeWindow) + ' → ' + pairPercentText(afterUsed, afterWindow),
+    );
+
+    // 这一轮随后的 assistant/message 仍把右栏/圆环带到它自己的实际用量（同一份 context）。
     const next = events.find(
       (event) =>
         event.seq > summary!.seq &&
@@ -239,13 +254,6 @@ test('T112.S2 窗口取内核预算不假报；圆环按压缩点提醒；分隔
     );
     expect(next).toBeTruthy();
     const nextParts = next!.data.contextParts as { used: number; window: number };
-    expect(afterUsed).toBe(nextParts.used);
-    expect(afterWindow).toBe(nextParts.window);
-    await expect(divider.locator('button')).toContainText(
-      '占用 ' + percentText(beforeUsed, beforeWindow) + ' → ' + percentText(afterUsed, afterWindow),
-    );
-
-    // 右栏/圆环也跟到压缩后的同一份 context。
     await expect(rail.locator('[data-context-used]')).toHaveAttribute('data-context-used', String(nextParts.used));
     await expect(rail.locator('[data-context-window]')).toHaveAttribute('data-context-window', String(nextParts.window));
     await expect(ring).toHaveAttribute('data-context-percent', percentText(nextParts.used, nextParts.window));
@@ -260,7 +268,7 @@ test('T112.S2 窗口取内核预算不假报；圆环按压缩点提醒；分隔
     await expect(again).toHaveAttribute('data-compaction-after-used', String(afterUsed));
     await expect(again).toHaveAttribute('data-compaction-after-window', String(afterWindow));
     await expect(again.locator('button')).toContainText(
-      '占用 ' + percentText(beforeUsed, beforeWindow) + ' → ' + percentText(afterUsed, afterWindow),
+      '占用 ' + pairPercentText(beforeUsed, beforeWindow) + ' → ' + pairPercentText(afterUsed, afterWindow),
     );
   } finally {
     await fixture.close();

@@ -71,9 +71,37 @@ pub(crate) struct Proposal {
     pub meta: CardMeta,
 }
 
-/// 从日志里找一条被接受的提议；call id 不是 propose_action 或没有成功结果就是 None。
+/// 会出确认卡的工具：propose_action，以及 Kind 的压缩工具（T112.S4）。
+fn is_card_tool(name: &str) -> bool {
+    name == "propose_action" || name == crate::compact_card::COMPACT
+}
+
+/// 工具调用参数 → 卡选项。压缩工具没有模型参数，选项从工具结果里的 meta 还原。
+fn proposal_args(name: &str, arguments: &str, meta: &CardMeta) -> Option<ProposeArgs> {
+    if name == "propose_action" {
+        return serde_json::from_str(arguments).ok();
+    }
+    Some(ProposeArgs {
+        title: meta.title.clone(),
+        brief: meta.brief.clone(),
+        options: meta
+            .options
+            .iter()
+            .map(|option| ProposeOption {
+                id: option.id.clone(),
+                // 压缩工具不带模型参数，卡上的动作就是它自己。
+                action: crate::compact_card::COMPACT.to_owned(),
+                label: option.label.clone(),
+                description: option.description.clone(),
+                details: option.details.clone(),
+            })
+            .collect(),
+    })
+}
+
+/// 从日志里找一条被接受的提议；call id 不是出卡工具或没有成功结果就是 None。
 pub(crate) fn proposal_of(events: &[session::Event], call_id: &str) -> Option<Proposal> {
-    let mut arguments = None;
+    let mut call = None;
     for event in events {
         if let session::EventKind::ToolCall {
             call_id: id,
@@ -82,12 +110,12 @@ pub(crate) fn proposal_of(events: &[session::Event], call_id: &str) -> Option<Pr
             ..
         } = &event.kind
             && id == call_id
-            && name == "propose_action"
+            && is_card_tool(name)
         {
-            arguments = Some(raw.clone());
+            call = Some((name.clone(), raw.clone()));
         }
     }
-    let args: ProposeArgs = serde_json::from_str(arguments.as_deref()?).ok()?;
+    let (name, arguments) = call?;
     let mut meta = None;
     let mut seq = None;
     for event in events {
@@ -108,17 +136,19 @@ pub(crate) fn proposal_of(events: &[session::Event], call_id: &str) -> Option<Pr
             seq = Some(event.seq);
         }
     }
+    let meta = meta?;
+    let args = proposal_args(&name, &arguments, &meta)?;
     Some(Proposal {
         call_id: call_id.to_owned(),
         seq: seq?,
         args,
-        meta: meta?,
+        meta,
     })
 }
 
-/// 日志里所有成功出卡的 propose_action（按提议序号）。
+/// 日志里所有成功出卡的确认卡提议（按提议序号）。
 pub(crate) fn proposals_of(events: &[session::Event]) -> Vec<Proposal> {
-    let mut calls: Vec<(String, String)> = Vec::new();
+    let mut calls: Vec<(String, String, String)> = Vec::new();
     for event in events {
         if let session::EventKind::ToolCall {
             call_id,
@@ -126,16 +156,13 @@ pub(crate) fn proposals_of(events: &[session::Event]) -> Vec<Proposal> {
             arguments,
             ..
         } = &event.kind
-            && name == "propose_action"
+            && is_card_tool(name)
         {
-            calls.push((call_id.clone(), arguments.clone()));
+            calls.push((call_id.clone(), name.clone(), arguments.clone()));
         }
     }
     let mut proposals = Vec::new();
-    for (call_id, arguments) in calls {
-        let Ok(args) = serde_json::from_str::<ProposeArgs>(&arguments) else {
-            continue;
-        };
+    for (call_id, name, arguments) in calls {
         let mut meta = None;
         let mut seq = None;
         for event in events {
@@ -157,6 +184,9 @@ pub(crate) fn proposals_of(events: &[session::Event]) -> Vec<Proposal> {
             }
         }
         if let (Some(meta), Some(seq)) = (meta, seq) {
+            let Some(args) = proposal_args(&name, &arguments, &meta) else {
+                continue;
+            };
             proposals.push(Proposal {
                 call_id,
                 seq,
@@ -701,5 +731,30 @@ fn failed_decision(
         action: Some(option.action.clone()),
         phase: session::CardDecisionPhase::Failed,
         data: Some(serde_json::json!({ "summary": reason })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::ActionRegistry;
+
+    /// T112.S4：Kind 压缩工具的卡，动作名和登记表里的一致，卡上对象/选项原样带进执行。
+    #[test]
+    fn compact_tool_card_maps_to_registered_action() {
+        let meta: CardMeta =
+            serde_json::from_value(crate::compact_card::card_meta()["card"].clone())
+                .expect("压缩卡 meta");
+        let args = proposal_args(crate::compact_card::COMPACT, "{}", &meta).expect("压缩卡参数");
+        assert_eq!(args.options.len(), 1);
+        assert_eq!(args.options[0].id, "compress");
+        assert_eq!(args.options[0].action, crate::compact_card::COMPACT);
+        assert_eq!(args.options[0].details, serde_json::json!({}));
+        let registry =
+            ActionRegistry::settings(std::path::PathBuf::from("/tmp/s4-card-test"), None);
+        assert!(
+            registry.get(crate::compact_card::COMPACT).is_some(),
+            "压缩动作要登记在动作表里，点卡才执行"
+        );
     }
 }

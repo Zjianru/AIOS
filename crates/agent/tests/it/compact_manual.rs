@@ -136,6 +136,30 @@ async fn manual_compact_while_idle_compresses_immediately() {
         "compaction_id 应存在于事件里"
     );
 
+    // T112.S4：summary 要带压缩后的下一轮上下文，页面在压缩完成瞬间就能缩。
+    let summary_context = store
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::CompactionSummary {
+                context: Some(context),
+                ..
+            } => Some(context.clone()),
+            _ => None,
+        })
+        .expect("compaction/summary 要带压缩后 context");
+    assert_eq!(summary_context.window, Some(1_000_000));
+    assert_eq!(summary_context.max_output, Some(2048));
+    assert!(summary_context.compact_at.is_some());
+    assert!(summary_context.used.unwrap_or(0) > 0, "压缩后 used 要落数");
+    let sections = summary_context.sections.as_ref().expect("八块逐项");
+    assert!(!sections.is_empty());
+    assert_eq!(
+        summary_context.estimated,
+        Some(sections.iter().map(|section| section.tokens).sum()),
+        "estimated 与八块之和同一口径"
+    );
+
     let mut started_manual = false;
     let mut ended = false;
     while let Ok(event) = events.try_recv() {

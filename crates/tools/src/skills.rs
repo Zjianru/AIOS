@@ -167,7 +167,7 @@ pub fn bundled_skills() -> &'static [BundledSkill] {
             name: "aios-guide",
             raw: include_str!("../bundled/aios-guide/SKILL.md"),
             requires: None,
-            tools: &["aios_query"],
+            tools: &["aios_query", "compact_thread"],
             read_only: false,
             unavailable_hint: "",
             plugin: None,
@@ -1181,7 +1181,7 @@ mod guide_tests {
             .iter()
             .find(|skill| skill.name == "aios-guide")
             .expect("aios-guide 在自带 skill 里");
-        assert_eq!(guide.tools, ["aios_query"]);
+        assert_eq!(guide.tools, ["aios_query", "compact_thread"]);
         let parsed = parse_skill(guide.raw).expect("frontmatter 合法");
         assert_eq!(parsed.name, "aios-guide");
         assert!(parsed.body.contains("取消任务"), "T077.5 要教取消卡");
@@ -1214,6 +1214,12 @@ mod guide_tests {
         assert!(parsed.body.contains("设置 › 插件"), "插件页写进指南");
         assert!(parsed.body.contains("set_plugin"), "插件开关走登记动作");
         assert!(parsed.body.contains("打开/关掉影响"), "卡上写影响");
+        assert!(parsed.body.contains("现在压缩"), "压缩卡要写第一行");
+        assert!(
+            parsed.body.contains("compact_thread"),
+            "压缩走 Kind 的压缩工具"
+        );
+        assert!(parsed.body.contains("压缩卡"), "卡种要写进指南");
         assert!(
             !parsed
                 .body

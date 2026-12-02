@@ -256,6 +256,9 @@ impl ActionRegistry {
         )));
         registry.register(Arc::new(appointments::CreateAppointmentAction));
         registry.register(Arc::new(appointments::UpdateAppointmentAction));
+        registry.register(Arc::new(crate::compact_card::CompactThreadAction::new(
+            data_dir.clone(),
+        )));
         registry
     }
 

@@ -147,6 +147,7 @@ fn compaction_checkpoint_message_id_comes_from_log() {
                 model: "deepseek-flash".to_owned(),
                 max_tokens: None,
                 usage: None,
+                context: None,
             },
         ),
         Event::new(

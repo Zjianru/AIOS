@@ -201,8 +201,9 @@ export function deriveTurnViews(
     stoppedAt: string | null;
   }
   const turns = new Map<number, Raw>();
-  // 确认卡：提议是 propose_action 的 tool/call + 成功结果（结果 meta.card），决定是
-  // card/decision 事件；replaced 由「后面还有一条被接受的新卡」推导，不单独记。
+  // 确认卡：提议是出卡工具（propose_action，或 T112.S4 的 compact_thread）的 tool/call +
+  // 成功结果（结果 meta.card），决定是 card/decision 事件；replaced 由「后面还有一条被
+  // 接受的新卡」推导，不单独记。
   interface CardEntry {
     turn: number;
     seq: number;
@@ -219,7 +220,10 @@ export function deriveTurnViews(
   const upstreamChangedTasks = new Set<string>();
   for (const event of events) {
     const data = event.data ?? {};
-    if (event.type === 'tool/call' && data.name === 'propose_action') {
+    if (
+      event.type === 'tool/call' &&
+      (data.name === 'propose_action' || data.name === 'compact_thread')
+    ) {
       const callId = String(data.callId ?? data.call_id ?? '');
       const turn = typeof data.turn === 'number' ? data.turn : null;
       if (callId && turn !== null) {
@@ -571,13 +575,17 @@ export function deriveTurnViews(
           ? false
           : data.sourceCommandId === undefined || data.sourceCommandId === null;
         const view = compactionViewOf(data, auto, manual);
-        const window = lastWindow ?? labels.modelWindows?.[String(data.model ?? '')];
+        // 前后的窗口取同一份压缩后 context（旧日志没有时退回最近请求/模型设置）。
+        const after = contextPairFromParts((data as { context?: unknown }).context);
+        const window = after?.window ?? lastWindow ?? labels.modelWindows?.[String(data.model ?? '')];
         view.before =
           window !== undefined && window > 0
             ? { used: contextTokens(data.usage), window }
             : undefined;
+        // summary 带压缩后 context 时立刻有「压缩后」；旧日志没有就等下一条 assistant。
+        if (after) view.after = after;
         orphanDividers.push({ seq: event.seq, view });
-        pendingOrphan = { view, window };
+        pendingOrphan = after ? null : { view, window };
       }
       continue;
     }
@@ -949,10 +957,14 @@ export function deriveTurnViews(
           ? false
           : data.sourceCommandId === undefined || data.sourceCommandId === null;
         const view = compactionViewOf(data, auto, manual);
-        const window = lastWindow ?? labels.modelWindows?.[String(data.model ?? '')];
+        // 前后的窗口取同一份压缩后 context（旧日志没有时退回最近请求/模型设置）。
+        const after = contextPairFromParts((data as { context?: unknown }).context);
+        const window = after?.window ?? lastWindow ?? labels.modelWindows?.[String(data.model ?? '')];
         view.before = window !== undefined && window > 0 ? { used: contextTokens(data.usage), window } : undefined;
+        // summary 带压缩后 context 时立刻有「压缩后」；旧日志没有就等下一条 assistant。
+        if (after) view.after = after;
         raw.compaction = view;
-        pendingCompaction.set(turn, { view, window });
+        if (!after) pendingCompaction.set(turn, { view, window });
         break;
       }
       default:

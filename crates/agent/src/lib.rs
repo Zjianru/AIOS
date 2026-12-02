@@ -654,6 +654,11 @@ impl Agent {
         self.inner.last_request_context()
     }
 
+    /// 日志里最近的上下文事实：助手消息，或压缩完成后的 summary.context（重开恢复右栏用）。
+    pub fn latest_context(&self) -> Option<(u64, session::ContextParts)> {
+        self.inner.latest_context()
+    }
+
     /// 记一条确认卡决定（用户点了按钮之后的事实）。决定落日志，下一次请求前由
     /// action-cards 能力通知模型；重开页面从同一条日志恢复回执。
     pub async fn record_card_decision(
