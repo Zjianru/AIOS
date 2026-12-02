@@ -174,9 +174,16 @@ fn estimate_schemas(host: &dyn LoopAccess) -> u64 {
     host.tools().estimate_schema_tokens()
 }
 
+/// 压缩触发量：照 DSH token meter 的取舍——最近一次请求的 provider 用量不低于
+/// 这次请求的字符估算时用用量（页面「已用」）；用量缺失或明显少报（旧日志、假回放、
+/// 厂商没给全）时用字符估算。这样页面竖线（压缩点）和真触发比的是同一个数。
 fn measure(host: &dyn LoopAccess) -> u64 {
     let messages = derive_messages(host);
-    estimate_messages(&messages) + estimate_schemas(host)
+    let estimated = estimate_messages(&messages) + estimate_schemas(host);
+    match host.last_context_used() {
+        Some(used) if used >= estimated => used,
+        _ => estimated,
+    }
 }
 
 /// 选保留 tail 的起点（消息下标，>=1）：从末尾按 retain 预算回退，且不把 tool/result
@@ -1406,6 +1413,110 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::CompactionEnd { error: Some(_), .. })),
             "事务失败也写 compaction/end（带 error）"
+        );
+    }
+
+    /// 窗口 1000、压缩点 800：用量不低于字符估算时看用量，少报时退回估算。
+    fn ratio_policy() -> CompactionPolicy {
+        CompactionPolicy {
+            threshold_ratio: 0.8,
+            retain_ratio: 0.001,
+            headroom_tokens: 0,
+            summary_max_tokens: 16,
+            compaction_retries: 0,
+            max_overflow_retries: 0,
+        }
+    }
+
+    /// 一条请求的事实：页面「已用」是 usage 的输入部分，八块估算是另一个数。
+    fn usage_parts(used: u64, estimated: u64) -> session::ContextParts {
+        session::ContextParts {
+            fixed_block: 0,
+            tool_definitions: 0,
+            task_book_messages: 0,
+            model_replies: 0,
+            tool_results: 0,
+            blocks: None,
+            sections: None,
+            used: Some(used),
+            window: Some(1000),
+            compact_at: Some(800),
+            max_output: Some(16),
+            estimated: Some(estimated),
+        }
+    }
+
+    /// used 是服务商报的输入量；user_chars 决定派生的字符估算（约 chars/4）。
+    fn append_request_with_usage(
+        host: &RecordingHost,
+        used: u64,
+        user_chars: usize,
+        estimated: u64,
+    ) {
+        let mut store = host.store.lock().expect("测试 host 会话锁被毒化");
+        store
+            .append(&[
+                EventKind::TurnStart { turn: 1 },
+                EventKind::SystemMessage {
+                    turn: 1,
+                    step: 1,
+                    message: Message::system_prompt("system prompt"),
+                },
+                EventKind::UserMessage {
+                    turn: 1,
+                    step: 1,
+                    message: Message::user_text("a".repeat(user_chars)),
+                },
+                EventKind::AssistantMessage {
+                    effort: None,
+                    effort_wanted: None,
+                    turn: 1,
+                    step: 1,
+                    message: Message::assistant(
+                        vec![ContentBlock::text("answer")],
+                        "deepseek",
+                        "deepseek-flash",
+                    ),
+                    stream: Vec::new(),
+                    usage: Some(Usage {
+                        input_tokens: Some(used),
+                        output_tokens: Some(3),
+                        cache_read_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    }),
+                    interrupted: None,
+                    request_at: None,
+                    context_parts: Some(usage_parts(used, estimated)),
+                },
+            ])
+            .unwrap();
+    }
+
+    /// used 到线就压：用量 800 正好在压缩点 800，字符估算约 662（差 20%）远没到线。
+    #[tokio::test]
+    async fn compaction_trigger_follows_provider_usage_above_the_estimate() {
+        let host = recording_host(ratio_policy());
+        append_request_with_usage(&host, 800, 2528, 662);
+        let result = compact_if_needed(&host, 1, 1, CompactionTrigger::Auto, false, true).await;
+        assert!(result.is_err(), "用量到线要开始压缩（摘要连不上就失败）");
+        assert_eq!(
+            host.compaction_dispatches.load(Ordering::SeqCst),
+            1,
+            "越过压缩点要派发一次真实压缩事务"
+        );
+    }
+
+    /// 厂商少报用量（这里 50，估算 1000）时照 DSH 退回估算：估算越过压缩点就压。
+    #[tokio::test]
+    async fn compaction_trigger_falls_back_to_estimate_when_usage_under_reports() {
+        let host = recording_host(ratio_policy());
+        append_request_with_usage(&host, 50, 4000, 1030);
+        let result = compact_if_needed(&host, 1, 1, CompactionTrigger::Auto, false, true).await;
+        assert!(result.is_err(), "估算到线要开始压缩（摘要连不上就失败）");
+        assert_eq!(
+            host.compaction_dispatches.load(Ordering::SeqCst),
+            1,
+            "用量低于估算时按估算越过压缩点压一次"
         );
     }
 }

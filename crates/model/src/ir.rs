@@ -896,6 +896,15 @@ impl Usage {
             && self.cache_creation_input_tokens.is_none()
     }
 
+    /// 这次请求占用的输入 token（input + 缓存读写）。
+    ///
+    /// 页面「已用」和压缩触发量都按这一个口径，别处不再各加一遍。
+    pub fn context_tokens(&self) -> u64 {
+        self.input_tokens.unwrap_or(0)
+            + self.cache_read_input_tokens.unwrap_or(0)
+            + self.cache_creation_input_tokens.unwrap_or(0)
+    }
+
     /// 给人看的单行用量；厂商没给的项写「未知」，不写 0。
     pub fn summary(&self) -> String {
         let render = |label: &str, value: Option<u64>| match value {
