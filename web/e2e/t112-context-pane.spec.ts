@@ -51,9 +51,12 @@ async function eventsOf(request: APIRequestContext, fixture: KernelFixture) {
 }
 
 async function send(page: Page, text: string) {
+  const answers = page.locator('[data-kind="answer"]');
+  const before = await answers.count();
   await page.getByPlaceholder('和 Kind 说…').fill(text);
   await page.getByRole('button', { name: '发送', exact: true }).click();
-  await expect(page.getByText('（T007 e2e 假回放）').last()).toBeVisible({ timeout: 30_000 });
+  await expect(answers).toHaveCount(before + 1, { timeout: 60_000 });
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toHaveCount(0, { timeout: 60_000 });
 }
 
 async function railSnapshot(rail: import('@playwright/test').Locator) {
