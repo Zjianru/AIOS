@@ -71,7 +71,7 @@ pub(crate) struct Proposal {
     pub meta: CardMeta,
 }
 
-/// 会出确认卡的工具：propose_action，以及 Kind 的压缩工具（T112.S4）。
+/// 会出确认卡的工具：propose_action，以及 Kind 的压缩工具。
 fn is_card_tool(name: &str) -> bool {
     name == "propose_action" || name == crate::compact_card::COMPACT
 }
@@ -739,7 +739,7 @@ mod tests {
     use super::*;
     use crate::actions::ActionRegistry;
 
-    /// T112.S4：Kind 压缩工具的卡，动作名和登记表里的一致，卡上对象/选项原样带进执行。
+    /// Kind 压缩工具的卡，动作名和登记表里的一致，卡上对象/选项原样带进执行。
     #[test]
     fn compact_tool_card_maps_to_registered_action() {
         let meta: CardMeta =

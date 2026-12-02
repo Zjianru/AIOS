@@ -700,7 +700,7 @@ impl Inner {
         }
     }
 
-    /// 压缩完成后的下一轮上下文估算：复用每步请求的同一份估算器（T112.S4）。
+    /// 压缩完成后的下一轮上下文估算：复用每步请求的同一份估算器。
     pub(crate) fn estimate_context_parts_for_compaction(
         messages: &[Message],
         tool_request: &model::ToolRequest,

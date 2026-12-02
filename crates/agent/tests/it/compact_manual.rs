@@ -136,7 +136,7 @@ async fn manual_compact_while_idle_compresses_immediately() {
         "compaction_id 应存在于事件里"
     );
 
-    // T112.S4：summary 要带压缩后的下一轮上下文，页面在压缩完成瞬间就能缩。
+    // summary 要带压缩后的下一轮上下文，页面在压缩完成瞬间就能缩。
     let summary_context = store
         .events()
         .iter()

@@ -1,4 +1,4 @@
-//! Kind 的压缩工具与压缩卡（T112.S4，D118）：Kind 说「现在压缩」时出一张确认卡，
+//! Kind 的压缩工具与压缩卡（D118）：Kind 说「现在压缩」时出一张确认卡，
 //! 用户点了才压；执行走和服务页圆环里「现在压缩」同一个 compact 调用（同一条内核路径）。
 //!
 //! 圈里的按钮仍由页面直接压，不出卡、不加按钮。这个工具只给 Kind 根会话；任务会话没有。
@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use crate::actions::ActionKind;
 
-    /// T112.S4：工具和卡上的动作是同一张卡（同一个名字、同一组事实行和选项）。
+    /// 工具和卡上的动作是同一张卡（同一个名字、同一组事实行和选项）。
     #[test]
     fn tool_and_action_use_the_same_card() {
         assert_eq!(CompactThreadTool.name(), COMPACT);

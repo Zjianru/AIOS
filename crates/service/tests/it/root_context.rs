@@ -387,7 +387,7 @@ async fn reopened_root_degrades_legacy_context_without_sections() {
     );
 }
 
-/// T112.S4：成功压缩后重开，ready 直接用 summary 里的压缩后 context，不等下一次请求。
+/// 成功压缩后重开，ready 直接用 summary 里的压缩后 context，不等下一次请求。
 #[tokio::test]
 async fn reopened_root_restores_context_from_successful_compaction() {
     let dir = tempdir().unwrap();
@@ -416,7 +416,7 @@ async fn reopened_root_restores_context_from_successful_compaction() {
     assert_eq!(context.sections, Some(expected_sections()));
 }
 
-/// T112.S4：压缩失败（end 带 error）不能把页面缩到摘要里的数。
+/// 压缩失败（end 带 error）不能把页面缩到摘要里的数。
 #[tokio::test]
 async fn reopened_root_ignores_failed_compaction_context() {
     let dir = tempdir().unwrap();

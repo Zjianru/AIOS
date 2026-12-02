@@ -201,7 +201,7 @@ export function deriveTurnViews(
     stoppedAt: string | null;
   }
   const turns = new Map<number, Raw>();
-  // 确认卡：提议是出卡工具（propose_action，或 T112.S4 的 compact_thread）的 tool/call +
+  // 确认卡：提议是出卡工具（propose_action 或 compact_thread）的 tool/call +
   // 成功结果（结果 meta.card），决定是 card/decision 事件；replaced 由「后面还有一条被
   // 接受的新卡」推导，不单独记。
   interface CardEntry {

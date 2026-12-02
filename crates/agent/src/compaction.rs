@@ -494,7 +494,7 @@ async fn compact_transaction(
         &fixed_blocks,
         host.compaction_profile(),
     );
-    // T112.S4：压缩完成时右栏/圆环要立刻变小，不等下一轮 assistant/message。
+    // 压缩完成时右栏/圆环要立刻变小，不等下一轮 assistant/message。
     // 按替换后的派生消息算下一轮请求的同一份上下文事实；used 用摘要请求的实际
     // 用量减去被替换那段、加上 checkpoint 和保留 tail 的估算（摘要请求本身不含 tail）。
     let post_context = post_compaction_context(
@@ -623,7 +623,7 @@ async fn compact_transaction(
     ))
 }
 
-/// 压缩完成后的下一轮上下文事实（T112.S4）。
+/// 压缩完成后的下一轮上下文事实。
 ///
 /// 消息面：把日志派生的消息按替换区间换成 checkpoint，得到下一轮请求的消息表；
 /// 八块估算复用每步请求同一份估算器。used 的算法：摘要请求实际消耗的 prompt token

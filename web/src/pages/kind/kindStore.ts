@@ -409,7 +409,7 @@ function applyLiveEvent(event: ServiceEvent): void {
       const placed = placeManualDividers(merged);
       return { views: placed, byId: indexOf(placed), ...decorate(placed) };
     });
-    // T112.S4：summary 带压缩后 context 时，等紧随其后的成功 end 一起缩；
+    // summary 带压缩后 context 时，等紧随其后的成功 end 一起缩；
     // 旧日志没有 context，照旧等压缩后第一条 assistant/message。
     const summaryContext = contextFromParts(
       (event.data as { context?: unknown }).context,
