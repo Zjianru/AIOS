@@ -246,7 +246,7 @@ struct Discovered {
 /// 这次运行按哪个 place 读技能：个人，还是某个项目。
 ///
 /// 项目根要一起给（项目自己的 `.agents/skills` 在它下面），place 只决定复制版落在哪。
-/// 服务/T110 装配按角色和项目填它；CLI 等没有 place 的调用方保持旧默认。
+/// 服务/角色装配按角色和项目填它；CLI 等没有 place 的调用方保持旧默认。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillPlace {
     Personal,
@@ -288,7 +288,7 @@ pub fn skill_roots_for_place(
 
 /// 旧调用方的 skill 根：项目根/.agents/skills、<data-dir>/skills、配置根（去重、保序）。
 ///
-/// 没有 place 的调用方（CLI、工具单测）仍用这条；服务和 T110 走 `skill_roots_for_place`。
+/// 没有 place 的调用方（CLI、工具单测）仍用这条；服务和角色装配走 `skill_roots_for_place`。
 pub fn skill_roots(cwd: &Path, data_dir: &Path, configured: &[PathBuf]) -> Vec<PathBuf> {
     let project_root = find_project_root(cwd);
     let mut roots = vec![
@@ -369,7 +369,7 @@ fn discover_skill_catalog_with(
 
 /// 从一组已经排好序的运行时根发现目录（根的先后就是遮蔽顺序）。
 ///
-/// 服务/T110 用 `skillstore::skill_roots` 算好根后走这条；这里不再从 cwd 猜项目或复制版。
+/// 服务/角色装配用 `skillstore::skill_roots` 算好根后走这条；这里不再从 cwd 猜项目或复制版。
 pub fn discover_skill_catalog_in_roots(
     roots: &[PathBuf],
     bundled: &[BundledSkill],
@@ -423,7 +423,7 @@ fn load_skill_with(
     load_skill_in_roots(&roots, bundled, name)
 }
 
-/// 从一组已经排好序的根加载 skill 全文（服务/T110 直接用这个）。
+/// 从一组已经排好序的根加载 skill 全文（服务/角色装配直接用这个）。
 pub fn load_skill_in_roots(
     roots: &[PathBuf],
     bundled: &[BundledSkill],
@@ -489,7 +489,7 @@ fn load_user_invocable_skill_with(
     load_user_invocable_skill_in_roots(&roots, bundled, name)
 }
 
-/// 从一组已经排好序的根加载用户 `/name` 可调的 skill（服务/T110 直接用这个）。
+/// 从一组已经排好序的根加载用户 `/name` 可调的 skill（服务/角色装配直接用这个）。
 pub fn load_user_invocable_skill_in_roots(
     roots: &[PathBuf],
     bundled: &[BundledSkill],

@@ -1,4 +1,4 @@
-//! T106.1：真内核里项目任务读项目复制版，能力页按版记「用了 1 次 / 打回 1 次」。
+//! 真内核里项目任务读项目复制版，能力页按版记「用了 1 次 / 打回 1 次」。
 
 use super::*;
 use service::{ProjectCreateRequest, SendResultCard, SkillReadRequest, SkillReadView};
