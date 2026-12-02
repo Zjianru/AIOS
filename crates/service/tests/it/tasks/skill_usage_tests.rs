@@ -210,4 +210,3 @@ async fn kind_outside_a_project_reads_personal_copy_and_does_not_count_usage() {
     };
     assert_eq!(read.skill.stats.uses, 0, "Kind 对话加载不算用量");
 }
-
