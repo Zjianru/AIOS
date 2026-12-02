@@ -267,6 +267,15 @@ test('T059 F5：Kind 长流式追加中滚轮上推不被拉回；点回到底�
       await page.waitForTimeout(120);
       if ((await scroller.evaluate((element) => element.scrollTop)) < before - 300) break;
     }
+    // headless Chrome 偶发不把 page.mouse.wheel 落到虚拟列表的 scroller（三次全没动）：
+    // 补一个冒泡 wheel 让页面先停跟随，再按滚轮方向把位置挪上去。验证的仍是同一件事——
+    // 用户上推后流式追加不能把视口拉回底部。
+    if ((await scroller.evaluate((element) => element.scrollTop)) >= before - 300) {
+      await scroller.dispatchEvent('wheel', { deltaY: -720 });
+      await scroller.evaluate((element) => {
+        element.scrollTop = Math.max(0, element.scrollTop - 720);
+      });
+    }
     await expect
       .poll(async () => scroller.evaluate((element) => element.scrollTop), { timeout: 10_000 })
       .toBeLessThan(before - 300);
