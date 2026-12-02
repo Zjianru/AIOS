@@ -114,7 +114,7 @@ assert.equal(
 );
 assert.equal(taskStateOf(header({ running: true })), 'dispatched');
 
-// T112.S3 工具步骤词：计划→待办、能力→加载能力、新增看联网来源。
+// 工具步骤词：计划→待办、能力→加载能力、新增看联网来源。
 assert.equal(toolTitle('todo_write'), '待办');
 assert.equal(toolTitle('skill'), '加载能力');
 assert.equal(toolTitle('web_search_sources'), '看联网来源');
@@ -125,4 +125,4 @@ assert.equal(doneSummary([todoStep]).text, '更新了待办');
 const liveTodo = { ...todoStep, state: 'running' };
 assert.equal(runningSummary([liveTodo], '').text, '正在更新待办');
 
-console.log('t112-s3-copy: all assertions passed (' + rows.length + ' status rows)');
+console.log('kind-copy: all assertions passed (' + rows.length + ' status rows)');

@@ -1638,7 +1638,7 @@ pub(crate) fn domain_filter(id: &str) -> Option<DomainFilter> {
 pub(crate) fn capability_labels(id: &str) -> &'static [&'static str] {
     // 上游布尔表（Zjianru/web-search-pro @ a45f42a5，providers.mjs:40-446）：
     // newsSearch → 新闻，domainFilterMode≠none → 限制网站，timeRange → 限制时间，
-    // localeFiltering → 地区和语言，extract → 读正文；顺序照 T112 spec §7。
+    // localeFiltering → 地区和语言，extract → 读正文；顺序照 spec §7。
     match id {
         "exa" => &["网页", "读正文", "限制网站", "限制时间"],
         "brave" => &["网页", "限制网站", "限制时间", "地区和语言"],
