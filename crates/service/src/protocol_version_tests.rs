@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_66() {
+fn protocol_version_is_67() {
     assert_eq!(
-        PROTOCOL_VERSION, 66,
-        "协议 66：能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections，assistant/message 的 contextParts 同口径带 used/window）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff（结果卡浮框读快照的逐文件差异），60 是 RewindRequest.taskId（任务对话的恢复连文件一起退），59 是 RewindApplied.files（恢复文件后的照实说明），58 是 MonitorSnapshotResponse.personalRings（个人任务的环），57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        PROTOCOL_VERSION, 67,
+        "协议 67：压缩后上下文（compaction/summary 加 context，只增可选字段；右栏/圆环在压缩完成瞬间变小）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections，assistant/message 的 contextParts 同口径带 used/window）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff（结果卡浮框读快照的逐文件差异），60 是 RewindRequest.taskId（任务对话的恢复连文件一起退），59 是 RewindApplied.files（恢复文件后的照实说明），58 是 MonitorSnapshotResponse.personalRings（个人任务的环），57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
     );
 }
 

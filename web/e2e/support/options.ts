@@ -66,6 +66,9 @@ export interface FixtureOptions {
   highUsage?: boolean;
  /// serve 的 --context-window（自动压缩测试用 5000）。
   contextWindow?: number;
+  /// T112.S4：压缩卡/圈按钮回放。card = 第二轮 Kind 调 compact_thread 出卡；
+  /// button = 两轮普通回答后点圈里的按钮（没有卡）。
+  t112Compress?: 'card' | 'button';
  /// 在页面和服务之间加一层可断开/恢复的 HTTP+WS 代理（断线重连用例）。
   proxy?: boolean;
  /// 启动前把根会话状态文件做成 lost / corrupt（说明页用例）。

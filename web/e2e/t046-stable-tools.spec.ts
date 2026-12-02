@@ -7,8 +7,8 @@ import { apiPost, startKernelFixture } from './service-fixture';
  * /__replay/last-request 能拿到最近一次请求体，直接读 tools[].name。
  *
  * 预期（T046 + T050：全量固定，但 D73 的 key 条件仍在——没填 Exa key 时 web_* 不进表）：
- * - 无 Exa key：Kind 51、ThinAgent 只读 23（去掉两件 web）；
- * - 存了 Exa key：Kind 54、ThinAgent 26，含 web_search/web_fetch；
+ * - 无 Exa key：Kind 52、ThinAgent 只读 23（去掉两件 web）；
+ * - 存了 Exa key：Kind 55、ThinAgent 26，含 web_search/web_fetch；
  * - 两种情况下都无 write/edit/bash/job_*（角色边界）；工具表跨轮、加载 skill 前后不变。
  */
 
@@ -25,6 +25,7 @@ const KIND_FULL = [
   'kind_say',
   'aios_query',
   'propose_action',
+  'compact_thread',
   'project_create',
   'skill_import_fetch',
   'skill_import_draft',
@@ -80,6 +81,7 @@ const KIND_FULL_WITH_KEY = [
   'kind_say',
   'aios_query',
   'propose_action',
+  'compact_thread',
   'project_create',
   'skill_import_fetch',
   'skill_import_draft',
@@ -204,7 +206,7 @@ async function allToolNames(
   );
 }
 
-test('Kind：无 Exa key 时全量 51（不含 web_* / write / edit / bash / job_*）', async ({ page, request }) => {
+test('Kind：无 Exa key 时全量 52（不含 web_* / write / edit / bash / job_*）', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ routeModel: 'replay-uncatalogued-model' });
   try {
@@ -258,7 +260,7 @@ test('ThinAgent：无 Exa key 时只读全量 23（不含 web_*），跨请求�
   }
 });
 
-test('存了 Exa key：Kind 54 / ThinAgent 26，含 web_*（D73 key 后出现）', async ({ page, request }) => {
+test('存了 Exa key：Kind 55 / ThinAgent 26，含 web_*（D73 key 后出现）', async ({ page, request }) => {
   test.setTimeout(180_000);
   const fixture = await startKernelFixture({
     taskResult: 'live',

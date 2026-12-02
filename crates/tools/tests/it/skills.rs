@@ -59,6 +59,7 @@ fn bundled_skills_follow_the_assembled_tools() {
     for name in [
         "aios_query",
         "propose_action",
+        "compact_thread",
         "web_search_sources",
         "web_search",
         "web_fetch",

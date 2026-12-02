@@ -886,6 +886,7 @@ mod tests {
                     cache_read_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
                 }),
+                context: None,
             },
         );
         let stats = session_stats(

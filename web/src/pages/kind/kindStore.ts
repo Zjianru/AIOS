@@ -27,6 +27,7 @@ export { useStreamStore };
 import { DEMO_MODEL } from './labels';
 import type { GateState } from './KernelGate';
 import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
+import type { ContextUsage } from '@/data/generated/ContextUsage';
 import type { TurnLabels } from './turnViews';
 import type { TurnViewData } from './turnViews';
 import { applyTaskCardStates } from './taskCardState';
@@ -126,6 +127,9 @@ function closeSocket(): void {
 let liveEvents: ServiceEvent[] = [];
 let pendingCompactionAuto = true;
 let livePendingCompaction: { id: string; window?: number } | null = null;
+/** 压缩 summary 带了压缩后 context：等成功的 compaction/end 到达再一起缩（失败不缩）。 */
+let pendingCompactionContext: { id: string; compactionId: string; context: ContextUsage } | null =
+  null;
 
 /** 按日志 seq 取那一条用户消息的原文（恢复时放回输入框用）。 */
 export function rewindSourceOf(seq: number) {
@@ -353,19 +357,25 @@ function applyLiveEvent(event: ServiceEvent): void {
         ? pendingCompactionAuto
         : false;
     const compaction = compactionViewOf(event.data, auto, manual);
-    // 压缩前占用的窗口取同一条上下文的 window（没有就退回模型设置），只存 used/window。
+    // 前后的窗口取同一份压缩后 context（旧日志没有时退回当前上下文/模型设置），只存 used/window。
     const current = useKindStore.getState();
+    const summaryWindow = contextPairFromParts(
+      (event.data as { context?: unknown }).context,
+    )?.window;
     const window =
-      current.context?.window ?? current.modelWindows[String(event.data.model ?? '')];
+      summaryWindow ??
+      current.context?.window ??
+      current.modelWindows[String(event.data.model ?? '')];
     compaction.before =
       window !== undefined && window > 0
         ? { used: contextTokens(event.data.usage), window }
         : undefined;
     const compactionId = String(event.data.compactionId ?? String(event.seq));
     const dividerTurn = turn === null ? null : turn + 0.5;
+    const dividerId =
+      'turn-' + String(dividerTurn ?? current.views.length + 0.5) + '-compaction-' + compactionId;
     useKindStore.setState((state) => {
-      const id =
-        'turn-' + String(dividerTurn ?? state.views.length + 0.5) + '-compaction-' + compactionId;
+      const id = dividerId;
       const view: TurnViewData = {
         id,
         seqStart: event.seq,
@@ -391,7 +401,6 @@ function applyLiveEvent(event: ServiceEvent): void {
         delivery: null,
         stoppedAt: null,
       };
-      livePendingCompaction = { id, window };
       const exists = state.views.some((item) => item.id === id);
       const merged = exists
         ? state.views.map((item) => (item.id === id ? view : item))
@@ -400,6 +409,44 @@ function applyLiveEvent(event: ServiceEvent): void {
       const placed = placeManualDividers(merged);
       return { views: placed, byId: indexOf(placed), ...decorate(placed) };
     });
+    // summary 带压缩后 context 时，等紧随其后的成功 end 一起缩；
+    // 旧日志没有 context，照旧等压缩后第一条 assistant/message。
+    const summaryContext = contextFromParts(
+      (event.data as { context?: unknown }).context,
+      current.context,
+    );
+    if (summaryContext) {
+      pendingCompactionContext = { id: dividerId, compactionId, context: summaryContext };
+      livePendingCompaction = null;
+    } else {
+      pendingCompactionContext = null;
+      livePendingCompaction = { id: dividerId, window };
+    }
+    return;
+  }
+  if (event.type === 'compaction/end') {
+    const compactionId = String(event.data.compactionId ?? '');
+    const failed = event.data.error !== undefined && event.data.error !== null;
+    if (pendingCompactionContext && pendingCompactionContext.compactionId === compactionId) {
+      const pending = pendingCompactionContext;
+      pendingCompactionContext = null;
+      if (!failed) {
+        const after = { used: pending.context.used, window: pending.context.window };
+        useKindStore.setState((state) => {
+          const views = state.views.map((item) => {
+            if (item.id !== pending.id || !item.compaction) return item;
+            const before = item.compaction.before
+              ? { used: item.compaction.before.used, window: after.window }
+              : undefined;
+            return {
+              ...item,
+              compaction: { ...item.compaction, after, ...(before ? { before } : {}) },
+            };
+          });
+          return { views, byId: indexOf(views), context: pending.context, ...decorate(views) };
+        });
+      }
+    }
     return;
   }
   if (turn === null) return;

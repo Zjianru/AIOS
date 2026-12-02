@@ -447,51 +447,65 @@ async fn compact_transaction(
         .map_err(|error| manual_error(trigger, ManualCompactionErrorCode::Persistence, error))?;
     let start_seq = start_seqs[0];
 
-    let summary = match summarize(
-        host,
-        &summary_input,
-        policy.summary_max_tokens,
-        if host.compaction_profile() == crate::CompactionProfile::Kind {
-            KIND_COMPACTION_INSTRUCTION
-        } else {
-            COMPACTION_INSTRUCTION
-        },
-    )
-    .await
-    {
-        Ok(summary) => summary,
-        Err(error) => {
-            let message = error.to_string();
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "压缩已失败，补记 compaction/end 失败不覆盖原错误"
-            )]
-            let _ = host
-                .append(&[EventKind::CompactionEnd {
-                    compaction_id: compaction_id.clone(),
-                    source_command_id: source_command_id.clone(),
-                    turn,
-                    error: Some(message.clone()),
-                }])
-                .await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
-            )]
-            let _ = host.events().send(AgentEvent::CompactionEnded {
-                compaction_id,
-                error: Some(message),
-            });
-            return Err(manual_error(
-                trigger,
-                ManualCompactionErrorCode::Summary,
-                error,
-            ));
-        }
+    let instruction = if host.compaction_profile() == crate::CompactionProfile::Kind {
+        KIND_COMPACTION_INSTRUCTION
+    } else {
+        COMPACTION_INSTRUCTION
     };
+    let summary =
+        match summarize(host, &summary_input, policy.summary_max_tokens, instruction).await {
+            Ok(summary) => summary,
+            Err(error) => {
+                let message = error.to_string();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "压缩已失败，补记 compaction/end 失败不覆盖原错误"
+                )]
+                let _ = host
+                    .append(&[EventKind::CompactionEnd {
+                        compaction_id: compaction_id.clone(),
+                        source_command_id: source_command_id.clone(),
+                        turn,
+                        error: Some(message.clone()),
+                    }])
+                    .await;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
+                )]
+                let _ = host.events().send(AgentEvent::CompactionEnded {
+                    compaction_id,
+                    error: Some(message),
+                });
+                return Err(manual_error(
+                    trigger,
+                    ManualCompactionErrorCode::Summary,
+                    error,
+                ));
+            }
+        };
     let raw_output = summary.raw_output.clone();
     let summary_blocks = summary.summary.clone();
     let usage = summary.usage.clone();
+    let checkpoint = checkpoint_message(
+        &compaction_id,
+        source_command_id.as_deref(),
+        &summary_blocks,
+        &fixed_blocks,
+        host.compaction_profile(),
+    );
+    // 压缩完成时右栏/圆环要立刻变小，不等下一轮 assistant/message。
+    // 按替换后的派生消息算下一轮请求的同一份上下文事实；used 用摘要请求的实际
+    // 用量减去被替换那段、加上 checkpoint 和保留 tail 的估算（摘要请求本身不含 tail）。
+    let post_context = post_compaction_context(
+        host,
+        shadowed_range,
+        &shadowed_seqs,
+        &checkpoint,
+        &summary_input,
+        instruction,
+        &usage,
+    );
 
     let summary_seqs = host
         .append_with_seqs(&[EventKind::CompactionSummary {
@@ -507,6 +521,7 @@ async fn compact_transaction(
             model,
             max_tokens: Some(policy.summary_max_tokens),
             usage,
+            context: Some(post_context),
         }])
         .await
         .map_err(|error| manual_error(trigger, ManualCompactionErrorCode::Persistence, error))?;
@@ -562,13 +577,6 @@ async fn compact_transaction(
 
     // 替换写成日志里的 user/message：内容 = checkpoint 框架 + 摘要块；envelope 带
     // surfaceOp replace 与 sourceEventSeqs（start、summary、被替换节点）。
-    let checkpoint = checkpoint_message(
-        &compaction_id,
-        source_command_id.as_deref(),
-        &summary_blocks,
-        &fixed_blocks,
-        host.compaction_profile(),
-    );
     let mut source_event_seqs = vec![start_seq, summary_seq];
     source_event_seqs.extend(shadowed_seqs.iter().copied());
     host.append_surface(
@@ -613,6 +621,94 @@ async fn compact_transaction(
         },
         checkpoint_seq,
     ))
+}
+
+/// 压缩完成后的下一轮上下文事实。
+///
+/// 消息面：把日志派生的消息按替换区间换成 checkpoint，得到下一轮请求的消息表；
+/// 八块估算复用每步请求同一份估算器。used 的算法：摘要请求实际消耗的 prompt token
+/// （input + cache read + cache write）里有系统提示、被替换的那段、摘要指令和工具定义；
+/// 下一轮是「系统提示 + checkpoint + 保留的 tail + 同一份工具定义」，所以从实际用量里
+/// 减去被替换消息和摘要指令的估算，再加上 checkpoint 与 tail 的估算。摘要请求没带
+/// usage 时整段退回字符估算（和压缩触发同一个量）。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "替换区间、摘要输入、checkpoint 和用量都来自同一次压缩事务"
+)]
+fn post_compaction_context(
+    host: &dyn LoopAccess,
+    shadowed_range: ShadowedRange,
+    shadowed_seqs: &[u64],
+    checkpoint: &Message,
+    summary_input: &[Message],
+    instruction: &str,
+    usage: &Option<Usage>,
+) -> session::ContextParts {
+    let (derived, after_messages, tool_request, identity_prompt) = {
+        let store = host.session().lock().expect("agent 会话锁被毒化");
+        let derived = store.derive_messages_with_seqs();
+        let mut after = Vec::new();
+        let mut placed = false;
+        for (seq, message) in &derived {
+            if *seq < shadowed_range.start || *seq > shadowed_range.end {
+                after.push(message.clone());
+            } else if !placed {
+                after.push(checkpoint.clone());
+                placed = true;
+            }
+        }
+        if !placed {
+            after.push(checkpoint.clone());
+        }
+        let (tools, history) = crate::tool_gate::request_tools(
+            host.tools(),
+            store.events(),
+            &derived,
+            &host.tool_keys(),
+            host.model().config().tool_update,
+        );
+        (
+            derived,
+            after,
+            model::ToolRequest { tools, history },
+            host.identity_prompt().map(str::to_owned),
+        )
+    };
+    let window = host.model().planned_context_window();
+    let max_output = u64::from(host.model().config().max_tokens);
+    let budget = crate::ContextBudget {
+        window,
+        compact_at: Budget::resolve(host).threshold_tokens,
+        max_output,
+    };
+    let mut parts = crate::driver::Inner::estimate_context_parts_for_compaction(
+        &after_messages,
+        &tool_request,
+        identity_prompt.as_deref(),
+        budget,
+    );
+    let removed: u64 = derived
+        .iter()
+        .filter(|(seq, _)| shadowed_seqs.contains(seq))
+        .map(|(_, message)| estimate_message(message))
+        .sum();
+    let instruction_tokens = estimate_message(&Message::user_text(instruction));
+    let checkpoint_tokens = estimate_message(checkpoint);
+    let tail: u64 = derived
+        .iter()
+        .filter(|(seq, _)| *seq > shadowed_range.end)
+        .map(|(_, message)| estimate_message(message))
+        .sum();
+    let base = usage.as_ref().map_or_else(
+        || estimate_messages(summary_input) + instruction_tokens + estimate_schemas(host),
+        |usage| {
+            usage.input_tokens.unwrap_or(0)
+                + usage.cache_read_input_tokens.unwrap_or(0)
+                + usage.cache_creation_input_tokens.unwrap_or(0)
+        },
+    );
+    parts.used = Some(base.saturating_sub(removed + instruction_tokens) + checkpoint_tokens + tail);
+    parts
 }
 
 /// 恢复对话：写 conversation/rewound 事件，外壳 replace 圈住 from_seq 到当前日志末尾。

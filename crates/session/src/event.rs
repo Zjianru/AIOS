@@ -615,6 +615,10 @@ pub enum EventKind {
         max_tokens: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        /// 压缩完成后的下一轮上下文事实：used/window/压缩点/八块逐项。
+        /// 只增可选字段；旧日志没有时页面等压缩后第一条 assistant/message。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<ContextParts>,
     },
     /// 一次压缩结束；error 为 Some 表示失败（日志仍只追加；DSH compaction/end）。
     #[serde(rename = "compaction/end")]

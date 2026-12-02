@@ -10,7 +10,8 @@ use service::{
     ContextBlockItemView, ContextBlockView, ContextBlocksView, RootHost, RootSessionOptions,
 };
 use session::{
-    ContextBlock, ContextBlockItem, ContextBlocks, ContextParts, EventKind, SessionId, SessionStore,
+    ContextBlock, ContextBlockItem, ContextBlocks, ContextParts, EventKind, SessionId,
+    SessionStore, ShadowedRange,
 };
 use tempfile::tempdir;
 
@@ -54,6 +55,42 @@ fn append_logged_request(data_dir: &Path, usage: Usage, parts: ContextParts) {
             context_parts: Some(parts),
         }])
         .expect("追加带上下文事实的回答");
+}
+
+/// 追加一次成功的压缩：summary 带压缩后上下文，end 无错；重开要从它恢复。
+fn append_logged_compaction(
+    data_dir: &Path,
+    compaction_id: &str,
+    parts: ContextParts,
+    error: Option<&str>,
+) {
+    let id = root_session_id(data_dir);
+    let mut store = SessionStore::open(data_dir, &id).expect("写打开根会话");
+    store
+        .append(&[
+            EventKind::CompactionSummary {
+                compaction_id: compaction_id.to_owned(),
+                source_command_id: None,
+                summary: vec![model::ContentBlock::text("摘要")],
+                raw_output: vec![model::ContentBlock::text("摘要")],
+                llm_stream_call: true,
+                shadowed_range: ShadowedRange { start: 1, end: 1 },
+                shadowed_seqs: vec![1],
+                shadowed_token_count: 10,
+                provider: "deepseek".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                max_tokens: None,
+                usage: None,
+                context: Some(parts),
+            },
+            EventKind::CompactionEnd {
+                compaction_id: compaction_id.to_owned(),
+                source_command_id: None,
+                turn: None,
+                error: error.map(str::to_owned),
+            },
+        ])
+        .expect("追加压缩事件");
 }
 
 fn section(
@@ -348,4 +385,55 @@ async fn reopened_root_degrades_legacy_context_without_sections() {
             tool_results: 17,
         })
     );
+}
+
+/// 成功压缩后重开，ready 直接用 summary 里的压缩后 context，不等下一次请求。
+#[tokio::test]
+async fn reopened_root_restores_context_from_successful_compaction() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = open_host(&data).await;
+    assert_eq!(host.info().root, service::RootState::Ok);
+    drop(host);
+
+    let parts = ContextParts {
+        blocks: Some(logged_blocks()),
+        sections: Some(logged_sections()),
+        used: Some(1_234),
+        window: Some(1_000_000),
+        compact_at: Some(800_000),
+        max_output: Some(64_000),
+        estimated: Some(900),
+        ..ContextParts::default()
+    };
+    append_logged_compaction(&data, "c-ok", parts, None);
+
+    let reopened = open_host(&data).await;
+    let context = reopened.info().context;
+    assert_eq!(context.used, 1_234, "压缩后 used 从 summary.context 恢复");
+    assert_eq!(context.estimated, Some(900));
+    assert_eq!(context.blocks, Some(expected_blocks()));
+    assert_eq!(context.sections, Some(expected_sections()));
+}
+
+/// 压缩失败（end 带 error）不能把页面缩到摘要里的数。
+#[tokio::test]
+async fn reopened_root_ignores_failed_compaction_context() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = open_host(&data).await;
+    assert_eq!(host.info().root, service::RootState::Ok);
+    drop(host);
+
+    let parts = ContextParts {
+        used: Some(1_234),
+        window: Some(1_000_000),
+        estimated: Some(900),
+        ..ContextParts::default()
+    };
+    append_logged_compaction(&data, "c-failed", parts, Some("history changed"));
+
+    let reopened = open_host(&data).await;
+    let context = reopened.info().context;
+    assert_eq!(context.used, 0, "失败的压缩不算数");
 }
