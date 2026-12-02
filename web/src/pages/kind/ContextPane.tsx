@@ -17,7 +17,7 @@ import {
   hasSections,
 } from './contextFacts';
 import { cn } from '@/lib/utils';
-import { formatTokens } from '@/lib/numbers';
+import { formatExactTokens, formatTokens } from '@/lib/numbers';
 import type { ContextUsage } from '@/data/generated/ContextUsage';
 import type { ContextBlockView } from '@/data/generated/ContextBlockView';
 
@@ -119,6 +119,50 @@ function ContextBar({ context }: { context: ContextUsage | null }) {
   );
 }
 
+/** 差额和压缩点之后在色条与行首用斜纹，和八块的实色分开（照原型）。 */
+const HATCH = 'repeating-linear-gradient(135deg, var(--color-ink-3) 0 1px, transparent 1px 4px)';
+
+/** 八块之后的说明行：估算差额、空着、压缩点之后（照原型 kind/ContextPane.tsx:149-158）。 */
+function PlainRow({
+  label,
+  tokens,
+  window,
+  swatch,
+  note,
+  attrs,
+}: {
+  label: string;
+  tokens: number;
+  window: number;
+  swatch: 'hatch' | 'empty';
+  note?: string;
+  attrs?: Record<string, string | number>;
+}) {
+  return (
+    <div className="border-b border-line/60 py-1.5 last:border-0" {...attrs}>
+      <div className="flex items-center gap-1.5">
+        <span className="size-3 shrink-0" />
+        <span
+          className={cn(
+            'size-[9px] shrink-0 rounded-[2px]',
+            swatch === 'empty' && 'border border-ink-3/50',
+          )}
+          style={swatch === 'hatch' ? { backgroundImage: HATCH } : undefined}
+          aria-hidden="true"
+        />
+        <span className="truncate text-2 text-ink-3">{label}</span>
+        <span className="ml-auto shrink-0 text-2 tabular-nums text-ink-3 brand-type">
+          {formatTokens(tokens)}
+        </span>
+        <span className="w-[52px] shrink-0 text-right text-1 tabular-nums text-ink-3 brand-type">
+          {blockPercentText(tokens, window)}
+        </span>
+      </div>
+      {note ? <p className="pl-[30px] pr-[52px] pt-0.5 text-1 leading-4 text-ink-3 opacity-80">{note}</p> : null}
+    </div>
+  );
+}
+
 /** 一块的展开：count/note/items；旧日志没有 sections 时只说明旧会话没有逐项。 */
 function BlockDetail({
   block,
@@ -172,7 +216,10 @@ export function ContextPane() {
   const legacy = !hasSections(context);
   const hasBlocks = Boolean(context?.blocks);
   const percent = contextPercentText(context);
-  const difference = facts.estimated === null ? null : facts.gap;
+  const hasCompactAt = facts.compactAt !== null && facts.compactAt > 0;
+  // 原型口径：空着到压缩点；压缩点之后是窗口减去压缩点（与行注同数）。
+  const free = hasCompactAt ? Math.max(0, (facts.compactAt ?? 0) - facts.filled) : null;
+  const reserved = hasCompactAt ? Math.max(0, facts.window - (facts.compactAt ?? 0)) : 0;
   const rows: (ContextBlockView | null)[] =
     sections.length > 0 ? sections : CONTEXT_BLOCKS.map(() => null);
 
@@ -194,7 +241,13 @@ export function ContextPane() {
             {percent}
           </span>
         </div>
-        <div className="mt-1 flex items-baseline gap-1 text-1 text-ink-3" data-context-summary>
+        <div
+          className="mt-1 flex items-baseline gap-1 text-1 text-ink-3"
+          data-context-summary
+          data-context-estimated={facts.estimated ?? ''}
+          data-context-compact-at={facts.compactAt ?? ''}
+          data-context-max-output={context?.maxOutput ?? ''}
+        >
           <span className="max-w-[45%] truncate text-ink-2" data-context-model title={model}>
             {model}
           </span>
@@ -209,38 +262,6 @@ export function ContextPane() {
           </span>
         </div>
         <ContextBar context={context} />
-        <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-1 text-ink-3" data-context-facts>
-          <span>
-            八块估算{' '}
-            <span className="tabular-nums text-ink-2" data-context-estimated={facts.estimated ?? ''}>
-              {facts.estimated === null ? '—' : formatTokens(facts.estimated)}
-            </span>
-          </span>
-          <span>
-            差额{' '}
-            <span className="tabular-nums text-ink-2" data-context-difference={difference ?? ''}>
-              {difference === null ? '—' : formatTokens(difference)}
-            </span>
-          </span>
-          <span>
-            空着{' '}
-            <span className="tabular-nums text-ink-2" data-context-free={facts.window > 0 ? facts.free : ''}>
-              {facts.window > 0 ? formatTokens(facts.free) : '—'}
-            </span>
-          </span>
-          <span>
-            自动压缩点{' '}
-            <span className="tabular-nums text-ink-2" data-context-compact-at={facts.compactAt ?? ''}>
-              {facts.compactAt === null ? '—' : formatTokens(facts.compactAt)}
-            </span>
-          </span>
-          <span className="col-span-2">
-            输出预留{' '}
-            <span className="tabular-nums text-ink-2" data-context-max-output={context?.maxOutput ?? ''}>
-              {context?.maxOutput === null || context?.maxOutput === undefined ? '—' : formatTokens(context.maxOutput)}
-            </span>
-          </span>
-        </div>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 pt-1.5">
         {rows.map((block, index) => {
@@ -275,12 +296,51 @@ export function ContextPane() {
             </div>
           );
         })}
-        <p className="py-2 text-1 leading-4 text-ink-3">
-          {hasBlocks || sections.length > 0
-            ? '八块是内核按这次请求估算的；差额是实际占用量减八块估算，不摊。'
-            : '各块大小还没有估算；色条总长用服务商报的实际占用，不按估算补。'}
-        </p>
+        {facts.gap > 0 && facts.estimated !== null ? (
+          <PlainRow
+            label="估算差额"
+            tokens={facts.gap}
+            window={facts.window}
+            swatch="hatch"
+            note={
+              '各块按字数估算，合计 ' +
+              formatTokens(facts.estimated) +
+              '，比服务商报的少这些。'
+            }
+            attrs={{ 'data-context-difference': facts.gap }}
+          />
+        ) : null}
+        {free !== null ? (
+          <PlainRow
+            label="空着"
+            tokens={free}
+            window={facts.window}
+            swatch="empty"
+            attrs={{ 'data-context-free': free }}
+          />
+        ) : null}
+        {hasCompactAt && reserved > 0 ? (
+          <PlainRow
+            label="压缩点之后"
+            tokens={reserved}
+            window={facts.window}
+            swatch="hatch"
+            note={
+              '到 ' +
+              formatTokens(facts.compactAt ?? 0) +
+              ' 自动压缩；后面这段留给' +
+              (context?.maxOutput
+                ? '一次输出（最多 ' + formatTokens(context.maxOutput) + '）和余量。'
+                : '压缩和输出。')
+            }
+            attrs={{ 'data-context-reserved': reserved }}
+          />
+        ) : null}
       </div>
+      <footer className="shrink-0 border-t border-line px-4 py-2 text-1 leading-4 text-ink-3">
+        已用 <span className="brand-type tabular-nums">{formatExactTokens(facts.used)}</span>{' '}
+        是服务商报的，以它为准。要腾地方就压缩（输入框下的圈）。
+      </footer>
     </section>
   );
 }
