@@ -22,8 +22,10 @@ import type { SkillImportSkillView } from '@/data/generated/SkillImportSkillView
 import type { SkillImportView } from '@/data/generated/SkillImportView';
 import type { SkillCopyView } from '@/data/generated/SkillCopyView';
 import type { SkillReadView } from '@/data/generated/SkillReadView';
+import type { SkillUseView } from '@/data/generated/SkillUseView';
 import type { SkillRowView } from '@/data/generated/SkillRowView';
 import type { BuiltinFlow, FlowIndexEntry } from '@/data/fixtures/abilities';
+import { dayLabelOf } from '@/lib/numbers';
 import { FlowEditor } from './FlowEditor';
 import { cn } from '@/lib/utils';
 
@@ -520,6 +522,45 @@ function Bytes(size: number): string {
   return (size / 1024 / 1024).toFixed(1) + ' MiB';
 }
 
+const USE_RESULT: Record<string, { text: string; tone: string }> = {
+  done: { text: '交了', tone: 'text-done' },
+  fail: { text: '出错', tone: 'text-fail' },
+  returned: { text: '被打回', tone: 'text-wait' },
+};
+
+/** 最近用到的一行：结果词 + 任务标题（回得去）+ 项目 · 时间；原型的每次备注没有内核事实，空着。 */
+function RecentUseRow({ used, skillId }: { used: SkillUseView; skillId: string }) {
+  const result = USE_RESULT[used.result ?? ''] ?? { text: '', tone: 'text-ink-3' };
+  const task = used.taskId
+    ? 'taskchat:' + used.taskId + '?from=' + encodeURIComponent('ability:' + skillId)
+    : null;
+  return (
+    <li data-kind="skill-use" data-use-result={used.result ?? ''}>
+      <div className="flex w-full items-center gap-3 px-3.5 py-2 text-left">
+        <span className={cn('w-12 shrink-0 text-2', result.tone)}>{result.text}</span>
+        <span className="min-w-0 flex-1">
+          {task && used.taskTitle ? (
+            <button
+              type="button"
+              data-kind="skill-use-task"
+              onClick={() => go(task)}
+              className="block max-w-full truncate text-left text-2 text-ink hover:underline"
+            >
+              {used.taskTitle}
+            </button>
+          ) : (
+            <span className="block truncate text-2 text-ink">{used.taskTitle ?? ''}</span>
+          )}
+          <span className="block truncate text-1 leading-5 text-ink-3">{used.projectName ?? ''}</span>
+        </span>
+        <span className="shrink-0 text-1 text-ink-3">
+          {dayLabelOf(Math.floor(used.at / 1000))}
+        </span>
+      </div>
+    </li>
+  );
+}
+
 function SkillOverview({
   skill,
   onRefresh,
@@ -593,21 +634,20 @@ function SkillOverview({
           {skill.opens.length > 0 ? skill.opens.join('、') : '没有只由这个技能开出的工具'}
         </div>
       </div>
-      <div className="rounded-card border border-line bg-pane/30 p-3" data-kind="skill-recent">
+      <div data-kind="skill-recent">
         <div className="text-1 text-ink-3">最近用到</div>
         {skill.recentUses.length === 0 ? (
-          <div className="mt-1 text-2 text-ink-3">还没用过。</div>
-        ) : (
-          <div className="mt-1 space-y-1">
-            {skill.recentUses.map((used, index) => (
-              <div key={index} className="text-2 text-ink-2">
-                {used.event === 'returned' ? '打回' : '加载'} {used.targetKind} v{used.version}
-                <span className="ml-2 text-1 text-ink-3">
-                  {used.taskId ? 'task ' + used.taskId : used.attemptId}
-                </span>
-              </div>
-            ))}
+          <div className="mt-1 text-2 text-ink-3">
+            {skill.stats.uses > 0
+              ? '一共用了 ' + skill.stats.uses + ' 次；最近几次还在跑，先不列。'
+              : '还没用过。'}
           </div>
+        ) : (
+          <ul className="mt-1 divide-y divide-line rounded-card border border-line bg-pane/30">
+            {skill.recentUses.map((used) => (
+              <RecentUseRow key={used.attemptId} used={used} skillId={skill.id} />
+            ))}
+          </ul>
         )}
       </div>
       {skill.upstream ? (

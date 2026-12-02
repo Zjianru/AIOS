@@ -17,17 +17,25 @@ export function Toolbar({ route }: ToolbarProps) {
   const taskTitle = useTaskChromeStore((state) => state.taskTitle);
   if (route.kind === 'taskchat') {
     // 任务对话：面包屑是「任务对话 › 任务标题」（加载前只有第一段），整块可点回 Kind。
+    // 从能力页点任务标题进来时，来处是能力，顶栏写「← 能力」回那一页（D149）。
+    const from = route.query.get('from');
+    const back = from?.startsWith('ability:')
+      ? { label: '能力', href: from }
+      : { label: crumbOf(route), href: 'kind' };
     return (
       <header className="flex h-11 shrink-0 items-center gap-1 border-b border-line px-2 text-3">
         <SidebarTrigger className="text-ink-3 hover:bg-hover hover:text-ink" />
         <button
           type="button"
-          onClick={() => go('kind')}
-          title="回 Kind 对话"
+          onClick={() => go(back.href)}
+          title={'回' + back.label}
           data-kind="toolbar-back"
           className="ml-1 flex min-w-0 items-center gap-1 rounded-btn px-1 text-ink-3 transition-colors hover:bg-hover hover:text-ink"
         >
-          <span className="truncate">{crumbOf(route)}</span>
+          <span className="truncate">
+            {from?.startsWith('ability:') ? '← ' : ''}
+            {back.label}
+          </span>
           {taskTitle ? (
             <>
               <ChevronRight className="size-3.5 shrink-0 opacity-60" />
