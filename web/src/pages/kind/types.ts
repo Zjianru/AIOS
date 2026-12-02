@@ -64,6 +64,8 @@ export interface KindState {
   cwd: string;
  /** 上下文事实：ready 或 assistant/message 的 context，右栏/圆环/分隔条只读这一份。 */
   context: ContextUsage | null;
+  /** 这份 context 是压缩后按字数估的（成功压缩设，下一条带 usage 的回答清）；页面据此换说法。 */
+  contextEstimated: boolean;
   compacting: boolean;
  /** 演示用：下一条消息送不到。 */
  /** ：模型 id → 显示名（来自模型设置；拿不到就用 id）。 */

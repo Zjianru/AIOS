@@ -215,6 +215,7 @@ export function Ring({ percent, className }: { percent: number; className?: stri
 function ContextMeter({ running }: { running: boolean }) {
   // 和右栏同一个 ContextUsage：ready / assistant-message 的上下文事实，页面不另算。
   const context = useKindStore((state) => state.context);
+  const contextEstimated = useKindStore((state) => state.contextEstimated);
   const compacting = useKindStore((state) => state.compacting);
   const compact = useKindStore((state) => state.compact);
   const window = context?.window ?? 0;
@@ -294,7 +295,10 @@ function ContextMeter({ running }: { running: boolean }) {
         </div>
         <div className="mt-2 space-y-[1px]">
           <div data-context-row="used">
-            <Row label="已用" value={window > 0 ? formatExactTokens(used) : '不知道'} />
+            <Row
+              label={contextEstimated ? '已用（压缩后估算）' : '已用'}
+              value={window > 0 ? formatExactTokens(used) : '不知道'}
+            />
           </div>
           <div data-context-row="compact-at">
             <Row label="到这里自动压缩" value={compactAt === null ? '不知道' : formatExactTokens(compactAt)} />

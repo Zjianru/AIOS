@@ -238,6 +238,35 @@ function resetLiveStream(turn: number | null): void {
   });
 }
 
+/**
+ * 刷新时从日志判页面那份 context 来自哪里：最后一条带 usage 的事件要是成功的压缩
+ * summary（且 summary 带压缩后 context），才是压缩后按字数估的；之后有回答就换回
+ * 服务商报的实际用量。失败压缩不采用 summary.context，按服务商报的数算。
+ */
+function contextEstimatedFromLog(events: ServiceEvent[]): boolean {
+  let last: ServiceEvent | null = null;
+  for (const event of events) {
+    if (
+      (event.type === 'assistant/message' || event.type === 'compaction/summary') &&
+      event.data?.usage !== undefined &&
+      event.data?.usage !== null
+    ) {
+      last = event;
+    }
+  }
+  if (!last || last.type !== 'compaction/summary') return false;
+  const summary = last;
+  if (summary.data.context === undefined || summary.data.context === null) return false;
+  const compactionId = String(summary.data.compactionId ?? '');
+  const end = events.find(
+    (event) =>
+      event.type === 'compaction/end' &&
+      event.seq > summary.seq &&
+      (compactionId === '' || String(event.data.compactionId ?? '') === compactionId),
+  );
+  return end !== undefined && (end.data.error === undefined || end.data.error === null);
+}
+
 /** 日志事件 live：追加进本轮事件，重建 view；turn/end 时收掉流式文本。 */
 function applyLiveEvent(event: ServiceEvent): void {
   if (event.type === 'settings/changed') {
@@ -261,9 +290,16 @@ function applyLiveEvent(event: ServiceEvent): void {
   lastSeq = event.seq;
   // 这一轮请求的上下文事实：右栏/圆环/分隔条只读这一份，不再各存百分比。
   if (event.type === 'assistant/message') {
-    const parts = (event.data as { contextParts?: unknown } | undefined)?.contextParts;
-    const context = contextFromParts(parts, useKindStore.getState().context);
-    if (context) useKindStore.setState({ context });
+    const data = event.data as { contextParts?: unknown; usage?: unknown } | undefined;
+    const context = contextFromParts(data?.contextParts, useKindStore.getState().context);
+    // 带 usage 的回答就是服务商报的数：压缩后估算这一页到此换回实际用量。
+    const reported = data?.usage !== undefined && data?.usage !== null;
+    if (context || reported) {
+      useKindStore.setState({
+        ...(context ? { context } : {}),
+        ...(reported ? { contextEstimated: false } : {}),
+      });
+    }
   }
   rememberCardSignals([event]);
   liveEvents.push(event);
@@ -443,7 +479,13 @@ function applyLiveEvent(event: ServiceEvent): void {
               compaction: { ...item.compaction, after, ...(before ? { before } : {}) },
             };
           });
-          return { views, byId: indexOf(views), context: pending.context, ...decorate(views) };
+          return {
+            views,
+            byId: indexOf(views),
+            context: pending.context,
+            contextEstimated: true,
+            ...decorate(views),
+          };
         });
       }
     }
@@ -590,6 +632,7 @@ export const useKindStore = create<KindState>()((set, get) => ({
   sessionId: null,
   cwd: '',
   context: null,
+  contextEstimated: false,
   compacting: false,
   modelNames: {},
   modelWindows: {},
@@ -744,6 +787,7 @@ export const useKindStore = create<KindState>()((set, get) => ({
       );
       const lastSeqOfPage = page.events[page.events.length - 1]?.seq ?? 0;
       const oldestSeq = page.events[0]?.seq ?? null;
+      const contextEstimated = contextEstimatedFromLog(page.events);
       liveTurn = null;
       for (const event of page.events) {
         if (event.type === 'turn/start' && typeof event.data.turn === 'number') {
@@ -758,6 +802,7 @@ export const useKindStore = create<KindState>()((set, get) => ({
       mark('turns:loaded');
       set({
         views,
+        contextEstimated,
         queueRestores: folded.restores,
         restoreMissing: folded.missing > 0,
         byId: indexOf(views),

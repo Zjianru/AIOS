@@ -1,64 +1,23 @@
-import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
-import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { test, expect } from '@playwright/test';
+import { startKernelFixture } from './service-fixture';
+import {
+  contextOf,
+  eventsOf,
+  percentText,
+  sendKindMessage as send,
+  summaryContext,
+  urlOf,
+} from './support/t112-compact';
 
 /**
  * T112.S4：Kind 说「现在压缩」出 D118 确认卡；取消不压；确认后右栏/圆环在压缩完成
  * 瞬间一起变小（不等下一条 assistant）。圈里的按钮照旧直接压，不出卡。
+ * T112.S6 在同一夹具上补压缩后估算说法与卡动作身份。
  *
  * 真内核（aios-dev + aios-replay）：压缩、事件、页面都是真的，回放只给模型流。
  * 窗口 30000、长回答约 7k 估算 token；summary 的 usage 是 20000，压缩前 67%。
  * 24000 是自动压缩点（S5 起触发跟随服务商用量），手动压缩场景要停在它下面。
  */
-
-const urlOf = (fixture: { baseUrl: string; token: string }) =>
-  fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind';
-
-function percentText(used: number, window: number): string {
-  if (!(window > 0) || used <= 0) return '0%';
-  const percent = (used / window) * 100;
-  if (percent < 1) return '不到 1%';
-  return Math.min(100, Math.round(percent)) + '%';
-}
-
-async function eventsOf(request: APIRequestContext, fixture: KernelFixture) {
-  const response = await apiPost(request, fixture, { method: 'follow', lastSeq: 0 });
-  return (await response.json()).events as {
-    type: string;
-    seq: number;
-    data: Record<string, unknown>;
-  }[];
-}
-
-async function send(page: Page, text: string) {
-  const answers = page.locator('[data-kind="answer"]');
-  const before = await answers.count();
-  await page.getByPlaceholder('和 Kind 说…').fill(text);
-  await page.getByRole('button', { name: '发送', exact: true }).click();
-  await expect(answers).toHaveCount(before + 1, { timeout: 90_000 });
-  await expect(page.getByRole('button', { name: '停止', exact: true })).toHaveCount(0, { timeout: 90_000 });
-}
-
-async function contextOf(page: Page) {
-  const rail = page.locator('[data-block="carrying"]');
-  const ring = page.locator('[data-kind="context-meter"]');
-  return {
-    rail,
-    ring,
-    used: Number(await rail.locator('[data-context-used]').getAttribute('data-context-used')),
-    window: Number(await rail.locator('[data-context-window]').getAttribute('data-context-window')),
-    percent: (await rail.locator('[data-context-percent]').getAttribute('data-context-percent')) ?? '',
-    ringPercent: (await ring.getAttribute('data-context-percent')) ?? '',
-  };
-}
-
-async function summaryContext(request: APIRequestContext, fixture: KernelFixture) {
-  const events = await eventsOf(request, fixture);
-  const summary = [...events].reverse().find((event) => event.type === 'compaction/summary');
-  expect(summary).toBeTruthy();
-  const context = summary!.data.context as { used: number; window: number } | undefined;
-  expect(context, 'summary 要带压缩后 context').toBeTruthy();
-  return { events, summary: summary!, context: context! };
-}
 
 test('T112.S4 压缩卡：Kind 说现在压缩出卡，取消不压', async ({ page, request }) => {
   test.setTimeout(180_000);
