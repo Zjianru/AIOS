@@ -722,11 +722,7 @@ impl Inner {
                     context_parts: Some(parts),
                     ..
                 } => {
-                    let used = usage.as_ref().map_or(0, |usage| {
-                        usage.input_tokens.unwrap_or(0)
-                            + usage.cache_read_input_tokens.unwrap_or(0)
-                            + usage.cache_creation_input_tokens.unwrap_or(0)
-                    });
+                    let used = usage.as_ref().map_or(0, model::Usage::context_tokens);
                     return Some((used, parts.clone()));
                 }
                 EventKind::CompactionSummary {
@@ -766,11 +762,7 @@ impl Inner {
             else {
                 return None;
             };
-            let used = usage.as_ref().map_or(0, |usage| {
-                usage.input_tokens.unwrap_or(0)
-                    + usage.cache_read_input_tokens.unwrap_or(0)
-                    + usage.cache_creation_input_tokens.unwrap_or(0)
-            });
+            let used = usage.as_ref().map_or(0, model::Usage::context_tokens);
             Some((used, parts.clone()))
         })
     }
@@ -1200,6 +1192,41 @@ impl Inner {
             .compact_manual(self.as_ref(), source_command_id)
             .await
     }
+}
+
+/// 页面「已用」和压缩触发共用的一个量：最近一次请求的 provider 输入 token；
+/// 压缩成功后取 compaction/summary 里压缩后的 context.used（只认成功的 end）。
+/// 没有可用用量时 None——压缩触发退回字符估算（照 DSH token meter：用量和请求
+/// 对得上就用用量，否则重估）。
+pub(crate) fn latest_context_used(events: &[session::Event]) -> Option<u64> {
+    for (index, event) in events.iter().enumerate().rev() {
+        match &event.kind {
+            EventKind::AssistantMessage { usage, .. } => {
+                return usage.as_ref().map(model::Usage::context_tokens);
+            }
+            EventKind::CompactionSummary {
+                compaction_id,
+                context: Some(parts),
+                ..
+            } => {
+                let ended = events[index + 1..].iter().any(|later| {
+                    matches!(
+                        &later.kind,
+                        EventKind::CompactionEnd {
+                            compaction_id: id,
+                            error: None,
+                            ..
+                        } if id == compaction_id
+                    )
+                });
+                if ended {
+                    return parts.used;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// 工具上下文使用的 cwd：无工作区 Kind 用配置里的中性 cwd，

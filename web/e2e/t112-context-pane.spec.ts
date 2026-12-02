@@ -152,6 +152,32 @@ test('T112.S2 右栏/圆环同源：与 ready、assistant contextParts 同数，
       await expect(blocks.nth(index)).toHaveAttribute('data-context-block', section.key);
       await expect(blocks.nth(index)).toHaveAttribute('data-context-block-tokens', String(section.tokens));
     }
+    // DoD1：色条八块 / 差额 / 空着 / 压缩点之后都在，竖线一条；八块 + 差额 = used。
+    const segmentKeys = await rail
+      .locator('[data-context-segment]')
+      .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-context-segment')));
+    for (const key of ['basic', 'capability', 'role', 'memory', 'material', 'annotations', 'history', 'toolResults']) {
+      expect(segmentKeys).toContain(key);
+    }
+    if (parts.compactAt !== undefined) {
+      expect(segmentKeys).toContain('free');
+      expect(segmentKeys).toContain('reserved');
+    }
+    const domTokens = await blocks.evaluateAll((nodes) =>
+      nodes.map((node) => Number(node.getAttribute('data-context-block-tokens') ?? 0)),
+    );
+    const blockSum = domTokens.reduce((total, tokens) => total + tokens, 0);
+    if (parts.estimated !== undefined) expect(blockSum).toBe(parts.estimated);
+    if (parts.used > (parts.estimated ?? 0)) {
+      const gap = Number(
+        await rail.locator('[data-context-difference]').getAttribute('data-context-difference'),
+      );
+      expect(blockSum + gap).toBe(parts.used);
+      expect(segmentKeys).toContain('gap');
+    } else {
+      await expect(rail.locator('[data-context-difference]')).toHaveCount(0);
+    }
+
     const withItems = parts.sections.find((section) => (section.items?.length ?? 0) > 0);
     expect(withItems).toBeTruthy();
     await rail.locator('button[data-context-block="' + withItems!.key + '"]').click();

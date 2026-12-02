@@ -429,10 +429,19 @@ const TASK_RESULT_FALLBACK_SLOTS: TaskResultSlots = {
   acceptable: false,
 };
 
-/** relay 的 state + origin → 卡上的固定状态文字；不读摘要内容（D73）。 */
+/** 状态词出现在哪：Kind 任务卡，还是任务对话页头。只有「在跑」那一格分两个词。 */
+export type TaskStatusSurface = 'card' | 'head';
+
+/**
+ * relay 的 state + origin → 固定状态文字；不读摘要内容（D73）。
+ *
+ * 卡和页头同一张表；在跑那一格按看的地方分两个词（10 篇 §3、原型
+ * TaskChatScene.tsx:396）：卡「进行中」，页头「执行中」。
+ */
 export function taskStatusOf(
   state: TaskReportState | TaskDispatchState,
   origin: TaskReportOrigin,
+  surface: TaskStatusSurface = 'card',
   cardState?: 'review',
   accepted?: boolean,
   usageWait?: TaskReadUsageWait | null,
@@ -443,7 +452,7 @@ export function taskStatusOf(
   if (cardState === 'review') return '待你核';
   if (usageWait) return '等待中';
   if (state === 'dispatching') return '派出中';
-  if (state === 'dispatched') return '进行中';
+  if (state === 'dispatched') return surface === 'head' ? '执行中' : '进行中';
   if (state === 'pending') return '等待中';
   switch (state) {
     case 'ready':
@@ -481,20 +490,21 @@ export function taskHeadStatusOf(args: {
   usageWait?: TaskReadUsageWait | null;
 }): string {
   if (args.running) {
-    return taskStatusOf('dispatched', 'executor') + (args.winding ? ' · 收尾' : '');
+    return taskStatusOf('dispatched', 'executor', 'head') + (args.winding ? ' · 收尾' : '');
   }
-  if (args.stopped) return taskStatusOf('stopped', 'executor');
-  if (args.interrupted) return taskStatusOf('interrupted', 'executor');
+  if (args.stopped) return taskStatusOf('stopped', 'executor', 'head');
+  if (args.interrupted) return taskStatusOf('interrupted', 'executor', 'head');
   if (args.report) {
     return taskStatusOf(
       args.report.state,
       args.report.origin,
+      'head',
       args.review ? 'review' : undefined,
       args.accepted,
       args.usageWait,
     );
   }
-  return taskStatusOf('pending', 'executor');
+  return taskStatusOf('pending', 'executor', 'head');
 }
 
 /** 卡片信封的状态：只影响外框颜色，按程序事实给。 */
@@ -577,7 +587,7 @@ export function taskResultCardOf(
       ? fact.decision.data.at
       : undefined;
   const acceptedAt = accepted ? (fact.decision?.at ?? decisionAt) : undefined;
-  let status = taskStatusOf(fact.state, fact.origin, cardState, accepted);
+  let status = taskStatusOf(fact.state, fact.origin, 'card', cardState, accepted);
   if (fact.decision?.phase === 'refused') {
     status = '已经变了';
   } else if (gate?.state === 'pending_verdict' && verdict === undefined) {

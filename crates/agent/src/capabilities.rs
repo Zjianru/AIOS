@@ -121,6 +121,13 @@ pub(crate) trait LoopAccess: Send + Sync {
     fn is_running(&self) -> bool;
     /// 最近一轮的 turn 号（手动压缩写进 compaction/* 事件）。
     fn last_turn(&self) -> u64;
+    /// 页面「已用」那个量：最近一次请求的 provider 输入 token；压缩成功后取
+    /// compaction/summary 的压缩后 context.used。压缩触发和页面竖线/圆环比的是它；
+    /// 没有可用用量时 None，触发退回字符估算（照 DSH token meter）。
+    fn last_context_used(&self) -> Option<u64> {
+        let store = self.session().lock().expect("agent 会话锁被毒化");
+        crate::driver::latest_context_used(store.events())
+    }
     /// 压缩模板：默认 ThinAgent 编码模板。
     fn compaction_profile(&self) -> crate::CompactionProfile {
         crate::CompactionProfile::Thin

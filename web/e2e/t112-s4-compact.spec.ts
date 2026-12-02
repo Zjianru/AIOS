@@ -6,7 +6,8 @@ import { apiPost, startKernelFixture, type KernelFixture } from './service-fixtu
  * 瞬间一起变小（不等下一条 assistant）。圈里的按钮照旧直接压，不出卡。
  *
  * 真内核（aios-dev + aios-replay）：压缩、事件、页面都是真的，回放只给模型流。
- * 窗口 30000、长回答约 7k 估算 token；summary 的 usage 是 24000，所以压缩前 80%。
+ * 窗口 30000、长回答约 7k 估算 token；summary 的 usage 是 20000，压缩前 67%。
+ * 24000 是自动压缩点（S5 起触发跟随服务商用量），手动压缩场景要停在它下面。
  */
 
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
@@ -70,9 +71,9 @@ test('T112.S4 压缩卡：Kind 说现在压缩出卡，取消不压', async ({ p
     await send(page, '先聊一段，把上下文撑起来。');
     await send(page, '现在压缩');
     const before = await contextOf(page);
-    expect(before.used).toBe(24000);
+    expect(before.used).toBe(20000);
     expect(before.window).toBe(30000);
-    expect(before.percent).toBe(percentText(24000, 30000));
+    expect(before.percent).toBe(percentText(20000, 30000));
     expect(before.ringPercent).toBe(before.percent);
 
     const card = page
@@ -111,7 +112,7 @@ test('T112.S4 压缩卡：确认后右栏和圆环在压缩完成瞬间一起小
     await send(page, '先聊一段，把上下文撑起来。');
     await send(page, '现在压缩');
     const before = await contextOf(page);
-    expect(before.percent).toBe(percentText(24000, 30000));
+    expect(before.percent).toBe(percentText(20000, 30000));
 
     const card = page
       .locator('[data-kind="confirm-card"]')
@@ -143,11 +144,11 @@ test('T112.S4 压缩卡：确认后右栏和圆环在压缩完成瞬间一起小
 
     const divider = page.locator('[data-kind="compaction"]').last();
     await expect(divider).toBeVisible({ timeout: 30_000 });
-    await expect(divider).toHaveAttribute('data-compaction-before-used', '24000');
+    await expect(divider).toHaveAttribute('data-compaction-before-used', '20000');
     await expect(divider).toHaveAttribute('data-compaction-after-used', String(context.used));
     await expect(divider).toHaveAttribute('data-compaction-after-window', '30000');
     await expect(divider.locator('button')).toContainText(
-      '占用 ' + percentText(24000, 30000) + ' → ' + percent,
+      '占用 ' + percentText(20000, 30000) + ' → ' + percent,
     );
 
     // 刷新：ready 从服务那份压缩后 context 恢复，分隔条从日志重建，数不漂。
@@ -177,7 +178,7 @@ test('T112.S4 圈里的按钮：直接压、不出卡，右栏和圆环一起小
     await send(page, '先聊一段，把上下文撑起来。');
     await send(page, '再来一句。');
     const before = await contextOf(page);
-    expect(before.percent).toBe(percentText(24000, 30000));
+    expect(before.percent).toBe(percentText(20000, 30000));
 
     await page.locator('[data-kind="context-meter"]').click();
     const popover = page.locator('[data-kind="context-popover"]');
@@ -208,7 +209,7 @@ test('T112.S4 圈里的按钮：直接压、不出卡，右栏和圆环一起小
     await expect(divider).toBeVisible({ timeout: 30_000 });
     await expect(divider).toHaveAttribute('data-compaction-after-used', String(context.used));
     await expect(divider.locator('button')).toContainText(
-      '占用 ' + percentText(24000, 30000) + ' → ' + percent,
+      '占用 ' + percentText(20000, 30000) + ' → ' + percent,
     );
   } finally {
     await fixture.close();

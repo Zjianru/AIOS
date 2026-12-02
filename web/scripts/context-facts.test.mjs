@@ -7,6 +7,7 @@ import {
   contextUsedPercent,
   nearCompaction,
   pairPercentText,
+  plainPercentText,
 } from '../src/pages/kind/contextFacts.ts';
 
 // 顶栏和圆环同一句：0% / 不到 1% / N%。
@@ -22,9 +23,17 @@ assert.equal(blockPercentText(0, 1_000_000), '0%');
 assert.equal(blockPercentText(100, 1_000_000), '<0.1%');
 assert.equal(blockPercentText(100_000, 1_000_000), '10.0%');
 
+// 八块之后三行照原型的百分比写法。
+assert.equal(plainPercentText(100, 1_000_000), '<0.1%');
+assert.equal(plainPercentText(5_000, 1_000_000), '0.5%');
+assert.equal(plainPercentText(450_000, 1_000_000), '45%');
+assert.equal(plainPercentText(100, 0), '');
+
 // 提醒只看压缩点，不看窗口百分比：80% 压缩点是线。
 const base = { used: 0, window: 1_000_000, compactAt: 800_000, maxOutput: 64_000 };
 assert.equal(nearCompaction(base), false, '没有用过不提醒');
+assert.equal(nearCompaction({ ...base, used: 410_000 }), false, '1M 41% 不变色');
+assert.equal(nearCompaction({ ...base, used: 700_000 }), true, '70% 已提醒');
 assert.equal(nearCompaction({ ...base, used: 639_999 }), false, '不到 80% 不提醒');
 assert.equal(nearCompaction({ ...base, used: 640_000 }), true, '到 80% 提醒');
 assert.equal(nearCompaction({ used: 900_000, window: 1_000_000 }), false, '没有压缩点保持中性');
