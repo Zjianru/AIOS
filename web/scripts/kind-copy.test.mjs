@@ -52,8 +52,8 @@ const cardWord = (h, f) => {
 };
 
 const rows = [
-  // 头部在跑/停了/被打断：Kind 卡（task-read 补状态）和页头同一个词。
-  { name: '在跑', h: header({ running: true }), f: fact({ state: 'dispatched', origin: 'executor' }), word: '进行中' },
+  // 同一张表：报回以后卡和页头同词；在跑那一格按看的地方分两个词（10 篇 §3）。
+  { name: '在跑', h: header({ running: true }), f: fact({ state: 'dispatched', origin: 'executor' }), word: '进行中', head: '执行中' },
   { name: '已停止', h: header({ stopped: true }), f: fact({ state: 'stopped', origin: 'executor' }), word: '已停止' },
   { name: '被打断了', h: header({ interrupted: true }), f: fact({ state: 'interrupted', origin: 'executor' }), word: '被打断了' },
   { name: '排队', h: header(), f: fact({ state: 'pending', origin: 'executor' }), word: '等待中' },
@@ -96,12 +96,12 @@ const rows = [
 for (const row of rows) {
   const head = headWord(row.h, row.f);
   const card = cardWord(row.h, row.f);
-  assert.equal(head, row.word, row.name + '：页头词');
   assert.equal(card, row.word, row.name + '：Kind 卡片词');
-  assert.equal(head, card, row.name + '：两边同词');
+  assert.equal(head, row.head ?? row.word, row.name + '：页头词');
+  if (row.head === undefined) assert.equal(head, card, row.name + '：两边同词');
 }
 
-// 收尾后缀只加在还在跑的页头上；状态词仍是「进行中」，Kind 卡没有中间态。
+// 收尾后缀只加在还在跑的页头上；状态词仍是「执行中」，Kind 卡没有中间态。
 assert.equal(
   taskHeadStatusOf({
     running: true,
@@ -110,7 +110,7 @@ assert.equal(
     interrupted: false,
     report: null,
   }),
-  '进行中 · 收尾',
+  '执行中 · 收尾',
 );
 assert.equal(taskStateOf(header({ running: true })), 'dispatched');
 
