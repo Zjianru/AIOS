@@ -15,6 +15,7 @@ import {
   contextPercentText,
   contextSections,
   hasSections,
+  plainPercentText,
 } from './contextFacts';
 import { cn } from '@/lib/utils';
 import { formatExactTokens, formatTokens } from '@/lib/numbers';
@@ -155,7 +156,7 @@ function PlainRow({
           {formatTokens(tokens)}
         </span>
         <span className="w-[52px] shrink-0 text-right text-1 tabular-nums text-ink-3 brand-type">
-          {blockPercentText(tokens, window)}
+          {plainPercentText(tokens, window)}
         </span>
       </div>
       {note ? <p className="pl-[30px] pr-[52px] pt-0.5 text-1 leading-4 text-ink-3 opacity-80">{note}</p> : null}

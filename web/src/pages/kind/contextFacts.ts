@@ -65,6 +65,14 @@ export function blockPercentText(tokens: number | null | undefined, window: numb
   return percent.toFixed(1) + '%';
 }
 
+/** 八块之后那三行占窗口：照原型，<0.1% 单写，10% 以下一位小数，其余整数。 */
+export function plainPercentText(tokens: number, window: number): string {
+  if (!(window > 0)) return '';
+  const value = (tokens / window) * 100;
+  if (value < 0.1) return '<0.1%';
+  return (value < 10 ? value.toFixed(1) : String(Math.round(value))) + '%';
+}
+
 /** 圆环的提醒色只看压缩点：used/compactAt >= 0.8；没有压缩点就中性。 */
 export function nearCompaction(context: ContextUsage | null): boolean {
   if (!context || context.compactAt === null || context.compactAt === undefined) return false;
