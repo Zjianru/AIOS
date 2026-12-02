@@ -4365,15 +4365,24 @@ impl TaskRuntime {
                 drop(guard);
             }));
         }
-        // 进程内写工具被程序拒绝（WRITE_OUT_OF_SCOPE）→ aios.sandbox.write_denied。
+        // 工具结果的两个事实：写被拒 → aios.sandbox.write_denied；skill 加载成功 → 用量。
         {
             let task_id = task.id.clone();
+            let data_dir = self.data_dir.clone();
+            let attempt = attempt_id;
             agent_config.tool_result_hook =
                 Some(std::sync::Arc::new(move |session, turn, call, result| {
                     crate::sandbox_ops::on_tool_result(
                         task_id.as_str(),
                         session,
                         turn,
+                        call,
+                        result,
+                    );
+                    crate::skill_usage::on_tool_result(
+                        &data_dir,
+                        task_id.as_str(),
+                        attempt,
                         call,
                         result,
                     );
@@ -4427,10 +4436,23 @@ impl TaskRuntime {
             agent_config
                 .instruction_roots
                 .push(crate::rules::project_rules_root(&self.data_dir, project_id));
+            // 项目任务读项目自己的 .agents/skills、项目复制版、原件、配置根；
+            // 复制版同名遮住原件。项目根优先用项目记录的目录，没有才从任务 cwd 找。
+            let root = self
+                .projects
+                .as_ref()
+                .and_then(|store| store.get(project_id).ok().flatten())
+                .and_then(|project| project.dir)
+                .or_else(|| tools::project_root(task.effective_cwd()));
+            agent_config.skill_place = Some(tools::SkillPlace::Project {
+                id: project_id.to_owned(),
+                root,
+            });
         } else {
             // 个人任务不读用户的 ~/.agents（D191，和 Kind 两侧同一口径）；指令发现也只
             // 到任务自己的目录为止，工作根外的 AGENTS.md 不进。
             agent_config.skill_roots = Vec::new();
+            agent_config.skill_place = Some(tools::SkillPlace::Personal);
             agent_config.instruction_boundary = Some(task.effective_cwd().to_path_buf());
         }
         if let Ok(memory) = crate::memory::MemoryRuntime::open(&self.data_dir) {

@@ -970,6 +970,58 @@ impl SkillStore {
         Ok(stats)
     }
 
+    /// 一个已加载技能的入口文件实际落在哪一版（原件/个人复制版/项目复制版）。
+    ///
+    /// 只认 skillstore 自己管的三个根；项目 `.agents/skills`、配置根、自带 skill 不记用量。
+    /// 复制版取库里当前的版本号——加载和记用量在同一步里，版本不会中途换。路径不认识就 None。
+    pub fn usage_target_for_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<UsageTarget>, SkillStoreError> {
+        let Some(base) = path.parent() else {
+            return Ok(None);
+        };
+        if let Ok(relative) = base.strip_prefix(personal_copies_root(&self.data_dir)) {
+            let Some(origin_id) = single_normal(relative) else {
+                return Ok(None);
+            };
+            let id = format!("personal:{origin_id}");
+            return Ok(self
+                .copy(&id)?
+                .map(|copy| UsageTarget::copy(copy.id, copy.version)));
+        }
+        if let Ok(relative) = base.strip_prefix(project_copies_root(&self.data_dir)) {
+            let parts: Vec<&std::ffi::OsStr> = relative
+                .components()
+                .filter_map(|component| match component {
+                    std::path::Component::Normal(value) => Some(value),
+                    _ => None,
+                })
+                .collect();
+            if parts.len() != 2 {
+                return Ok(None);
+            }
+            let Some(folder) = parts[0].to_str() else {
+                return Ok(None);
+            };
+            let Some(origin_id) = parts[1].to_str() else {
+                return Ok(None);
+            };
+            let id = format!("project:{folder}:{origin_id}");
+            return Ok(self
+                .copy(&id)?
+                .map(|copy| UsageTarget::copy(copy.id, copy.version)));
+        }
+        if let Ok(relative) = base.strip_prefix(origins_root(&self.data_dir))
+            && let Some(origin_id) = single_normal(relative)
+        {
+            return Ok(self
+                .origin(origin_id)?
+                .map(|origin| UsageTarget::origin(origin.id, origin.version)));
+        }
+        Ok(None)
+    }
+
     /// 写/清一个原件的说明（D182）。空文本等于清掉。
     pub fn set_origin_note(
         &self,
@@ -1076,6 +1128,41 @@ pub fn copy_root(data_dir: &Path, place: &Place) -> PathBuf {
     }
 }
 
+/// 一次运行该读哪些技能根（顺序即遮蔽优先级：前面的同名技能遮住后面的）。
+///
+/// - 项目：项目自己的 `.agents/skills`（有项目目录才加）、该项目复制版、原件、已配置根。
+/// - 个人/Kind：个人复制版、原件（D117：不读 `~/.agents`，也不给它们建个人复制版）。
+///
+/// 复制版同名遮住原件；这里只给路径，不读目录、不建库。T110 角色装配按「角色 + 项目」
+/// 取 place 后直接调这个函数，运行时根不再由 cwd 猜。
+pub fn skill_roots(
+    place: &Place,
+    data_dir: &Path,
+    project_skills: Option<&Path>,
+    configured: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    match place {
+        Place::Personal => {
+            roots.push(personal_copies_root(data_dir));
+            roots.push(origins_root(data_dir));
+        }
+        Place::Project(_) => {
+            if let Some(project_skills) = project_skills {
+                roots.push(project_skills.to_path_buf());
+            }
+            roots.push(copy_root(data_dir, place));
+            roots.push(origins_root(data_dir));
+        }
+    }
+    for root in configured {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    roots
+}
+
 /// 项目 id 到目录名：`p-` 加 sha256 前 12 位，项目改名/带特殊字符都不影响路径。
 pub fn project_folder(project_id: &str) -> String {
     let hash = tree::sha256_hex(project_id.as_bytes());
@@ -1091,6 +1178,19 @@ pub fn is_skill_slug(value: &str) -> bool {
                     .chars()
                     .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
         })
+}
+
+/// 路径只剩一个普通分量时返回它（不接受 `.`/`..`/绝对/多段）。
+fn single_normal(path: &Path) -> Option<&str> {
+    let mut components = path.components();
+    let first = components.next()?;
+    if components.next().is_some() {
+        return None;
+    }
+    match first {
+        std::path::Component::Normal(value) => value.to_str(),
+        _ => None,
+    }
 }
 
 fn copy_id_for(origin_id: &str, place: &Place) -> String {

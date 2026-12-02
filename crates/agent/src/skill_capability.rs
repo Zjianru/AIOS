@@ -17,15 +17,13 @@ use crate::capabilities::{
 use crate::skill_catalog::SkillCatalogState;
 use model::{ContentBlock, Message, MessageSource};
 use session::EventKind;
-use tools::{invoked_skill_names, load_user_invocable_skill, render_skill_content};
+use tools::{invoked_skill_names, load_user_invocable_skill_in_roots, render_skill_content};
 
 pub(crate) struct SkillCapability {
     state: Arc<Mutex<SkillCatalogState>>,
     roots: Vec<std::path::PathBuf>,
     /// 程序自带的 skill 来源（排在用户根后面）。
     bundled: Vec<tools::BundledSkill>,
-    /// Kind 无工作目录：不扫项目 .agents/skills。
-    workspace_context: bool,
     /// 插件开关：Office skill 插件关着时整份不进目录。
     plugin_switches: tools::PluginSwitches,
     /// 每步求值的授权工具名单；None = 不按能力授权收紧。
@@ -55,14 +53,12 @@ impl SkillCapability {
 
     pub(crate) fn new(
         (state, roots, bundled, plugin_switches): Loaded,
-        workspace_context: bool,
         authorized_tools: Option<crate::AuthorizedTools>,
     ) -> Self {
         Self {
             state,
             roots,
             bundled,
-            workspace_context,
             plugin_switches,
             authorized_tools,
         }
@@ -126,15 +122,7 @@ impl Capability for SkillCapability {
                     .state
                     .lock()
                     .expect("agent skill 目录锁被毒化")
-                    .prepare(
-                        host.cwd(),
-                        host.data_dir(),
-                        &self.roots,
-                        &authorized,
-                        &tool_keys,
-                        &self.plugin_switches,
-                        self.workspace_context,
-                    );
+                    .prepare(&self.roots, &authorized, &tool_keys, &self.plugin_switches);
                 if let Some(message) = catalog {
                     host.append(&[EventKind::UserMessage {
                         turn: event.turn(),
@@ -165,13 +153,9 @@ impl Capability for SkillCapability {
                         if injected.iter().any(|existing| existing == &name) {
                             continue;
                         }
-                        let Some(skill) = load_user_invocable_skill(
-                            host.cwd(),
-                            host.data_dir(),
-                            &self.roots,
-                            &available,
-                            &name,
-                        ) else {
+                        let Some(skill) =
+                            load_user_invocable_skill_in_roots(&self.roots, &available, &name)
+                        else {
                             continue;
                         };
                         injected.push(name.clone());

@@ -454,8 +454,9 @@ pub async fn open_root_session_with(
     let mut config = options.config.clone();
     config.tool_keys = tool_key_source(&options);
     config.identity_prompt = Some(KIND_IDENTITY.to_owned());
-    // Kind 没有工作目录、不读 ~/.agents：只留 data-dir/skills 和 bundled。
+    // Kind 没有工作目录、不读 ~/.agents：只留个人复制版、data-dir/skills 和 bundled。
     config.skill_roots = Vec::new();
+    config.skill_place = Some(tools::SkillPlace::Personal);
     config.instruction_roots = vec![options.data_dir.join("rules")];
     // 旧 e2e 回放脚本仍用相对路径；只在显式测试进程环境里放开，产品/真 key 仍是绝对路径。
     config.workspace_context = crate::e2e_legacy_mode();

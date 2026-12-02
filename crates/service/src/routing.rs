@@ -59,6 +59,24 @@ impl RootHost {
                         )),
                     }
                 }?;
+                // 结果卡「要求修改」带进输入框并发出：判这个任务最近一次 Attempt 需修正。
+                // 只在新受理时记；重复 requestId 不重复加（record_returned 本身也按 Attempt 去重）。
+                if !sent.duplicate {
+                    let mut modified = Vec::new();
+                    if let Some(card) = request.result_card.as_ref() {
+                        modified.push(card.task_id.as_str());
+                    }
+                    for card in &request.result_cards {
+                        modified.push(card.task_id.as_str());
+                    }
+                    for task_id in modified {
+                        crate::skill_usage::record_returned_for_task(
+                            &self.options.data_dir,
+                            task_id,
+                            skillstore::JudgedBy::User,
+                        );
+                    }
+                }
                 // 在项目页上跟 Kind 说话算「动过」：新消息被受理后推进 touched_at（D168、09 篇第 9 节）。
                 if !sent.duplicate
                     && let Some(project_id) = request

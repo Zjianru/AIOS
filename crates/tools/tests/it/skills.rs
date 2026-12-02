@@ -5,8 +5,8 @@ use std::sync::{Arc, LazyLock};
 
 use serde_json::{Value, json};
 use tools::{
-    SkillTool, Tool, ToolCall, ToolContext, ToolFuture, ToolResult, ToolSet, bundled_skills_for,
-    discover_skills,
+    SkillPlace, SkillTool, Tool, ToolCall, ToolContext, ToolFuture, ToolResult, ToolSet,
+    bundled_skills_for, discover_skills, skill_roots_for_place,
 };
 
 use crate::common::{run, session_context};
@@ -150,6 +150,52 @@ async fn skill_tool_loads_from_configured_root() {
         result.content.contains("Config body."),
         "{}",
         result.content
+    );
+}
+
+#[tokio::test]
+async fn personal_copy_shadows_origin_when_assembled_for_personal() {
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    write(
+        &data.path().join("skills/dup/SKILL.md"),
+        "---\nname: dup\ndescription: Origin.\n---\nORIGIN BODY\n",
+    );
+    write(
+        &data.path().join("skill-copies/personal/dup/SKILL.md"),
+        "---\nname: dup\ndescription: Personal.\n---\nPERSONAL BODY\n",
+    );
+    let roots = skill_roots_for_place(&SkillPlace::Personal, data.path(), &[]);
+    assert_eq!(
+        roots,
+        vec![
+            skillstore::personal_copies_root(data.path()),
+            skillstore::origins_root(data.path()),
+        ],
+        "个人根：复制版在前、原件在后"
+    );
+    let context = session_context(cwd.path(), data.path());
+    context.session().set_skill_roots(roots);
+
+    let result = load_skill("dup", &context).await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(
+        result.content.contains("PERSONAL BODY"),
+        "{}",
+        result.content
+    );
+    assert!(
+        !result.content.contains("ORIGIN BODY"),
+        "{}",
+        result.content
+    );
+    assert_eq!(
+        result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta["skill"]["name"].as_str()),
+        Some("dup"),
+        "加载结果带实际读到的技能身份（服务据此记用量）"
     );
 }
 

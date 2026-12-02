@@ -1,10 +1,10 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use skillstore::{
     ChangeAction, ChangeFrom, ChangeInput, JudgedBy, LocalRoot, Place, SkillStore, SkillStoreError,
-    UsageTarget, tree,
+    UsageTarget, copy_root, origins_root, personal_copies_root, skill_roots, tree,
 };
 
 fn write(path: &Path, bytes: &str) {
@@ -447,6 +447,71 @@ fn usage_dedupes_per_attempt_and_counts_returned_once() {
         .unwrap();
     assert_eq!(store.usage(&v1).unwrap().uses, 1);
     assert_eq!(store.usage(&v2).unwrap().uses, 1);
+}
+
+#[test]
+fn runtime_roots_follow_place_and_usage_targets_resolve_copies() {
+    let (data, store) = open_data();
+    let managed = data.path().join("skills");
+    write_skill(&managed, "foo", "Origin body.");
+    store
+        .register_local_origins(&[local_root(&managed, true)], 1_000)
+        .unwrap();
+
+    let project = "proj-1".to_owned();
+    let project_skills = data.path().join("proj/.agents/skills");
+    let configured = PathBuf::from("/configured/skills");
+    let project_roots = skill_roots(
+        &Place::Project(project.clone()),
+        data.path(),
+        Some(&project_skills),
+        std::slice::from_ref(&configured),
+    );
+    assert_eq!(
+        project_roots,
+        vec![
+            project_skills.clone(),
+            copy_root(data.path(), &Place::Project(project.clone())),
+            origins_root(data.path()),
+            configured,
+        ],
+        "项目根在前、项目复制版遮原件、配置根最后"
+    );
+    assert_eq!(
+        skill_roots(&Place::Personal, data.path(), None, &[]),
+        vec![personal_copies_root(data.path()), origins_root(data.path())],
+        "个人/Kind 只读个人复制版和原件"
+    );
+
+    let origin_target = store
+        .usage_target_for_path(&managed.join("foo/SKILL.md"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(origin_target, UsageTarget::origin("foo", 1));
+
+    let personal = store.create_copy("foo", Place::Personal, 1_100).unwrap();
+    assert_eq!(
+        store
+            .usage_target_for_path(&personal.content_path.join("SKILL.md"))
+            .unwrap(),
+        Some(UsageTarget::copy(personal.id.clone(), 1))
+    );
+    let project_copy = store
+        .create_copy("foo", Place::Project(project.clone()), 1_200)
+        .unwrap();
+    assert_eq!(
+        store
+            .usage_target_for_path(&project_copy.content_path.join("SKILL.md"))
+            .unwrap(),
+        Some(UsageTarget::copy(project_copy.id.clone(), 1))
+    );
+    assert!(
+        store
+            .usage_target_for_path(Path::new("/tmp/elsewhere/foo/SKILL.md"))
+            .unwrap()
+            .is_none(),
+        "不认识的根不记用量"
+    );
 }
 
 #[test]

@@ -243,13 +243,56 @@ struct Discovered {
     body: String,
 }
 
-/// 没有项目时的 skill 根：个人复制版在最前（同名遮蔽原件），再 <data-dir>/skills 和配置根。
+/// 这次运行按哪个 place 读技能：个人，还是某个项目。
+///
+/// 项目根要一起给（项目自己的 `.agents/skills` 在它下面），place 只决定复制版落在哪。
+/// 服务/T110 装配按角色和项目填它；CLI 等没有 place 的调用方保持旧默认。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillPlace {
+    Personal,
+    Project { id: String, root: Option<PathBuf> },
+}
+
+/// 没有项目时的 skill 根：个人复制版在最前（同名遮蔽原件），再 <data-dir>/skills。
 ///
 /// 复制版和原件都由 skillstore 管，这里只读目录；Kind 不读 `~/.agents/skills`，
-/// 那是项目角色用的登记根，不在这条路径里。
-fn workspace_roots(data_dir: &Path, configured: &[PathBuf]) -> Vec<PathBuf> {
+/// 那是项目角色用的登记根，不在这条路径里（D117）。
+fn workspace_roots(data_dir: &Path) -> Vec<PathBuf> {
+    skillstore::skill_roots(&skillstore::Place::personal(), data_dir, None, &[])
+}
+
+/// 按 place 取这次运行的完整 skill 根（顺序即遮蔽优先级）。
+///
+/// 项目 = 项目 `.agents/skills`、项目复制版、原件、配置根；
+/// 个人 = 个人复制版、原件（不读配置根，D117）。复制版同名遮住原件。
+pub fn skill_roots_for_place(
+    place: &SkillPlace,
+    data_dir: &Path,
+    configured: &[PathBuf],
+) -> Vec<PathBuf> {
+    match place {
+        SkillPlace::Personal => {
+            skillstore::skill_roots(&skillstore::Place::personal(), data_dir, None, &[])
+        }
+        SkillPlace::Project { id, root } => {
+            let project_skills = root.as_ref().map(|root| root.join(PROJECT_SKILLS));
+            skillstore::skill_roots(
+                &skillstore::Place::project(id.clone()),
+                data_dir,
+                project_skills.as_deref(),
+                configured,
+            )
+        }
+    }
+}
+
+/// 旧调用方的 skill 根：项目根/.agents/skills、<data-dir>/skills、配置根（去重、保序）。
+///
+/// 没有 place 的调用方（CLI、工具单测）仍用这条；服务和 T110 走 `skill_roots_for_place`。
+pub fn skill_roots(cwd: &Path, data_dir: &Path, configured: &[PathBuf]) -> Vec<PathBuf> {
+    let project_root = find_project_root(cwd);
     let mut roots = vec![
-        skillstore::personal_copies_root(data_dir),
+        project_root.join(PROJECT_SKILLS),
         skillstore::origins_root(data_dir),
     ];
     for root in configured {
@@ -260,16 +303,19 @@ fn workspace_roots(data_dir: &Path, configured: &[PathBuf]) -> Vec<PathBuf> {
     roots
 }
 
-/// 会话可用的 skill 根：项目根/.agents/skills、<data-dir>/skills、配置根（去重、保序）。
-pub fn skill_roots(cwd: &Path, data_dir: &Path, configured: &[PathBuf]) -> Vec<PathBuf> {
-    let project_root = find_project_root(cwd);
-    let mut roots = vec![project_root.join(PROJECT_SKILLS), data_dir.join("skills")];
-    for root in configured {
-        if !roots.contains(root) {
-            roots.push(root.clone());
+/// 从 cwd 向上找项目根（`.git` 所在）；没有就 None。
+pub fn project_root(cwd: &Path) -> Option<PathBuf> {
+    let mut current = cwd.to_path_buf();
+    loop {
+        if current.join(PROJECT_ROOT_MARKER).exists() {
+            return Some(current);
         }
+        let parent = current.parent()?;
+        if parent == current {
+            return None;
+        }
+        current = parent.to_path_buf();
     }
-    roots
 }
 
 /// 发现所有可用 skill（仅 model-invocable，供目录注入）。
@@ -321,6 +367,25 @@ fn discover_skill_catalog_with(
     }
 }
 
+/// 从一组已经排好序的运行时根发现目录（根的先后就是遮蔽顺序）。
+///
+/// 服务/T110 用 `skillstore::skill_roots` 算好根后走这条；这里不再从 cwd 猜项目或复制版。
+pub fn discover_skill_catalog_in_roots(
+    roots: &[PathBuf],
+    bundled: &[BundledSkill],
+) -> SkillDiscovery {
+    let (found, warnings, incomplete) = discover_roots(roots, bundled);
+    SkillDiscovery {
+        skills: found
+            .into_iter()
+            .filter(|found| found.summary.invocation.model_invocable)
+            .map(|found| found.summary)
+            .collect(),
+        warnings,
+        incomplete,
+    }
+}
+
 /// 按名字加载 skill 全文；名字非法、找不到、或模型不可调用都返回错误。
 pub fn load_skill(
     cwd: &Path,
@@ -350,11 +415,24 @@ fn load_skill_with(
     name: &str,
     include_project: bool,
 ) -> Result<SkillContent, ToolFailure> {
+    let roots = if include_project {
+        skill_roots(cwd, data_dir, configured)
+    } else {
+        workspace_roots(data_dir)
+    };
+    load_skill_in_roots(&roots, bundled, name)
+}
+
+/// 从一组已经排好序的根加载 skill 全文（服务/T110 直接用这个）。
+pub fn load_skill_in_roots(
+    roots: &[PathBuf],
+    bundled: &[BundledSkill],
+    name: &str,
+) -> Result<SkillContent, ToolFailure> {
     if !is_skill_name(name) {
         return Err(ToolFailure::plain(format!("invalid skill name \"{name}\"")));
     }
-    let (found, _warnings, _incomplete) =
-        discover(cwd, data_dir, configured, bundled, include_project);
+    let (found, _warnings, _incomplete) = discover_roots(roots, bundled);
     let Some(found) = found.into_iter().find(|found| found.summary.name == name) else {
         return Err(ToolFailure::plain(format!(
             "skill \"{name}\" is unknown or no longer available"
@@ -403,11 +481,24 @@ fn load_user_invocable_skill_with(
     name: &str,
     include_project: bool,
 ) -> Option<SkillContent> {
+    let roots = if include_project {
+        skill_roots(cwd, data_dir, configured)
+    } else {
+        workspace_roots(data_dir)
+    };
+    load_user_invocable_skill_in_roots(&roots, bundled, name)
+}
+
+/// 从一组已经排好序的根加载用户 `/name` 可调的 skill（服务/T110 直接用这个）。
+pub fn load_user_invocable_skill_in_roots(
+    roots: &[PathBuf],
+    bundled: &[BundledSkill],
+    name: &str,
+) -> Option<SkillContent> {
     if !is_skill_name(name) {
         return None;
     }
-    let (found, _warnings, _incomplete) =
-        discover(cwd, data_dir, configured, bundled, include_project);
+    let (found, _warnings, _incomplete) = discover_roots(roots, bundled);
     let found = found.into_iter().find(|found| found.summary.name == name)?;
     if !found.summary.invocation.user_invocable {
         return None;
@@ -515,14 +606,22 @@ fn discover(
     bundled: &[BundledSkill],
     include_project: bool,
 ) -> (Vec<Discovered>, Vec<SkillWarning>, bool) {
-    let mut found: BTreeMap<String, Discovered> = BTreeMap::new();
-    let mut warnings: Vec<SkillWarning> = Vec::new();
-    let mut incomplete = false;
     let roots = if include_project {
         skill_roots(cwd, data_dir, configured)
     } else {
-        workspace_roots(data_dir, configured)
+        workspace_roots(data_dir)
     };
+    discover_roots(&roots, bundled)
+}
+
+/// 从给定根发现 skill；根的顺序就是遮蔽顺序（先到的赢）。
+fn discover_roots(
+    roots: &[PathBuf],
+    bundled: &[BundledSkill],
+) -> (Vec<Discovered>, Vec<SkillWarning>, bool) {
+    let mut found: BTreeMap<String, Discovered> = BTreeMap::new();
+    let mut warnings: Vec<SkillWarning> = Vec::new();
+    let mut incomplete = false;
     for root in roots {
         let entries = match std::fs::read_dir(&root) {
             Ok(entries) => entries,
@@ -782,19 +881,7 @@ fn parse_skill(raw: &str) -> Result<ParsedSkill, String> {
 }
 
 fn find_project_root(cwd: &Path) -> PathBuf {
-    let mut current = cwd.to_path_buf();
-    loop {
-        if current.join(PROJECT_ROOT_MARKER).exists() {
-            return current;
-        }
-        let Some(parent) = current.parent() else {
-            return cwd.to_path_buf();
-        };
-        if parent == current {
-            return cwd.to_path_buf();
-        }
-        current = parent.to_path_buf();
-    }
+    project_root(cwd).unwrap_or_else(|| cwd.to_path_buf())
 }
 
 #[cfg(test)]

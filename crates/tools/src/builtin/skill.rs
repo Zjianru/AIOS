@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use crate::skills::{is_skill_name, load_skill, render_skill_content};
+use crate::skills::{SkillContent, is_skill_name, load_skill_in_roots, render_skill_content};
 use crate::{Tool, ToolCall, ToolContext, ToolFailure, ToolFuture, ToolResult};
 
 /// skill 加载工具。
@@ -50,14 +50,24 @@ impl Tool for SkillTool {
     ) -> ToolFuture<'a, ToolResult> {
         Box::pin(async move {
             match load(&call.arguments, context) {
-                Ok(content) => ToolResult::success(call.id, content),
+                Ok(skill) => {
+                    // 这条 meta 让服务的工具结果钩子能按实际读到的路径记用量
+                    // （项目复制版/个人复制版/原件各自的版本），正文照旧给模型。
+                    let meta = json!({
+                        "skill": {
+                            "name": skill.summary.name,
+                            "path": skill.summary.path.display().to_string(),
+                        }
+                    });
+                    ToolResult::success_with_meta(call.id, render_skill_content(&skill), meta)
+                }
                 Err(failure) => ToolResult::error(call.id, failure),
             }
         })
     }
 }
 
-fn load(arguments: &str, context: &ToolContext) -> Result<String, ToolFailure> {
+fn load(arguments: &str, context: &ToolContext) -> Result<SkillContent, ToolFailure> {
     let args: Value = serde_json::from_str(arguments)
         .map_err(|error| ToolFailure::plain(format!("arguments must be a JSON object: {error}")))?;
     let Some(object) = args.as_object() else {
@@ -75,12 +85,12 @@ fn load(arguments: &str, context: &ToolContext) -> Result<String, ToolFailure> {
             "skill loading requires a session data directory",
         ));
     };
-    let roots = context.session().skill_roots();
+    // 根由装配方按 place 算好（项目 = 项目根 + 项目复制版 + 原件；个人 = 个人复制版 + 原件）；
+    // 这里只按这个顺序找，不再从 cwd 猜。没配根的旧调用方（工具单测）退回旧默认。
+    let mut roots = context.session().skill_roots();
+    if roots.is_empty() {
+        roots = crate::skills::skill_roots(&context.cwd, data_dir, &[]);
+    }
     let bundled = context.session().bundled_skills();
-    let skill = if context.session().workspace_context() {
-        load_skill(&context.cwd, data_dir, &roots, &bundled, name)?
-    } else {
-        crate::skills::load_skill_without_project(&context.cwd, data_dir, &roots, &bundled, name)?
-    };
-    Ok(render_skill_content(&skill))
+    load_skill_in_roots(&roots, &bundled, name)
 }
