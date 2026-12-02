@@ -701,6 +701,20 @@ fn post_compaction_context(
         .sum();
     let instruction_tokens = estimate_message(&Message::user_text(instruction));
     let checkpoint_tokens = estimate_message(checkpoint);
+    // 两种「从这里/到这里总结」的摘要输入可能从中间开始（不含 system 和更早的
+    // checkpoint）；这些保留下来的消息会进下一轮请求，但不在摘要请求的实际 usage 里。
+    // 手工压缩的摘要输入已含 system，按消息 id 排除，不重复加。
+    let summarized: std::collections::HashSet<&str> = summary_input
+        .iter()
+        .map(|message| message.id.as_str())
+        .collect();
+    let retained_before: u64 = derived
+        .iter()
+        .filter(|(seq, message)| {
+            *seq < shadowed_range.start && !summarized.contains(message.id.as_str())
+        })
+        .map(|(_, message)| estimate_message(message))
+        .sum();
     let tail: u64 = derived
         .iter()
         .filter(|(seq, _)| *seq > shadowed_range.end)
@@ -714,7 +728,12 @@ fn post_compaction_context(
                 + usage.cache_creation_input_tokens.unwrap_or(0)
         },
     );
-    parts.used = Some(base.saturating_sub(removed + instruction_tokens) + checkpoint_tokens + tail);
+    parts.used = Some(
+        base.saturating_sub(removed + instruction_tokens)
+            + checkpoint_tokens
+            + retained_before
+            + tail,
+    );
     parts
 }
 
@@ -1323,6 +1342,56 @@ mod tests {
             compaction_retries: 0,
             max_overflow_retries: 0,
         }
+    }
+
+    /// 「从这里起总结」这类区间不从 1 开始的压缩：摘要请求没带更早的消息，但下一轮
+    /// 请求会带；压缩后 used 要把这段保留下来的量算进去。
+    #[test]
+    fn post_context_counts_messages_kept_before_a_partial_summary_range() {
+        let host = recording_host(test_policy());
+        let kept = Message::user_text("kept before the summary range");
+        let first = Message::user_text("first summarized message");
+        let second = Message::user_text("second summarized message");
+        let seqs = {
+            let mut store = host.store.lock().expect("测试 host 会话锁被毒化");
+            store
+                .append(&[
+                    EventKind::UserMessage {
+                        turn: 1,
+                        step: 1,
+                        message: kept.clone(),
+                    },
+                    EventKind::UserMessage {
+                        turn: 1,
+                        step: 2,
+                        message: first.clone(),
+                    },
+                    EventKind::UserMessage {
+                        turn: 1,
+                        step: 3,
+                        message: second.clone(),
+                    },
+                ])
+                .unwrap()
+        };
+        let checkpoint = Message::user_text("checkpoint");
+        let summary_input = vec![first, second];
+        let parts = post_compaction_context(
+            &host,
+            ShadowedRange {
+                start: seqs[1],
+                end: seqs[2],
+            },
+            &[seqs[1], seqs[2]],
+            &checkpoint,
+            &summary_input,
+            "instruction",
+            &None,
+        );
+        assert_eq!(
+            parts.used,
+            Some(estimate_schemas(&host) + estimate_message(&checkpoint) + estimate_message(&kept))
+        );
     }
 
     /// 阈值过但没有可压缩前缀（messages<3）：不能派发 Compaction 挂点（prune

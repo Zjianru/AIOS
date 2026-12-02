@@ -210,6 +210,7 @@ function BlockDetail({
 
 export function ContextPane() {
   const context = useKindStore((state) => state.context);
+  const contextEstimated = useKindStore((state) => state.contextEstimated);
   const model = useKindStore((state) => state.model.label);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const facts = barFactsOf(context);
@@ -340,7 +341,9 @@ export function ContextPane() {
       </div>
       <footer className="shrink-0 border-t border-line px-4 py-2 text-1 leading-4 text-ink-3">
         已用 <span className="brand-type tabular-nums">{formatExactTokens(facts.used)}</span>{' '}
-        是服务商报的，以它为准。要腾地方就压缩（输入框下的圈）。
+        {contextEstimated
+          ? '是压缩后按字数估的，Kind 下一次回答后换成服务商报的数。'
+          : '是服务商报的，以它为准。要腾地方就压缩（输入框下的圈）。'}
       </footer>
     </section>
   );

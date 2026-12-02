@@ -34,17 +34,20 @@ fn card_facts() -> Vec<CardFact> {
     ]
 }
 
+/// 卡选项里带这张卡的 callId：动作的 command_id 用它，同一会话的每张卡各有身份。
+pub(crate) const CARD_CALL_ID: &str = "cardCallId";
+
 /// 一张只有一个选项的压缩卡；工具和 propose_action 的 compact_thread 动作共用。
-pub(crate) fn card_meta() -> Value {
+pub(crate) fn card_meta(card_call_id: &str) -> Value {
     cards::card_meta(
         CARD_TITLE,
         CARD_BRIEF,
         vec![CardMetaOption {
             id: "compress".to_owned(),
             label: "现在压缩".to_owned(),
-            description: Some("和输入框下圆环里的「现在压缩」走同一条内核路径。".to_owned()),
+            description: Some("和输入框下圈里的「现在压缩」一样。".to_owned()),
             facts: card_facts(),
-            details: json!({}),
+            details: json!({ "cardCallId": card_call_id }),
         }],
     )
 }
@@ -75,7 +78,11 @@ impl Tool for CompactThreadTool {
             if !context.allows(COMPACT) {
                 return ToolResult::error(call.id, ToolFailure::plain("unknown tool"));
             }
-            ToolResult::success_with_meta(call.id, crate::propose::ACCEPTED_RESULT, card_meta())
+            ToolResult::success_with_meta(
+                call.id.clone(),
+                crate::propose::ACCEPTED_RESULT,
+                card_meta(&call.id),
+            )
         })
     }
 }
@@ -95,10 +102,36 @@ impl CompactThreadAction {
     }
 
     fn details_object(raw: &Value) -> Result<Value, String> {
-        if raw.is_null() || raw.as_object().is_some() {
-            Ok(json!({}))
-        } else {
-            Err("details 必须是对象".to_owned())
+        if raw.is_null() {
+            return Ok(json!({}));
+        }
+        let Some(object) = raw.as_object() else {
+            return Err("details 必须是对象".to_owned());
+        };
+        // 只留卡的身份；卡面由程序写，模型给的其他字段不进动作。
+        let call_id = object
+            .get(CARD_CALL_ID)
+            .and_then(Value::as_str)
+            .map(|id| Value::String(id.to_owned()));
+        Ok(call_id.map_or_else(|| json!({}), |id| json!({ "cardCallId": id })))
+    }
+
+    /// 卡动作的身份：带这张卡的 callId，同一会话里每张卡不共用。旧日志里的卡没有
+    /// callId，退回原来的身份，重复发仍只生效一次。
+    fn command_id(details: &Value, session: &str) -> String {
+        let call_id = details
+            .get(CARD_CALL_ID)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        match call_id {
+            Some(call_id) => format!(
+                "kind-compact-{}-{}-{}",
+                std::process::id(),
+                session,
+                call_id
+            ),
+            None => format!("kind-compact-{}-{}", std::process::id(), session),
         }
     }
 }
@@ -128,11 +161,8 @@ impl ActionKind for CompactThreadAction {
     ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
         Box::pin(async move {
             Self::details_object(details)?;
-            let command_id = format!(
-                "kind-compact-{}-{}",
-                std::process::id(),
-                host.info().session_id.as_deref().unwrap_or("root")
-            );
+            let command_id =
+                Self::command_id(details, host.info().session_id.as_deref().unwrap_or("root"));
             let response = host
                 .dispatch(Call::Compact(CompactRequest {
                     command_id: Some(command_id),
@@ -174,11 +204,16 @@ mod tests {
         let action = CompactThreadAction::new(PathBuf::from("/tmp"));
         assert_eq!(action.name(), COMPACT);
 
-        let card = card_meta();
+        let card = card_meta("call-test");
         let meta = &card["card"];
         assert_eq!(meta["title"], "现在压缩");
         assert_eq!(meta["options"][0]["id"], "compress");
         assert_eq!(meta["options"][0]["label"], "现在压缩");
+        assert_eq!(
+            meta["options"][0]["description"],
+            "和输入框下圈里的「现在压缩」一样。"
+        );
+        assert_eq!(meta["options"][0]["details"][CARD_CALL_ID], "call-test");
         assert!(
             meta["brief"]
                 .as_str()
@@ -200,6 +235,29 @@ mod tests {
         );
 
         assert_eq!(action.details(&json!({})).unwrap(), json!({}));
+        assert_eq!(
+            action
+                .details(&json!({ "cardCallId": "call-test" }))
+                .unwrap(),
+            json!({ "cardCallId": "call-test" })
+        );
         assert!(action.details(&json!([1])).is_err(), "details 只收对象");
+    }
+
+    /// 每张卡的动作身份跟着自己的 callId，不再同一会话共用一个 id。
+    #[test]
+    fn command_id_carries_the_card_call_id() {
+        let session = "session-1";
+        let first =
+            CompactThreadAction::command_id(&json!({ "cardCallId": "call-first" }), session);
+        let second =
+            CompactThreadAction::command_id(&json!({ "cardCallId": "call-second" }), session);
+        assert!(first.ends_with("-call-first"), "{first}");
+        assert!(second.ends_with("-call-second"), "{second}");
+        assert_ne!(first, second);
+        assert_ne!(
+            first,
+            format!("kind-compact-{}-{session}", std::process::id())
+        );
     }
 }

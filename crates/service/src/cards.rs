@@ -743,13 +743,16 @@ mod tests {
     #[test]
     fn compact_tool_card_maps_to_registered_action() {
         let meta: CardMeta =
-            serde_json::from_value(crate::compact_card::card_meta()["card"].clone())
+            serde_json::from_value(crate::compact_card::card_meta("call-test")["card"].clone())
                 .expect("压缩卡 meta");
         let args = proposal_args(crate::compact_card::COMPACT, "{}", &meta).expect("压缩卡参数");
         assert_eq!(args.options.len(), 1);
         assert_eq!(args.options[0].id, "compress");
         assert_eq!(args.options[0].action, crate::compact_card::COMPACT);
-        assert_eq!(args.options[0].details, serde_json::json!({}));
+        assert_eq!(
+            args.options[0].details,
+            serde_json::json!({ "cardCallId": "call-test" })
+        );
         let registry =
             ActionRegistry::settings(std::path::PathBuf::from("/tmp/s4-card-test"), None);
         assert!(

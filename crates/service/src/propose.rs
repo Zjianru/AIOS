@@ -110,9 +110,18 @@ impl ProposeActionTool {
                     kind.skill()
                 )));
             }
-            let details = kind
+            let mut details = kind
                 .details(&option.details)
                 .map_err(|reason| ToolFailure::plain(format!("Invalid details: {reason}")))?;
+            // 压缩卡同 CompactThreadTool 一样带这张卡的 callId：点卡的动作身份不共用。
+            if option.action == crate::compact_card::COMPACT
+                && let Some(object) = details.as_object_mut()
+            {
+                object.insert(
+                    crate::compact_card::CARD_CALL_ID.to_owned(),
+                    Value::String(call.id.clone()),
+                );
+            }
             let facts = kind.describe(&details, &env).map_err(|reason| {
                 ToolFailure::plain(format!("Cannot offer this option: {reason}"))
             })?;

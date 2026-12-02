@@ -686,6 +686,8 @@ export async function startKernelFixture(
       textRow(2, 1, '再来一句，准备压缩。', 20000);
     }
     summaryRow();
+    // 压缩后的下一次回答：给「换回服务商报的数」用。
+    textRow(3, 1, '压缩后的下一次回答。', 17000);
     replayFile = path.join(dataDir, 'replay-t112-compress.jsonl');
     await writeFile(
       replayFile,
