@@ -604,7 +604,8 @@ export async function startKernelFixture(
   }
   if (options.t112Compress) {
     // T112.S4：压缩卡/圈按钮。长回答把被替换那段撑到约 7k 估算 token；
-    // summary 的 usage 写 24000，压缩前的圈是 80%（窗口 30000），压缩后由内核按
+    // summary 的 usage 写 20000，压缩前的圈是 67%（窗口 30000）；24000 是自动压缩点，
+    // 不能停在那里做手动压缩（S5 起触发跟随服务商用量）。压缩后由内核按
     // 「实际用量 − 被替换估算 + checkpoint + tail」算出更小的数。
     const startedAt = Date.now();
     const cwd = await realpath(dataDir);
@@ -662,11 +663,11 @@ export async function startKernelFixture(
           shadowedRange: { start: 1, end: 1 },
           shadowedSeqs: [1],
           shadowedTokenCount: 1,
-          usage: { inputTokens: 24000, outputTokens: 5 },
+          usage: { inputTokens: 20000, outputTokens: 5 },
         },
       });
     };
-    textRow(1, 1, longText, 24000);
+    textRow(1, 1, longText, 20000);
     if (options.t112Compress === 'card') {
       const s = nextSeq();
       rows.push(
@@ -680,9 +681,9 @@ export async function startKernelFixture(
           startedAt + s * 10,
         ),
       );
-      textRow(2, 2, '卡在下面；点了才会压。', 24000);
+      textRow(2, 2, '卡在下面；点了才会压。', 20000);
     } else {
-      textRow(2, 1, '再来一句，准备压缩。', 24000);
+      textRow(2, 1, '再来一句，准备压缩。', 20000);
     }
     summaryRow();
     replayFile = path.join(dataDir, 'replay-t112-compress.jsonl');
