@@ -267,21 +267,29 @@ impl TaskRuntime {
                 // 才给「待你核」的卡状态（阶段仍由 task.stage 报待检查）。
                 // 交付时把当时的工作树定成一份（开始快照 vs 交付提交）：卡片、交付记录和
                 // 浮框都读这一份，读的时候不碰工作树；命令改的也算。
-                if report.state == ReportState::Ready
+                let capture_failure = if report.state == ReportState::Ready
                     && report.origin == ReportOrigin::Agent
                     && task.write_scope.is_some()
-                    && let Err(error) =
-                        crate::snapshot::capture_delivery(&self.data_dir, &task, &report.id)
                 {
-                    eprintln!("交付提交没定下来：{error}");
-                }
-                let diff = task.write_scope.as_ref().map(|_| {
+                    crate::snapshot::capture_delivery(&self.data_dir, &task, &report.id).err()
+                } else {
+                    None
+                };
+                let mut diff = task.write_scope.as_ref().map(|_| {
                     crate::snapshot::delivery_diff(&self.data_dir, &task, Some(&report.id), false)
                 });
-                if let Some(error) = diff
-                    .as_ref()
-                    .and_then(|diff| diff.summary.failure.as_deref())
+                // 交付记录没写进去：没有交付提交可读，不能悄悄退回当前工作树
+                // （那样卡上的数字会跟着工作树变）。照实说「改动没比出来」，并记 ops。
+                if let Some(error) = &capture_failure
+                    && let Some(diff) = diff.as_mut()
                 {
+                    diff.summary.failure = Some(error.clone());
+                    diff.summary.files.clear();
+                }
+                if let Some(error) = capture_failure.as_deref().or_else(|| {
+                    diff.as_ref()
+                        .and_then(|diff| diff.summary.failure.as_deref())
+                }) {
                     self.record_diff_failure(&task, report, error);
                 }
                 if let Some(scope) = crate::result_cards::write_scope_display(&task)
@@ -1104,7 +1112,11 @@ impl TaskRuntime {
             && task.write_scope.is_some()
             && let Err(error) = crate::snapshot::capture_delivery(&self.data_dir, &task, &id)
         {
-            eprintln!("交付提交没定下来：{error}");
+            // 写交付记录失败要进 ops（和「差异比不出来」同一条通道），不能只写 stderr：
+            // 运维日志里要查得到这次判断，页面也照实说「改动没比出来」。
+            if let Some(report) = task.reports.iter().find(|report| report.id == id) {
+                self.record_diff_failure(&task, report, &error);
+            }
         }
         self.fill_report_changed_count(task_id, attempt_id, &id);
         if matches!(

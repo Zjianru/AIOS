@@ -576,6 +576,22 @@ pub struct DeliveryDiff {
     pub view: Option<crate::protocol::TaskDeliveryDiff>,
 }
 
+/// 这份报告在影子仓库里有没有交付提交的引用。ref 在而 manifest 里没有记录，
+/// 说明记录没写进去；不能拿当前工作树冒充交付时的样子。
+fn delivery_ref_exists(snapshot: &RootSnapshot, report_id: &ReportId) -> bool {
+    if !snapshot.git_dir.exists() {
+        return false;
+    }
+    let mut command = git_dir_command(&snapshot.git_dir);
+    command.args([
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("refs/aios/delivery/{report_id}"),
+    ]);
+    command.output().is_ok_and(|output| output.status.success())
+}
+
 pub fn delivery_diff(
     data_dir: &Path,
     task: &Task,
@@ -606,6 +622,14 @@ pub fn delivery_diff(
                 }
             }
         }
+    } else if let Some(report_id) = report_id
+        && load_manifest(data_dir, task)
+            .iter()
+            .any(|snapshot| delivery_ref_exists(snapshot, report_id))
+    {
+        // 交付提交的引用在、manifest 里却没有这份报告的记录：记录没写进去（或写到
+        // 一半进程停了）。这时没有交付提交可读，不能拿当前工作树冒充交付时的样子。
+        summary.failure = Some(format!("报告 {report_id} 的交付记录没写进去，比不出来"));
     } else {
         // 旧报告没有交付提交：照旧拿开始快照和当前工作树比（读的时候碰工作树）。
         for snapshot in load_manifest(data_dir, task) {

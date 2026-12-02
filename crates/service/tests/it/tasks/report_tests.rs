@@ -1055,3 +1055,174 @@ async fn task_status_and_task_card_carry_effective_tools_and_recent_actions() {
         read.task.tools
     );
 }
+
+/// 交付记录写不进去（快照目录只读）：ops 记 phase=diff，结果卡和交付记录那一行
+/// 都是「改动没比出来」——不拿当前工作树冒充交付时的样子。
+#[tokio::test]
+async fn a_failed_delivery_record_write_is_recorded_and_says_the_diff_failed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = MockServer::start().await;
+    let router = Router::new();
+    mount(&server, &router).await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let monitor = monitor::Monitor::open(data.path()).expect("监控");
+    let host = open_host_with(&server, data.path(), cwd.path(), |options| {
+        options.append_hook_factory = Some(monitor.append_hook_factory());
+    })
+    .await;
+    host.task_runtime()
+        .expect("任务执行者")
+        .set_pump_paused(true);
+
+    // 两轮：第一轮只写文件、不交报告；用户说「交报告」后第二轮才 task_report。
+    router.push_thin(write_file_sse("call-w1", "target.py", "one\n"));
+    router.push_thin(crate::common::text_sse("写好了"));
+    router.push_thin(report_sse(2, "call-report", "ready", "改好了", None));
+    router.push_thin(crate::common::text_sse("done"));
+
+    // 任务拿根 Kind 会话：结果卡 relay 能落进根事件，这里读得到。
+    let kind_session = host.info().session_id.expect("根会话 id");
+    for reply in ["收到", "好", "嗯"] {
+        router.push_kind(crate::common::text_sse(reply));
+    }
+    let store = tasks_store(data.path());
+    let task = store
+        .create_task_with(
+            tasks::NewTask {
+                quote: Some("改一下".to_owned()),
+                quote_source: None,
+                kind_note: None,
+                authorized: None,
+                project_id: None,
+                cwd_source: None,
+                title: "改一下判重".to_owned(),
+                requirement: "把重复判断改成按 url".to_owned(),
+                dod: "同一个 url 只留一条".to_owned(),
+                cwd: cwd.path().to_path_buf(),
+                conversation: tasks::ConversationId::new(kind_session.as_str()),
+                model: tasks::ModelChoice {
+                    connection: "deepseek".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    effort_wanted: "high".to_owned(),
+                },
+                tools: service::THIN_WRITE_TOOLS.map(str::to_owned).to_vec(),
+            },
+            tasks::TaskPolicy {
+                write_scope: Some("target.py".to_owned()),
+                worktree: false,
+                bash: false,
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+    host.task_runtime()
+        .expect("任务执行者")
+        .set_pump_paused(false);
+    wait_until("第一轮写到 target.py", || {
+        cwd.path().join("target.py").is_file()
+    })
+    .await;
+    wait_until("第一轮结束", || {
+        store
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_attempt().cloned())
+            .is_some_and(|attempt| session_turn_ended(data.path(), &attempt))
+    })
+    .await;
+    let snapshot_dir = data
+        .path()
+        .join("tasks")
+        .join(task.id.as_str())
+        .join("snapshot");
+    assert!(
+        snapshot_dir.join("roots.json").is_file(),
+        "开始快照先拍出来，才有交付提交可拍"
+    );
+    std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    host.dispatch(Call::TaskSay(TaskSayRequest {
+        task_id: task.id.as_str().to_owned(),
+        text: "交报告".to_owned(),
+        pastes: Vec::new(),
+        attachments: Vec::new(),
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+    }))
+    .await
+    .expect("让任务交报告");
+    wait_until("ready relay", || {
+        relay_messages(&crate::common::read_root_events(data.path()))
+            .iter()
+            .any(|(_, body)| body["state"] == "ready" && body["task"]["id"] == task.id.as_str())
+    })
+    .await;
+    std::fs::set_permissions(&snapshot_dir, std::fs::Permissions::from_mode(0o755)).ok();
+
+    let (_, body) = relay_messages(&crate::common::read_root_events(data.path()))
+        .into_iter()
+        .find(|(_, body)| body["state"] == "ready" && body["task"]["id"] == task.id.as_str())
+        .expect("ready relay");
+    assert_eq!(body["changed_line"], "改动没比出来", "{body}");
+    assert_eq!(body["changed"], serde_json::json!([]), "{body}");
+
+    let stored = store.task(&task.id).unwrap().unwrap();
+    let record = service::delivery_for(data.path(), &stored, None).expect("有交付记录");
+    assert_eq!(
+        record.what.changed_line.as_deref(),
+        Some("改动没比出来"),
+        "记录没写进去就不能拿当前工作树冒充交付时的样子"
+    );
+
+    host.shutdown().await;
+    monitor.shutdown();
+
+    let records = monitor_records(data.path());
+    let failed: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["attributes"]["telemetry.op"] == "aios.sandbox.snapshot_failed")
+        .collect();
+    assert_eq!(
+        failed.len(),
+        2,
+        "报告和 relay 两处写失败都要记 ops：{records:?}"
+    );
+    for record in &failed {
+        assert_eq!(
+            record["attributes"]["aios.sandbox.phase"], "diff",
+            "{record}"
+        );
+        assert_eq!(record["attributes"]["aios.task.id"], task.id.as_str());
+        assert!(
+            record["body"]["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{record}"
+        );
+    }
+}
+
+fn monitor_records(data: &Path) -> Vec<Value> {
+    let dir = data.join("monitor");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "jsonl") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                records.push(value);
+            }
+        }
+    }
+    records
+}
