@@ -185,6 +185,10 @@ pub struct AgentConfig {
     pub instruction_boundary: Option<PathBuf>,
     /// 用户级 skill 根目录；Agent 还会固定加入 <data-dir>/skills。默认 ~/.agents/skills。
     pub skill_roots: Vec<PathBuf>,
+    /// 这次运行按哪个 place 读技能。None = 旧默认（项目 .agents/skills + data-dir + 配置根）；
+    /// Some(Personal) = 个人复制版 + 原件；Some(Project) = 项目根 + 项目复制版 + 原件 + 配置根。
+    /// 服务按任务项目填；CLI/低层测试不填。
+    pub skill_place: Option<tools::SkillPlace>,
     /// 这一步允许的工具名（任务授权 ∩ 基础工具表）；None = 不按授权收紧（Kind/CLI）。
     /// 每步求值一次：任务授权在运行中变了，下一步就按新名单拼工具表和技能目录（D191）。
     pub authorized_tools: Option<AuthorizedTools>,
@@ -295,6 +299,7 @@ impl Default for AgentConfig {
                 .as_ref()
                 .map(|home| vec![home.join("skills")])
                 .unwrap_or_default(),
+            skill_place: None,
             authorized_tools: None,
             bundled_skills: Vec::new(),
             tool_keys: tools::ToolKeySource::none(),

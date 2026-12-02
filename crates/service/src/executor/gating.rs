@@ -872,6 +872,23 @@ impl TaskRuntime {
                     GateConclusion::NeedsFix => "你判了需修正",
                     GateConclusion::Undetermined => "未确定",
                 };
+                // 门判需修正：给被把关任务交出候选的那个 Attempt 记打回（同一 Attempt 一次）。
+                if outcome.verdict.conclusion == GateConclusion::NeedsFix
+                    && !outcome.duplicate
+                    && let Some(guarded) = self
+                        .store
+                        .task(&gate_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|gate| gate.needs.first().map(|need| need.from.clone()))
+                {
+                    crate::skill_usage::record_returned_for_report(
+                        &self.data_dir,
+                        guarded.as_str(),
+                        outcome.verdict.candidate.report_id.as_str(),
+                        skillstore::JudgedBy::Gate,
+                    );
+                }
                 Ok(GateJudgeResponse {
                     verdict: Some(GateVerdictView {
                         gate_report: outcome.verdict.gate_report.as_str().to_owned(),
@@ -1042,7 +1059,7 @@ impl TaskRuntime {
                 undetermined.unwrap_or_else(|| "没跑完".to_owned())
             ),
         };
-        if let Err(error) = self.store.record_program_gate_result(
+        match self.store.record_program_gate_result(
             &gate_id,
             attempt_id,
             summary,
@@ -1050,7 +1067,21 @@ impl TaskRuntime {
             conclusion,
             Self::now(),
         ) {
-            eprintln!("程序门 {gate_id} 的结果没写进任务库：{error}");
+            Ok(_) if conclusion == GateConclusion::NeedsFix => {
+                // 程序门判需修正：同样给被把关任务的候选 Attempt 记打回。
+                if let Some(need) = task.needs.first()
+                    && let Some(handoff) = need.handoff.as_ref()
+                {
+                    crate::skill_usage::record_returned_for_report(
+                        &self.data_dir,
+                        need.from.as_str(),
+                        handoff.report_id.as_str(),
+                        skillstore::JudgedBy::Gate,
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("程序门 {gate_id} 的结果没写进任务库：{error}"),
         }
         self.wake();
     }

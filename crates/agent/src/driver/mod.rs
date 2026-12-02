@@ -371,17 +371,18 @@ impl Inner {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let (session_events, _) = broadcast::channel(SESSION_EVENT_CHANNEL_CAPACITY);
         let instruction_roots = config.instruction_roots.clone();
-        let skill_roots = config.skill_roots.clone();
+        // 运行时根按 place 一次算好：项目 = 项目根 + 项目复制版 + 原件 + 配置根；
+        // 个人/Kind = 个人复制版 + 原件。没有 place 的旧调用方保持原默认。
+        let skill_roots = match config.skill_place.as_ref() {
+            Some(place) => tools::skill_roots_for_place(place, &data_dir, &config.skill_roots),
+            None => tools::skill_roots(&cwd, &data_dir, &config.skill_roots),
+        };
         let tool_keys = config.tool_keys.clone();
         let policy_prompt = config.policy_prompt.clone();
         let spill_max_inline_tokens = config.spill_max_inline_tokens;
         let workspace_context = config.workspace_context;
         let absolute_paths_only = config.absolute_paths_only;
-        tool_session.set_skill_roots(if config.workspace_context {
-            skill_roots.clone()
-        } else {
-            Vec::new()
-        });
+        tool_session.set_skill_roots(skill_roots.clone());
         tool_session.set_absolute_paths_only(absolute_paths_only);
         tool_session.set_workspace_context(config.workspace_context);
         tool_session.set_bundled_skills(config.bundled_skills.clone());
@@ -551,7 +552,6 @@ impl Inner {
                 instruction_roots,
                 skill_roots,
                 bundled_skills,
-                workspace_context,
                 authorized_tools: config.authorized_tools.clone(),
                 plugin_switches,
                 fixed_block: fixed_block_state,

@@ -120,6 +120,7 @@ mod skill_import;
 mod skill_merge;
 mod skill_read;
 mod skill_upstream;
+mod skill_usage;
 mod skill_write;
 pub(crate) mod snapshot;
 mod status;

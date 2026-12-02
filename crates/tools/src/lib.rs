@@ -49,11 +49,13 @@ pub use session::{
 };
 pub use skills::{
     BundledSkill, SKILL_FILE, SkillContent, SkillDiscovery, SkillFrontmatter, SkillInvocation,
-    SkillSummary, SkillWarning, bundled_skills, bundled_skills_for, catalog_description,
-    discover_skill_catalog, discover_skill_catalog_without_project, discover_skills,
-    invoked_skill_names, is_skill_name, load_skill, load_skill_without_project,
-    load_user_invocable_skill, load_user_invocable_skill_without_project, parse_skill_frontmatter,
-    render_skill_content, skill_roots,
+    SkillPlace, SkillSummary, SkillWarning, bundled_skills, bundled_skills_for,
+    catalog_description, discover_skill_catalog, discover_skill_catalog_in_roots,
+    discover_skill_catalog_without_project, discover_skills, invoked_skill_names, is_skill_name,
+    load_skill, load_skill_in_roots, load_skill_without_project, load_user_invocable_skill,
+    load_user_invocable_skill_in_roots, load_user_invocable_skill_without_project,
+    parse_skill_frontmatter, project_root, render_skill_content, skill_roots,
+    skill_roots_for_place,
 };
 pub use spill::{SpillRef, bound_result, estimate_text_tokens};
 

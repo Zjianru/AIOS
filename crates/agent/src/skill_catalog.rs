@@ -6,11 +6,11 @@
 //! 非法 skill 的发现警告由 tools 返回，能力层去重后打到 stderr（AIOS 暂无 logger 面，T006.17）。
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::warn::warn;
 use model::{Message, MessageSource, SkillCatalogEntry};
-use tools::{BundledSkill, ToolKey, catalog_description, discover_skill_catalog};
+use tools::{BundledSkill, ToolKey, catalog_description, discover_skill_catalog_in_roots};
 
 /// 会话里的 skill 目录状态：上次发布的 identity + 已记录的警告（去重）。
 #[derive(Debug, Default)]
@@ -58,24 +58,18 @@ impl SkillCatalogState {
     /// 留一句为什么、该让用户去哪里填。
     pub fn prepare(
         &mut self,
-        cwd: &Path,
-        data_dir: &Path,
         skill_roots: &[PathBuf],
         bundled: &[BundledSkill],
         tool_keys: &BTreeSet<ToolKey>,
         plugin_switches: &tools::PluginSwitches,
-        workspace_context: bool,
     ) -> Option<Message> {
         let available: Vec<BundledSkill> = bundled
             .iter()
             .copied()
             .filter(|skill| skill.available(tool_keys, plugin_switches))
             .collect();
-        let discovery = if workspace_context {
-            discover_skill_catalog(cwd, data_dir, skill_roots, &available)
-        } else {
-            tools::discover_skill_catalog_without_project(cwd, data_dir, &[], &available)
-        };
+        // 根由装配方按 place 算好；这里只按顺序发现，不再从 cwd 猜项目/复制版。
+        let discovery = discover_skill_catalog_in_roots(skill_roots, &available);
         for warning in &discovery.warnings {
             // 警告文案在 tools 层已按 DSH skill-filesystem 的 logger.warn 形状生成
             // （`skill file <path> ignored: <reason>` 等），这里只做去重与落 stderr。
@@ -287,7 +281,6 @@ mod tests {
 
     #[tokio::test]
     async fn current_text_stays_the_first_full_catalog_on_updates() {
-        let data = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let roots = cwd.path().join("skills");
         std::fs::create_dir_all(roots.join("one")).unwrap();
@@ -299,13 +292,10 @@ mod tests {
         let mut state = SkillCatalogState::default();
         let first = state
             .prepare(
-                cwd.path(),
-                data.path(),
                 std::slice::from_ref(&roots),
                 &[],
                 &BTreeSet::new(),
                 &tools::PluginSwitches::new(),
-                true,
             )
             .expect("首次发布");
         let first_text = state.current_text().expect("完整目录");
@@ -326,13 +316,10 @@ mod tests {
         .unwrap();
         let update = state
             .prepare(
-                cwd.path(),
-                data.path(),
                 &[roots],
                 &[],
                 &BTreeSet::new(),
                 &tools::PluginSwitches::new(),
-                true,
             )
             .expect("目录更新");
         assert!(

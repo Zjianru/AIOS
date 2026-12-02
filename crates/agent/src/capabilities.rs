@@ -378,8 +378,6 @@ pub(crate) struct CapabilityStates {
     pub skill_roots: Vec<PathBuf>,
     /// 程序自带的 skill 来源（产品装配填；排在用户根后面）。
     pub bundled_skills: Vec<tools::BundledSkill>,
-    /// Kind 无工作目录：skill 目录不扫项目 .agents/skills。
-    pub workspace_context: bool,
     /// 每步求值的授权工具名单；None = 不按能力授权收紧。
     pub authorized_tools: Option<crate::AuthorizedTools>,
     /// 插件开关：Office skill 插件关着时整份不进目录。
@@ -420,7 +418,6 @@ impl CapabilityRegistry {
                     states.bundled_skills,
                     states.plugin_switches,
                 ),
-                states.workspace_context,
                 states.authorized_tools,
             )),
             Box::new(TodoCapability),

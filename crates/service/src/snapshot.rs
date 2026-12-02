@@ -3,7 +3,8 @@
 //! GIT_DIR 放在任务自己的 AIOS 数据目录下（data/tasks/<id>/snapshot/<root hash>.git），
 //! 工作树指向任务的世界的各个根；不碰项目自己的 .git。任务开始时拍一次；交付时用
 //! 一次性 index `write-tree` + `commit-tree` 把当时的工作树定成「交付提交」，按报告 id
-//! 记进 manifest。那一行数字、提醒行、交付记录和浮框都拿「开始快照 vs 交付提交」比，
+//! 记进 manifest，并用 `refs/aios/delivery/<报告 id>` 挂住（不然它会作为不可达对象被
+//! git 自动清理删掉）。那一行数字、提醒行、交付记录和浮框都拿「开始快照 vs 交付提交」比，
 //! 读的时候不碰工作树，命令改的也算；没有交付提交的旧报告照旧拿开始快照和当前工作树比。
 //! 被 git 忽略的文件不进快照；Office 这类文件只记「改了」（不逐行比）。
 
@@ -509,7 +510,8 @@ pub fn capture_delivery(data_dir: &Path, task: &Task, report_id: &ReportId) -> R
     write_delivery(data_dir, task, report_id, roots, failure)
 }
 
-/// 一个根的交付提交：当前工作树 → 一次性 index → tree → 以开始 commit 为父的 commit。
+/// 一个根的交付提交：当前工作树 → 一次性 index → tree → 以开始 commit 为父的 commit，
+/// 再用 refs/aios/delivery/<报告 id> 把它挂住。
 fn delivery_commit(snapshot: &RootSnapshot, report_id: &ReportId) -> Result<String, String> {
     let index = scratch_index(&snapshot.git_dir);
     drop(std::fs::remove_file(&index));
@@ -527,7 +529,18 @@ fn delivery_commit(snapshot: &RootSnapshot, report_id: &ReportId) -> Result<Stri
             "-m",
             &format!("task delivery {report_id}"),
         ]);
-        run(&mut commit)
+        let commit = run(&mut commit)?;
+        // 交付提交的父是开始快照，不在 HEAD 链上：没有引用就是不可达对象，git 的
+        // 自动清理会把两周前的它删掉，旧卡浮框就变成「改动没比出来」。按报告 id
+        // 挂一条 ref，读侧照旧只认 manifest；这条 ref 只为让交付提交活下来。
+        let mut reference = git_dir_command(&snapshot.git_dir);
+        reference.args([
+            "update-ref",
+            &format!("refs/aios/delivery/{report_id}"),
+            &commit,
+        ]);
+        run(&mut reference)?;
+        Ok(commit)
     })();
     drop(std::fs::remove_file(&index));
     commit
@@ -563,6 +576,22 @@ pub struct DeliveryDiff {
     pub view: Option<crate::protocol::TaskDeliveryDiff>,
 }
 
+/// 这份报告在影子仓库里有没有交付提交的引用。ref 在而 manifest 里没有记录，
+/// 说明记录没写进去；不能拿当前工作树冒充交付时的样子。
+fn delivery_ref_exists(snapshot: &RootSnapshot, report_id: &ReportId) -> bool {
+    if !snapshot.git_dir.exists() {
+        return false;
+    }
+    let mut command = git_dir_command(&snapshot.git_dir);
+    command.args([
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("refs/aios/delivery/{report_id}"),
+    ]);
+    command.output().is_ok_and(|output| output.status.success())
+}
+
 pub fn delivery_diff(
     data_dir: &Path,
     task: &Task,
@@ -593,6 +622,14 @@ pub fn delivery_diff(
                 }
             }
         }
+    } else if let Some(report_id) = report_id
+        && load_manifest(data_dir, task)
+            .iter()
+            .any(|snapshot| delivery_ref_exists(snapshot, report_id))
+    {
+        // 交付提交的引用在、manifest 里却没有这份报告的记录：记录没写进去（或写到
+        // 一半进程停了）。这时没有交付提交可读，不能拿当前工作树冒充交付时的样子。
+        summary.failure = Some(format!("报告 {report_id} 的交付记录没写进去，比不出来"));
     } else {
         // 旧报告没有交付提交：照旧拿开始快照和当前工作树比（读的时候碰工作树）。
         for snapshot in load_manifest(data_dir, task) {
