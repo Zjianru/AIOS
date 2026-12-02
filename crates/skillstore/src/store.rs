@@ -972,8 +972,9 @@ impl SkillStore {
 
     /// 一个已加载技能的入口文件实际落在哪一版（原件/个人复制版/项目复制版）。
     ///
-    /// 只认 skillstore 自己管的三个根；项目 `.agents/skills`、配置根、自带 skill 不记用量。
-    /// 复制版取库里当前的版本号——加载和记用量在同一步里，版本不会中途换。路径不认识就 None。
+    /// 认 skillstore 管的原件/复制版，以及登记过的外部只读原件（如 `~/.agents/skills`）；
+    /// 项目自己的 `.agents/skills`、自带 skill 不记用量。复制版取库里当前的版本号——
+    /// 加载和记用量在同一步里，版本不会中途换。路径不认识就 None。
     pub fn usage_target_for_path(
         &self,
         path: &Path,
@@ -1018,6 +1019,13 @@ impl SkillStore {
             return Ok(self
                 .origin(origin_id)?
                 .map(|origin| UsageTarget::origin(origin.id, origin.version)));
+        }
+        // 外部只读根（如 ~/.agents/skills）登记的原件按登记的内容路径精确对上才算；
+        // 项目自己的 .agents/skills 没登记，不在这里，也不记用量。
+        for origin in self.list_origins()? {
+            if origin.content_path == base {
+                return Ok(Some(UsageTarget::origin(origin.id, origin.version)));
+            }
         }
         Ok(None)
     }

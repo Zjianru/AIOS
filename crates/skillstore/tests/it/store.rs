@@ -505,6 +505,18 @@ fn runtime_roots_follow_place_and_usage_targets_resolve_copies() {
             .unwrap(),
         Some(UsageTarget::copy(project_copy.id.clone(), 1))
     );
+    let external = tempfile::tempdir().unwrap();
+    write_skill(external.path(), "bar", "External body.");
+    store
+        .register_local_origins(&[local_root(external.path(), false)], 1_300)
+        .unwrap();
+    assert_eq!(
+        store
+            .usage_target_for_path(&external.path().join("bar/SKILL.md"))
+            .unwrap(),
+        Some(UsageTarget::origin("bar", 1)),
+        "外部只读根登记的原件也记在这一版上"
+    );
     assert!(
         store
             .usage_target_for_path(Path::new("/tmp/elsewhere/foo/SKILL.md"))
