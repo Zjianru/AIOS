@@ -675,6 +675,76 @@ fn delivery_diff_is_frozen_at_the_delivery_commit() {
         record.what.changed.as_deref(),
         Some(&["a.txt".to_owned()][..])
     );
+
+    // 交付提交由 refs/aios/delivery/<报告 id> 挂着：影子仓库 gc --prune=now 之后，
+    // 浮框和交付记录那一行都不变（git 的自动清理清不掉有引用的对象）。
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            dir.path()
+                .join("tasks")
+                .join(task.id.as_str())
+                .join("snapshot")
+                .join("roots.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let delivery = &manifest["deliveries"][report_id.as_str()];
+    assert!(delivery["failure"].is_null(), "{delivery}");
+    let roots = delivery["roots"].as_array().unwrap();
+    assert!(!roots.is_empty());
+    let mut commits = Vec::new();
+    for root in roots {
+        let git_dir = Path::new(root["gitDir"].as_str().unwrap()).to_path_buf();
+        let commit = root["commit"].as_str().unwrap().to_owned();
+        let ref_name = format!("refs/aios/delivery/{report_id}");
+        let output = git_in(&git_dir, &["rev-parse", "--verify", &ref_name]);
+        assert!(
+            output.status.success(),
+            "交付提交没有引用：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            commit,
+            "引用要指着 manifest 里记的那份交付提交"
+        );
+        commits.push((git_dir, commit));
+    }
+    for (git_dir, commit) in &commits {
+        let output = git_in(git_dir, &["gc", "--prune=now"]);
+        assert!(
+            output.status.success(),
+            "gc 失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = git_in(git_dir, &["cat-file", "-t", commit]);
+        assert!(
+            output.status.success(),
+            "gc 之后交付提交不在了：{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "commit");
+    }
+    let after_gc = crate::snapshot::delivery_diff(dir.path(), &task, Some(&report_id), true);
+    assert_eq!(after_gc, before, "gc 后浮框还是交付时那一份");
+    let record = delivery_for(dir.path(), &task, None).expect("有交付记录");
+    assert_eq!(
+        record.what.changed_line.as_deref(),
+        Some("改了 1 个文件 +1 −0"),
+        "gc 后交付记录那一行不变"
+    );
+}
+
+fn git_in(git_dir: &Path, args: &[&str]) -> std::process::Output {
+    std::process::Command::new("git")
+        .current_dir(git_dir)
+        .env("GIT_DIR", git_dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 #[test]
