@@ -377,7 +377,7 @@ impl RootHost {
                 let tasks = self.task_runtime().map(|runtime| runtime.store().as_ref());
                 crate::team_surface::read(
                     &self.options.data_dir,
-                    self.projects().map(|store| store.as_ref()),
+                    self.projects().map(std::sync::Arc::as_ref),
                     tasks,
                     request,
                 )
@@ -586,7 +586,7 @@ impl RootHost {
         &self,
         request: crate::protocol::TeamActionRequest,
     ) -> Result<crate::protocol::TeamActionResponse, ServiceError> {
-        let projects = self.projects().map(|store| store.as_ref());
+        let projects = self.projects().map(std::sync::Arc::as_ref);
         let data_dir = &self.options.data_dir;
         let response = match request.action.trim() {
             "" | "onboard" => crate::team_surface::onboard(data_dir, projects, request)?,

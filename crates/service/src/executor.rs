@@ -4255,7 +4255,7 @@ impl TaskRuntime {
                 role,
                 &tools,
                 &tool_keys,
-                self.projects.as_ref().map(|store| store.as_ref()),
+                self.projects.as_deref(),
             ) {
                 missing.push(missing_item(problem));
             }

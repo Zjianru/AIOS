@@ -346,10 +346,12 @@ impl ActionKind for TeamOnboardDraftAction {
     ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
         Box::pin(async move {
             let details = draft_request(details)?;
-            let mut request = crate::protocol::TeamActionRequest::default();
-            request.action = "onboard-draft".to_owned();
-            request.request_id = details.request_id;
-            request.role_id = Some(details.role_id);
+            let request = crate::protocol::TeamActionRequest {
+                action: "onboard-draft".to_owned(),
+                request_id: details.request_id,
+                role_id: Some(details.role_id),
+                ..Default::default()
+            };
             let response = host
                 .team_action(request)
                 .map_err(|error| error.to_string())?;
@@ -408,10 +410,12 @@ impl ActionKind for TeamDiscardAction {
     ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
         Box::pin(async move {
             let details = draft_request(details)?;
-            let mut request = crate::protocol::TeamActionRequest::default();
-            request.action = "discard-draft".to_owned();
-            request.request_id = details.request_id;
-            request.role_id = Some(details.role_id);
+            let request = crate::protocol::TeamActionRequest {
+                action: "discard-draft".to_owned(),
+                request_id: details.request_id,
+                role_id: Some(details.role_id),
+                ..Default::default()
+            };
             let response = host
                 .team_action(request)
                 .map_err(|error| error.to_string())?;
