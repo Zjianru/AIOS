@@ -51,10 +51,11 @@ const pageExceptions = [
   ['src/pages/read/ReadScene.tsx', '（原型里只做样子）', '阅读页接真数据时删'],
   ['src/pages/read/ReadScene.tsx', '（原型用色块占位）', '阅读页接真数据时删'],
   ['src/pages/read/ReadScene.tsx', '（原型用骨架占位；真实实现用保真渲染）', '阅读页接真数据时删'],
-  ['src/pages/flow/FlowStepPanel.tsx', 'cron 的接下来几次在产品里按表达式算。', '起点 5 次改 flow-check 时删'],
 ];
 const pageHits = [];
 const pageSkipped = [];
+// 例外只在还匹配得到时有效；一处都没匹配上说明句子删了/改了，例外成了过期豁免。
+const pageExceptionHits = new Set();
 function stripComments(text) {
   return text
     .replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '))
@@ -81,6 +82,7 @@ function walkPages(target) {
         ([file, sentence]) => file === normalised && line.includes(sentence),
       );
       if (exception) {
+        pageExceptionHits.add(pageExceptions.indexOf(exception));
         pageSkipped.push(`${normalised}:${index + 1}（${exception[2]}）`);
       } else {
         pageHits.push(`${normalised}:${index + 1}: ${word}`);
@@ -98,7 +100,14 @@ if (pageSkipped.length > 0) {
   console.log('页面字符串例外：');
   for (const line of pageSkipped) console.log('  ' + line);
 }
-if (hits.length > 0 || pageHits.length > 0) {
+const staleExceptions = pageExceptions.filter((_, index) => !pageExceptionHits.has(index));
+if (staleExceptions.length > 0) {
+  for (const [file, sentence, owner] of staleExceptions) {
+    console.error(`页面字符串例外没有匹配：${file}「${sentence}」（${owner}）`);
+  }
+  console.error(`页面字符串例外 ${staleExceptions.length} 条零匹配（应为 0；过期例外要删）`);
+}
+if (hits.length > 0 || pageHits.length > 0 || staleExceptions.length > 0) {
   if (hits.length > 0) {
     console.error(hits.join('\n'));
     console.error(`原型专属标记 ${hits.length} 处（应为 0）`);
