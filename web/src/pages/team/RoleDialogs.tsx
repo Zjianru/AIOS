@@ -262,7 +262,8 @@ export function SkillPicker({
     );
   };
 
-  const rows = (skills ?? []).filter((skill) => !current.has(skill.id));
+  // 只列能力页装了的技能/MCP；Kind 自己用的、默认角色带的（heldBy）不在这里配。
+  const rows = (skills ?? []).filter((skill) => !current.has(skill.id) && !skill.heldBy);
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
       <DialogContent className="max-h-[calc(100vh-2rem)] max-w-[520px] overflow-y-auto" data-kind="role-skill-picker">

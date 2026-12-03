@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {
   compactPrice, dayLabelOf, formatCacheHitPercent, formatDurationMs, formatDurationSeconds,
-  formatModelTokens, formatPercent, formatTokens,
+  formatModelTokens, formatPercent, formatTokens, recentUseTimeOf,
 } from '../src/lib/numbers.ts';
 
 // 占用：0 就是 0%；>0 但不到 1% 写「不到 1%」；其余四舍五入。
@@ -49,4 +49,10 @@ assert.equal(dayLabelOf(null, fixedNow), '');
 assert.equal(dayLabelOf(at(new Date(2026, 2, 1, 9, 5)), fixedNow), '今天 09:05');
 assert.equal(dayLabelOf(at(new Date(2026, 1, 28, 23, 59)), fixedNow), '昨天 23:59');
 assert.equal(dayLabelOf(at(new Date(2026, 1, 20, 8, 7)), fixedNow), '2月20日 08:07');
+
+// 能力页「最近用到」更早的只写日期（中间带空格），今天/昨天才带钟点。
+assert.equal(recentUseTimeOf(null, fixedNow), '');
+assert.equal(recentUseTimeOf(at(new Date(2026, 2, 1, 9, 4)), fixedNow), '今天 09:04');
+assert.equal(recentUseTimeOf(at(new Date(2026, 1, 28, 9, 4)), fixedNow), '昨天 09:04');
+assert.equal(recentUseTimeOf(at(new Date(2025, 10, 26, 9, 4)), fixedNow), '11 月 26 日');
 console.log('numbers.test.mjs: all assertions passed');

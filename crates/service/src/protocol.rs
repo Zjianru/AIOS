@@ -2638,6 +2638,37 @@ pub struct SkillRowView {
     /// Kind / 默认角色 自己用的；步骤候选要排除（.4 只给这一件事）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<String>,
+    /// 谁在用：角色当前版的技能 + 流程当前版的步骤技能，每次现算，不另存（D129）。
+    #[serde(default)]
+    pub used_by: SkillUsedByView,
+}
+
+/// 能力「谁在用」：角色和流程步骤两处；页面和 Kind 读同一份。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUsedByView {
+    #[serde(default)]
+    pub roles: Vec<SkillUsedByRoleView>,
+    #[serde(default)]
+    pub steps: Vec<SkillUsedByStepView>,
+}
+
+/// 一个角色在用：记 id 和现在的名字；改名后重读就是新名，角色没了照 id。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUsedByRoleView {
+    pub role_id: String,
+    pub role_name: String,
+}
+
+/// 流程的一步在用：流程 id/名字、步骤 id/名字，都取当前版。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillUsedByStepView {
+    pub flow_id: String,
+    pub flow_name: String,
+    pub step_id: String,
+    pub step_name: String,
 }
 
 /// 能力页：一个技能；place = origin / personal / project:<id>。
@@ -2692,6 +2723,9 @@ pub struct SkillReadView {
     /// Kind / 默认角色 自己用的；页面「给角色配上」和步骤候选都不列。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<String>,
+    /// 谁在用：角色当前版的技能 + 流程当前版的步骤技能，每次现算，不另存（D129）。
+    #[serde(default)]
+    pub used_by: SkillUsedByView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -2716,6 +2750,12 @@ pub struct SkillUseView {
     /// 这次 Attempt 的结果（done / fail / returned）；在跑的不列。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+    /// 谁做的（角色 id，取这次 Attempt 实际用的）；个人任务/默认角色为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    /// 角色现在的名字（改名后是新名）；角色没了照 id；默认角色写「默认角色」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -3166,7 +3206,10 @@ pub struct SkillFileReadView {
 ///   69 内只增：TeamRoleView 加入职日/履历/手上的事/
 ///   计数/用不了的技能（TeamRoleWorkView、TeamRoleStatsView、TeamSkillProblemView），
 ///   TeamRecentView 加交付摘要，TeamExperienceView 加来源任务标题，TeamActionRequest 加
-///   decidedBy（改版是谁定的）和 update/set-status 的新动作；SkillRowView/SkillReadView 加 heldBy。
+///   decidedBy（改版是谁定的）和 update/set-status 的新动作；SkillRowView/SkillReadView 加 heldBy；
+///   再加「谁在用」——SkillRowView/SkillReadView 的 usedBy（SkillUsedByView：roles 的
+///   roleId/roleName、steps 的 flowId/flowName/stepId/stepName，只增字段）和 SkillUseView 的
+///   roleId/roleName（最近用到第二行，只增可选字段）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。

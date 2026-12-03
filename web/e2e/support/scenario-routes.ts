@@ -117,6 +117,12 @@ export function t1104RouteFile(options: FixtureOptions): string | null {
   return null;
 }
 
+/** T110.5：能力页最近用到（两件任务，各自加载 demo 后报 ready）。 */
+export function t1105RouteFile(options: FixtureOptions): string | null {
+  if (options.t1105 === 'recents') return 't1105-routes-recents.json';
+  return null;
+}
+
 export function t1103RouteFile(options: FixtureOptions): string | null {
   if (options.t1103 === 'revise') return 't1103-routes-revise.json';
   if (options.t1103 === 'profile') return 't1103-routes.json';

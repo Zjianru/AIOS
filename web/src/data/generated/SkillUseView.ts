@@ -12,4 +12,12 @@ projectName?: string | null,
 /**
  * 这次 Attempt 的结果（done / fail / returned）；在跑的不列。
  */
-result?: string | null, };
+result?: string | null,
+/**
+ * 谁做的（角色 id，取这次 Attempt 实际用的）；个人任务/默认角色为空。
+ */
+roleId?: string | null,
+/**
+ * 角色现在的名字（改名后是新名）；角色没了照 id；默认角色写「默认角色」。
+ */
+roleName?: string | null, };

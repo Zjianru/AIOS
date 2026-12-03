@@ -25,7 +25,6 @@ import { Switch } from '@/components/ui/switch';
 import { useKindStore } from '@/pages/kind/kindStore';
 import { rulesRoute } from '@/pages/settings/RulesSettings';
 import type { Rule } from '@/data/generated/Rule';
-import type { TeamModelView } from '@/data/generated/TeamModelView';
 import type { TeamRoleView } from '@/data/generated/TeamRoleView';
 import type { TeamVersionView } from '@/data/generated/TeamVersionView';
 import { projectList, rulesRead } from '@/data/service';
@@ -52,6 +51,12 @@ import {
   workTime,
 } from './roleParts';
 import { mountRoleLive, useRoleStore } from './roleStore';
+import {
+  currentVersion,
+  profileOf,
+  reviseDetails,
+  type ProfileDraft,
+} from './roleRevise';
 import { useTeamStore } from './teamStore';
 
 const TABS = ['概况', '工作方式', '装备', '知识', '成长与版本', '履历'] as const;
@@ -59,79 +64,10 @@ type Tab = (typeof TABS)[number];
 
 const H3 = 'text-3 font-medium text-ink';
 
-interface ProfileDraft {
-  name: string;
-  color: string;
-  summary: string;
-  responsible: string;
-  how: string;
-  selfCheck: string;
-  notDo: string;
-  skills: string[];
-  model: TeamModelView | null;
-  writeFiles: boolean;
-  runCommands: boolean;
-  knowledge: TeamVersionView['knowledge'];
-  projectId: string | null;
-}
-
-function currentVersion(role: TeamRoleView | null): TeamVersionView | null {
-  if (!role || role.versions.length === 0) return null;
-  return role.versions[role.versions.length - 1];
-}
-
-function profileOf(version: TeamVersionView, role: TeamRoleView): ProfileDraft {
-  return {
-    name: version.name,
-    color: version.color,
-    summary: version.summary,
-    responsible: version.responsible,
-    how: version.how,
-    selfCheck: version.selfCheck,
-    notDo: version.notDo,
-    skills: version.skills,
-    model: version.model ?? null,
-    writeFiles: version.writeFiles,
-    runCommands: version.runCommands,
-    knowledge: version.knowledge,
-    projectId: role.projectId ?? null,
-  };
-}
-
 function decidedByLabel(value: string): string {
   if (value === 'kind-approved') return 'Kind 起草，你点头';
   if (value === 'onboarding') return '入职';
   return '你改的';
-}
-
-function modelLabel(model: TeamModelView | null): string {
-  if (!model) return '跟着 Kind';
-  return model.connection + ' · ' + model.model + (model.effort ? ' · 推理 ' + model.effort : '');
-}
-
-/** 页面上的自动差异：只说变了什么，不说为什么。 */
-function diffOf(before: TeamVersionView, after: ProfileDraft): string {
-  const parts: string[] = [];
-  if (after.name !== before.name) parts.push('名字改成「' + after.name + '」');
-  if (after.summary !== before.summary) parts.push('改了「一句话」');
-  if (after.responsible !== before.responsible) parts.push('改了「负责什么」');
-  if (after.how !== before.how) parts.push('改了「怎么做」');
-  if (after.selfCheck !== before.selfCheck) parts.push('改了「交付前自查」');
-  if (after.notDo !== before.notDo) parts.push('改了「不做什么」');
-  const addedSkills = after.skills.filter((skill) => !before.skills.includes(skill));
-  const removedSkills = before.skills.filter((skill) => !after.skills.includes(skill));
-  if (addedSkills.length) parts.push('加了技能' + addedSkills.map((skill) => '「' + skill + '」').join(''));
-  if (removedSkills.length) parts.push('去掉了技能' + removedSkills.map((skill) => '「' + skill + '」').join(''));
-  const beforeModel = modelLabel(before.model ?? null);
-  const afterModel = modelLabel(after.model);
-  if (beforeModel !== afterModel) parts.push('模型从「' + beforeModel + '」改成「' + afterModel + '」');
-  if (before.writeFiles !== after.writeFiles) parts.push(after.writeFiles ? '打开写文件' : '关上写文件');
-  if (before.runCommands !== after.runCommands) parts.push(after.runCommands ? '打开跑命令' : '关上跑命令');
-  const beforeKnowledge = before.knowledge.map((item) => item.materialId + ':' + item.mode).join(',');
-  const afterKnowledge = after.knowledge.map((item) => item.materialId + ':' + item.mode).join(',');
-  if (beforeKnowledge !== afterKnowledge) parts.push('改了资料');
-  if (parts.length === 0) parts.push('改档案');
-  return parts.join('；');
 }
 
 export function RoleScene({ id }: { id: string }) {
@@ -183,31 +119,12 @@ export function RoleScene({ id }: { id: string }) {
 
   const openRevise = (next: ProfileDraft) => {
     if (!role || !current) return;
-    const summary = diffOf(current, next);
-    const details = {
-      requestId: crypto.randomUUID(),
-      roleId: role.id,
-      expectedVersion: role.currentVersion,
-      name: next.name,
-      color: next.color,
-      summary: next.summary,
-      responsible: next.responsible,
-      how: next.how,
-      selfCheck: next.selfCheck,
-      notDo: next.notDo,
-      skills: next.skills,
-      model: next.model,
-      writeFiles: next.writeFiles,
-      runCommands: next.runCommands,
-      knowledge: next.knowledge,
-      projectId: next.projectId,
-      changeSummary: summary,
-      changeReason: '',
-      decidedBy: 'user',
-      originalWords: '',
-    };
     setWhy('');
-    setSave({ action: 'team_revise', title: '改' + next.name + '的档案', details });
+    setSave({
+      action: 'team_revise',
+      title: '改' + next.name + '的档案',
+      details: reviseDetails(role, current, next),
+    });
   };
 
   const openStatus = () => {
