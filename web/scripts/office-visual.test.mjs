@@ -1,6 +1,6 @@
 // 交付清单消费 office_create 的结构化 visualPages，不写死「未做视觉自检」。
 import assert from 'node:assert/strict';
-import { officeVisualsFromEvents, officeVisualsFromSteps, officeVisualLabel } from '../src/office/visual.ts';
+import { officeVisualFor, officeVisualsFromEvents, officeVisualsFromSteps, officeVisualLabel } from '../src/office/visual.ts';
 
 const path = '/tmp/lib/office/t1/report.xlsx';
 const steps = [
@@ -50,5 +50,8 @@ const events = officeVisualsFromEvents([
   },
 ]);
 assert.deepEqual(events[path], { pages: 2, viewed: true });
+// 交付记录给相对路径时按文件名唯一匹配。
+assert.deepEqual(officeVisualFor(events, 'report.xlsx'), { pages: 2, viewed: true });
+assert.equal(officeVisualFor(events, '别的.xlsx'), undefined);
 assert.equal(Object.keys(events).length, 1);
 console.log('office-visual: ok');

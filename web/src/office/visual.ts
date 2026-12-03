@@ -91,6 +91,19 @@ export function officeVisualsFromEvents(
   return out;
 }
 
+/** 交付清单按文件取视觉状态：交付记录有时给相对路径，先精确匹配再按文件名唯一匹配。 */
+export function officeVisualFor(
+  visuals: OfficeVisuals | undefined,
+  path: string,
+): OfficeVisual | undefined {
+  if (!visuals) return undefined;
+  const exact = visuals[path];
+  if (exact) return exact;
+  const base = path.split('/').pop() || path;
+  const hits = Object.entries(visuals).filter(([key]) => (key.split('/').pop() || key) === base);
+  return hits.length === 1 ? hits[0][1] : undefined;
+}
+
 /** 交付清单那一行的固定说法；没有结构化数据时照旧说「未做视觉自检」。 */
 export function officeVisualLabel(visual: OfficeVisual | undefined): string {
   if (!visual || visual.pages <= 0) return '未做视觉自检';

@@ -11,7 +11,7 @@ import type { TaskReadGateCheck } from '@/data/generated/TaskReadGateCheck';
 import { clockOf } from '@/lib/numbers';
 import { officeKindOf } from '@/office/format';
 import { OfficeDeliverable } from '@/office/DeliverableList';
-import type { OfficeVisuals } from '@/office/visual';
+import { officeVisualFor, type OfficeVisuals } from '@/office/visual';
 import { cn } from '@/lib/utils';
 
 const TONE: Record<string, string> = {
@@ -148,7 +148,7 @@ export function DeliveryBlock({
             {what.changed?.some((file) => officeKindOf(file) !== null) ? (
               <div className="mt-0.5 flex min-w-0 flex-wrap" data-kind="delivery-office-deliverables">
                 {what.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
-                  <OfficeDeliverable key={file} path={file} visual={visuals?.[file]} />
+                  <OfficeDeliverable key={file} path={file} visual={officeVisualFor(visuals, file)} />
                 ))}
               </div>
             ) : null}
