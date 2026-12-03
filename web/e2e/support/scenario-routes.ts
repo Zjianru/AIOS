@@ -111,6 +111,13 @@ export function t057RouteFile(options: FixtureOptions): string | null {
 }
 
 
+/** T110.3：员工档案六页的回放路由（Kind 派活/试岗重做或出改档卡）。 */
+export function t1103RouteFile(options: FixtureOptions): string | null {
+  if (options.t1103 === 'revise') return 't1103-routes-revise.json';
+  if (options.t1103 === 'profile') return 't1103-routes.json';
+  return null;
+}
+
 /** T110.2：按角色派活/先试岗的回放路由（Kind 走脚本，ThinAgent 交 ready）。 */
 export function t1102RouteFile(options: FixtureOptions): string | null {
   if (options.t1102Trial) return 't1102-routes-trial.json';

@@ -913,7 +913,7 @@ fn snapshot_with(
                 .map(|parent| parent.as_str().to_owned()),
             project_id: task.project_id.clone(),
             write_scope: crate::result_cards::write_scope_display(task),
-            assignee: task.role.as_ref().map(tasks::TaskRole::label),
+            assignee: task.role_label(),
             version: task.requirement_version(),
             attempts: task.runs.iter().map(|run| run.attempts.len() as u64).sum(),
             created_at: task.created_at,

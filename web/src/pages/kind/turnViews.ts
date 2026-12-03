@@ -823,13 +823,16 @@ export function deriveTurnViews(
           const taskId = dispatchedTaskIdOf(body);
           const fact = turns.get(dispatch.turn)?.taskResults[dispatch.index];
           const role = (step?.meta?.task_role ?? null) as
-            | { name?: unknown; version?: unknown }
+            | { name?: unknown; version?: unknown; draft?: unknown }
             | null;
           if (fact && role && typeof role.name === 'string') {
+            // 普通角色派出时还没开跑，没有版本，只写名字；试岗草稿看 draft 字段。
             fact.assignee =
               typeof role.version === 'number'
                 ? role.name + ' 第 ' + role.version + ' 版'
-                : role.name + '（试岗草稿）';
+                : role.draft === true
+                  ? role.name + '（试岗草稿）'
+                  : role.name;
           }
           if (fact && taskId) {
             fact.taskId = taskId;

@@ -44,12 +44,12 @@ pub use stage::Stage;
 pub use store::{BootScan, GateJudgeOutcome, SCHEMA_VERSION, StopAttempt, Store, TraceLink};
 pub use task::{
     AcceptBatch, AcceptOutcome, Acceptance, AppointmentOrigin, AppointmentRole, Arrangement,
-    Attempt, AttemptEnd, AttemptMeta, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE, CAPABILITIES,
-    Cancellation, CancellationReason, CancellationSource, Confirmation, ContinueCause,
-    GateCandidate, GateCheck, GateCheckItem, GateCheckKind, GateCheckOutcome, GateCheckVersion,
-    GateChecks, GateCommand, GateConclusion, GateVerdict, Handoff, Input, InputAttachment,
-    InputObjectRef, InputQuote, InputSource, LeftoverProcess, MAX_LEFTOVER_COMMAND_CHARS,
-    MAX_LEFTOVER_PROCESSES, MAX_OUTSIDE_ITEMS, MAX_OUTSIDE_PATH_CHARS,
+    Attempt, AttemptEnd, AttemptMeta, AttemptRole, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE,
+    CAPABILITIES, Cancellation, CancellationReason, CancellationSource, Confirmation,
+    ContinueCause, GateCandidate, GateCheck, GateCheckItem, GateCheckKind, GateCheckOutcome,
+    GateCheckVersion, GateChecks, GateCommand, GateConclusion, GateVerdict, Handoff, Input,
+    InputAttachment, InputObjectRef, InputQuote, InputSource, LeftoverProcess,
+    MAX_LEFTOVER_COMMAND_CHARS, MAX_LEFTOVER_PROCESSES, MAX_OUTSIDE_ITEMS, MAX_OUTSIDE_PATH_CHARS,
     MAX_OUTSIDE_SUGGESTION_CHARS, MilestoneGate, MissingItem, ModelChoice, Need, NewGraph,
     NewInput, NewReport, NewSubtask, NewTask, ObjectNote, OutsideChange, ProgramGateOutcome,
     QuoteSource, RedLinePause, RedLineSettings, RedLineSettlement, Report, ReportOrigin,

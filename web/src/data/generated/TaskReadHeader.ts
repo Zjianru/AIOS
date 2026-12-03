@@ -44,6 +44,10 @@ writeScope?: string | null,
  */
 bash: boolean,
 /**
+ * 任务包缺项（页头「待安排」的原因）；旧任务/不缺为空。
+ */
+missing?: Array<string>,
+/**
  * 最近 Attempt 开跑时记下的 rules.version；旧任务/未记录为 None。
  */
 rulesVersion?: number | null,

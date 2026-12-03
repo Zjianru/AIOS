@@ -1,6 +1,7 @@
 /**
  * 新建角色：说一句要什么样的人，Kind 起草完整档案；你看到的是头像、名字和四段工作方式，
- * 名字能就地改，看过再点「入职」。试岗可选：先拿一件小事试，结果你看过再定。
+ * 名字能就地改，看过再点「入职」。试岗可选：点了就关窗，那件小事由 Kind 按草稿职责
+ * 和用户原话自己挑（照原型 NewRoleDialog.tsx:60–65），跑完你看过再定入不入职。
  *
  * 常驻还是项目专属不在这里选：从带 ?p=<项目> 的名册新建，就是这个项目专属的；
  * 其余由 Kind 按用户话里点到的项目起草。页面按钮和 Kind 卡走同一个动作：
@@ -111,8 +112,6 @@ export function NewRoleDialog({
   const [waiting, setWaiting] = useState(false);
   const [name, setName] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [trialOpen, setTrialOpen] = useState(false);
-  const [trial, setTrial] = useState('');
   const [trialRoleId, setTrialRoleId] = useState('');
   const [trialSubmitting, setTrialSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -143,8 +142,6 @@ export function NewRoleDialog({
     setName('');
     setError(null);
     setSubmitting(false);
-    setTrialOpen(false);
-    setTrial('');
     setTrialRoleId('');
     setTrialSubmitting(false);
     void bootstrap();
@@ -218,8 +215,6 @@ export function NewRoleDialog({
   const rephrase = () => {
     setBaseline(useKindStore.getState().views.map((view) => view.id));
     setWaiting(false);
-    setTrialOpen(false);
-    setTrial('');
     setTrialRoleId('');
     setError(null);
   };
@@ -255,20 +250,19 @@ export function NewRoleDialog({
     }
   };
 
+  // 照原型 NewRoleDialog.tsx:60–65：点了就关窗，只提示一句；不在对话框里让用户想小事。
+  // 那件小事由 Kind 按草稿职责和用户原话自己挑（D20），挑不出来在 Kind 对话里问一句。
   const startTrial = async () => {
     if (!draft || trialSubmitting) return;
-    const sentence = trial.trim();
     const trimmed = name.trim();
     if (!trimmed) {
       setError('名字不能空；改一个再试岗。');
       return;
     }
-    if (!sentence) {
-      setError('写一件小事再派。');
-      return;
-    }
     setTrialSubmitting(true);
     setError(null);
+    // 照 app-v14 NewRoleDialog.tsx:60–65：点了就关窗；建草稿、送 Kind 在关窗后继续，失败用 toast 说。
+    onOpenChange(false);
     try {
       let roleId = trialRoleId;
       if (!roleId) {
@@ -285,29 +279,37 @@ export function NewRoleDialog({
         setTrialRoleId(roleId);
       }
       const accepted = await send(
-        '先试岗：让' +
+        '先试岗：让「' +
           trimmed +
-          '做这件小事——' +
-          sentence +
-          '。角色 id：' +
+          '」先做一件小事。角色 id：' +
           roleId +
-          '。跑完给我「入职 / 不要了」两个选择。',
+          '。\n用户原话：「' +
+          (draft.originalWords || '') +
+          '」\n草稿职责：负责什么：' +
+          (draft.responsible || '') +
+          '；怎么做：' +
+          (draft.how || '') +
+          '；交付前自查：' +
+          (draft.selfCheck || '') +
+          '；不做什么：' +
+          (draft.notDo || '') +
+          '。\n用户点了「先试岗」，就是明说让你自己挑（D20）：按草稿职责和用户原话挑一件能试出做法的小事，直接用 task_accept 派给这个角色 id，别再问用户要做哪件。' +
+          '\n如果实在挑不出一件小而清楚的事，才在 Kind 对话里问用户一句；不要发明和职责无关的事。跑完给我「入职 / 不要了」两个选择。',
         { source: { path: 'team:probation', title: '团队 › 先试岗', group: 'team' } },
       );
       if (!accepted) {
-        setError('试岗草稿已经建好，但没送到 Kind；连上内核后点「派这件小事」再试。');
+        toast.error('试岗草稿已经建好，但没送到 Kind；连上内核后再点「先试岗」试一次。');
         return;
       }
-      toast('先试岗：一件小事派出去了，跑完由你选入职还是不要了。');
-      onOpenChange(false);
+      toast('试岗派出去了：做完 Kind 叫你看，再定入不入职');
     } catch (reason) {
-      setError(
+      const detail =
         reason instanceof ServiceHttpError && reason.detail
           ? reason.detail
           : reason instanceof Error
             ? reason.message
-            : String(reason),
-      );
+            : String(reason);
+      toast.error('试岗没派出去：' + detail);
     } finally {
       setTrialSubmitting(false);
     }
@@ -475,47 +477,6 @@ export function NewRoleDialog({
               哪里不对，直接改名字，或回去换一句说法；入职后档案里每一项都能改。
             </div>
 
-            {trialOpen ? (
-              <div
-                className="rounded-btn border border-line-2 px-2.5 py-2"
-                data-kind="new-role-trial"
-              >
-                <label className="block">
-                  <span className="mb-1 block text-1 text-ink-3">
-                    先试岗：让它先做的一件小事
-                  </span>
-                  <textarea
-                    autoFocus
-                    data-kind="new-role-trial-sentence"
-                    value={trial}
-                    onChange={(event) => setTrial(event.target.value)}
-                    rows={2}
-                    placeholder="比如：把这份公开定价页面的价格抄成一张对比表"
-                    className="w-full resize-none rounded-btn border border-line-2 bg-pane px-2 py-1.5 text-2 leading-5 text-ink outline-none focus:border-brand"
-                  />
-                </label>
-                <p className="mt-1 text-1 leading-4 text-ink-3">
-                  先拿一件小事试；它暂时不进名册。跑完 Kind 会出「入职 / 不要了」卡。
-                </p>
-                <div className="mt-2 flex justify-end">
-                  <button
-                    type="button"
-                    data-kind="new-role-trial-submit"
-                    disabled={trialSubmitting || !trial.trim() || !name.trim()}
-                    onClick={() => void startTrial()}
-                    className={
-                      'rounded-btn px-3 py-1.5 text-2 transition-opacity ' +
-                      (trialSubmitting || !trial.trim() || !name.trim()
-                        ? 'cursor-not-allowed bg-hover text-ink-3'
-                        : 'bg-ink text-content hover:opacity-90')
-                    }
-                  >
-                    {trialSubmitting ? '派出中…' : '派这件小事'}
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
             {error ? (
               <p data-kind="new-role-error" className="text-1 text-fail">
                 {error}
@@ -535,17 +496,14 @@ export function NewRoleDialog({
                 type="button"
                 data-kind="new-role-probation"
                 disabled={trialSubmitting || !name.trim()}
-                onClick={() => {
-                  setTrialOpen((open) => !open);
-                  setError(null);
-                }}
+                onClick={() => void startTrial()}
                 className={
                   'ml-auto rounded-btn border border-line-2 px-3 py-1.5 text-2 text-ink-2 transition-colors hover:bg-hover ' +
                   (trialSubmitting || !name.trim() ? 'cursor-not-allowed opacity-40' : '')
                 }
                 title="可选：先拿一件小事试，你看过结果再定"
               >
-                先试岗
+                {trialSubmitting ? '派出中…' : '先试岗'}
               </button>
               <button
                 type="button"

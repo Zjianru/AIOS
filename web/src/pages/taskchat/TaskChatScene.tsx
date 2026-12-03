@@ -882,6 +882,11 @@ export function TaskChatScene() {
               {usageResumeLine(task.usageWait.resumeAt)}
             </div>
           ) : null}
+          {task.missing?.length ? (
+            <div className="mt-1 text-2 leading-5 text-wait" data-kind="task-arrangement">
+              待安排：{task.missing.join('；')}
+            </div>
+          ) : null}
           <div className="mt-1">
             <TaskProjectPicker
               task={task}

@@ -44,9 +44,11 @@ export function Brief({ task }: { task: TaskReadHeader }) {
               <span className="text-ink-3">谁做</span>
               <span className="text-ink-2" data-kind="task-role">
                 {task.role.name}
-                {task.role.version === undefined
+                {task.role.draft
                   ? '（试岗草稿）'
-                  : ' 第 ' + task.role.version + ' 版'}
+                  : task.role.version === undefined
+                    ? ''
+                    : ' 第 ' + task.role.version + ' 版'}
               </span>
             </>
           ) : null}

@@ -5,7 +5,7 @@
  */
 export type TaskRoleView = { id: string, name: string,
 /**
- * 冻结的正式版本；试岗草稿为 None。
+ * 最近一次接手实际用的版本；还没开跑时看固定选版，试岗草稿为 None。
  */
 version?: number | null,
 /**

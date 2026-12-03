@@ -163,6 +163,15 @@ export async function startKernelFixture(
     await writeFile(path.join(skill, 'big.md'), 'x'.repeat(300 * 1024));
     await writeFile(path.join(skill, 'bin.dat'), Buffer.from([0, 1, 2, 3]));
   }
+  if (options.t1103) {
+    // 员工档案：第二个已装技能，用来走装备浮层的加技能。
+    const skill = path.join(dataDir, 'skills', 'demo-two');
+    await mkdir(skill, { recursive: true });
+    await writeFile(
+      path.join(skill, 'SKILL.md'),
+      '---\nname: demo-two\ndescription: 演示技能二：给档案加技能用。\n---\n\n# Demo two\n',
+    );
+  }
   if (options.t073Cards) {
     await copyFile(
       path.join(FIXTURE_DIR, 't073-memory.sqlite'),

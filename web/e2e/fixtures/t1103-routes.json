@@ -1,0 +1,19 @@
+{
+  "routes": [
+    {
+      "contains": "You are a ThinAgent",
+      "file": "t1103-thin-ready.jsonl",
+      "paceMs": 20
+    },
+    {
+      "contains": "试岗：让",
+      "file": "t1103-try-kind.jsonl",
+      "paceMs": 10
+    },
+    {
+      "contains": "You are Kind",
+      "file": "t1103-role-kind.jsonl",
+      "paceMs": 10
+    }
+  ]
+}

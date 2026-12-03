@@ -178,10 +178,12 @@ async fn a_role_task_assembles_the_frozen_version_and_a_new_dispatch_uses_the_ne
         &scope1,
     )
     .await;
+    // 任务只记角色 id；还没开跑时「谁做」只写名字，用哪一版等接手时解析。
     assert_eq!(
-        task1.role.as_ref().map(|role| role.label()),
-        Some("小禾 第 1 版".to_owned())
+        task1.role.as_ref().map(tasks::TaskRole::label),
+        Some("小禾".to_owned())
     );
+    assert_eq!(task1.role.as_ref().and_then(|role| role.version), None);
 
     runtime.set_pump_paused(false);
     wait_until("第一件任务发出第一次请求", || {
@@ -276,8 +278,16 @@ async fn a_role_task_assembles_the_frozen_version_and_a_new_dispatch_uses_the_ne
     let stored1 = tasks_store(data.path()).task(&task1.id).unwrap().unwrap();
     assert_eq!(
         stored1.role.as_ref().and_then(|role| role.version),
+        None,
+        "任务行不写版本，改档不往任务行上冻"
+    );
+    assert_eq!(
+        stored1
+            .latest_attempt()
+            .and_then(|attempt| attempt.role.as_ref())
+            .and_then(|role| role.version),
         Some(1),
-        "已经在跑/已派的任务不换版（D26）"
+        "这次 Attempt 记下开跑时用的第 1 版（D26）"
     );
 
     router.push_thin_for_title(
@@ -299,8 +309,8 @@ async fn a_role_task_assembles_the_frozen_version_and_a_new_dispatch_uses_the_ne
     .await;
     assert_eq!(
         task2.role.as_ref().and_then(|role| role.version),
-        Some(2),
-        "下一次派活用新版"
+        None,
+        "新派的任务也只记角色 id"
     );
     wait_until("第二件任务按第 2 版装配", || {
         bodies_for(&router, TITLE_V2)
@@ -429,7 +439,338 @@ async fn a_graph_confirmation_card_shows_who_does_each_step() {
         .map(|fact| format!("{}={}", fact.name, fact.value))
         .collect::<Vec<_>>()
         .join("；");
-    assert!(rendered.contains("谁做：小禾 第 1 版"), "{rendered}");
+    // 图确认卡上还没开跑，只写名字；用哪一版等接手时解析。
+    assert!(rendered.contains("谁做：小禾"), "{rendered}");
     assert!(rendered.contains("1. 第一步"), "{rendered}");
     assert!(rendered.contains("2. 第二步"), "{rendered}");
+}
+
+/// 同一件任务被接着做（新 Attempt）时，用改档后的当前版；旧 Attempt 仍记旧版。
+#[tokio::test]
+async fn a_revised_role_is_used_by_the_next_attempt_of_the_same_task() {
+    let server = MockServer::start().await;
+    let router = Router::new();
+    mount(&server, &router).await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let skill_dir = data.path().join("skills").join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), skill_content()).unwrap();
+    let role_store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
+    let receipt = role_store
+        .onboard("role-attempt-v1", new_role("小禾", "先找一手页面"), 1_000)
+        .unwrap();
+    let base_url = server.uri();
+    let data_dir = data.path().to_path_buf();
+    let host = open_host_with(&server, data.path(), cwd.path(), |options| {
+        options.model_factory = Some(std::sync::Arc::new(
+            move |selection: Option<&session::ModelSelection>| {
+                let model = selection
+                    .map(|selection| selection.model.clone())
+                    .unwrap_or_else(|| "deepseek-flash".to_owned());
+                let config = DeepSeekConfig {
+                    provider: "deepseek".to_owned(),
+                    base_url: base_url.clone(),
+                    model,
+                    max_tokens: 2048,
+                    context_window: DEFAULT_CONTEXT_WINDOW,
+                    effort: Effort::new("high"),
+                    tool_update: Some(model::ToolUpdate::AdditionOnly),
+                    supports_images: false,
+                };
+                Ok((
+                    "deepseek".to_owned(),
+                    config,
+                    Some(crate::common::test_credential(&data_dir)),
+                ))
+            },
+        ));
+    })
+    .await;
+    let runtime = host.task_runtime().expect("runtime");
+    runtime.set_pump_paused(true);
+    let title = "改档后同一件任务";
+    router.push_thin_for_title(
+        title,
+        report_sse(
+            1,
+            "call-attempt-blocked",
+            "blocked",
+            "卡在做法上",
+            Some("先做哪一件？"),
+        ),
+    );
+    router.push_thin_for_title(title, crate::common::text_sse("等你说。"));
+    let scope = cwd.path().join("attempt-out.txt");
+    let task = dispatch_with_role(
+        &host,
+        &router,
+        data.path(),
+        "kind-attempt-1",
+        "call-attempt-1",
+        title,
+        &receipt.role_id,
+        &scope,
+    )
+    .await;
+    runtime.set_pump_paused(false);
+    let store = tasks_store(data.path());
+    wait_until("第一轮报 blocked 并收尾", || {
+        store.task(&task.id).ok().flatten().is_some_and(|task| {
+            task.latest_attempt()
+                .is_some_and(|attempt| attempt.ended_at.is_some())
+                && task
+                    .latest_report()
+                    .is_some_and(|report| report.state == tasks::ReportState::Blocked)
+        })
+    })
+    .await;
+    let stored = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        stored
+            .latest_attempt()
+            .and_then(|attempt| attempt.role.as_ref())
+            .and_then(|role| role.version),
+        Some(1),
+        "第一次接手记第 1 版"
+    );
+    assert!(
+        bodies_for(&router, title)
+            .iter()
+            .any(|body| body.contains("怎么做：先找一手页面")),
+        "第一轮的角色块是第 1 版"
+    );
+
+    role_store
+        .update(
+            "role-attempt-update",
+            &receipt.role_id,
+            1,
+            team::RoleUpdate {
+                profile: role_profile("小禾", "先看二手来源再回头核一手"),
+                change: team::ChangeRecord {
+                    summary: "换了做法".to_owned(),
+                    reason: "上次漏了二手来源".to_owned(),
+                    decided_by: team::DecidedBy::User,
+                },
+            },
+            2_000,
+        )
+        .unwrap();
+    router.push_thin_for_title(
+        title,
+        report_sse(2, "call-attempt-2", "ready", "按新版做完了", None),
+    );
+    router.push_thin_for_title(title, crate::common::text_sse("done"));
+
+    // 同一任务接着做：开新 Attempt；席位/收尾没让出来时重试，不睡固定时长。
+    let mut continued = false;
+    for _ in 0..100 {
+        match host
+            .dispatch(Call::TaskContinue(service::TaskContinueRequest {
+                task_id: task.id.as_str().to_owned(),
+                note: None,
+            }))
+            .await
+        {
+            Ok(_) => {
+                continued = true;
+                break;
+            }
+            Err(error) if error.to_string().contains("没有空位或会话还在收尾") => {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => panic!("接着做：{error}"),
+        }
+    }
+    assert!(continued, "同一任务一直接不上");
+    wait_until("新 Attempt 按第 2 版装配", || {
+        bodies_for(&router, title)
+            .iter()
+            .any(|body| body.contains("怎么做：先看二手来源再回头核一手"))
+    })
+    .await;
+    wait_until("新 Attempt 收尾", || {
+        store.task(&task.id).ok().flatten().is_some_and(|task| {
+            task.runs.iter().flat_map(|run| run.attempts.iter()).count() >= 2
+                && task
+                    .latest_attempt()
+                    .is_some_and(|attempt| attempt.ended_at.is_some())
+        })
+    })
+    .await;
+    let stored = store.task(&task.id).unwrap().unwrap();
+    let attempts: Vec<&tasks::Attempt> = stored
+        .runs
+        .iter()
+        .flat_map(|run| run.attempts.iter())
+        .collect();
+    assert_eq!(attempts.len(), 2, "同一任务两个 Attempt");
+    assert_eq!(
+        attempts[0].role.as_ref().and_then(|role| role.version),
+        Some(1),
+        "旧 Attempt 仍记第 1 版"
+    );
+    assert_eq!(
+        attempts[1].role.as_ref().and_then(|role| role.version),
+        Some(2),
+        "新 Attempt 记第 2 版"
+    );
+    assert_eq!(stored.role_version_in_use(), Some(2));
+    let response = host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            task_id: task.id.as_str().to_owned(),
+            before_seq: None,
+        }))
+        .await
+        .expect("读任务");
+    let Response::TaskRead(read) = response else {
+        panic!("TaskRead 响应形状不对");
+    };
+    assert_eq!(
+        read.task.role.expect("任务读口要有角色").version,
+        Some(2),
+        "任务卡写最近一次接手用的那一版"
+    );
+}
+
+/// 在跑的一个 Attempt 里改档：后续请求的系统提示、工具表和消息前缀一个字不改。
+#[tokio::test]
+async fn a_running_attempt_keeps_its_request_prefix_after_a_revision() {
+    let server = MockServer::start().await;
+    let router = Router::new();
+    mount(&server, &router).await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let skill_dir = data.path().join("skills").join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(skill_dir.join("SKILL.md"), skill_content()).unwrap();
+    let role_store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
+    let receipt = role_store
+        .onboard("role-prefix-v1", new_role("小禾", "先找一手页面"), 1_000)
+        .unwrap();
+    let base_url = server.uri();
+    let data_dir = data.path().to_path_buf();
+    let host = open_host_with(&server, data.path(), cwd.path(), |options| {
+        options.model_factory = Some(std::sync::Arc::new(
+            move |selection: Option<&session::ModelSelection>| {
+                let model = selection
+                    .map(|selection| selection.model.clone())
+                    .unwrap_or_else(|| "deepseek-flash".to_owned());
+                let config = DeepSeekConfig {
+                    provider: "deepseek".to_owned(),
+                    base_url: base_url.clone(),
+                    model,
+                    max_tokens: 2048,
+                    context_window: DEFAULT_CONTEXT_WINDOW,
+                    effort: Effort::new("high"),
+                    tool_update: Some(model::ToolUpdate::AdditionOnly),
+                    supports_images: false,
+                };
+                Ok((
+                    "deepseek".to_owned(),
+                    config,
+                    Some(crate::common::test_credential(&data_dir)),
+                ))
+            },
+        ));
+    })
+    .await;
+    let title = "在跑时改档";
+    router.set_thin_delay(Duration::from_secs(1));
+    router.push_thin_for_title(
+        title,
+        crate::common::tool_use_sse(
+            1,
+            "call-prefix-todo",
+            "todo_write",
+            &serde_json::json!({"todos": [{"content": "先看一眼", "status": "pending"}]})
+                .to_string(),
+        ),
+    );
+    router.push_thin_for_title(
+        title,
+        report_sse(2, "call-prefix-report", "ready", "做完了", None),
+    );
+    let scope = cwd.path().join("prefix-out.txt");
+    let task = dispatch_with_role(
+        &host,
+        &router,
+        data.path(),
+        "kind-prefix-1",
+        "call-prefix-1",
+        title,
+        &receipt.role_id,
+        &scope,
+    )
+    .await;
+    wait_until("第一次请求到达", || {
+        !bodies_for(&router, title).is_empty()
+    })
+    .await;
+    let first = bodies_for(&router, title).remove(0);
+    assert!(first.contains("怎么做：先找一手页面"), "{first}");
+
+    // 响应还在延迟里：这时改档；同一个 Attempt 的下一请求不该看到新版。
+    role_store
+        .update(
+            "role-prefix-update",
+            &receipt.role_id,
+            1,
+            team::RoleUpdate {
+                profile: role_profile("小禾", "先看二手来源再回头核一手"),
+                change: team::ChangeRecord {
+                    summary: "换了做法".to_owned(),
+                    reason: "上次漏了二手来源".to_owned(),
+                    decided_by: team::DecidedBy::User,
+                },
+            },
+            2_000,
+        )
+        .unwrap();
+    wait_until("第二次请求到达", || {
+        bodies_for(&router, title).len() >= 2
+    })
+    .await;
+    let second = bodies_for(&router, title).remove(1);
+    assert!(
+        !second.contains("先看二手来源再回头核一手"),
+        "同一个 Attempt 不换上一步没发出的新版：{second}"
+    );
+    let first_json: serde_json::Value = serde_json::from_str(&first).expect("第一次请求 JSON");
+    let second_json: serde_json::Value = serde_json::from_str(&second).expect("第二次请求 JSON");
+    assert_eq!(first_json["system"], second_json["system"], "系统提示不变");
+    assert_eq!(first_json["tools"], second_json["tools"], "工具表不变");
+    let first_messages = first_json["messages"].as_array().expect("messages");
+    let second_messages = second_json["messages"].as_array().expect("messages");
+    assert!(
+        second_messages.len() >= first_messages.len(),
+        "第二次请求带着前面全部消息"
+    );
+    assert_eq!(
+        &second_messages[..first_messages.len()],
+        first_messages.as_slice(),
+        "已发消息前缀一个字不改"
+    );
+    wait_until("Attempt 收尾", || {
+        tasks_store(data.path())
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| {
+                task.latest_attempt()
+                    .is_some_and(|attempt| attempt.ended_at.is_some())
+            })
+    })
+    .await;
+    let stored = tasks_store(data.path()).task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        stored
+            .latest_attempt()
+            .and_then(|attempt| attempt.role.as_ref())
+            .and_then(|role| role.version),
+        Some(1),
+        "这次 Attempt 仍记第 1 版"
+    );
+    router.clear_thin_delay();
 }
