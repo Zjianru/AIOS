@@ -83,6 +83,8 @@ fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
+        // pdf.js 的 worker 是 .mjs（module worker）；MIME 不对浏览器拒绝加载。
+        Some("mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("json") => "application/json",
         Some("svg") => "image/svg+xml",
@@ -1277,6 +1279,11 @@ mod static_file_tests {
         assert_eq!(
             content_type(Path::new("app.JS")),
             "application/octet-stream"
+        );
+        // pdf.js worker（T108.3）走 module worker：.mjs 必须是 JS MIME。
+        assert_eq!(
+            content_type(Path::new("assets/pdf.worker.min-abc.mjs")),
+            "text/javascript; charset=utf-8"
         );
     }
 

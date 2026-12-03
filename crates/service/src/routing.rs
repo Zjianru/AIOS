@@ -255,6 +255,10 @@ impl RootHost {
                 .file_read_bytes(request)
                 .await
                 .map(Response::FileReadBytes),
+            Call::OfficePreview(request) => self
+                .office_preview(request)
+                .await
+                .map(Response::OfficePreview),
             // task-read：任务对话的只读快照（任务库在任务执行者手里）。
             Call::TaskRead(request) => match self.task_runtime() {
                 Some(runtime) => {

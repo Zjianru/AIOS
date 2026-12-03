@@ -212,6 +212,9 @@ pub enum Call {
     /// 只读读一个 Office 文件的字节（路径或附件 id；预览用）。
     #[serde(rename = "file_read_bytes")]
     FileReadBytes(FileReadBytesRequest),
+    /// 预览一个 Office 文件：一个读接口返回七种状态（T108.3、D181；不另开读字节命令）。
+    #[serde(rename = "office_preview")]
+    OfficePreview(OfficePreviewRequest),
 }
 
 /// 调用的结果（与 Call 一一对应）。
@@ -342,6 +345,9 @@ pub enum Response {
     /// 只读文件字节（base64）。
     #[serde(rename = "file_read_bytes")]
     FileReadBytes(FileReadBytesResponse),
+    /// Office 预览七态（转好了带页数/缺字体/PDF 位置）。
+    #[serde(rename = "office_preview")]
+    OfficePreview(OfficePreviewResponse),
 }
 
 /// 发消息（DSH session-controller 的 prompt）。requestId 是幂等键：同一 id 只进一次。
@@ -3106,7 +3112,8 @@ pub struct SkillFileReadView {
 ///   assistant/message）。
 /// - 68：包状态推送——package/status 事件（seq=0，data 是 PackageStatusView；下载进度、
 ///   核对中、已装、失败都推，设置页的预览插件包行直接用它更新）；PackageStatusView 加
-///   name/source/license/unpackedBytes（只增字段，旧页忽略）。
+///   name/source/license/unpackedBytes（只增字段，旧页忽略）；T108.3 加 office_preview
+///   读命令（七态，不另开读字节命令，版本仍是 68）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
@@ -3755,6 +3762,49 @@ pub struct FileReadBytesResponse {
     /// docx/pptx 读到的文字（不含版式）；xlsx 或读不出来时 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// 预览一个 Office 文件；路径与附件 id 二选一（同 file_read_bytes）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficePreviewRequest {
+    /// 根会话工作目录或 <data>/library/office 内的路径（相对 cwd；绝对路径也必须在受控根内）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 附件仓库 id（sha256:...）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
+    /// 交付记录/结果卡里的相对路径属于哪个任务：相对路径在 cwd 找不到时，
+    /// 再按 <data>/library/office/<taskId>/ 找（同一份文件，仍在受控根内）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+/// 预览结果：七态之一。页面按 state 选文案；ready 的 PDF 字节走 file_read_bytes。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficePreviewResponse {
+    /// plugin-off | unsupported-format | unopenable | password | no-package | ready |
+    /// not-converted
+    pub state: String,
+    /// 原文件字节数；插件没开/没读到文件时 0。
+    #[serde(default)]
+    pub size: u64,
+    /// 原文件内容版本（sha256:<hex>）；引用时带版本用。
+    #[serde(default)]
+    pub content_version: String,
+    /// 转好了的页数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
+    /// 文件声明但本机没有的字体（有替身也列）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_fonts: Vec<String>,
+    /// 缓存的 PDF 绝对路径；页面拿它走 file_read_bytes 读字节。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_path: Option<String>,
+    /// 打不开/没转成的原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// 设置›执行的新任务默认红线阈值/开关；None = 不改。
