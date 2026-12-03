@@ -840,7 +840,14 @@ fn template_import_creates_flow_and_a_role_draft() {
     )
     .unwrap()
     .0;
-    assert_eq!(imported.items.len(), 2);
+    assert!(
+        imported.items.len() > 2,
+        "完整模板带角色和技能，实际 {} 项",
+        imported.items.len()
+    );
+    assert!(imported.items.iter().any(|item| item.kind == "flow"));
+    assert!(imported.items.iter().any(|item| item.kind == "role"));
+    assert!(imported.items.iter().any(|item| item.kind == "skill"));
     let batch = super::share::read(target.path(), None).unwrap();
     assert_eq!(batch.batches.len(), 1);
     let role = batch.batches[0]
@@ -869,6 +876,79 @@ fn template_import_creates_flow_and_a_role_draft() {
             .is_empty()
     );
 }
+
+#[test]
+fn templates_ship_the_prototype_graphs_with_all_roles_and_skills() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cases = [
+        ("content", "内容运营", "content-flow.json"),
+        ("writing", "写作与审校", "aios-flow.json"),
+    ];
+    for (key, title, fixture) in cases {
+        let bytes = fs::read(
+            manifest_dir
+                .join("assets/templates")
+                .join(format!("{title}.aios")),
+        )
+        .expect("模板随产品带");
+        let archive = share::read_archive(&bytes).expect("模板是合法的 .aios");
+        assert_eq!(archive.manifest.format_version, share::FORMAT_VERSION);
+        let item = archive
+            .manifest
+            .items
+            .iter()
+            .find(|item| item.kind == ItemKind::Flow)
+            .expect("模板里有一张流程");
+        assert_eq!(item.name, title);
+        let body: serde_json::Value =
+            serde_json::from_slice(&archive.files[&item.file]).expect("流程文件是 JSON");
+        let shipped = body["graph"].clone();
+        let expected: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(manifest_dir.join("../flows/tests/fixtures").join(fixture))
+                .expect("原型完整图"),
+        )
+        .expect("原型完整图是 JSON");
+        assert_eq!(shipped, expected, "{key} 模板要和原型完整图一致");
+        let graph: flows::FlowGraph = serde_json::from_value(shipped).expect("图能解析");
+        assert!(
+            flows::checks(&graph).errors.is_empty(),
+            "{key} 模板的图要过十三条检查"
+        );
+        // 图里用到的角色和技能都在清单里，不靠「还没连上」补。
+        let role_ids: Vec<&str> = archive
+            .manifest
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::Role)
+            .map(|item| item.id.as_str())
+            .collect();
+        let skill_ids: Vec<&str> = archive
+            .manifest
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::Skill)
+            .map(|item| item.id.as_str())
+            .collect();
+        for node in &graph.nodes {
+            for who in node.who.iter().chain(node.members.iter()) {
+                if matches!(who.as_str(), "Kind" | "你" | "程序") {
+                    continue;
+                }
+                assert!(role_ids.contains(&who.as_str()), "{key} 少了角色 {who}");
+            }
+            for skill in &node.skills {
+                if skill == "web" {
+                    continue; // 内置技能随 Kind 带，不进包。
+                }
+                assert!(
+                    skill_ids.contains(&skill.as_str()),
+                    "{key} 少了技能 {skill}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn reading_sources_on_an_empty_dir_does_not_create_domain_databases() {
     let dir = data_dir();
@@ -891,4 +971,167 @@ fn reading_sources_on_an_empty_dir_does_not_create_domain_databases() {
         dir.path().join(share::SHARE_DB_FILE).exists(),
         "来源库自己可以在"
     );
+}
+
+/* ───────────────────────── 卡片动作和页面同一份 ───────────────────────── */
+
+fn action_env<'a>(dir: &'a Path, events: &'a [session::Event]) -> crate::actions::ActionEnv<'a> {
+    crate::actions::ActionEnv {
+        data_dir: dir,
+        identity: None,
+        events,
+        conversation: Some("conv-share"),
+    }
+}
+
+#[test]
+fn share_actions_are_registered_and_preview_the_same_export() {
+    let dir = data_dir();
+    let home = data_dir();
+    let skill = seed_skill(dir.path());
+    let role = seed_role(dir.path());
+    let flow = seed_flow(dir.path(), &role, &skill);
+    let registry = crate::actions::ActionRegistry::settings(dir.path().to_path_buf(), None);
+    for name in ["share_export", "share_import", "share_delete"] {
+        let kind = registry
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} 要登记"));
+        assert_eq!(kind.skill(), "aios-flows");
+    }
+
+    let action = registry.get("share_export").unwrap();
+    let details = action
+        .details(&serde_json::json!({
+            "requestId": "req-card-export",
+            "items": [{"kind": "flow", "id": flow}]
+        }))
+        .unwrap();
+    let facts = action
+        .describe(&details, &action_env(dir.path(), &[]))
+        .unwrap();
+    let file = facts
+        .iter()
+        .find(|fact| fact.name == "文件")
+        .expect("卡上要有文件名");
+    assert!(file.value.starts_with("aios-内容运营-"), "{}", file.value);
+    assert!(file.value.contains("~/Downloads"));
+    let brought = facts
+        .iter()
+        .find(|fact| fact.name == "带了什么")
+        .expect("卡上要有带的东西");
+    assert!(brought.value.contains("流程 · 内容运营"));
+    assert!(brought.value.contains("角色 · 小禾"));
+    assert!(brought.value.contains("技能 · demo"));
+
+    // 页面导出写出的文件名和卡上预览的是同一份（同一个 export_plan）。
+    let request = ShareExportRequest {
+        request_id: "req-card-export".to_owned(),
+        items: vec![SharePick {
+            kind: "flow".to_owned(),
+            id: flow,
+        }],
+    };
+    let plan = super::share::export_plan(dir.path(), &request, 2_000).unwrap();
+    let response = super::share::export(dir.path(), home.path(), &request, 2_000).unwrap();
+    assert_eq!(response.file_name, plan.file_name);
+    assert_eq!(
+        file.value,
+        format!("{}（存到 ~/Downloads）", response.file_name)
+    );
+}
+
+#[test]
+fn import_action_previews_the_aios_attachment_from_the_conversation() {
+    let source = data_dir();
+    let home = data_dir();
+    let target = data_dir();
+    let skill = seed_skill(source.path());
+    let role = seed_role(source.path());
+    let flow = seed_flow(source.path(), &role, &skill);
+    let (_, bytes) = export(
+        source.path(),
+        home.path(),
+        vec![("flow", flow.as_str())],
+        "req-attach",
+    );
+
+    let stored = tools::attachments::store(target.path(), "同事的分享.aios", &bytes).unwrap();
+    let message = model::UserMessage::with_request_id(
+        vec![model::ContentBlock::File {
+            attachment_id: stored.id.clone(),
+            name: "同事的分享.aios".to_owned(),
+            bytes: bytes.len() as u64,
+            path: Some(stored.path.display().to_string()),
+            mime: Some("application/zip".to_owned()),
+        }],
+        "req-import-message",
+    );
+    let events = vec![session::Event::new(
+        1,
+        1_000,
+        session::EventKind::UserMessage {
+            turn: 1,
+            step: 1,
+            message: message.as_message().clone(),
+        },
+    )];
+
+    let registry = crate::actions::ActionRegistry::settings(target.path().to_path_buf(), None);
+    let action = registry.get("share_import").unwrap();
+    let details = action
+        .details(&serde_json::json!({"requestId": "req-card-import", "mode": "copy"}))
+        .unwrap();
+    let facts = action
+        .describe(&details, &action_env(target.path(), &events))
+        .unwrap();
+    let file = facts
+        .iter()
+        .find(|fact| fact.name == "文件")
+        .expect("卡上要有文件名");
+    assert!(file.value.contains("同事的分享.aios"), "{}", file.value);
+    assert!(file.value.contains("格式 1"));
+    let brought = facts
+        .iter()
+        .find(|fact| fact.name == "带了什么")
+        .expect("卡上要有带的东西");
+    assert!(brought.value.contains("流程 · 内容运营"));
+    assert!(brought.value.contains("角色 · 小禾"));
+    assert!(brought.value.contains("技能 · demo"));
+    assert!(
+        facts
+            .iter()
+            .any(|fact| fact.value.contains("权限没带，自己开"))
+    );
+
+    // 页面预览同一份字节，列出的项和卡上一致。
+    let page_preview = preview(target.path(), &bytes, "同事的分享.aios");
+    for item in &page_preview.items {
+        assert!(brought.value.contains(&item.name), "{}", brought.value);
+    }
+
+    // 不是 .aios 的附件不会被当成导入文件。
+    let other = tools::attachments::store(target.path(), "说明.txt", b"hi").unwrap();
+    let other_message = model::UserMessage::with_request_id(
+        vec![model::ContentBlock::File {
+            attachment_id: other.id,
+            name: "说明.txt".to_owned(),
+            bytes: 2,
+            path: Some(other.path.display().to_string()),
+            mime: Some("text/plain".to_owned()),
+        }],
+        "req-other-message",
+    );
+    let other_events = vec![session::Event::new(
+        1,
+        1_001,
+        session::EventKind::UserMessage {
+            turn: 1,
+            step: 1,
+            message: other_message.as_message().clone(),
+        },
+    )];
+    let error = action
+        .describe(&details, &action_env(target.path(), &other_events))
+        .unwrap_err();
+    assert!(error.contains(".aios"), "{error}");
 }
