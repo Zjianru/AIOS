@@ -700,7 +700,8 @@ async fn task_rewind_without_a_running_host_is_refused_instead_of_touching_kind(
         other => panic!("应该是任务没在跑，不是退 Kind：{other:?}"),
     }
     // Kind 的会话没被碰：菜单照样能读。
-    let listed = rewind(&host, RewindAction::List, None).await.expect("Kind rewind 还能用");
+    let listed = rewind(&host, RewindAction::List, None)
+        .await
+        .expect("Kind rewind 还能用");
     assert!(listed.messages.is_empty());
 }
-
