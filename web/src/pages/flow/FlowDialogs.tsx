@@ -120,6 +120,10 @@ export function NewFlowDialog({
           setError('Kind 对话现在不可用；稍后再试。');
           return;
         }
+        window.dispatchEvent(
+          new CustomEvent('aios:page-kind-open', { detail: { group: 'flow' } }),
+        );
+        toast('跟 Kind 说了：它先读台账给你挑，你点一件再起草。');
         onOpenChange(false);
       });
   };

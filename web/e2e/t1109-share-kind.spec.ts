@@ -189,6 +189,11 @@ test('从做过的事提炼：页面只发一句话，Kind 读台账出选择卡
     await expect(page.locator('[data-kind="flow-new-dialog"]')).toBeVisible();
     await page.locator('[data-kind="flow-new-source-distil"]').click();
     await expect(page.locator('[data-kind="flow-new-dialog"]')).toHaveCount(0);
+    // 点了就展开流程页 Kind，并把这句发进同一条会话。
+    await expect(page.locator('[data-kind="page-kind"]')).toBeVisible({ timeout: 20_000 });
+    await expect(
+      page.locator('[data-kind="page-kind"] [data-kind="user-bubble"]'),
+    ).toContainText('读台账');
 
     await page.goto(
       fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind',

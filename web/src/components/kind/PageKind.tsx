@@ -93,14 +93,28 @@ export function PageKind({
       source: { path: page.path, title: page.where, group },
     });
   };
+  // 页面上的动作已经发过消息、只想把这一页的 Kind 展开时用（例如「从做过的事提炼」）。
+  const pageKindOpenRef = useRef<(detail: { group?: string }) => void>(() => {});
+  pageKindOpenRef.current = (detail) => {
+    if (detail?.group === group) setOpen(true);
+  };
   useEffect(() => {
-    const listener = (event: Event) => {
+    const sendListener = (event: Event) => {
       pageKindSendRef.current(
         (event as CustomEvent<{ group?: string; text?: string }>).detail ?? {},
       );
     };
-    window.addEventListener('aios:page-kind-send', listener);
-    return () => window.removeEventListener('aios:page-kind-send', listener);
+    const openListener = (event: Event) => {
+      pageKindOpenRef.current(
+        (event as CustomEvent<{ group?: string }>).detail ?? {},
+      );
+    };
+    window.addEventListener('aios:page-kind-send', sendListener);
+    window.addEventListener('aios:page-kind-open', openListener);
+    return () => {
+      window.removeEventListener('aios:page-kind-send', sendListener);
+      window.removeEventListener('aios:page-kind-open', openListener);
+    };
   }, []);
 
   useEffect(() => {
