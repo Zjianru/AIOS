@@ -46,7 +46,7 @@ writeScope?: string | null,
  */
 bash: boolean,
 /**
- * 任务包缺项（页头「待安排」的原因）；旧任务/不缺为空。
+ * 任务包缺项（页头「没开跑」的原因）；旧任务/不缺为空。
  */
 missing?: Array<string>,
 /**

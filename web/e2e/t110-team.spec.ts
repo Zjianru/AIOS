@@ -96,6 +96,9 @@ test('团队页：?p=项目只看项目专属，签子能回全部', async ({ pa
     await expect(page.locator('[data-kind="team-row"]')).toHaveCount(1);
     await expect(page.locator('[data-kind="team-row"]')).toContainText('项目助手');
     await expect(page.locator('[data-kind="team-filter"]')).toContainText('市场研究');
+    await expect(page.locator('[data-kind="team-filter-residents"]')).toHaveText(
+      '另有 1 个常驻的人，哪个项目都能派。',
+    );
 
     await page.locator('[data-action="team-filter-clear"]').click();
     await expect(page.locator('[data-kind="team-row"]')).toHaveCount(2);

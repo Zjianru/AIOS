@@ -279,6 +279,11 @@ function Roster() {
             <Group label={GROUP_LABEL.resident} people={groups.resident} />
             <Group label={GROUP_LABEL.project} people={groups.project} />
             <Group label={GROUP_LABEL.disabled} people={groups.disabled} />
+            {filterId ? (
+              <p className="mt-4 text-2 text-ink-3" data-kind="team-filter-residents">
+                另有 {residents.length} 个常驻的人，哪个项目都能派。
+              </p>
+            ) : null}
           </>
         ) : null}
       </div>

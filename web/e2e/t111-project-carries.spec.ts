@@ -39,7 +39,7 @@ const rule = (id: string, scope: string, strictness: string, text: string) => ({
   source: '用户',
 });
 
-test('右栏五类：规则/记忆读内核事实；wiki/角色/流程写还没做的原因；闲置不轮询', async ({
+test('右栏五类：规则/记忆/角色/流程读内核事实；wiki 写还没做；闲置不轮询', async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -71,10 +71,14 @@ test('右栏五类：规则/记忆读内核事实；wiki/角色/流程写还没�
     await expect(memory).toContainText('3 条');
     await expect(memory).toContainText('你定的 1 条 · Kind 记的 2 条');
 
-    // wiki/角色/流程没有事实来源：数字不编，原因写清楚。
+    // wiki 没有事实来源：原因写清楚。角色/流程已有事实来源：空项目写空的原因，数字不编。
     await expect(carries.locator('[data-kind="carry-wiki"]')).toContainText('wiki 还没做');
-    await expect(carries.locator('[data-kind="carry-roles"]')).toContainText('团队页还没做');
-    await expect(carries.locator('[data-kind="carry-flows"]')).toContainText('流程页还没做');
+    await expect(carries.locator('[data-kind="carry-roles"]')).toContainText(
+      '常驻的人都能来这个项目做事',
+    );
+    await expect(carries.locator('[data-kind="carry-flows"]')).toContainText(
+      '把一个流程用到这个项目上',
+    );
 
     // 页面不轮询：读完后静置 2.5 秒，规则/记忆的读请求数不变。
     const before = { ...reads };

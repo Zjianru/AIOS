@@ -141,6 +141,8 @@ function SkillRow({ skill }: { skill: SkillRowView }) {
 function AbilityLibrary() {
   const [skills, setSkills] = useState<SkillRowView[] | null>(null);
   const [pendingImport, setPendingImport] = useState<SkillImportView | null>(null);
+  // 装完那一下 abilities/changed 会把导入卡重读成 null；成功提示留在页面上，别让卡片把它一起带走。
+  const [importNotice, setImportNotice] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const shareItems = useMemo<ShareItem[]>(() =>
     (skills ?? [])
@@ -214,8 +216,19 @@ function AbilityLibrary() {
             key={pendingImport.importId}
             preview={pendingImport}
             skillNames={(skills ?? []).map((skill) => skill.name)}
-            onDone={() => setReloadKey((value) => value + 1)}
+            onDone={(text) => {
+              setImportNotice(text);
+              setReloadKey((value) => value + 1);
+            }}
           />
+        ) : null}
+        {!pendingImport && importNotice ? (
+          <div
+            className="mt-3 rounded-card border border-line bg-pane/40 px-4 py-2.5 text-2 text-ink-2"
+            data-import-notice="true"
+          >
+            {importNotice}
+          </div>
         ) : null}
 
         <section className="mt-4" data-skill-group="true">
@@ -249,7 +262,7 @@ function SkillImportCard({
 }: {
   preview: SkillImportView;
   skillNames: string[];
-  onDone: () => void;
+  onDone: (notice: string) => void;
 }) {
   const [checked, setChecked] = useState<Record<number, boolean>>({});
   const [choices, setChoices] = useState<Record<number, 'save_as' | 'new_version'>>({});
@@ -307,10 +320,10 @@ function SkillImportCard({
         importId: preview.importId,
         selections,
       });
-      setNotice(
-        response.installed.map((item) => item.originId + ' v' + item.version).join('、') + ' 装好了。',
-      );
-      onDone();
+      const text =
+        response.installed.map((item) => item.originId + ' v' + item.version).join('、') + ' 装好了。';
+      setNotice(text);
+      onDone(text);
     } catch (cause) {
       setNotice(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -633,6 +646,9 @@ function SkillOverview({
                     className="rounded-badge border border-line px-1.5 text-2 leading-5 text-ink-2 hover:bg-hover hover:text-ink"
                   >
                     {role.roleName}
+                    {role.status === 'disabled' ? (
+                      <span className="ml-1 text-1 text-ink-3">停用了</span>
+                    ) : null}
                   </button>
                 ))}
               </div>

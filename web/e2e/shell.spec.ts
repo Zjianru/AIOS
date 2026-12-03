@@ -3,10 +3,10 @@ import { startKernelFixture } from './service-fixture';
 
 /**
  * T098.1：全局侧栏照原型（D124）。
- * 顺序：现在 / Kind / 工作 → 项目组 → 记忆 / 监控；底部：外观在上、设置在下。
- * 搜索 ⌘K 不做（reply s）；团队/能力/资料 未接内核不显示（D46）。
+ * 顺序：现在 / Kind / 工作 → 项目组 → 流程 / 团队 / 能力 / 记忆 / 监控；底部：外观在上、设置在下。
+ * 搜索 ⌘K 不做（reply s）；资料未接内核不显示。
  */
-test('T098.1 侧栏：主项顺序、项目组位置、底部顺序、记忆书签、无搜索/团队/能力/资料', async ({ page }) => {
+test('T098.1 侧栏：主项顺序、项目组位置、底部顺序、记忆书签、无搜索/资料', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({});
   try {
@@ -14,13 +14,16 @@ test('T098.1 侧栏：主项顺序、项目组位置、底部顺序、记忆书�
     const content = page.locator('[data-kind="sidebar-content"]');
     await expect(content).toBeVisible();
 
-    // 主项顺序（跨组，按 DOM 顺序）：现在 → Kind → 工作 → 记忆 → 监控。
+    // 主项顺序（跨组，按 DOM 顺序）：现在 → Kind → 工作 → 流程 → 团队 → 能力 → 记忆 → 监控。
     const items = content.locator('button[data-nav]');
-    await expect(items).toHaveCount(5);
+    await expect(items).toHaveCount(8);
     expect(await items.evaluateAll((els) => els.map((el) => el.getAttribute('data-nav')))).toEqual([
       'now',
       'kind',
       'work',
+      'flow',
+      'team',
+      'ability',
       'memory',
       'monitor',
     ]);
@@ -51,8 +54,8 @@ test('T098.1 侧栏：主项顺序、项目组位置、底部顺序、记忆书�
     await expect(page.getByText('搜索', { exact: true })).toHaveCount(0);
     await expect(page.getByText('⌘K', { exact: true })).toHaveCount(0);
 
-    // 团队/能力/资料不显示（D46）。
-    for (const label of ['团队', '能力', '资料']) {
+    // 资料不显示（D46）；流程/团队/能力已在侧栏。
+    for (const label of ['资料']) {
       await expect(content.getByRole('button', { name: label, exact: true })).toHaveCount(0);
     }
   } finally {

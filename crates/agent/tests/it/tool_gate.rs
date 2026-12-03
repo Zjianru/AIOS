@@ -547,7 +547,13 @@ async fn restored_request_is_byte_identical_to_the_same_step_before_restore() {
 async fn summary_request_uses_the_same_enabled_tool_table() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
+        // 自带 skill 目录变长（新增 aios-team/aios-flows）以后，1000 token 的窗口
+        // 在第一次开跑前就会先压缩一次；脚本多留两份，断言只看「摘要和主请求同一工具表」，
+        // 不锁死请求条数。
         .respond_with(SequenceResponder::new(vec![
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(FINAL_TEXT_SSE.to_owned()),
             sse(FINAL_TEXT_SSE.to_owned()),
             sse(FINAL_TEXT_SSE.to_owned()),
             sse(FINAL_TEXT_SSE.to_owned()),
@@ -595,28 +601,34 @@ async fn summary_request_uses_the_same_enabled_tool_table() {
     wait_idle(&agent, 20).await;
 
     let bodies = bodies(&server).await;
-    assert_eq!(bodies.len(), 3, "两轮请求 + 一次摘要请求");
-    let summary = bodies
+    let summaries: Vec<_> = bodies
         .iter()
-        .find(|body| body.to_string().contains("compaction engine"))
-        .expect("摘要请求");
-    assert_eq!(
-        tool_names(summary),
-        vec!["skill".to_owned()],
-        "摘要请求只带本步开出的工具：{summary}"
-    );
+        .filter(|body| body.to_string().contains("compaction engine"))
+        .collect();
+    assert!(!summaries.is_empty(), "至少要发过一次摘要请求");
+    for summary in &summaries {
+        assert_eq!(
+            tool_names(summary),
+            vec!["skill".to_owned()],
+            "摘要请求只带本步开出的工具：{summary}"
+        );
+        assert!(
+            !summary.to_string().contains("aios_query"),
+            "没开出的查询工具不进摘要请求：{summary}"
+        );
+    }
+    let mains: Vec<_> = bodies
+        .iter()
+        .filter(|body| !body.to_string().contains("compaction engine"))
+        .collect();
+    assert_eq!(mains.len(), 2, "两轮主请求");
     assert!(
-        !summary.to_string().contains("aios_query"),
-        "没开出的查询工具不进摘要请求：{summary}"
+        mains[1].to_string().contains("LATE"),
+        "第二次主请求是长消息那一轮"
     );
-    let main = bodies
-        .iter()
-        .rev()
-        .find(|body| !body.to_string().contains("compaction engine"))
-        .expect("压缩后的主请求");
     assert_eq!(
-        tool_names(summary),
-        tool_names(main),
+        tool_names(summaries[0]),
+        tool_names(mains[0]),
         "摘要请求与主请求同一工具表"
     );
 }

@@ -25,7 +25,7 @@ test('现在页：顶部通知说明、空状态、页尾两句', async ({ page 
 
     await expect(page.locator('[data-kind="now-empty"]')).toContainText('都在正常推进');
     await expect(page.locator('[data-kind="now-week-done"]')).toBeVisible();
-    await expect(page.getByText('现在：你不在时发生的事汇总在这里', { exact: false })).toBeVisible();
+    await expect(page.getByText('这一页收着你不在时发生的事', { exact: false })).toBeVisible();
     await expect(page.getByText('还需', { exact: false })).toHaveCount(0);
   } finally {
     await fixture.close();

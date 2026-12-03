@@ -87,7 +87,8 @@ test('真 MiniMax：Kind 起草完整档案，卡上确认入职后进名册', a
     );
     const row = page.locator('[data-kind="team-row"]');
     await expect(row).toHaveCount(1, { timeout: 60_000 });
-    await expect(row).toContainText('还没配技能');
+    // reply r：没配技能那格空着，名册行不写「还没配技能」（草稿卡上仍写）。
+    await expect(row.locator('[data-kind="team-skill"]')).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('03-team-roster.png'), fullPage: true });
 
     const read = await apiPost(request, fixture, { method: 'team-read' });

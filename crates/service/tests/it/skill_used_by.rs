@@ -7,7 +7,7 @@ use std::path::Path;
 use serde_json::json;
 use service::{
     Call, Response, RootHost, SkillListRequest, SkillListResponse, SkillReadRequest,
-    SkillUsedByView, TeamActionRequest, TeamDecidedBy,
+    SkillUsedByView, TeamActionRequest, TeamDecidedBy, TeamRoleStatus,
 };
 use tempfile::tempdir;
 
@@ -98,6 +98,23 @@ async fn revise(
         panic!("team-action 没回 TeamAction");
     };
     assert_eq!(response.version, expected_version + 1);
+}
+
+async fn set_status(host: &RootHost, role_id: &str, status: TeamRoleStatus, request_id: &str) {
+    let response = host
+        .dispatch(Call::TeamAction(TeamActionRequest {
+            action: "set-status".to_owned(),
+            request_id: request_id.to_owned(),
+            role_id: Some(role_id.to_owned()),
+            status: Some(status),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let Response::TeamAction(response) = response else {
+        panic!("team-action 没回 TeamAction");
+    };
+    assert_eq!(response.status, Some(status));
 }
 
 fn flow_graph(name: &str, skills: &[&str]) -> serde_json::Value {
@@ -242,6 +259,32 @@ async fn used_by_follows_role_and_flow_current_versions_and_never_stores_a_copy(
     let listed = list(&host).await;
     let demo = used_by(&listed, "demo");
     assert_eq!(demo.roles[0].role_name, "小禾改", "改名后读新名");
+
+    // 停用的角色照列（档案还在），带状态让页面能跟「停用了」；重新启用回来。
+    set_status(
+        &host,
+        &role_id,
+        TeamRoleStatus::Disabled,
+        "req-used-by-disable",
+    )
+    .await;
+    let listed = list(&host).await;
+    let demo = used_by(&listed, "demo");
+    assert_eq!(demo.roles[0].status, Some(TeamRoleStatus::Disabled));
+    assert_eq!(demo.roles[0].role_name, "小禾改");
+    set_status(
+        &host,
+        &role_id,
+        TeamRoleStatus::Active,
+        "req-used-by-enable",
+    )
+    .await;
+    let listed = list(&host).await;
+    assert_eq!(
+        used_by(&listed, "demo").roles[0].status,
+        Some(TeamRoleStatus::Active),
+        "重新启用后状态跟着回来"
+    );
 
     // 角色新版不再配 demo：谁在用里就不再出它，旧版不算。
     revise(&host, &role_id, 2, "小禾改", &[], "req-used-by-drop").await;
