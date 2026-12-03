@@ -156,6 +156,14 @@ impl ServiceHost {
             Call::ActionDescribe(_) | Call::ActionAct(_) => Err(ServiceError::TaskUnavailable(
                 "动作登记只能由根宿主执行".to_owned(),
             )),
+            // 导出导入写本机文件、跨三个域写库；只有根宿主有这份装配。
+            Call::ShareExport(_)
+            | Call::ShareImportPreview(_)
+            | Call::ShareImport(_)
+            | Call::ShareRead(_)
+            | Call::ShareDelete(_) => Err(ServiceError::ShareUnavailable(
+                "导出导入只能由根宿主提供".to_owned(),
+            )),
             // task-delivery 只能由根宿主读（任务库在根宿主手里）。
             Call::TaskDelivery(_) => Err(ServiceError::TaskUnavailable(
                 "交付记录只能由根宿主读".to_owned(),

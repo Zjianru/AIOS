@@ -93,6 +93,10 @@ fn variants() -> Vec<(&'static str, ServiceError)> {
             "flow/unavailable",
             ServiceError::FlowUnavailable("流程库没打开".to_owned()),
         ),
+        (
+            "share/unavailable",
+            ServiceError::ShareUnavailable("分享文件读不出来".to_owned()),
+        ),
     ]
 }
 
@@ -103,7 +107,7 @@ fn service_error_codes_cover_every_variant() {
     let pairs = variants();
     assert_eq!(
         pairs.len(),
-        24,
+        25,
         "ServiceError 的每个变体（Credentials 按子类拆）都有一项"
     );
     for (expected, error) in &pairs {
@@ -114,8 +118,8 @@ fn service_error_codes_cover_every_variant() {
     used.dedup();
     assert_eq!(
         ServiceErrorCode::ALL.len(),
-        24,
-        "码数 24（含记忆不可用/回退被拒/技能不可用/角色不可用/流程不可用）"
+        25,
+        "码数 25（含记忆不可用/回退被拒/技能不可用/角色不可用/流程不可用/分享不可用）"
     );
     assert!(
         ServiceErrorCode::ALL
@@ -139,8 +143,8 @@ fn service_error_codes_cover_every_variant() {
 fn invalid_json_code_is_in_the_single_code_table() {
     assert_eq!(
         ServiceErrorCode::ALL.len(),
-        24,
-        "码数 24（含记忆不可用/回退被拒/技能不可用/角色不可用/流程不可用）"
+        25,
+        "码数 25（含记忆不可用/回退被拒/技能不可用/角色不可用/流程不可用/分享不可用）"
     );
     assert!(
         ServiceErrorCode::ALL

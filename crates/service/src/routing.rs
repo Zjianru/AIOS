@@ -392,6 +392,13 @@ impl RootHost {
                 crate::flow_surface::check(&self.options.data_dir, request).map(Response::FlowCheck)
             }
             Call::FlowAction(request) => self.flow_action(request).map(Response::FlowAction),
+            Call::ShareExport(request) => self.share_export(request).map(Response::ShareExport),
+            Call::ShareImportPreview(request) => self
+                .share_import_preview(request)
+                .map(Response::ShareImportPreview),
+            Call::ShareImport(request) => self.share_import(request).map(Response::ShareImport),
+            Call::ShareRead(_) => self.share_read().map(Response::ShareRead),
+            Call::ShareDelete(request) => self.share_delete(request).map(Response::ShareDelete),
             Call::MonitorSnapshot(request) => {
                 let kind_events = {
                     let guard = self.inner.lock().await;

@@ -263,6 +263,50 @@ impl FlowStore {
         })
     }
 
+    /// 删掉一个流程和它的全部版本；导入批次撤销用。
+    ///
+    /// 任务里记的 flow id 保持原样：读口找不到流程时照 id 显示，不报错。
+    pub fn delete(&self, flow_id: &str) -> Result<(), FlowError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if flow_in(&tx, flow_id)?.is_none() {
+            return Err(FlowError::NotFound(flow_id.to_owned()));
+        }
+        tx.execute(
+            "DELETE FROM flow_version WHERE flow_id = ?1",
+            params![flow_id],
+        )?;
+        tx.execute("DELETE FROM flow WHERE id = ?1", params![flow_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 把当前版退回指定的旧版；版本正文都留着（作为新版本导入的撤销用）。
+    pub fn revert_to(&self, flow_id: &str, version: u32, at: i64) -> Result<(), FlowError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if flow_in(&tx, flow_id)?.is_none() {
+            return Err(FlowError::NotFound(flow_id.to_owned()));
+        }
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM flow_version WHERE flow_id = ?1 AND version = ?2",
+                params![flow_id, version],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(FlowError::NotFound(format!("{flow_id} 第 {version} 版")));
+        }
+        tx.execute(
+            "UPDATE flow SET current_version = ?1, draft = 0, updated_at = ?2 WHERE id = ?3",
+            params![version, at, flow_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 全部流程；新建的在前（列表页自己排）。
     pub fn list(&self) -> Result<Vec<Flow>, FlowError> {
         let conn = self.lock()?;

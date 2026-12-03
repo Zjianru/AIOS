@@ -23,6 +23,7 @@ use crate::tree::{self, FileMeta};
 mod act;
 mod import;
 mod merge;
+mod remove;
 mod upstream;
 
 pub use upstream::MergeSource;

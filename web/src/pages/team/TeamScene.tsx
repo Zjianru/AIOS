@@ -11,6 +11,8 @@ import { ChevronRight, Plus, Sparkles, Users, X } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
 import { PageKind } from '@/components/kind/PageKind';
+import { ImportMark, ShareButtons, ShareDialogs, type ShareItem } from '@/components/share/ShareDialogs';
+import { mountShareLive } from '@/components/share/shareStore';
 import { useProjectStore } from '@/pages/project/projectStore';
 import type { TeamPersonView } from '@/data/generated/TeamPersonView';
 import { cn } from '@/lib/utils';
@@ -54,6 +56,7 @@ function PersonRow({ person }: { person: TeamPersonView }) {
           <b data-kind="team-name" className="shrink-0 text-3 font-medium text-ink">
             {person.name}
           </b>
+          <ImportMark kind="role" id={person.id} />
           {person.projectName || person.projectId ? (
             <span className="truncate text-1 text-ink-3">
               {person.projectName || person.projectId}
@@ -170,12 +173,24 @@ function Roster() {
   const total = (filtered ?? []).filter((person) => person.status !== 'disabled').length;
   const listed = filtered?.length ?? 0;
   const residents = (people ?? []).filter((person) => !person.projectId && person.status !== 'disabled');
+  const shareItems = useMemo<ShareItem[]>(() =>
+    (people ?? []).map((person) => ({
+      id: person.id,
+      kind: 'role',
+      name: person.name,
+      version: String(person.currentVersion),
+      brings: person.skills,
+      needs: [],
+      knowledge: person.knowledge ?? [],
+    })),
+  [people]);
 
   return (
     <div className="h-full overflow-y-auto" data-kind="team-page">
       <div className="mx-auto w-full max-w-[1040px] px-10 py-8">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
           <h1 className="min-w-0 flex-1 text-6 font-medium leading-8 text-ink">团队</h1>
+          <ShareButtons kind="role" items={shareItems} />
           <button
             type="button"
             data-kind="team-kind"
@@ -279,13 +294,21 @@ function Roster() {
         onOpenChange={setKindOpen}
         trigger={false}
       />
+      <ShareDialogs />
     </div>
   );
 }
 
 export function TeamScene() {
   const route = useRouteStore((state) => state.route);
-  useEffect(() => mountTeamLive(), []);
+  useEffect(() => {
+    const stopTeam = mountTeamLive();
+    const stopShare = mountShareLive();
+    return () => {
+      stopTeam();
+      stopShare();
+    };
+  }, []);
   if (route.kind === 'role' && route.id) return <RoleScene id={route.id} />;
   return <Roster />;
 }

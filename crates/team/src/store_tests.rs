@@ -366,3 +366,11 @@ fn only_a_probation_draft_can_be_discarded_or_onboarded_from_draft() {
     assert!(matches!(onboard_again, TeamError::Invalid(_)));
     assert_eq!(store.list().unwrap().len(), 1);
 }
+#[test]
+fn delete_removes_role_versions_and_draft() {
+    let (_dir, store) = open();
+    let receipt = onboard(&store, "r-delete", "小禾");
+    store.delete(&receipt.role_id).expect("删角色");
+    assert!(store.get(&receipt.role_id).expect("读角色").is_none());
+    assert!(store.versions(&receipt.role_id).expect("读版本").is_empty());
+}

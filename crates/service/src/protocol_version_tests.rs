@@ -182,6 +182,7 @@ fn team_calls_use_the_specified_wire_methods() {
             project_id: Some("p1".to_owned()),
             project_name: Some("市场研究".to_owned()),
             skills: vec!["web".to_owned()],
+            knowledge: vec!["material-1".to_owned()],
             current_version: 1,
             working: false,
             working_task: None,
@@ -267,6 +268,58 @@ fn team_person_reads_old_rows_without_working() {
     }))
     .expect("旧行要读回");
     assert!(!person.working);
+    assert!(person.knowledge.is_empty(), "旧行没有 knowledge，按空读");
     assert!(person.project_id.is_none());
     assert!(person.project_name.is_none());
+}
+/// 导出导入的五个命令用连字符 wire 名；清单和批次字段只增。
+#[test]
+fn share_calls_use_the_specified_wire_methods() {
+    let export: Call = serde_json::from_str(
+        r#"{"method":"share-export","requestId":"req-1","items":[{"kind":"flow","id":"f1"}]}"#,
+    )
+    .unwrap();
+    let Call::ShareExport(request) = export else {
+        panic!("share-export 没解成 Call::ShareExport");
+    };
+    assert_eq!(request.items[0].kind, "flow");
+
+    let preview: Call = serde_json::from_str(
+        r#"{"method":"share-import-preview","fileName":"a.aios","data":"AA=="}"#,
+    )
+    .unwrap();
+    let Call::ShareImportPreview(request) = preview else {
+        panic!("share-import-preview 没解成 Call::ShareImportPreview");
+    };
+    assert_eq!(request.file_name, "a.aios");
+
+    let import: Call = serde_json::from_str(
+        r#"{"method":"share-import","requestId":"req-2","fileName":"a.aios","data":"AA==","choices":[{"itemId":"r1","mode":"copy"}]}"#,
+    )
+    .unwrap();
+    let Call::ShareImport(request) = import else {
+        panic!("share-import 没解成 Call::ShareImport");
+    };
+    assert_eq!(request.choices[0].mode, "copy");
+
+    let read: Call = serde_json::from_str(r#"{"method":"share-read"}"#).unwrap();
+    assert!(matches!(read, Call::ShareRead(_)));
+
+    let delete: Call =
+        serde_json::from_str(r#"{"method":"share-delete","requestId":"req-3","batchId":"b1"}"#)
+            .unwrap();
+    let Call::ShareDelete(request) = delete else {
+        panic!("share-delete 没解成 Call::ShareDelete");
+    };
+    assert_eq!(request.batch_id, "b1");
+
+    let response = serde_json::to_value(Response::ShareImport(ShareImportResponse {
+        batch_id: "b1".to_owned(),
+        items: Vec::new(),
+        missing: 0,
+        summary: "导进来了 0 项".to_owned(),
+    }))
+    .unwrap();
+    assert_eq!(response["method"], "share-import");
+    assert_eq!(response["batchId"], "b1");
 }

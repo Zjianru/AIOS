@@ -562,6 +562,12 @@ fn person_view(
             .and_then(|id| projects.get(id))
             .cloned(),
         skills: version.profile.skills.clone(),
+        knowledge: version
+            .profile
+            .knowledge
+            .iter()
+            .map(|item| item.material_id.clone())
+            .collect(),
         current_version: role.current_version,
         working: working_task.is_some(),
         working_task,
