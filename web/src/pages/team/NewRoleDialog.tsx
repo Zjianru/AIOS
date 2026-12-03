@@ -85,7 +85,7 @@ export function NewRoleDialog({
   const gate = useKindStore((state) => state.gate);
   const projects = useProjectStore((state) => state.projects);
   const [sentence, setSentence] = useState('');
-  const [baseline, setBaseline] = useState<number | null>(null);
+  const [baseline, setBaseline] = useState<string[] | null>(null);
   const [waiting, setWaiting] = useState(false);
   const [name, setName] = useState('');
   const [projectId, setProjectId] = useState('');
@@ -104,10 +104,11 @@ export function NewRoleDialog({
     void bootstrap();
   }, [open, bootstrap, defaultProjectId]);
 
-  const newViews = useMemo(
-    () => (baseline === null ? [] : views.slice(baseline)),
-    [views, baseline],
-  );
+  const newViews = useMemo(() => {
+    if (baseline === null) return [];
+    const known = new Set(baseline);
+    return views.filter((view) => !known.has(view.id));
+  }, [views, baseline]);
 
   const draft = useMemo(() => {
     for (let index = newViews.length - 1; index >= 0; index -= 1) {
@@ -144,7 +145,7 @@ export function NewRoleDialog({
   const startDraft = async () => {
     const text = sentence.trim();
     if (!text || waiting || gate !== 'ok') return;
-    setBaseline(useKindStore.getState().views.length);
+    setBaseline(useKindStore.getState().views.map((view) => view.id));
     setWaiting(true);
     setError(null);
     const accepted = await send(text, {
@@ -157,7 +158,7 @@ export function NewRoleDialog({
   };
 
   const rephrase = () => {
-    setBaseline(useKindStore.getState().views.length);
+    setBaseline(useKindStore.getState().views.map((view) => view.id));
     setWaiting(false);
     setError(null);
   };
