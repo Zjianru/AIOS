@@ -14,11 +14,12 @@ import type { ReactNode } from 'react';
 import { Plus, Sparkles, X } from 'lucide-react';
 import type { Flow, FlowIn, FlowNode, FlowNodeKind, FlowOutcome, FlowRef, FlowSchedule, FlowVar } from './flowTypes';
 import { NODE_KIND_LABEL } from './flowTypes';
+import type { FlowNextRunsView } from '@/data/generated/FlowNextRunsView';
 import { go } from '@/app/navigate';
 import { useWhoOptions } from '@/pages/team/teamStore';
 import { useSkillOptions } from './skillOptions';
 import { cn } from '@/lib/utils';
-import { PARTS, nextRuns, scheduleText } from '@/pages/flow/parts';
+import { PARTS, scheduleText } from '@/pages/flow/parts';
 import {
   isBackEdge,
   isShared,
@@ -50,6 +51,8 @@ export interface FlowStepPanelProps {
   onSetNodeKind: (id: string, kind: FlowNodeKind) => void;
   onDeleteNode: (id: string) => void;
   onEdit: StepEdit;
+  /** 这个起点「接下来 5 次」：flow-check 在 Rust 里算好，页面只显示。 */
+  nextRuns?: FlowNextRunsView;
 }
 
 const field =
@@ -797,7 +800,7 @@ function AskFields({ flow, node, readOnly, edit }: { flow: Flow; node: FlowNode;
   );
 }
 
-function ScheduleFields({ node, readOnly, edit }: { node: FlowNode; readOnly: boolean; edit: StepEdit }) {
+function ScheduleFields({ node, readOnly, edit, nextRuns }: { node: FlowNode; readOnly: boolean; edit: StepEdit; nextRuns?: FlowNextRunsView }) {
   const sc: FlowSchedule = node.schedule ?? { freq: 'day', time: '09:00', tz: 'Asia/Shanghai' };
   const set = (value: Partial<FlowSchedule>) =>
     edit((_, target) => {
@@ -805,17 +808,8 @@ function ScheduleFields({ node, readOnly, edit }: { node: FlowNode; readOnly: bo
       target.schedule = next;
       target.rhythm = scheduleText(next);
     });
-  const runs = nextRuns(sc, new Date());
-  const fmt = (date: Date) =>
-    String(date.getMonth() + 1).padStart(2, '0') +
-    '-' +
-    String(date.getDate()).padStart(2, '0') +
-    ' 周' +
-    '日一二三四五六'[date.getDay()] +
-    ' ' +
-    String(date.getHours()).padStart(2, '0') +
-    ':' +
-    String(date.getMinutes()).padStart(2, '0');
+  const runs = nextRuns?.runs ?? [];
+  const problem = nextRuns?.problem ?? null;
   return (
     <>
       <div className="mt-2 grid grid-cols-[44px_1fr] items-center gap-x-2 gap-y-1.5 text-2">
@@ -913,13 +907,13 @@ function ScheduleFields({ node, readOnly, edit }: { node: FlowNode; readOnly: bo
         <div className="text-1 text-ink-3">接下来 5 次</div>
         {runs.length ? (
           <ul className="mt-0.5 space-y-0.5 brand-type text-1 text-ink-2">
-            {runs.map((date) => (
-              <li key={date.getTime()}>{fmt(date)}</li>
+            {runs.map((run) => (
+              <li key={run.at}>{run.text}</li>
             ))}
           </ul>
-        ) : (
-          <p className="mt-0.5 text-1 text-ink-3">cron 的接下来几次在产品里按表达式算。</p>
-        )}
+        ) : problem ? (
+          <p className="mt-0.5 text-1 text-ink-3">{problem}</p>
+        ) : null}
       </div>
       <p className="mt-1 text-1 leading-4 text-ink-3">上一轮还没做完，到点这次跳过。</p>
     </>
@@ -1181,7 +1175,7 @@ export function FlowStepPanel(props: FlowStepPanelProps) {
                     </button>
                   ))}
                 </div>
-                {node.start === 'cron' ? <ScheduleFields node={node} readOnly={readOnly} edit={edit} /> : null}
+                {node.start === 'cron' ? <ScheduleFields node={node} readOnly={readOnly} edit={edit} nextRuns={props.nextRuns} /> : null}
               </Section>
               <Section
                 title="开一轮时要填的"

@@ -3248,7 +3248,8 @@ pub struct SkillFileReadView {
 ///   /flowResult（TaskFlowResultView）、TaskFact.flow（TaskFlowRef），FlowListView.running/used/
 ///   projectIds、FlowView.instances（FlowInstanceView，含 values 计数）、FlowNodeView.lastRun
 ///   （FlowLastRunView）、FlowIssueView/FlowCheckIssueView.action（FlowIssueActionView），
-///   flow_step_result 一个 Kind 工具；全部只增，旧任务按空读。
+///   flow_step_result 一个 Kind 工具；FlowCheckResponse.nextRuns（FlowNextRunsView：
+///   runs 的 at/text 和算不出来的 problem，按起点 id）；全部只增，旧任务按空读。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
@@ -4503,6 +4504,29 @@ pub struct FlowCheckResponse {
     /// 一键补全部之后的图；没有可补的不带。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_graph: Option<FlowGraphView>,
+    /// 每个「到点开」起点的接下来 5 次，按节点 id；页面只显示，不算。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub next_runs: std::collections::BTreeMap<String, FlowNextRunsView>,
+}
+
+/// 起点「接下来 5 次」的一次：时刻和按起点时区写好的显示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowNextRunView {
+    /// 时刻（毫秒，UTC 时间线）。
+    pub at: i64,
+    /// 按起点时区写好的写法，例如「12-04 周五 09:00」；页面照抄。
+    pub text: String,
+}
+
+/// 一个「到点开」起点的接下来几次；算不出来时 runs 空着并带 problem。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowNextRunsView {
+    #[serde(default)]
+    pub runs: Vec<FlowNextRunView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

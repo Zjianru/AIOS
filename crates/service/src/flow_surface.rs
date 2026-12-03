@@ -10,12 +10,13 @@ use crate::error::ServiceError;
 use crate::protocol::{
     FlowActionRequest, FlowActionResponse, FlowCheckIssueView, FlowCheckRequest, FlowCheckResponse,
     FlowCheckView, FlowGraphView, FlowInstanceView, FlowIssueActionView, FlowIssueView,
-    FlowLastRunView, FlowListView, FlowReadRequest, FlowReadResponse, FlowReceiptView,
-    FlowRunRowView, FlowValueCountView, FlowValueView, FlowVersionView, FlowView,
+    FlowLastRunView, FlowListView, FlowNextRunView, FlowNextRunsView, FlowReadRequest,
+    FlowReadResponse, FlowReceiptView, FlowRunRowView, FlowValueCountView, FlowValueView,
+    FlowVersionView, FlowView,
 };
 use flows::{
-    DecidedBy, Flow, FlowIssue, FlowIssueKind, FlowNodeKind, FlowSourceKind, FlowUpdate, NewFlow,
-    checks, derive_values, fix_all, fix_issue, starter_graph,
+    DecidedBy, Flow, FlowIssue, FlowIssueKind, FlowNodeKind, FlowSourceKind, FlowStartMode,
+    FlowUpdate, NewFlow, checks, derive_values, fix_all, fix_issue, starter_graph,
 };
 
 /// 一轮最多列这么多实例；更早的只进「用过」计数。
@@ -106,12 +107,43 @@ pub(crate) fn check(
     } else {
         Some(graph_view(&fixed)?)
     };
+    let now = crate::projects::now_ms();
+    let mut next_runs = BTreeMap::new();
+    for node in &graph.nodes {
+        if node.kind != FlowNodeKind::Start || node.start != Some(FlowStartMode::Cron) {
+            continue;
+        }
+        let view = match node.schedule.as_ref() {
+            Some(schedule) => match flows::next_runs(schedule, now) {
+                Ok(runs) => FlowNextRunsView {
+                    runs: runs
+                        .into_iter()
+                        .map(|run| FlowNextRunView {
+                            at: run.at,
+                            text: run.text,
+                        })
+                        .collect(),
+                    problem: None,
+                },
+                Err(problem) => FlowNextRunsView {
+                    runs: Vec::new(),
+                    problem: Some(problem),
+                },
+            },
+            None => FlowNextRunsView {
+                runs: Vec::new(),
+                problem: Some("没写到点开的时刻".to_owned()),
+            },
+        };
+        next_runs.insert(node.id.clone(), view);
+    }
     Ok(FlowCheckResponse {
         graph: graph_view(&derived)?,
         values: values_view(&values)?,
         errors,
         infos,
         fixed_graph,
+        next_runs,
     })
 }
 

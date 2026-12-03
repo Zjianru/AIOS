@@ -1115,6 +1115,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
           onEditFlow={(fn, typing) => editFlow(fn, Boolean(typing))}
           onDeleteNode={(id) => deleteNodes([id])}
           onDeleteNodes={deleteNodes}
+          nextRuns={checked?.nextRuns ?? {}}
         />
       </div>
 
