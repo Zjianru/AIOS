@@ -62,19 +62,19 @@ impl ActionKind for TeamOnboardAction {
             },
             CardFact {
                 name: "负责什么".to_owned(),
-                value: non_empty(&request.responsible, "（空）"),
+                value: non_empty(&request.responsible, "还没写"),
             },
             CardFact {
                 name: "怎么做".to_owned(),
-                value: non_empty(&request.how, "（空）"),
+                value: non_empty(&request.how, "还没写"),
             },
             CardFact {
                 name: "交付前自查".to_owned(),
-                value: non_empty(&request.self_check, "（空）"),
+                value: non_empty(&request.self_check, "还没写"),
             },
             CardFact {
                 name: "不做什么".to_owned(),
-                value: non_empty(&request.not_do, "（空）"),
+                value: non_empty(&request.not_do, "还没写"),
             },
             CardFact {
                 name: "技能".to_owned(),
@@ -199,7 +199,7 @@ impl ActionKind for TeamProbationAction {
             },
             CardFact {
                 name: "负责什么".to_owned(),
-                value: non_empty(&request.responsible, "（空）"),
+                value: non_empty(&request.responsible, "还没写"),
             },
             CardFact {
                 name: "技能".to_owned(),
@@ -291,7 +291,7 @@ fn draft_facts(data_dir: &std::path::Path, details: &Value) -> Result<Vec<CardFa
         },
         CardFact {
             name: "负责什么".to_owned(),
-            value: non_empty(&draft.profile.responsible, "（空）"),
+            value: non_empty(&draft.profile.responsible, "还没写"),
         },
         CardFact {
             name: "技能".to_owned(),
@@ -667,7 +667,7 @@ fn change_fact(label: &str, before: &str, after: &str) -> CardFact {
 fn fit(text: &str) -> String {
     let text = text.trim();
     if text.is_empty() {
-        return "（空）".to_owned();
+        return "还没写".to_owned();
     }
     let mut out: String = text.chars().take(60).collect();
     if text.chars().count() > 60 {

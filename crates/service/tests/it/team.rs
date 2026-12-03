@@ -282,6 +282,50 @@ async fn the_registered_h01_action_writes_the_same_first_version() {
 }
 
 #[tokio::test]
+async fn onboarding_card_does_not_show_empty_placeholders() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut options = crate::common::options(&data);
+    options.actions = std::sync::Arc::new(service::ActionRegistry::settings(data.clone(), None));
+    let host = RootHost::open(options, 1_000).await;
+    let mut empty = draft("req-empty-card", "空卡", None);
+    empty.responsible = String::new();
+    empty.how = String::new();
+    empty.self_check = String::new();
+    empty.not_do = String::new();
+    empty.skills = Vec::new();
+    let details = serde_json::to_value(empty).unwrap();
+    let described = host
+        .dispatch(Call::ActionDescribe(ActionDescribeRequest {
+            action: "team_onboard".to_owned(),
+            details,
+        }))
+        .await
+        .unwrap();
+    let Response::ActionDescribe(described) = described else {
+        panic!("action-describe 没回 ActionDescribe");
+    };
+    let values: Vec<&str> = described
+        .facts
+        .iter()
+        .map(|fact| fact.value.as_str())
+        .collect();
+    assert!(
+        values.iter().all(|value| !value.contains("（空）")),
+        "卡片不写「（空）」：{:?}",
+        values
+    );
+    assert!(
+        described
+            .facts
+            .iter()
+            .any(|fact| fact.name == "负责什么" && fact.value == "还没写"),
+        "空的四栏写「还没写」：{:?}",
+        described.facts
+    );
+}
+
+#[tokio::test]
 async fn roster_derives_working_and_recent_delivery_from_role_tasks() {
     let dir = tempdir().unwrap();
     let data = dir.path().join("data");
