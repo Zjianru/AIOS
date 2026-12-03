@@ -26,6 +26,7 @@ AIOS 是本地 agent 内核：会话日志是唯一事实来源，loop 只做驱
 - **memory**：记忆库的数据层（SQLite + FTS）：关于你、条目、日记、笔记、修订（只追加）、隔离区、做梦 run 与逐处改动；写入带 actor（User/Kind/Dream）与来源，按 actor 挡越界写入；不依赖 workspace 内其它 crate。服务层的 memory runtime / 做梦运行时、注入与记忆页协议在 service 里装配（见「记忆」一节）。
 - **tasks**：任务聚合（Task、Run、Attempt、报告、执行者写入的缺项）与 SQLite 存储（kv/task/effect）；持久效果表（launch/relay/停止 relay/delivery/notice/restart，同键合并、代次、退避、健康）、启动扫描（效果循环前把上次没结束的 Attempt 收成 reported/interrupted/not_opened，打断的排 restart，一次启动合并一条并记下本次打断的任务）、阶段派生（stopped/interrupted → 待补足条件）和席位计数（起跑预约 + 在跑集合，照 DSH WorkerSlots）；不依赖 agent 和 session。
 - **calendar**：日历库的数据层与纯规则：约定/版本/运行记录（SQLite，单写者、迁移、schema 版本）、RRULE 规则与注入时钟、复核与合并的纯逻辑；只依赖 rusqlite、serde、rrule、chrono、chrono-tz，不依赖 workspace 内其它 crate。服务层的运行时、送达、循环和页面协议在 service 里装配（见「日历」一节）。
+- **team**：角色域的数据层：员工档案的稳定身份、状态、项目归属、完整版本链（每版 schema 版本、改了什么/为什么/谁定）和写入回执；唯一存储是 <数据目录>/team.sqlite，期望版本和请求号幂等在事务里校验；只依赖 rusqlite、serde、uuid，不依赖 workspace 内其它 crate。服务层的名册/入职视图与 `team/changed` 在 service::team_surface 和 actions 里装配。
 - **tools**：Tool 接口与 ToolSet、工具批执行（独占屏障/并行池/按模型顺序提交）、内置文件工具与观察策略、spill、后台 job、bash、canvas（画布）。
 - **procwatch**：macOS 后代进程跟踪（kqueue NOTE_FORK + p_puniqueid 定点扫表 + 按 uniqueid 核对后冻结/SIGKILL），补进程组收不到的 setsid 后代；不依赖其他内部 crate。它是 workspace 里唯一不继承 `unsafe_code = "forbid"` 的 crate：kqueue/libproc 没有安全封装，unsafe 只允许出现在私有 sys 模块，公开接口都是安全函数。
 - **agent**：轮次驱动、收件箱、能力注册表与各能力实现；唯一产品组装入口是 Agent::open；Agent::select 写 session/model 并只改下一轮。
@@ -73,7 +74,7 @@ AIOS 是本地 agent 内核：会话日志是唯一事实来源，loop 只做驱
 
 - cli → agent、credentials、model、monitor、service、session、tools、web
 - web → agent、model、monitor、service、session
-- service → agent、calendar、credentials、memory、model、session、tasks、tools
+- service → agent、calendar、credentials、memory、model、session、tasks、team、tools
 - agent → model、session、tools
 - replay → model、session
 - monitor → session
@@ -85,6 +86,7 @@ AIOS 是本地 agent 内核：会话日志是唯一事实来源，loop 只做驱
 - tasks 不依赖其他内部 crate
 - memory 不依赖其他内部 crate
 - calendar 不依赖其他内部 crate
+- team 不依赖其他内部 crate
 
 - 这份清单按 `cargo metadata --no-deps` 的正常 path 依赖（`kind` 为 null）维护；新增或删除内部依赖时同步。
 - 只允许上层依赖下层；下层不反向依赖上层。

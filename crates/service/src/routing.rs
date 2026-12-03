@@ -372,6 +372,14 @@ impl RootHost {
                 crate::projects::set_task_project(runtime, projects, request)
                     .map(Response::TaskSetProject)
             }
+            // 角色库在根宿主；团队读写不依赖根会话是否可用。
+            Call::TeamRead(request) => crate::team_surface::read(
+                &self.options.data_dir,
+                self.projects().map(|store| store.as_ref()),
+                request,
+            )
+            .map(Response::TeamRead),
+            Call::TeamAction(request) => self.team_action(request).map(Response::TeamAction),
             Call::MonitorSnapshot(request) => {
                 let kind_events = {
                     let guard = self.inner.lock().await;
@@ -567,5 +575,19 @@ impl RootHost {
         if let Some(host) = guard.as_ref() {
             host.shutdown().await;
         }
+    }
+
+    /// 入职：页面 action-act 和 Kind 确认卡最终都到这里；写成功才发 team/changed。
+    pub(crate) fn team_action(
+        &self,
+        request: crate::protocol::TeamActionRequest,
+    ) -> Result<crate::protocol::TeamActionResponse, ServiceError> {
+        let response = crate::team_surface::onboard(
+            &self.options.data_dir,
+            self.projects().map(|store| store.as_ref()),
+            request,
+        )?;
+        self.emit_team_changed(&response.role_id);
+        Ok(response)
     }
 }

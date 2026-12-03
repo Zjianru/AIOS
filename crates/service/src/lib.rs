@@ -127,6 +127,7 @@ mod skill_usage;
 mod skill_write;
 pub(crate) mod snapshot;
 mod status;
+mod team_surface;
 mod vision_runtime;
 mod vision_tools;
 mod web;

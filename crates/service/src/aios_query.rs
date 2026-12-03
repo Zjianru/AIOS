@@ -16,7 +16,7 @@ use tools::{Tool, ToolCall, ToolCondition, ToolContext, ToolFailure, ToolFuture,
 use crate::protocol::WorkResponse;
 use crate::work::{TaskFact, WaitItem};
 
-/// 查询的九个主题。
+/// 查询的十个主题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Topic {
     Settings,
@@ -28,6 +28,7 @@ enum Topic {
     Work,
     Project,
     Skill,
+    Team,
 }
 
 impl Topic {
@@ -42,6 +43,7 @@ impl Topic {
             "work" => Some(Self::Work),
             "project" => Some(Self::Project),
             "skill" => Some(Self::Skill),
+            "team" => Some(Self::Team),
             _ => None,
         }
     }
@@ -71,8 +73,8 @@ impl QueryTool {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["settings", "connections", "models", "usage", "product", "calendar", "work", "project", "skill"],
-                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream. id is the skill id."
+                        "enum": ["settings", "connections", "models", "usage", "product", "calendar", "work", "project", "skill", "team"],
+                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream. team: the same roster the team page reads (list without id; one role with id) — status, project, current version and version chain. id is the skill id, or the role id with topic=team."
                     },
                     "id": {"type": "string", "description": "Project id with topic=project, or skill id with topic=skill. Use ids from the fixed block / ability page; never invent one."}
                 },
@@ -102,7 +104,104 @@ impl QueryTool {
             Topic::Work => self.work(context),
             Topic::Project => self.project(project_id),
             Topic::Skill => self.skill(project_id),
+            Topic::Team => self.team(project_id),
         }
+    }
+
+    /// 团队主题：和 #{team} 页同一份角色事实（名册；带 id 时一个角色的当前版/版本链）。
+    fn team(&self, role_id: Option<&str>) -> Result<Value, ToolFailure> {
+        let store = team::RoleStore::open(self.data_dir.join(team::TEAM_DB_FILE))
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let projects = tasks::ProjectStore::open(self.data_dir.join(tasks::PROJECTS_DB_FILE))
+            .ok()
+            .and_then(|store| store.list().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|project| (project.id, project.name))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let roles = store
+            .list()
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let Some(role_id) = role_id else {
+            let mut rows = Vec::with_capacity(roles.len());
+            for role in roles {
+                let version = store
+                    .current_version(&role.id)
+                    .map_err(|error| ToolFailure::plain(error.to_string()))?
+                    .ok_or_else(|| ToolFailure::plain(format!("角色 {} 没有当前版", role.id)))?;
+                rows.push(json!({
+                    "id": role.id,
+                    "name": version.profile.name,
+                    "summary": version.profile.summary,
+                    "status": role.status.as_str(),
+                    "projectId": role.project_id,
+                    "projectName": role.project_id.as_deref().and_then(|id| projects.get(id)),
+                    "currentVersion": role.current_version,
+                    "skills": version.profile.skills,
+                    "working": false,
+                }));
+            }
+            return Ok(json!({ "people": rows }));
+        };
+        let role = store
+            .get(role_id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?
+            .ok_or_else(|| ToolFailure::plain(format!("角色不存在：{role_id}")))?;
+        let versions = store
+            .versions(role_id)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let versions = versions
+            .iter()
+            .map(|version| {
+                let model = match version.profile.model.as_ref() {
+                    None => Value::Null,
+                    Some(model) => json!({
+                        "connection": model.connection,
+                        "model": model.model,
+                        "effort": model.effort,
+                    }),
+                };
+                json!({
+                    "version": version.version,
+                    "schemaVersion": version.schema_version,
+                    "current": version.version == role.current_version,
+                    "name": version.profile.name,
+                    "color": version.profile.color,
+                    "summary": version.profile.summary,
+                    "responsible": version.profile.responsible,
+                    "how": version.profile.how,
+                    "selfCheck": version.profile.self_check,
+                    "notDo": version.profile.not_do,
+                    "skills": version.profile.skills,
+                    "model": model,
+                    "writeFiles": version.profile.write_files,
+                    "runCommands": version.profile.run_commands,
+                    "knowledge": version.profile.knowledge.iter().map(|item| json!({
+                        "materialId": item.material_id,
+                        "mode": item.mode.as_str(),
+                    })).collect::<Vec<_>>(),
+                    "experience": version.profile.experience.iter().map(|item| json!({
+                        "taskId": item.task_id,
+                        "taskVersion": item.task_version,
+                        "note": item.note,
+                    })).collect::<Vec<_>>(),
+                    "change": {
+                        "summary": version.change.summary,
+                        "reason": version.change.reason,
+                        "decidedBy": version.change.decided_by.as_str(),
+                    },
+                    "createdAt": version.created_at,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "id": role.id,
+            "status": role.status.as_str(),
+            "projectId": role.project_id,
+            "projectName": role.project_id.as_deref().and_then(|id| projects.get(id)),
+            "currentVersion": role.current_version,
+            "versions": versions,
+        }))
     }
 
     /// 技能主题：和 #{ability} 页同一份 SkillStore 事实（列表；带 id 时一个技能的概况/文件数/
@@ -845,6 +944,7 @@ impl Tool for QueryTool {
             "aios-guide".to_owned(),
             "aios-settings".to_owned(),
             "aios-calendar".to_owned(),
+            "aios-team".to_owned(),
         ])
     }
 
@@ -879,7 +979,7 @@ fn parse_topic(arguments: &str) -> Result<(Topic, Option<String>), ToolFailure> 
         .ok_or_else(|| ToolFailure::plain("invalid topic: expected a non-empty string"))?;
     let topic = Topic::parse(name).ok_or_else(|| {
         ToolFailure::plain(format!(
-            "invalid topic {name:?}: expected settings, connections, models, usage, product, calendar, work or project"
+            "invalid topic {name:?}: expected settings, connections, models, usage, product, calendar, work, project, skill or team"
         ))
     })?;
     let id = args.get("id").and_then(Value::as_str).map(str::to_owned);
@@ -1223,5 +1323,46 @@ mod tests {
         assert_eq!(one["stats"]["copies"], 0);
         assert!(one["acts"].as_array().unwrap().is_empty());
         assert!(one["upstream"].is_null());
+    }
+
+    #[test]
+    fn team_topic_reads_the_same_store_as_the_team_page() {
+        let data = tempfile::tempdir().unwrap();
+        let store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
+        let receipt = store
+            .onboard(
+                "req-team-query",
+                team::NewRole {
+                    project_id: None,
+                    profile: team::RoleProfile {
+                        name: "小禾".to_owned(),
+                        color: String::new(),
+                        summary: "核对资料".to_owned(),
+                        responsible: "负责核对".to_owned(),
+                        how: "先找一手来源".to_owned(),
+                        self_check: "每条有出处".to_owned(),
+                        not_do: "不编造".to_owned(),
+                        skills: vec!["web".to_owned()],
+                        model: None,
+                        write_files: false,
+                        run_commands: false,
+                        knowledge: Vec::new(),
+                        experience: Vec::new(),
+                    },
+                    reason: "招一个核对资料的人".to_owned(),
+                },
+                1_000,
+            )
+            .unwrap();
+        let tool = QueryTool::new(data.path(), None);
+        let list = tool.team(None).unwrap();
+        let rows = list["people"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "小禾");
+        assert_eq!(rows[0]["currentVersion"], 1);
+        let one = tool.team(Some(&receipt.role_id)).unwrap();
+        assert_eq!(one["id"], receipt.role_id);
+        assert_eq!(one["versions"][0]["change"]["decidedBy"], "onboarding");
+        assert_eq!(one["versions"][0]["schemaVersion"], 1);
     }
 }

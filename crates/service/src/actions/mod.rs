@@ -23,6 +23,7 @@ mod start_task_graph;
 mod start_task_graph_without_gates;
 mod task_actions;
 mod task_capability;
+mod team_actions;
 mod update_gate_commands;
 mod update_task_requirement;
 
@@ -154,6 +155,9 @@ impl ActionRegistry {
             update_gate_commands::UpdateGateCommandsAction::new(data_dir.clone()),
         ));
         registry.register(Arc::new(create_project::CreateProjectAction::new(
+            data_dir.clone(),
+        )));
+        registry.register(Arc::new(team_actions::TeamOnboardAction::new(
             data_dir.clone(),
         )));
         registry.register(Arc::new(install_package::InstallPackageAction::new(

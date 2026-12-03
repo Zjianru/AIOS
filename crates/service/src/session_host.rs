@@ -252,6 +252,10 @@ impl ServiceHost {
             Call::CalendarRead(_) | Call::CalendarAction(_) => Err(ServiceError::TaskUnavailable(
                 "日历只能由根宿主提供".to_owned(),
             )),
+            // 角色库在根宿主的数据目录里。
+            Call::TeamRead(_) | Call::TeamAction(_) => Err(ServiceError::TeamUnavailable(
+                "团队只能由根宿主提供".to_owned(),
+            )),
         }
     }
 

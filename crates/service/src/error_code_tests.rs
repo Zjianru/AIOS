@@ -85,6 +85,10 @@ fn variants() -> Vec<(&'static str, ServiceError)> {
             "skill/unavailable",
             ServiceError::SkillUnavailable("技能库没打开".to_owned()),
         ),
+        (
+            "team/unavailable",
+            ServiceError::TeamUnavailable("角色库没打开".to_owned()),
+        ),
     ]
 }
 
@@ -95,7 +99,7 @@ fn service_error_codes_cover_every_variant() {
     let pairs = variants();
     assert_eq!(
         pairs.len(),
-        22,
+        23,
         "ServiceError 的每个变体（Credentials 按子类拆）都有一项"
     );
     for (expected, error) in &pairs {
@@ -106,8 +110,8 @@ fn service_error_codes_cover_every_variant() {
     used.dedup();
     assert_eq!(
         ServiceErrorCode::ALL.len(),
-        22,
-        "码数 22（含记忆不可用/回退被拒/技能不可用）"
+        23,
+        "码数 23（含记忆不可用/回退被拒/技能不可用/角色不可用）"
     );
     assert!(
         ServiceErrorCode::ALL
@@ -131,8 +135,8 @@ fn service_error_codes_cover_every_variant() {
 fn invalid_json_code_is_in_the_single_code_table() {
     assert_eq!(
         ServiceErrorCode::ALL.len(),
-        22,
-        "码数 22（含记忆不可用/回退被拒/技能不可用）"
+        23,
+        "码数 23（含记忆不可用/回退被拒/技能不可用/角色不可用）"
     );
     assert!(
         ServiceErrorCode::ALL

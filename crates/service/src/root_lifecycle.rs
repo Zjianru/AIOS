@@ -993,6 +993,18 @@ impl RootHost {
         let _delivered = self.events.send(event).unwrap_or(0);
     }
 
+    /// 角色写了新版/入职：seq=0 的合成事件，只带改了的角色 id；团队页收到重读。
+    pub(crate) fn emit_team_changed(&self, role_id: &str) {
+        let event = ServiceEvent {
+            seq: 0,
+            time: 0,
+            event_type: "team/changed".to_owned(),
+            data: serde_json::json!({ "roleId": role_id }),
+            cause: None,
+        };
+        let _delivered = self.events.send(event).unwrap_or(0);
+    }
+
     /// 读做梦设置。
     pub fn dream_settings(&self) -> Result<memory::types::DreamSettings, String> {
         self.memory

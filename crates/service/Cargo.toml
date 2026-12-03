@@ -20,6 +20,8 @@ office = { path = "../office" }
 session = { path = "../session" }
 # T024.3：任务聚合、效果表和执行者要读的任务事实。
 tasks = { path = "../tasks" }
+# 角色域：员工档案、版本链和入职；服务只做视图和命令。
+team = { path = "../team" }
 # 运维日志的 trace 登记和判断事件出口。
 monitor = { path = "../monitor" }
 memory = { path = "../memory" }
