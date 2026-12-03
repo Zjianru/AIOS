@@ -172,7 +172,7 @@ pub struct ShareBatchItem {
     /// 作为新版本时，导入前的那一版；删这批时退回去。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_version: Option<u32>,
-    /// 技能作为新版本时，T106 的待决定上游记录。
+    /// 技能作为新版本时的待决定上游记录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_upstream_id: Option<i64>,
     #[serde(default)]

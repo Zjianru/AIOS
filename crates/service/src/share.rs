@@ -1291,7 +1291,7 @@ fn extract_skill(
         return Err(share_error(format!("技能「{}」没有文件", item.name)));
     }
     if !root.join(SKILL_FILE).is_file() {
-        // 非标准形状由 T106 识别 README/唯一 md；这里不替它补。
+        // 非标准形状由能力库的导入识别 README/唯一 md；这里不替它补。
         let has_entry = fs::read_dir(root)
             .map_err(share_error)?
             .flatten()
