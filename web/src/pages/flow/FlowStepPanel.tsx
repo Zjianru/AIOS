@@ -14,7 +14,7 @@ import type { ReactNode } from 'react';
 import { Plus, Sparkles, X } from 'lucide-react';
 import type { Flow, FlowIn, FlowNode, FlowNodeKind, FlowOutcome, FlowRef, FlowSchedule, FlowVar } from './flowTypes';
 import { NODE_KIND_LABEL } from './flowTypes';
-import { whoOptions } from '@/pages/team/teamStore';
+import { useWhoOptions } from '@/pages/team/teamStore';
 import { useSkillOptions } from './skillOptions';
 import { cn } from '@/lib/utils';
 import { PARTS, nextRuns, scheduleText } from '@/pages/flow/parts';
@@ -568,12 +568,13 @@ function DodEditor({ node, readOnly, edit }: { node: FlowNode; readOnly: boolean
 function WhoAndSkills({ node, readOnly, edit, members }: { node: FlowNode; readOnly: boolean; edit: StepEdit; members?: boolean }) {
   // 技能只从能力页装了的里选；Kind 自己用的、默认角色带的不在这里配
   const skillOptions = useSkillOptions();
+  const roleOptions = useWhoOptions();
   return (
     <>
       <span className={sub}>{members ? '门里的人' : '谁来做'}</span>
       <Tags
         values={(members ? node.members : node.who) ?? []}
-        options={whoOptions()}
+        options={roleOptions}
         addLabel={members ? '加一位' : '选角色'}
         readOnly={readOnly}
         onChange={(values) =>

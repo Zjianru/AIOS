@@ -80,3 +80,16 @@ export function whoOptions(): { value: string; label: string }[] {
       .map((person) => ({ value: person.id, label: person.name })),
   ];
 }
+
+/** 页面用：团队一改（入职/改名/停用）跟着重排候选。 */
+export function useWhoOptions(): { value: string; label: string }[] {
+  const people = useTeamStore((state) => state.people);
+  return [
+    { value: 'Kind', label: 'Kind' },
+    { value: '你', label: '你' },
+    { value: '程序', label: '程序' },
+    ...(people ?? [])
+      .filter((person) => person.status === 'active')
+      .map((person) => ({ value: person.id, label: person.name })),
+  ];
+}
