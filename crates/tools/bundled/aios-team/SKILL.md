@@ -1,11 +1,11 @@
 ---
 name: aios-team
-description: Draft a role (员工档案), onboard it, run a probation trial, and dispatch work to a role. Onboarding, trial and dispatch all go through the same confirmation/task paths as the team page.
+description: Draft a role (员工档案), onboard it, revise it, enable or disable it, run a probation trial, and dispatch work to a role. Onboarding, revision, status, trial and dispatch all go through the same confirmation/task paths as the team page.
 ---
 
 # AIOS team
 
-Use this when the user asks to hire someone, create a role, asks who is on the team, or assigns work to a named person: 「招一个…」「新建角色」「团队里有谁」「让小禾做…」「派给小禾」.
+Use this when the user asks to hire someone, create or change a role, enable or disable a role, asks who is on the team, or assigns work to a named person: 「招一个…」「新建角色」「把小禾的做法改成…」「先停用它」「团队里有谁」「让小禾做…」「派给小禾」.
 
 ## Read first
 
@@ -120,6 +120,10 @@ When the user asks to change an existing role (name, the four working fields, sk
 - Every save makes a new version and records the difference, the reason and 「Kind 起草，你点头」. The write only happens when the user confirms the card. Running tasks keep the version they started with; new dispatches use the new version.
 - Skills: the ability page and the employee file's equipment page write through this same action. Do not keep a second skill list on the role; read the current version's `skills`.
 - Rules are not part of the role (D145): the role keeps the global and project rules read-only. Do not propose a change to rules here; send the user to 设置 › 规则.
+
+## Try one thing again (试岗重做最近一件)
+
+When the message from the employee file says the user picked a finished task and asks to redo it, it carries the original requirement, DoD and role id. Call `task_accept` once with the same requirement and DoD, the same role id, and a title like 「重做：<原任务名>」. After the report arrives, compare the two deliveries yourself and tell the user the difference in a few sentences; do not build a second comparison page and do not write the comparison into the employee file.
 
 ## Enable and disable (H06, team_set_status)
 
