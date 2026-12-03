@@ -750,6 +750,17 @@ impl Converter {
         let mut stdin = child.stdin.take().expect("stdin 已 piped");
         let stdout = child.stdout.take().expect("stdout 已 piped");
         let mut stderr = child.stderr.take().expect("stderr 已 piped");
+        // 输入字节照 kit 先写进 stdin，再走 P/DONE 命令（同一个管道）。
+        if let Err(error) = stdin.write_all(pdf).and_then(|()| stdin.flush()) {
+            drop(child.kill());
+            drop(child.wait());
+            if created_output_dir {
+                drop(fs::remove_dir_all(output_dir));
+            }
+            return RenderOutcome::Failed {
+                reason: format!("给引擎写 PDF 字节失败：{error}"),
+            };
+        }
         let (sender, receiver) = std::sync::mpsc::channel::<String>();
         let stdout_reader = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -2476,5 +2487,54 @@ else:
             "{outcome:?}"
         );
         assert!(!out.exists(), "失败要删掉出图目录");
+    }
+}
+
+#[cfg(test)]
+mod render_real_tests {
+    use super::*;
+
+    /// 真引擎：本机 kit 缓存（AIOS_OFFICE_PREVIEW_ROOT 指向 pack 根），三份样例各转一次再出图，
+    /// 核 PNG 张数 = min(PDF 页数, 100)。不联网；没设环境变量就跳过。
+    #[test]
+    fn real_engine_renders_three_samples() {
+        let Some(root) = std::env::var_os("AIOS_OFFICE_PREVIEW_ROOT") else {
+            eprintln!("跳过真引擎出图：设置 AIOS_OFFICE_PREVIEW_ROOT 指向 pack 根目录");
+            return;
+        };
+        let root = PathBuf::from(root);
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures/office");
+        let cache = tempfile::tempdir().unwrap();
+        let converter = Converter::new(ConverterConfig::new(root, cache.path()));
+        for extension in ["docx", "xlsx", "pptx"] {
+            let bytes = fs::read(fixtures.join(format!("sample.{extension}"))).unwrap();
+            let ConvertOutcome::Ready {
+                pdf_path, pages, ..
+            } = converter.convert(extension, &bytes)
+            else {
+                panic!("{extension} 没转成");
+            };
+            let out = cache.path().join(format!("images-{extension}"));
+            let RenderOutcome::Rendered(rendered) =
+                converter.render_images(&pdf_path, &out, 100, 144)
+            else {
+                panic!("{extension} 没出图");
+            };
+            assert_eq!(rendered.pdf_pages, pages, "{extension}");
+            assert_eq!(
+                rendered.image_paths.len(),
+                pages.min(100) as usize,
+                "{extension} 张数 = min(页数,100)"
+            );
+            for path in &rendered.image_paths {
+                let png = fs::read(path).unwrap();
+                assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+            }
+            eprintln!(
+                "{extension}: pages={pages} png={} bytes={}",
+                rendered.image_paths.len(),
+                rendered.png_bytes
+            );
+        }
     }
 }

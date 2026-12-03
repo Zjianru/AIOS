@@ -1181,7 +1181,7 @@ pub(super) async fn run_step(
             .await?;
         let content = dispatch.content.unwrap_or_else(|| result.content.clone());
         let mut message = Message::tool_result(result.call_id.clone(), content, result.is_error);
-        // 工具的 meta.images 是附件 id（T100 的约定）：模型能看图时把原图挂进工具结果；
+        // 工具的 meta.images 是附件 id（附件 id 的约定）：模型能看图时把原图挂进工具结果；
         // 看不了图的由模型层换成说明。附件读不到就不挂，回执里还有 id。
         if let Some(ids) = result
             .meta

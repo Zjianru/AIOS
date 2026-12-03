@@ -594,6 +594,29 @@ else:
         }
     }
 
+    /// 真引擎：包根指向本机 kit 缓存（AIOS_OFFICE_PREVIEW_ROOT），走完整的
+    /// office_create → 读回 → 转 PDF → 出图 → 附件；不联网，没设环境变量就跳过。
+    #[tokio::test]
+    async fn real_engine_create_renders_pages_into_the_tool_result() {
+        let Some(root) = std::env::var_os("AIOS_OFFICE_PREVIEW_ROOT") else {
+            eprintln!("跳过真引擎生成+出图：设置 AIOS_OFFICE_PREVIEW_ROOT 指向 pack 根目录");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let tool = OfficeCreateTool::new(data_dir, "task-1")
+            .with_preview_package(std::path::PathBuf::from(root))
+            .with_sees_images(true);
+        let result = tool.execute(call(), &context(data_dir)).await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            result.content.contains("出图看过") && !result.content.contains("未做视觉自检"),
+            "{}",
+            result.content
+        );
+        let count = result.meta.unwrap()["images"].as_array().unwrap().len();
+        assert!(count >= 1, "至少要出一页图");
+    }
     #[tokio::test]
     async fn model_that_cannot_see_images_does_not_claim_a_visual_check() {
         let dir = tempfile::tempdir().unwrap();

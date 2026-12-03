@@ -1437,3 +1437,89 @@ mod image_block_serialize_tests {
         std::fs::remove_file(path).ok();
     }
 }
+
+#[cfg(test)]
+mod tool_image_tests {
+    use super::*;
+    use crate::{ContentBlock, Message};
+
+    fn path() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aios-model-tool-image-{}-{}.png",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t").len()
+        ));
+        std::fs::write(&path, [0x89, b'P', b'N', b'G']).unwrap();
+        path
+    }
+
+    fn config(supports_images: bool) -> crate::DeepSeekConfig {
+        crate::DeepSeekConfig {
+            provider: "deepseek".to_owned(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            max_tokens: 2048,
+            context_window: 128_000,
+            effort: crate::Effort::new("low"),
+            tool_update: None,
+            supports_images,
+        }
+    }
+
+    fn messages(path: &std::path::Path) -> Vec<Message> {
+        let assistant = Message::assistant(
+            vec![ContentBlock::ToolCall {
+                id: "call_image".to_owned(),
+                name: "office_create".to_owned(),
+                arguments: "{}".to_owned(),
+            }],
+            "deepseek",
+            "deepseek-flash",
+        );
+        let mut tool = Message::tool_result("call_image", "出图看过 1 页", false);
+        tool.content.push(ContentBlock::Image {
+            attachment_id: "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+                .to_owned(),
+            name: "page-0001.png".to_owned(),
+            bytes: 4,
+            mime: Some("image/png".to_owned()),
+            path: Some(path.display().to_string()),
+            sent_as: None,
+        });
+        vec![assistant, tool]
+    }
+
+    fn tool_content(supports_images: bool) -> (serde_json::Value, std::path::PathBuf) {
+        let path = path();
+        let prepared = request_body(
+            &config(supports_images),
+            &messages(&path),
+            &crate::ToolRequest::default(),
+            None,
+            None,
+            false,
+        )
+        .expect("序列化");
+        let json: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap();
+        (json["messages"][1]["content"][0]["content"].clone(), path)
+    }
+
+    #[test]
+    fn tool_result_image_is_sent_when_the_model_sees_images() {
+        let (content, path) = tool_content(true);
+        assert_eq!(content[0]["text"], "出图看过 1 页");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn tool_result_image_becomes_omitted_text_when_the_model_cannot_see() {
+        let (content, path) = tool_content(false);
+        assert_eq!(content[0]["text"], "出图看过 1 页");
+        assert_eq!(content[1]["type"], "text");
+        let text = content[1]["text"].as_str().unwrap();
+        assert!(text.contains("sha256:abcdef01"), "{text}");
+        std::fs::remove_file(path).ok();
+    }
+}
