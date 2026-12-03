@@ -7,6 +7,7 @@ import type { TaskReadGate } from "./TaskReadGate";
 import type { TaskReadGuardingGate } from "./TaskReadGuardingGate";
 import type { TaskReadReport } from "./TaskReadReport";
 import type { TaskReadUsageWait } from "./TaskReadUsageWait";
+import type { TaskRoleView } from "./TaskRoleView";
 import type { TaskUsageView } from "./TaskUsageView";
 
 export type TaskReadHeader = { id: string,
@@ -70,6 +71,10 @@ graphMember: boolean,
  * 创建任务时冻结的模型（只给显示名，切换模型不影响它）。
  */
 model: string,
+/**
+ * T110.2：派给谁（角色 id、名字、冻结的版本/试岗草稿）；None = 默认角色。
+ */
+role?: TaskRoleView | null,
 /**
  * 任务冻结的模型能不能看图（目录 input + 用户覆盖在服务端合成；查不到按看不了）。
  */

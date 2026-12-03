@@ -6,7 +6,15 @@ import type { TeamModelView } from "./TeamModelView";
  * 入职：写正式角色和第 1 版。页面按钮和 Kind 卡带同一份 details。
  * 同一个 requestId 重试只生效一次；requestId 必须由发起方生成，不能为空。
  */
-export type TeamActionRequest = { requestId: string, name: string, color: string, summary: string, responsible: string, how: string, selfCheck: string, notDo: string, skills: Array<string>, model?: TeamModelView | null, writeFiles: boolean, runCommands: boolean, knowledge: Array<TeamKnowledgeView>, projectId?: string | null,
+export type TeamActionRequest = {
+/**
+ * T110.2：onboard（默认，新角色入职）/ probation（先试岗）/ onboard-draft / discard-draft。
+ */
+action: string, requestId: string, name: string, color: string, summary: string, responsible: string, how: string, selfCheck: string, notDo: string, skills: Array<string>, model?: TeamModelView | null, writeFiles: boolean, runCommands: boolean, knowledge: Array<TeamKnowledgeView>, projectId?: string | null,
+/**
+ * T110.2：已有草稿的 id（onboard-draft / discard-draft 用）。
+ */
+roleId?: string | null,
 /**
  * 用户的原话，写进第 1 版的「为什么」；程序核过非空。
  */

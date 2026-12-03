@@ -1,9 +1,10 @@
 /**
- * 新建角色：说一句要什么样的人，Kind 起草完整档案；列出来给用户看和改名字，
- * 点「入职」写第 1 版。不出现空白表单，也不出「先试岗」——试岗在 .2 接上。
+ * 新建角色：说一句要什么样的人，Kind 起草完整档案；列出来给用户看和改名字。
+ * 点「入职」写第 1 版；点「先试岗」写草稿（不进名册），再让 Kind 派一件小事，
+ * 跑完由 Kind 出「入职 / 不要了」卡。
  *
- * 页面按钮和 Kind 卡走同一个 H01 动作 team_onboard：这里调 action-act，
- * 卡上的确认由同一个动作执行；两边都带同一个 requestId，重试只生效一次。
+ * 页面按钮和 Kind 卡走同一个动作：入职 team_onboard、试岗 team_probation；
+ * 这里调 action-act，卡上的确认由同一个动作执行；两边都带同一个 requestId。
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -90,6 +91,10 @@ export function NewRoleDialog({
   const [name, setName] = useState('');
   const [projectId, setProjectId] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [trialOpen, setTrialOpen] = useState(false);
+  const [trial, setTrial] = useState('');
+  const [trialRoleId, setTrialRoleId] = useState('');
+  const [trialSubmitting, setTrialSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -101,6 +106,10 @@ export function NewRoleDialog({
     setProjectId(defaultProjectId ?? '');
     setError(null);
     setSubmitting(false);
+    setTrialOpen(false);
+    setTrial('');
+    setTrialRoleId('');
+    setTrialSubmitting(false);
     void bootstrap();
   }, [open, bootstrap, defaultProjectId]);
 
@@ -146,6 +155,7 @@ export function NewRoleDialog({
     setName(draft.name);
     setProjectId(draft.projectId ?? defaultProjectId ?? '');
     setWaiting(false);
+    setTrialRoleId('');
   }, [draft?.requestId, draft, defaultProjectId]);
 
   const startDraft = async () => {
@@ -197,6 +207,62 @@ export function NewRoleDialog({
       );
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const startTrial = async () => {
+    if (!draft || trialSubmitting) return;
+    const sentence = trial.trim();
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError('名字不能空；改一个再试岗。');
+      return;
+    }
+    if (!sentence) {
+      setError('写一件小事再派。');
+      return;
+    }
+    setTrialSubmitting(true);
+    setError(null);
+    try {
+      let roleId = trialRoleId;
+      if (!roleId) {
+        const response = await actionAct('team_probation', {
+          ...draft,
+          name: trimmed,
+          projectId: projectId || null,
+        });
+        const created = response.data?.roleId;
+        roleId = typeof created === 'string' ? created : '';
+        if (!roleId) throw new Error('试岗草稿建好了，但没拿到角色 id。');
+        setTrialRoleId(roleId);
+      }
+      const accepted = await send(
+        '先试岗：让' +
+          trimmed +
+          '做这件小事——' +
+          sentence +
+          '。角色 id：' +
+          roleId +
+          '。跑完给我「入职 / 不要了」两个选择。',
+        { source: { path: 'team:probation', title: '团队 › 先试岗', group: 'team' } },
+      );
+      if (!accepted) {
+        setError('试岗草稿已经建好，但没送到 Kind；连上内核后点「派这件小事」再试。');
+        return;
+      }
+      toast('先试岗：一件小事派出去了，跑完由你选入职还是不要了。');
+      onOpenChange(false);
+    } catch (reason) {
+      setError(
+        reason instanceof ServiceHttpError && reason.detail
+          ? reason.detail
+          : reason instanceof Error
+            ? reason.message
+            : String(reason),
+      );
+    } finally {
+      setTrialSubmitting(false);
     }
   };
 
@@ -331,6 +397,30 @@ export function NewRoleDialog({
               入职写第 1 版，谁定 = 入职，为什么 = 你说的原话：
               <span className="text-ink-2">「{draft.originalWords}」</span>
             </div>
+            {trialOpen ? (
+              <div
+                className="rounded-btn border border-line-2 px-2.5 py-2"
+                data-kind="new-role-trial"
+              >
+                <label className="block">
+                  <span className="mb-1 block text-1 text-ink-3">
+                    先试岗：让它先做的一件小事
+                  </span>
+                  <textarea
+                    autoFocus
+                    data-kind="new-role-trial-sentence"
+                    value={trial}
+                    onChange={(event) => setTrial(event.target.value)}
+                    rows={2}
+                    placeholder="比如：把这份公开定价页面的价格抄成一张对比表"
+                    className="w-full resize-none rounded-btn border border-line-2 bg-pane px-2 py-1.5 text-2 leading-5 text-ink outline-none focus:border-brand"
+                  />
+                </label>
+                <p className="mt-1 text-1 leading-4 text-ink-3">
+                  草稿不进名册，也不占正式第 1 版；这件事跑完，Kind 会出「入职 / 不要了」卡。
+                </p>
+              </div>
+            ) : null}
             {error ? (
               <p data-kind="new-role-error" className="text-1 text-fail">
                 {error}
@@ -357,6 +447,37 @@ export function NewRoleDialog({
               >
                 换一句说法
               </button>
+              {!trialOpen ? (
+                <button
+                  type="button"
+                  data-kind="new-role-probation"
+                  disabled={trialSubmitting || !name.trim()}
+                  onClick={() => {
+                    setTrialOpen(true);
+                    setError(null);
+                  }}
+                  className={cn(
+                    'rounded-btn border border-line-2 px-3 py-1.5 text-2 text-ink-2 transition-colors hover:bg-hover',
+                    (trialSubmitting || !name.trim()) && 'cursor-not-allowed opacity-40',
+                  )}
+                >
+                  先试岗
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-kind="new-role-trial-submit"
+                  disabled={trialSubmitting || !trial.trim() || !name.trim()}
+                  onClick={() => void startTrial()}
+                  className={cn(
+                    'rounded-btn bg-ink px-3 py-1.5 text-2 text-content transition-opacity hover:opacity-90',
+                    (trialSubmitting || !trial.trim() || !name.trim()) &&
+                      'cursor-not-allowed opacity-40',
+                  )}
+                >
+                  {trialSubmitting ? '派出中…' : '派这件小事'}
+                </button>
+              )}
               <button
                 type="button"
                 data-kind="new-role-onboard"

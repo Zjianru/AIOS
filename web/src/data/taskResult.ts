@@ -222,6 +222,8 @@ export interface TaskResultFact {
     data?: Record<string, unknown>;
     at?: number;
   };
+  /** T110.2：派活卡上的一句「谁做」（来自 task_accept 回执 meta）。 */
+  assignee?: string;
   /** 这张卡最初是 task_accept 派生的派发卡（跨轮/跨页折卡时认它）。 */
   fromDispatch?: boolean;
   /** 当前用量等待的绝对恢复时刻（毫秒）；没有等待时不出现这一行。 */
@@ -231,6 +233,8 @@ export interface TaskResultFact {
 export interface TaskResultSlots {
   /** 打开任务对话要用的任务 id（来自 relay 的 request id 和 JSON，不是模型文字槽）。 */
   taskId: string;
+  /** T110.2：谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色没有。 */
+  assignee?: string;
   title: LabelSlot;
   /** 固定状态文字（有结果 / 待你核 / 没开跑 / 卡住了 / 失败 / 等报告）。 */
   status: LabelSlot;
@@ -309,6 +313,7 @@ const gateCardSchema = z.object({
 
 export const taskResultSlotsSchema = z.object({
   taskId: textSlot,
+  assignee: textSlot.optional(),
   title: labelSlot(''),
   status: textSlot,
   state: z.enum(TASK_CARD_STATES).catch('waiting'),
@@ -588,6 +593,7 @@ export function taskResultCardOf(
     fact.reportId ??
     (fact.id.startsWith('task-report:') ? (fact.id.split(':').pop() ?? '') : '');
   const reportVersion = fact.reportVersion ?? 0;
+  const assignee = fact.assignee ?? '';
   const accepted =
     fact.decision?.phase === 'confirmed' &&
     !(gate?.state === 'pending_verdict' && verdict !== undefined);
@@ -631,6 +637,7 @@ export function taskResultCardOf(
   if (accepted) status = '已关闭';
   const parsed = taskResultSlotsSchema.safeParse({
     taskId: fact.taskId,
+    ...(assignee === '' ? {} : { assignee }),
     title: fact.title,
     status,
     state,
