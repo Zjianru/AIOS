@@ -1,15 +1,14 @@
 /**
  * 交付清单/结果卡的视觉自检状态：只吃工具结果里的结构化字段，不猜文案。
  *
- * - 页数来自 office_create 的 tool/result.meta.visualPages（.2b 已落）。
- * - 「看没看过」在结构化 meta 里没有单独字段：回执正文是程序写的，只有它
- *   能区分「模型能看图」和「图在附件里但模型看不了」。这里只认这个程序回执。
+ * - 页数来自 office_create 的 tool/result.meta.visualPages。
+ * - 「看没看过」来自同一份结果里的 meta.visualViewed，不解析回执正文。
  */
 
 export interface OfficeVisual {
   /** 出了几页图；0 = 没有出图。 */
   pages: number;
-  /** 模型能不能看到这些图（回执说「出图看过」才算）。 */
+  /** 模型能不能看到这些图（office_create 的 meta.visualViewed）。 */
   viewed: boolean;
 }
 
@@ -20,7 +19,6 @@ export type OfficeVisuals = Record<string, OfficeVisual>;
 export interface VisualToolStep {
   kind?: string;
   name?: string;
-  output?: string;
   meta?: Record<string, unknown> | null;
 }
 
@@ -28,7 +26,6 @@ export interface VisualToolStep {
 function visualsOfMeta(
   out: OfficeVisuals,
   meta: Record<string, unknown> | null | undefined,
-  output: string,
 ): void {
   if (!meta || typeof meta.visualPages !== 'number' || meta.visualPages <= 0) return;
   const paths = Array.isArray(meta.diffs)
@@ -37,8 +34,7 @@ function visualsOfMeta(
         return typeof path === 'string' && path !== '' ? [path] : [];
       })
     : [];
-  // 结构化 meta 没有「看没看过」的布尔：只有程序回执能区分看图/看不了图。
-  const viewed = output.includes('出图看过');
+  const viewed = meta.visualViewed === true;
   for (const path of paths) out[path] = { pages: meta.visualPages, viewed };
 }
 
@@ -47,7 +43,7 @@ export function officeVisualsFromSteps(steps: readonly VisualToolStep[]): Office
   const out: OfficeVisuals = {};
   for (const step of steps) {
     if (step.name !== 'office_create') continue;
-    visualsOfMeta(out, step.meta, step.output ?? '');
+    visualsOfMeta(out, step.meta);
   }
   return out;
 }
@@ -78,15 +74,7 @@ export function officeVisualsFromEvents(
         : message.meta && typeof message.meta === 'object'
           ? (message.meta as Record<string, unknown>)
           : null;
-    const content = Array.isArray(message.content) ? message.content : [];
-    const output = content
-      .map((block) =>
-        block && typeof block === 'object' && (block as { type?: string }).type === 'text'
-          ? String((block as { text?: unknown }).text ?? '')
-          : '',
-      )
-      .join('');
-    visualsOfMeta(out, meta, output);
+    visualsOfMeta(out, meta);
   }
   return out;
 }

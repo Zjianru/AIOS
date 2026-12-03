@@ -62,6 +62,7 @@ fn office_result(
     path: &str,
     output: &str,
     pages: u64,
+    viewed: bool,
     failed: bool,
 ) -> Event {
     let message = model::Message::with_source(
@@ -91,13 +92,14 @@ fn office_result(
             }),
             meta: Some(json!({
                 "visualPages": pages,
+                "visualViewed": viewed,
                 "diffs": [{"path": path, "oldText": null, "newText": "new"}],
             })),
         },
     )
 }
 
-/// 出图事实只认成功回执：页数进卡，看没看过看正文；键和改动清单同一口径。
+/// 出图事实只认成功回执里的结构化字段：页数和看没看过都不解析正文；键和改动清单同一口径。
 #[test]
 fn visual_receipts_carry_pages_and_viewed_for_deliverable_paths() {
     let cwd = Path::new("/work");
@@ -108,16 +110,39 @@ fn visual_receipts_carry_pages_and_viewed_for_deliverable_paths() {
             "/work/水果表.xlsx",
             "已生成并出图看过 3 页",
             3,
+            true,
             false,
         ),
-        office_result(2, "c2", "/work/旧表.xlsx", "出图 3 页，看不了图", 3, false),
-        office_result(3, "c3", "/work/失败.xlsx", "出图看过", 2, true),
-        office_result(4, "c4", "/work/没出图.xlsx", "没出图", 0, false),
+        office_result(
+            2,
+            "c2",
+            "/work/旧表.xlsx",
+            "出图 3 页，看不了图",
+            3,
+            false,
+            false,
+        ),
+        office_result(3, "c3", "/work/失败.xlsx", "出图看过", 2, true, true),
+        office_result(4, "c4", "/work/没出图.xlsx", "没出图", 0, false, false),
+        office_result(
+            5,
+            "c5",
+            "/work/文案.xlsx",
+            "已生成 · 出图看过 5 页",
+            4,
+            false,
+            false,
+        ),
     ];
 
     let visuals = visual_receipts(&events, cwd);
     assert_eq!(visuals["水果表.xlsx"], json!({"pages": 3, "viewed": true}));
     assert_eq!(visuals["旧表.xlsx"], json!({"pages": 3, "viewed": false}));
+    assert_eq!(
+        visuals["文案.xlsx"],
+        json!({"pages": 4, "viewed": false}),
+        "正文写「出图看过」也不算，只认 meta.visualViewed"
+    );
     assert_eq!(visuals.get("失败.xlsx"), None, "失败回执不算");
     assert_eq!(visuals.get("没出图.xlsx"), None, "0 页不算");
 }

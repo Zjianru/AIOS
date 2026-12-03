@@ -6,39 +6,44 @@ const path = '/tmp/lib/office/t1/report.xlsx';
 const steps = [
   {
     name: 'office_create',
-    output: '已生成 ' + path + '（1 个工作表，读回 1 个） · 出图看过 3 页',
-    meta: { diffs: [{ path }], visualPages: 3, images: ['a', 'b', 'c'] },
+    // 回执正文不参与判断；看没看过只认 meta.visualViewed。
+    output: '已生成 ' + path + '（1 个工作表，读回 1 个）',
+    meta: { diffs: [{ path }], visualPages: 3, visualViewed: true, images: ['a', 'b', 'c'] },
   },
 ];
 const visuals = officeVisualsFromSteps(steps);
 assert.deepEqual(visuals[path], { pages: 3, viewed: true });
 assert.equal(officeVisualLabel(visuals[path]), '出图看过 3 页');
 
-// 图出了但模型看不了：回执是程序写的固定说法，仍按结构化页数说事实。
+// 图出了但模型看不了：正文反着写也不影响，只看结构化 visualViewed。
 const blind = officeVisualsFromSteps([
   {
     name: 'office_create',
-    output: '已生成 x（1 个工作表，读回 1 个） · 出图 3 页，但当前模型看不了图（未做视觉自检）',
-    meta: { diffs: [{ path }], visualPages: 3 },
+    output: '已生成 x（1 个工作表，读回 1 个） · 出图看过 3 页',
+    meta: { diffs: [{ path }], visualPages: 3, visualViewed: false },
   },
 ]);
 assert.deepEqual(blind[path], { pages: 3, viewed: false });
 assert.equal(officeVisualLabel(blind[path]), '出图 3 页，看不了图（未做视觉自检）');
 
-// 没装包/旧数据：没有 structured 字段就退回旧说法。
+// 没装包/旧数据：没有 structured 字段就退回旧说法；没有 visualViewed 按没看过。
 assert.deepEqual(officeVisualsFromSteps([{ name: 'office_create', output: '已生成 x · 未做视觉自检', meta: { diffs: [{ path }] } }]), {});
+assert.deepEqual(
+  officeVisualsFromSteps([{ name: 'office_create', meta: { diffs: [{ path }], visualPages: 2 } }]),
+  { [path]: { pages: 2, viewed: false } },
+);
 assert.equal(officeVisualLabel(undefined), '未做视觉自检');
 assert.deepEqual(officeVisualsFromSteps([{ name: 'read', meta: { visualPages: 2 } }]), {});
 
-// 任务对话页的事件流：tool/call 认名，tool/result 读 data.meta.visualPages。
+// 任务对话页的事件流：tool/call 认名，tool/result 读 data.meta.visualPages/visualViewed。
 const events = officeVisualsFromEvents([
   { type: 'tool/call', data: { call_id: 'c1', name: 'office_create' } },
   { type: 'tool/call', data: { call_id: 'c2', name: 'read' } },
   {
     type: 'tool/result',
     data: {
-      meta: { diffs: [{ path }], visualPages: 2, images: ['x', 'y'] },
-      message: { toolCallId: 'c1', content: [{ type: 'text', text: '已生成 · 出图看过 2 页' }] },
+      meta: { diffs: [{ path }], visualPages: 2, visualViewed: true, images: ['x', 'y'] },
+      message: { toolCallId: 'c1', content: [{ type: 'text', text: '已生成' }] },
     },
   },
   {

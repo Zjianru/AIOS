@@ -105,9 +105,8 @@ pub(crate) fn changed_paths(events: &[Event], cwd: &Path) -> Vec<String> {
 
 /// 一次 Attempt 里 office_create 的结构化出图事实：展示路径 → 页数/看没看过。
 ///
-/// 只看成功回执（`meta.visualPages` 是程序写的）；「看没看过」仍只有回执正文能区分
-/// 「出了图且模型看过」和「图在附件里但看不了」。键和 changed 同口径（相对 cwd），
-/// 结果卡按交付文件路径直接查。
+/// 只看成功回执里的程序字段（`meta.visualPages` / `meta.visualViewed`），不解析回执正文。
+/// 键和 changed 同口径（相对 cwd），结果卡按交付文件路径直接查。
 pub(crate) fn visual_receipts(events: &[Event], cwd: &Path) -> Value {
     let mut visuals = serde_json::Map::new();
     for event in events {
@@ -132,12 +131,10 @@ pub(crate) fn visual_receipts(events: &[Event], cwd: &Path) -> Value {
         if pages == 0 {
             continue;
         }
-        let output: String = message
-            .content
-            .iter()
-            .filter_map(ContentBlock::as_text)
-            .collect();
-        let viewed = output.contains("出图看过");
+        let viewed = meta
+            .get("visualViewed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let Some(diffs) = meta.get("diffs").and_then(Value::as_array) else {
             continue;
         };
