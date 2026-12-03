@@ -547,7 +547,7 @@ async fn restored_request_is_byte_identical_to_the_same_step_before_restore() {
 async fn summary_request_uses_the_same_enabled_tool_table() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        // 自带 skill 目录变长（T110 加了 aios-team/aios-flows）以后，1000 token 的窗口
+        // 自带 skill 目录变长（新增 aios-team/aios-flows）以后，1000 token 的窗口
         // 在第一次开跑前就会先压缩一次；脚本多留两份，断言只看「摘要和主请求同一工具表」，
         // 不锁死请求条数。
         .respond_with(SequenceResponder::new(vec![
