@@ -79,6 +79,22 @@ export function dayLabelOf(seconds: number | null, now: Date = new Date()): stri
   return date.getMonth() + 1 + '月' + date.getDate() + '日 ' + clock;
 }
 
+/**
+ * 能力页「最近用到」的时间：今天/昨天带钟点，更早的只写日期（11 月 26 日，中间带空格）。
+ * 照原型 app-v14 detailParts.tsx:120–152 的版式；不拿日期分隔的 dayLabelOf。
+ */
+export function recentUseTimeOf(seconds: number | null, now: Date = new Date()): string {
+  if (!seconds) return '';
+  const date = new Date(seconds * 1000);
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const clock = String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
+  if (sameDay(date, now)) return '今天 ' + clock;
+  const yesterday = new Date(now.getTime() - 86400000);
+  if (sameDay(date, yesterday)) return '昨天 ' + clock;
+  return date.getMonth() + 1 + ' 月 ' + date.getDate() + ' 日';
+}
+
 /** 设置页模型行的窗口/上限（T017.1：原 ModelSettings.tsx 的 formatTokens；口径不同，不并进 formatTokens）。 */
 export function formatModelTokens(value?: number): string {
   if (!value) return '';

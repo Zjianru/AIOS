@@ -25,6 +25,7 @@ import {
   t1102RouteFile,
   t1103RouteFile,
   t1104RouteFile,
+  t1105RouteFile,
 } from './scenario-routes';
 
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../fixtures');
@@ -44,7 +45,8 @@ export function startReplay(
  // 双会话（Kind + ThinAgent）按请求体各回各的脚本；路由文件里帧间隔逐条给。
   const routeFile =
     routesFile === undefined
-      ? (t1104RouteFile(options) ??
+      ? (t1105RouteFile(options) ??
+        t1104RouteFile(options) ??
         t1103RouteFile(options) ??
         t1102RouteFile(options) ??
         t078RouteFile(options) ??

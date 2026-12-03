@@ -23,8 +23,9 @@ import type { SkillCopyView } from '@/data/generated/SkillCopyView';
 import type { SkillReadView } from '@/data/generated/SkillReadView';
 import type { SkillUseView } from '@/data/generated/SkillUseView';
 import type { SkillRowView } from '@/data/generated/SkillRowView';
-import { dayLabelOf } from '@/lib/numbers';
+import { recentUseTimeOf } from '@/lib/numbers';
 import { cn } from '@/lib/utils';
+import { GiveRoleDialog } from './GiveRoleDialog';
 
 type SkillTab = 'overview' | 'files' | 'versions';
 
@@ -59,7 +60,27 @@ function sourceLabel(kind: string): string {
   return labels[kind] ?? kind;
 }
 
+/** 谁在用：heldBy（Kind/默认角色）+ 角色当前版里配着它的；步骤一行「流程 › 那一步」。 */
+function holderNamesOf(skill: {
+  heldBy?: string | null;
+  usedBy: SkillRowView['usedBy'];
+}): string[] {
+  return [
+    ...(skill.heldBy ? [skill.heldBy] : []),
+    ...skill.usedBy.roles.map((role) => role.roleName),
+  ];
+}
+
+function stepText(step: { flowName: string; stepName: string }): string {
+  return step.flowName + ' › ' + step.stepName;
+}
+
+function stepDetailText(step: { flowName: string; stepName: string }): string {
+  return '流程「' + step.flowName + '」› ' + step.stepName;
+}
+
 function SkillRow({ skill }: { skill: SkillRowView }) {
+  const holders = holderNamesOf(skill);
   return (
     <button
       type="button"
@@ -88,6 +109,23 @@ function SkillRow({ skill }: { skill: SkillRowView }) {
           {skill.when || '还没写什么时候用'}
         </div>
       </div>
+      <div
+        className="hidden w-[200px] shrink-0 text-2 leading-5 md:block"
+        data-kind="skill-used-by-row"
+      >
+        <div className="truncate text-ink-2" title={holders.join('、')}>
+          {holders.length ? (
+            holders.join('、')
+          ) : (
+            <span className="text-ink-3">没配给角色</span>
+          )}
+        </div>
+        <div className="truncate text-1 leading-4 text-ink-3">
+          {skill.usedBy.steps.length
+            ? skill.usedBy.steps.map(stepText).join('、')
+            : '不在流程里'}
+        </div>
+      </div>
       <div className="flex shrink-0 items-center gap-3 text-2 text-ink-3">
         <span>用 {skill.uses}</span>
         <span>打回 {skill.returned}</span>
@@ -104,7 +142,14 @@ function AbilityLibrary() {
 
   useEffect(() => {
     return subscribeRootFrames((frame) => {
-      if (frame.type === 'event' && frame.event.type === 'skill/changed') {
+      if (frame.type !== 'event') return;
+      // 「谁在用」从角色当前版和流程当前版推：团队/流程一改就重读，页面不自己拼。
+      if (
+        frame.event.type === 'abilities/changed' ||
+        frame.event.type === 'skill/changed' ||
+        frame.event.type === 'team/changed' ||
+        frame.event.type === 'flows/changed'
+      ) {
         setReloadKey((value) => value + 1);
       }
     });
@@ -435,9 +480,13 @@ const USE_RESULT: Record<string, { text: string; tone: string }> = {
   returned: { text: '被打回', tone: 'text-wait' },
 };
 
-/** 最近用到的一行：结果词 + 任务标题（回得去）+ 项目 · 时间；原型的每次备注没有内核事实，空着。 */
+/**
+ * 最近用到的一行：结果词 + 任务标题（回得去）+ 项目 · 角色 + 时间。
+ * 第二行照原型是「项目 · 角色 · 每次备注」；每次备注内核没有事实，空着（D124），不拿别的字段顶。
+ */
 function RecentUseRow({ used, skillId }: { used: SkillUseView; skillId: string }) {
   const result = USE_RESULT[used.result ?? ''] ?? { text: '', tone: 'text-ink-3' };
+  const meta = [used.projectName, used.roleName].filter(Boolean).join(' · ');
   const task = used.taskId
     ? 'taskchat:' + used.taskId + '?from=' + encodeURIComponent('ability:' + skillId)
     : null;
@@ -458,10 +507,15 @@ function RecentUseRow({ used, skillId }: { used: SkillUseView; skillId: string }
           ) : (
             <span className="block truncate text-2 text-ink">{used.taskTitle ?? ''}</span>
           )}
-          <span className="block truncate text-1 leading-5 text-ink-3">{used.projectName ?? ''}</span>
+          <span
+            className="block truncate text-1 leading-5 text-ink-3"
+            data-kind="skill-use-meta"
+          >
+            {meta}
+          </span>
         </span>
-        <span className="shrink-0 text-1 text-ink-3">
-          {dayLabelOf(Math.floor(used.at / 1000))}
+        <span className="shrink-0 text-1 text-ink-3" data-kind="skill-use-when">
+          {recentUseTimeOf(Math.floor(used.at / 1000))}
         </span>
       </div>
     </li>
@@ -477,6 +531,8 @@ function SkillOverview({
 }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [giveOpen, setGiveOpen] = useState(false);
+  const holders = holderNamesOf(skill);
 
   async function decide(place: string, choice: string) {
     const upstream = skill.upstream;
@@ -525,10 +581,71 @@ function SkillOverview({
           <div className="mt-1 text-4 text-ink">{skill.stats.copies}</div>
         </div>
       </div>
-      <div className="rounded-card border border-line bg-pane/30 p-3">
-        <div className="text-1 text-ink-3">谁在用</div>
-        <div className="mt-1 text-2 text-ink-2">还没配给谁</div>
+      <div className="rounded-card border border-line bg-pane/30 p-3" data-kind="skill-used-by">
+        <div className="flex items-center gap-2">
+          <div className="text-1 text-ink-3">谁在用</div>
+          <button
+            type="button"
+            data-action="skill-give-role"
+            onClick={() => setGiveOpen(true)}
+            className="ml-auto text-2 text-run hover:underline"
+          >
+            给角色配上…
+          </button>
+        </div>
+        {holders.length || skill.usedBy.steps.length ? (
+          <div className="mt-1.5 flex flex-col gap-1.5">
+            {holders.length ? (
+              <div className="flex flex-wrap gap-1">
+                {skill.heldBy ? (
+                  <span
+                    data-kind="skill-used-held"
+                    className="rounded-badge border border-line px-1.5 text-2 leading-5 text-ink-2"
+                  >
+                    {skill.heldBy}
+                  </span>
+                ) : null}
+                {skill.usedBy.roles.map((role) => (
+                  <button
+                    key={role.roleId}
+                    type="button"
+                    data-kind="skill-used-role"
+                    onClick={() => go('role:' + role.roleId)}
+                    className="rounded-badge border border-line px-1.5 text-2 leading-5 text-ink-2 hover:bg-hover hover:text-ink"
+                  >
+                    {role.roleName}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {skill.usedBy.steps.map((step) => (
+              <button
+                key={step.flowId + step.stepId}
+                type="button"
+                data-kind="skill-used-step"
+                onClick={() => go('flow:' + step.flowId)}
+                className="self-start text-left text-2 leading-5 text-ink-2 hover:text-ink hover:underline"
+              >
+                {stepDetailText(step)}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <p className="mt-1 text-2 text-ink-3">
+            还没配给谁。任务里 Kind 自己判断用不用。
+          </p>
+        )}
       </div>
+      {giveOpen ? (
+        <GiveRoleDialog
+          skill={skill}
+          onClose={() => setGiveOpen(false)}
+          onSaved={() => {
+            setGiveOpen(false);
+            onRefresh();
+          }}
+        />
+      ) : null}
       {skill.note ? (
         <div className="rounded-card border border-line bg-pane/30 p-3" data-kind="skill-note">
           <div className="text-1 text-ink-3">说明</div>
@@ -973,7 +1090,13 @@ function SkillDetail({ skillId }: { skillId: string }) {
 
   useEffect(() => {
     return subscribeRootFrames((frame) => {
-      if (frame.type !== 'event' || frame.event.type !== 'skill/changed') return;
+      if (frame.type !== 'event') return;
+      // 团队/流程一改，「谁在用」跟着变；技能自己的改动也重读。
+      if (frame.event.type === 'abilities/changed' || frame.event.type === 'team/changed' || frame.event.type === 'flows/changed') {
+        setReloadKey((value) => value + 1);
+        return;
+      }
+      if (frame.event.type !== 'skill/changed') return;
       const changed = (frame.event.data as { skillId?: string } | undefined)?.skillId;
       if (changed === undefined || changed === skillId) {
         setReloadKey((value) => value + 1);

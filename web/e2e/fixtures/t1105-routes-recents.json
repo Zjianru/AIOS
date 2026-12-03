@@ -1,0 +1,19 @@
+{
+  "routes": [
+    {
+      "contains": "You are Kind",
+      "file": "t1105-kind-dispatch.jsonl",
+      "paceMs": 10
+    },
+    {
+      "contains": "第一件：加载 demo 技能再报",
+      "file": "t1105-thin-demo-a.jsonl",
+      "paceMs": 20
+    },
+    {
+      "contains": "第二件：加载 demo 技能再报",
+      "file": "t1105-thin-demo-b.jsonl",
+      "paceMs": 20
+    }
+  ]
+}
