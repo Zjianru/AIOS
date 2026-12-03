@@ -274,6 +274,8 @@ export function NewRoleDialog({
       if (!roleId) {
         const response = await actionAct('team_probation', {
           ...draft,
+          // 入职卡用草稿的 requestId；试岗加后缀，两个动作不会撞同一请求号，重试仍幂等。
+          requestId: draft.requestId + ':probation',
           name: trimmed,
           projectId: projectId || null,
         });
