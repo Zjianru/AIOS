@@ -976,6 +976,16 @@ impl RoleFacts {
         }
     }
 
+    /// 用前检查只看「人在但接不了活」（停用/试岗）；不存在的 id 照 id 显示，
+    /// 不把旧版本/导入的图整张判红（建图时会再严格挡一次）。
+    fn inactive(&self, role_id: &str) -> Option<String> {
+        self.roles.get(role_id).and_then(|fact| match fact.status {
+            team::RoleStatus::Active => None,
+            team::RoleStatus::Disabled => Some(format!("角色「{}」停用了", fact.name)),
+            team::RoleStatus::Probation => Some(format!("角色「{}」还是试岗草稿", fact.name)),
+        })
+    }
+
     fn name_of(&self, role_id: &str) -> String {
         self.roles
             .get(role_id)
@@ -1001,7 +1011,7 @@ fn role_problems(
             node.who.iter().collect()
         };
         for role_id in refs {
-            if let Some(reason) = roles.unavailable(role_id) {
+            if let Some(reason) = roles.inactive(role_id) {
                 let role_name = roles.name_of(role_id);
                 out.push((
                     format!("role:{}:{}", node.id, role_id),

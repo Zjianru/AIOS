@@ -4686,7 +4686,14 @@ pub struct FlowNodeView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<String>,
     /// 这一步最近一次实际跑的事实（从任务推）；还没跑过为空。
-    #[serde(default, rename = "lastRun", skip_serializing_if = "Option::is_none")]
+    ///
+    /// 只在读口下发：页面把图送回来算检查/保存时，这一份是派生物，不收。
+    #[serde(
+        default,
+        rename = "lastRun",
+        skip_serializing_if = "Option::is_none",
+        skip_deserializing
+    )]
     pub last_run: Option<FlowLastRunView>,
 }
 
