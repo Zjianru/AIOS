@@ -38,7 +38,7 @@ impl ActionKind for TeamOnboardAction {
         let request = crate::team_surface::request_from_details(details)?;
         let project = match request.project_id.as_deref() {
             None => "个人（常驻）".to_owned(),
-            Some(id) => project_label(&self.data_dir, id),
+            Some(id) => project_label(&self.data_dir, id)?,
         };
         let model = match request.model.as_ref() {
             None => "跟着 Kind".to_owned(),
@@ -147,13 +147,13 @@ fn on_off(value: bool) -> &'static str {
     if value { "开" } else { "关" }
 }
 
-fn project_label(data_dir: &std::path::Path, project_id: &str) -> String {
+fn project_label(data_dir: &std::path::Path, project_id: &str) -> Result<String, String> {
     let name = tasks::ProjectStore::open(data_dir.join(tasks::PROJECTS_DB_FILE))
         .ok()
         .and_then(|store| store.get(project_id).ok().flatten())
         .map(|project| project.name);
     match name {
-        Some(name) => format!("项目「{name}」（{project_id}）"),
-        None => format!("项目（{project_id}）"),
+        Some(name) => Ok(format!("项目「{name}」（{project_id}）")),
+        None => Err(format!("项目不存在：{project_id}")),
     }
 }
