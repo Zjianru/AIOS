@@ -9,6 +9,7 @@
  */
 
 import { z } from 'zod';
+import type { OfficeVisuals } from '@/office/visual';
 import type { TaskReadReportOrigin } from './generated/TaskReadReportOrigin.ts';
 import type { TaskReadReportState } from './generated/TaskReadReportState.ts';
 import type { TaskReadUsageWait } from './generated/TaskReadUsageWait.ts';
@@ -179,6 +180,8 @@ export interface TaskResultFact {
   writeScope?: string;
   /** 写任务改过的文件（相对执行 cwd，服务去重后给）。 */
   changed?: string[];
+  /** 这一轮 office_create 的结构化出图状态（web 从工具步接过来，relay 里没有）。 */
+  visuals?: OfficeVisuals;
   /** 服务给的固定一行「改了 N 个文件（写入范围 X）」。 */
   changedLine?: string;
   /** 开了 bash 的写任务，卡上的固定说明（服务给原文）。 */
@@ -244,6 +247,8 @@ export interface TaskResultSlots {
   writeScope: string;
   /** 改过的文件（服务去重后给）；只读任务为空。卡上不列清单，留给旧数据。 */
   changed: string[];
+  /** 文件路径 → 出图页数/看没看过；没有工具的旧数据为空。 */
+  visuals: OfficeVisuals;
   /** 第二层提醒行；没有就空数组。 */
   attention: TaskAttentionFact[];
   /** 固定一行；只读任务为空串。 */
@@ -314,6 +319,9 @@ export const taskResultSlotsSchema = z.object({
   write: z.boolean().catch(false),
   writeScope: textSlot,
   changed: z.array(z.string()).catch([]),
+  visuals: z
+    .record(z.string(), z.object({ pages: z.number().catch(0), viewed: z.boolean().catch(false) }))
+    .catch({}),
   attention: z
     .array(
       z.object({
@@ -416,6 +424,7 @@ const TASK_RESULT_FALLBACK_SLOTS: TaskResultSlots = {
   write: false,
   writeScope: '',
   changed: [],
+  visuals: {},
   attention: [],
   changedLine: '',
   bashNote: '',
@@ -632,6 +641,7 @@ export function taskResultCardOf(
     write: writeScope !== '',
     writeScope,
     changed,
+    visuals: fact.visuals ?? {},
     attention: fact.attention ?? [],
     // 服务给的固定行优先；旧数据没有就按同一句话拼。
     changedLine:

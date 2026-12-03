@@ -11,6 +11,7 @@ import type { TaskReadGateCheck } from '@/data/generated/TaskReadGateCheck';
 import { clockOf } from '@/lib/numbers';
 import { officeKindOf } from '@/office/format';
 import { OfficeDeliverable } from '@/office/DeliverableList';
+import type { OfficeVisuals } from '@/office/visual';
 import { cn } from '@/lib/utils';
 
 const TONE: Record<string, string> = {
@@ -79,7 +80,14 @@ function historyText(item: DeliveryHistoryItem): string {
   );
 }
 
-export function DeliveryBlock({ delivery }: { delivery: DeliveryRecord | null }) {
+export function DeliveryBlock({
+  delivery,
+  visuals,
+}: {
+  delivery: DeliveryRecord | null;
+  /** 这个任务会话里 office_create 的结构化出图状态；旧任务没有。 */
+  visuals?: OfficeVisuals;
+}) {
   const [open, setOpen] = useState(false);
   const [checksOpen, setChecksOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -140,7 +148,7 @@ export function DeliveryBlock({ delivery }: { delivery: DeliveryRecord | null })
             {what.changed?.some((file) => officeKindOf(file) !== null) ? (
               <div className="mt-0.5 flex min-w-0 flex-wrap" data-kind="delivery-office-deliverables">
                 {what.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
-                  <OfficeDeliverable key={file} path={file} />
+                  <OfficeDeliverable key={file} path={file} visual={visuals?.[file]} />
                 ))}
               </div>
             ) : null}

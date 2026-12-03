@@ -1,16 +1,17 @@
-/** 交付清单里的 Office 文件：可点开预览 + 固定「未做视觉自检」。 */
+/** 交付清单里的 Office 文件：可点开预览 + 视觉自检状态（有结构化 visualPages 就照它说）。 */
 
 import { useState } from 'react';
 import { FileSpreadsheet } from 'lucide-react';
 import { officeKindOf, officeLabel } from './format';
 import { OfficePreviewDialog } from './OfficeDialogs';
+import { officeVisualLabel, type OfficeVisual } from './visual';
 
 function baseName(path: string): string {
   const parts = path.split('/');
   return parts[parts.length - 1] || path;
 }
 
-export function OfficeDeliverable({ path }: { path: string }) {
+export function OfficeDeliverable({ path, visual }: { path: string; visual?: OfficeVisual }) {
   const [open, setOpen] = useState(false);
   const kind = officeKindOf(path);
   const name = baseName(path);
@@ -26,8 +27,16 @@ export function OfficeDeliverable({ path }: { path: string }) {
         <span className="process-path truncate">{name}</span>
         <span className="shrink-0 text-1 text-ink-3">{kind ? officeLabel(kind) : 'Office'} · 只读副本</span>
       </button>
-      <span data-kind="no-visual-check" title="只做了程序读回与容器/单元格核对，没有做视觉自检" className="shrink-0 text-1 text-ink-3">
-        未做视觉自检
+      <span
+        data-kind={visual && visual.pages > 0 ? 'office-visual' : 'no-visual-check'}
+        title={
+          visual && visual.pages > 0
+            ? '出图自检：' + officeVisualLabel(visual)
+            : '只做了程序读回与容器/单元格核对，没有做视觉自检'
+        }
+        className="shrink-0 text-1 text-ink-3"
+      >
+        {officeVisualLabel(visual)}
       </span>
       <OfficePreviewDialog
         open={open}

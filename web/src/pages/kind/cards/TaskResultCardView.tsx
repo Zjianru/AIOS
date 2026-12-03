@@ -187,7 +187,7 @@ function Changed({ slots }: { slots: TaskResultSlots }) {
         <ul className="mt-0.5" data-kind="task-office-deliverables">
           {slots.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
             <li key={file} className="flex min-w-0 items-center">
-              <OfficeDeliverable path={file} />
+              <OfficeDeliverable path={file} visual={slots.visuals[file]} />
             </li>
           ))}
         </ul>
@@ -308,7 +308,7 @@ function ChangesPop({ slots }: { slots: TaskResultSlots }) {
                 data-path={file.path}
               >
                 {officeKindOf(file.path) !== null ? (
-                  <OfficeDeliverable path={file.path} />
+                  <OfficeDeliverable path={file.path} visual={slots.visuals[file.path]} />
                 ) : (
                   <span className="process-path min-w-0 truncate">{file.path}</span>
                 )}
@@ -326,7 +326,7 @@ function ChangesPop({ slots }: { slots: TaskResultSlots }) {
                 data-kind="task-diff-office"
                 data-path={path}
               >
-                <OfficeDeliverable path={path} />
+                <OfficeDeliverable path={path} visual={slots.visuals[path]} />
                 <span className="shrink-0 text-1 text-ink-3">Office 文件，只说改了</span>
               </div>
             ))

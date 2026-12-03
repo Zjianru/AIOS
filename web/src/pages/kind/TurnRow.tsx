@@ -19,6 +19,7 @@ import { fileMentions } from './atGrammar';
 import { QuestionCard } from './QuestionCard';
 import { ConfirmCard } from './ConfirmCard';
 import { TaskResultCard } from './TaskResultCard';
+import { officeVisualsFromSteps } from '@/office/visual';
 import { useKindStore, useStreamStore } from './kindStore';
 import { processStepsOf } from './turnViews';
 import { ProcessView } from './process/ProcessView';
@@ -595,7 +596,12 @@ export const TurnRow = memo(function TurnRow({
 
       {view.taskResults.map((fact) => (
         // relay 消息是程序生成的：按日志到达顺序各画一张结果卡，代替 relay 自己的消息气泡。
-        <TaskResultCard key={fact.id} fact={fact} />
+        // 出图状态只在这一轮的工具结果里（结构化 visualPages），随卡带过去。
+        <TaskResultCard
+          key={fact.id}
+          fact={fact}
+          visuals={officeVisualsFromSteps(processStepsOf(view))}
+        />
       ))}
 
       <DeliveryLine view={view} />

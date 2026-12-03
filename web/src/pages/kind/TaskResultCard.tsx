@@ -7,14 +7,25 @@
 import { useMemo } from 'react';
 import type { TaskResultFact } from '@/data/taskResult';
 import { taskResultCardOf } from '@/data/taskResult';
+import type { OfficeVisuals } from '@/office/visual';
 import { Card } from './cards/Card';
 import { useKindStore } from './kindStore';
 
-export function TaskResultCard({ fact }: { fact: TaskResultFact }) {
+export function TaskResultCard({
+  fact,
+  visuals,
+}: {
+  fact: TaskResultFact;
+  /** 同一轮 office_create 的结构化出图状态；旧数据没有。 */
+  visuals?: OfficeVisuals;
+}) {
   const acceptResult = useKindStore((state) => state.acceptTaskResult);
   const judgeGate = useKindStore((state) => state.judgeGate);
   const modifyTaskResult = useKindStore((state) => state.modifyTaskResult);
-  const envelope = useMemo(() => taskResultCardOf(fact), [fact]);
+  const envelope = useMemo(
+    () => taskResultCardOf(visuals ? { ...fact, visuals } : fact),
+    [fact, visuals],
+  );
   if (!envelope) return null;
   return (
     <Card
