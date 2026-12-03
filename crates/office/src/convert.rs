@@ -7,8 +7,10 @@
 //! 交给调用方（服务层接 monitor::emit_ops）。
 //!
 //! 参数照 kit 0.2.4 lib/index.js 的 runNative（858-890）与
-//! prepareNativeFontProfile（750-763）；字体替身表照 FONT_FALLBACKS（1362）；
-//! 页数照 pdfPageCount（1842）。限制值照 dsh-office-to-pdf 0.2.2-rc.1。
+//! prepareNativeFontProfile（750-763）；字体选择照 lib/worker.js 的
+//! fontFamilyPriority（109）、SystemFontCatalog.match（167）、createFontLoader（412）、
+//! preloadFonts（511），替身表照 FONT_FALLBACKS（1362）；页数照 pdfPageCount（1842）。
+//! 限制值照 dsh-office-to-pdf 0.2.2-rc.1。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -16,7 +18,7 @@ use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use ring::digest::SHA256;
@@ -44,6 +46,16 @@ pub const MAX_CACHED_BYTES: u64 = 128 * 1024 * 1024;
 const OLE_SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 /// 单个 XML 部件最多读这么多字节；防 512MB 总量里塞一个巨大 document.xml 撑爆内存。
 const MAX_XML_PART_BYTES: u64 = 64 * 1024 * 1024;
+/// 一次转换装进临时目录的字体上限（kit DEFAULT_LIMITS.maxLoadedFontBytes）。
+const MAX_LOADED_FONT_BYTES: u64 = 512 * 1024 * 1024;
+/// 扫系统字体时的文件数上限（kit DEFAULT_LIMITS.maxFontFiles）。
+const MAX_FONT_FILES: usize = 20_000;
+/// 单个字体文件上限（kit DEFAULT_LIMITS.maxFontFileBytes）；再大的文件 kit 也不索引。
+const MAX_FONT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// cmap 表读取上限；正常字体远小于这个，防止坏文件把一次匹配拖死。
+const MAX_CMAP_BYTES: u64 = 16 * 1024 * 1024;
+/// 缓存键里的字体选法版本。换了选中字体的办法就加一，旧 PDF 不再命中。
+const FONT_SELECTION_GENERATION: &str = "kit-font-select-1";
 
 /// 转换结果。状态值给 office_preview 直接映射页面七态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,7 +395,7 @@ impl Converter {
         let declared = match preflight_with_limits(extension, bytes, self.max_input_bytes) {
             Some(outcome) => return outcome,
             None => match inspect_ooxml(bytes, format, ArchiveLimits::default()) {
-                Ok(families) => families,
+                Ok(document) => document,
                 // preflight 已经查过同一个包；这里只可能因为两次读之间文件被动过。
                 Err(reason) => return ConvertOutcome::Unopenable { reason },
             },
@@ -402,9 +414,14 @@ impl Converter {
                 };
             }
         };
-        let missing = missing_families(&declared, &self.fonts);
-        let substitutions = substitutions(&missing, &self.fonts);
-        let result = self.run_engine(format, bytes, &substitutions, &missing, &key);
+        // kit preloadFonts 的顺序：文档声明的族，再补一个 sans-serif 兜底。
+        let mut families = declared.families.clone();
+        families.push("sans-serif".to_owned());
+        let selection = match self.fonts.select(&families, &declared.code_points) {
+            Ok(selection) => selection,
+            Err(reason) => return ConvertOutcome::NotConverted { reason },
+        };
+        let result = self.run_engine(format, bytes, &selection, &key);
         drop(permit);
         result
     }
@@ -510,8 +527,7 @@ impl Converter {
         &self,
         format: Format,
         bytes: &[u8],
-        substitutions: &[(String, String)],
-        missing: &[String],
+        selection: &FontSelection,
         key: &str,
     ) -> ConvertOutcome {
         let scratch = match tempfile::Builder::new()
@@ -526,11 +542,15 @@ impl Converter {
             }
         };
         let profile = scratch.path().join("profile");
-        if let Err(error) = prepare_profile(&profile, substitutions) {
+        if let Err(error) = prepare_profile(&profile, &selection.substitutions) {
             return ConvertOutcome::NotConverted {
                 reason: format!("建临时 profile 失败：{error}"),
             };
         }
+        let fonts = match install_fonts(scratch.path(), &selection.files) {
+            Ok(fonts) => fonts,
+            Err(reason) => return ConvertOutcome::NotConverted { reason },
+        };
         let output = scratch.path().join("output.pdf");
         let mut command = Command::new(&self.engine);
         command
@@ -552,7 +572,7 @@ impl Converter {
             .arg("pdf")
             .arg("--recalculate")
             .arg("false");
-        for path in &self.fonts.files {
+        for path in &fonts {
             command.arg("--font-file").arg(path);
         }
         // 照 kit nativeEnvironment：只留白名单，其余全部改到临时 profile。
@@ -680,11 +700,11 @@ impl Converter {
                 };
             }
         };
-        self.store_cache(key, &output_bytes, pages, missing);
+        self.store_cache(key, &output_bytes, pages, &selection.missing);
         ConvertOutcome::Ready {
             pdf_path: self.cache_dir.join(format!("{key}.pdf")),
             pages,
-            missing_fonts: missing.to_vec(),
+            missing_fonts: selection.missing.clone(),
             from_cache: false,
         }
     }
@@ -798,6 +818,25 @@ impl Converter {
                 };
             }
         };
+        // 出图是给已有 PDF 上色，kit 也只在 preloadFonts 里按空的文档解析一次 sans-serif。
+        let selection = match self.fonts.select(&["sans-serif".to_owned()], &[]) {
+            Ok(selection) => selection,
+            Err(reason) => {
+                if created_output_dir {
+                    drop(fs::remove_dir_all(output_dir));
+                }
+                return RenderOutcome::Failed { reason };
+            }
+        };
+        let fonts = match install_fonts(scratch.path(), &selection.files) {
+            Ok(fonts) => fonts,
+            Err(reason) => {
+                if created_output_dir {
+                    drop(fs::remove_dir_all(output_dir));
+                }
+                return RenderOutcome::Failed { reason };
+            }
+        };
         let profile = scratch.path().join("profile");
         if let Err(error) = prepare_profile(&profile, &[]) {
             if created_output_dir {
@@ -825,7 +864,7 @@ impl Converter {
             .arg(self.max_output_bytes.to_string())
             .arg("--max-image-resolution")
             .arg(dpi.to_string());
-        for path in &self.fonts.files {
+        for path in &fonts {
             command.arg("--font-file").arg(path);
         }
         command.env_clear().env(
@@ -1243,16 +1282,24 @@ impl Default for ArchiveLimits {
     }
 }
 
+/// 文档声明的字体族和正文里的码点，顺序照 zip 条目出现顺序（kit 也按这个顺序解析）。
+#[derive(Debug)]
+struct DocumentFonts {
+    families: Vec<String>,
+    code_points: Vec<u32>,
+}
+
 /// 查包：完整 OOXML、主部件和 content type 对、条目数/解压总量有上限；
-/// 同时收文件声明的主字体（按出现顺序去重）。
+/// 同时收文件声明的主字体（按出现顺序去重）和正文码点（去空白）。
 fn inspect_ooxml(
     bytes: &[u8],
     format: Format,
     limits: ArchiveLimits,
-) -> Result<Vec<String>, String> {
+) -> Result<DocumentFonts, String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| format!("不是完整的 OOXML 包：{error}"))?;
     let mut names = BTreeSet::new();
+    let mut ordered = Vec::new();
     let mut total = 0_u64;
     for index in 0..archive.len() {
         let entry = archive
@@ -1265,6 +1312,7 @@ fn inspect_ooxml(
         if !names.insert(name.clone()) {
             return Err(format!("包内条目重复：{name}"));
         }
+        ordered.push(name);
         total = total.saturating_add(entry.size());
         if names.len() > limits.max_entries {
             return Err(format!("包内条目超过 {} 个上限", limits.max_entries));
@@ -1287,8 +1335,10 @@ fn inspect_ooxml(
         ));
     }
     let mut families = Vec::new();
-    let mut seen = BTreeSet::new();
-    for name in names.iter() {
+    let mut family_index = BTreeMap::new();
+    let mut code_points = Vec::new();
+    let mut seen_points = BTreeSet::new();
+    for name in &ordered {
         let is_document_xml = match format {
             Format::Docx => name.starts_with("word/") && name.ends_with(".xml"),
             Format::Xlsx => name.starts_with("xl/") && name.ends_with(".xml"),
@@ -1300,9 +1350,19 @@ fn inspect_ooxml(
         let Ok(data) = read_part(&mut archive, name, MAX_XML_PART_BYTES) else {
             continue;
         };
-        collect_declared_families(&data, format, &mut families, &mut seen);
+        collect_declared_fonts(
+            &data,
+            format,
+            &mut families,
+            &mut family_index,
+            &mut code_points,
+            &mut seen_points,
+        );
     }
-    Ok(families)
+    Ok(DocumentFonts {
+        families,
+        code_points,
+    })
 }
 
 fn read_part(
@@ -1324,11 +1384,13 @@ fn read_part(
     Ok(data)
 }
 
-fn collect_declared_families(
+fn collect_declared_fonts(
     xml: &[u8],
     format: Format,
     families: &mut Vec<String>,
-    seen: &mut BTreeSet<String>,
+    family_index: &mut BTreeMap<String, usize>,
+    code_points: &mut Vec<u32>,
+    seen_points: &mut BTreeSet<u32>,
 ) {
     use quick_xml::Reader;
     use quick_xml::events::Event;
@@ -1364,10 +1426,31 @@ fn collect_declared_families(
                         {
                             continue;
                         }
-                        let key = family_key(family);
-                        if seen.insert(key) {
-                            families.push(family.to_owned());
+                        let key = normalize_name(family);
+                        match family_index.get(&key) {
+                            Some(index) => families[*index] = family.to_owned(),
+                            None => {
+                                family_index.insert(key, families.len());
+                                families.push(family.to_owned());
+                            }
                         }
+                    }
+                }
+            }
+            Ok(Event::Text(text)) => {
+                push_code_points(&text.into_inner(), code_points, seen_points);
+            }
+            Ok(Event::CData(text)) => {
+                push_code_points(&text.into_inner(), code_points, seen_points);
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                if let Ok(Some(character)) = reference.resolve_char_ref() {
+                    push_code_point(character, code_points, seen_points);
+                } else if let Some(value) =
+                    quick_xml::escape::resolve_predefined_entity(reference.as_ref())
+                {
+                    for character in value.chars() {
+                        push_code_point(character, code_points, seen_points);
                     }
                 }
             }
@@ -1377,6 +1460,38 @@ fn collect_declared_families(
         }
         buffer.clear();
     }
+}
+
+fn push_code_points(text: &str, code_points: &mut Vec<u32>, seen: &mut BTreeSet<u32>) {
+    for character in text.chars() {
+        push_code_point(character, code_points, seen);
+    }
+}
+
+fn push_code_point(character: char, code_points: &mut Vec<u32>, seen: &mut BTreeSet<u32>) {
+    if !character.is_whitespace() && seen.insert(character as u32) {
+        code_points.push(character as u32);
+    }
+}
+
+/// 照 kit normalize：NFKC、小写、去掉空白和 `_`、`-`。这里只做全角转半角这层兼容映射。
+fn normalize_name(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    for character in value.trim().chars() {
+        let character = match character {
+            '\u{3000}' => ' ',
+            '\u{ff01}'..='\u{ff5e}' => {
+                char::from_u32(character as u32 - 0xfee0).unwrap_or(character)
+            }
+            _ => character,
+        };
+        for lower in character.to_lowercase() {
+            if !lower.is_whitespace() && lower != '_' && lower != '-' {
+                normalized.push(lower);
+            }
+        }
+    }
+    normalized
 }
 
 /// 照 kit fontSearchName：全角转半角、小写、去掉标点，再查 LibreOffice 的
@@ -1424,104 +1539,569 @@ fn localized_font_search_name(name: &str) -> Option<&'static str> {
     })
 }
 
+/// 扫到的一款字面：kit 的 aliases/weight/width/italic/fixed 都在这里。
+#[derive(Debug)]
+struct FontFace {
+    path: PathBuf,
+    /// 在文件里的 sfnt 目录偏移（TTC 的一款一个）。
+    face_offset: u64,
+    face_index: u32,
+    /// 显示名；缺失字体的替身取 match 里第一款字面的这个值。
+    family: String,
+    /// 归一化后的 family/preferred/full/postscript 名；匹配只认这张表，按字典序排好。
+    aliases: Vec<String>,
+    weight: u16,
+    width: u16,
+    italic: bool,
+    size: u64,
+    /// 码点覆盖按需从 cmap 读；读不出就当作没覆盖，不拖垮整次转换。
+    coverage: OnceLock<Option<Coverage>>,
+}
+
+impl FontFace {
+    fn covers(&self, code_point: u32) -> bool {
+        self.coverage
+            .get_or_init(|| Coverage::read(&self.path, self.face_offset))
+            .as_ref()
+            .is_some_and(|coverage| coverage.contains(code_point))
+    }
+}
+
+/// 字体 cmap 的一种 Unicode 子表；只回答「这个码点有没有字形」。
+#[derive(Debug)]
+enum Coverage {
+    Byte([bool; 256]),
+    Segment4 {
+        end: Vec<u16>,
+        start: Vec<u16>,
+        delta: Vec<i16>,
+        range_offset: Vec<u16>,
+        glyphs: Vec<u16>,
+    },
+    Trimmed6 {
+        first: u16,
+        glyphs: Vec<u16>,
+    },
+    Trimmed10 {
+        first: u32,
+        glyphs: Vec<u16>,
+    },
+    Groups {
+        constant: bool,
+        groups: Vec<Group12>,
+    },
+}
+
+#[derive(Debug)]
+struct Group12 {
+    start: u32,
+    end: u32,
+    glyph: u32,
+}
+
+impl Coverage {
+    fn contains(&self, code_point: u32) -> bool {
+        match self {
+            Self::Byte(map) => code_point < 256 && map[code_point as usize],
+            Self::Segment4 {
+                end,
+                start,
+                delta,
+                range_offset,
+                glyphs,
+            } => {
+                if code_point > 0xffff {
+                    return false;
+                }
+                let index = end.partition_point(|end| u32::from(*end) < code_point);
+                let Some(segment_end) = end.get(index) else {
+                    return false;
+                };
+                if u32::from(*segment_end) < code_point || code_point < u32::from(start[index]) {
+                    return false;
+                }
+                let shift = *delta.get(index).unwrap_or(&0) as u16;
+                let glyph = if range_offset[index] == 0 {
+                    (code_point as u16).wrapping_add(shift)
+                } else {
+                    let glyph_index = usize::from(range_offset[index]) / 2
+                        + (code_point - u32::from(start[index])) as usize
+                        - (end.len() - index);
+                    match glyphs.get(glyph_index).copied() {
+                        Some(0) | None => 0,
+                        Some(glyph) => glyph.wrapping_add(shift),
+                    }
+                };
+                glyph != 0
+            }
+            Self::Trimmed6 { first, glyphs } => code_point
+                .checked_sub(u32::from(*first))
+                .and_then(|offset| glyphs.get(offset as usize))
+                .is_some_and(|glyph| *glyph != 0),
+            Self::Trimmed10 { first, glyphs } => code_point
+                .checked_sub(*first)
+                .and_then(|offset| glyphs.get(offset as usize))
+                .is_some_and(|glyph| *glyph != 0),
+            Self::Groups { constant, groups } => {
+                let index = groups.partition_point(|group| group.end < code_point);
+                let Some(group) = groups.get(index) else {
+                    return false;
+                };
+                if code_point < group.start {
+                    return false;
+                }
+                let glyph = if *constant {
+                    group.glyph
+                } else {
+                    group.glyph.wrapping_add(code_point - group.start)
+                };
+                glyph != 0
+            }
+        }
+    }
+
+    /// 照 fontkit CmapProcessor 的子表优先级，只认能回答布尔问题的格式。
+    fn read(path: &Path, face_offset: u64) -> Option<Self> {
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(face_offset)).ok()?;
+        let mut face = [0_u8; 12];
+        file.read_exact(&mut face).ok()?;
+        let table_count = u16::from_be_bytes([face[4], face[5]]) as usize;
+        if table_count == 0 || table_count > 512 {
+            return None;
+        }
+        let mut records = vec![0_u8; table_count * 16];
+        file.read_exact(&mut records).ok()?;
+        let (offset, length) = records.as_chunks::<16>().0.iter().find_map(|record| {
+            (&record[0..4] == b"cmap").then(|| {
+                (
+                    u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as u64,
+                    u32::from_be_bytes([record[12], record[13], record[14], record[15]]) as u64,
+                )
+            })
+        })?;
+        let cmap = read_font_table(&mut file, offset, length, MAX_CMAP_BYTES)?;
+        let count = usize::from(u16_at(&cmap, 2)?);
+        let mut chosen = None;
+        for pair in [
+            (3, 10),
+            (0, 6),
+            (0, 4),
+            (3, 1),
+            (0, 3),
+            (0, 2),
+            (0, 1),
+            (0, 0),
+        ] {
+            for index in 0..count {
+                let record = 4 + index * 8;
+                let platform = u16_at(&cmap, record)?;
+                let encoding = u16_at(&cmap, record + 2)?;
+                if (platform, encoding) == pair {
+                    chosen = u32_at(&cmap, record + 4);
+                    break;
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        let subtable = cmap.get(chosen? as usize..)?;
+        match u16_at(subtable, 0)? {
+            0 => {
+                let glyphs = subtable.get(6..6 + 256)?;
+                let mut map = [false; 256];
+                for (index, glyph) in glyphs.iter().enumerate() {
+                    map[index] = *glyph != 0;
+                }
+                Some(Self::Byte(map))
+            }
+            4 => {
+                let seg_count = usize::from(u16_at(subtable, 6)?) / 2;
+                if seg_count == 0 {
+                    return None;
+                }
+                let end_at = 14;
+                let start_at = 16 + seg_count * 2;
+                let delta_at = 16 + seg_count * 4;
+                let range_at = 16 + seg_count * 6;
+                let glyph_at = 16 + seg_count * 8;
+                if subtable.len() < glyph_at {
+                    return None;
+                }
+                let mut end = Vec::with_capacity(seg_count);
+                let mut start = Vec::with_capacity(seg_count);
+                let mut delta = Vec::with_capacity(seg_count);
+                let mut range_offset = Vec::with_capacity(seg_count);
+                for index in 0..seg_count {
+                    end.push(u16_at(subtable, end_at + index * 2)?);
+                    start.push(u16_at(subtable, start_at + index * 2)?);
+                    let high = *subtable.get(delta_at + index * 2)?;
+                    let low = *subtable.get(delta_at + index * 2 + 1)?;
+                    delta.push(i16::from_be_bytes([high, low]));
+                    range_offset.push(u16_at(subtable, range_at + index * 2)?);
+                }
+                let glyphs = subtable
+                    .get(glyph_at..)?
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_be_bytes(*pair))
+                    .collect();
+                Some(Self::Segment4 {
+                    end,
+                    start,
+                    delta,
+                    range_offset,
+                    glyphs,
+                })
+            }
+            6 => {
+                let first = u16_at(subtable, 6)?;
+                let count = usize::from(u16_at(subtable, 8)?);
+                let glyphs = subtable
+                    .get(10..10 + count * 2)?
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_be_bytes(*pair))
+                    .collect();
+                Some(Self::Trimmed6 { first, glyphs })
+            }
+            10 => {
+                let first = u32_at(subtable, 12)?;
+                let count = u32_at(subtable, 16)? as usize;
+                let glyphs = subtable
+                    .get(20..20 + count * 2)?
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_be_bytes(*pair))
+                    .collect();
+                Some(Self::Trimmed10 { first, glyphs })
+            }
+            12 | 13 => {
+                let constant = u16_at(subtable, 0)? == 13;
+                let count = u32_at(subtable, 12)? as usize;
+                let mut groups = Vec::with_capacity(count);
+                for index in 0..count {
+                    let at = 16 + index * 12;
+                    groups.push(Group12 {
+                        start: u32_at(subtable, at)?,
+                        end: u32_at(subtable, at + 4)?,
+                        glyph: u32_at(subtable, at + 8)?,
+                    });
+                }
+                Some(Self::Groups { constant, groups })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn u16_at(data: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([
+        *data.get(offset)?,
+        *data.get(offset + 1)?,
+    ]))
+}
+
+fn u32_at(data: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_be_bytes([
+        *data.get(offset)?,
+        *data.get(offset + 1)?,
+        *data.get(offset + 2)?,
+        *data.get(offset + 3)?,
+    ]))
+}
+
+fn read_font_prefix(file: &mut File, offset: u64, length: u64, wanted: usize) -> Option<Vec<u8>> {
+    if length < wanted as u64 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut data = vec![0_u8; wanted];
+    file.read_exact(&mut data).ok()?;
+    Some(data)
+}
+
+fn read_font_table(file: &mut File, offset: u64, length: u64, limit: u64) -> Option<Vec<u8>> {
+    if length == 0 || length > limit {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut data = Vec::with_capacity(length as usize);
+    std::io::Read::by_ref(file)
+        .take(length)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() as u64 == length).then_some(data)
+}
+
+#[derive(Debug)]
+struct FontMatch<'a> {
+    fonts: Vec<&'a FontFace>,
+    missing_family: Option<String>,
+}
+
+#[derive(Debug)]
+struct FontSelection {
+    /// 复制进临时目录的源文件，按第一次被选中的顺序。
+    files: Vec<PathBuf>,
+    substitutions: Vec<(String, String)>,
+    missing: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 struct FontInventory {
-    files: Vec<PathBuf>,
-    families: BTreeMap<String, String>,
+    faces: Vec<FontFace>,
 }
 
 impl FontInventory {
     fn scan(dirs: &[PathBuf]) -> Self {
-        let mut inventory = Self::default();
         let mut files = Vec::new();
+        let mut visited = BTreeSet::new();
         for dir in dirs {
-            collect_font_files(dir, &mut files, 0);
-            if files.len() >= MAX_ARCHIVE_ENTRIES {
+            collect_font_files(dir, &mut files, &mut visited);
+            if files.len() >= MAX_FONT_FILES {
                 break;
             }
         }
         files.sort();
         files.dedup();
+        let mut faces = Vec::new();
         for path in files {
-            let Some(names) = read_font_families(&path) else {
+            let Ok(metadata) = fs::metadata(&path) else {
                 continue;
             };
-            for name in names {
-                inventory.families.entry(family_key(&name)).or_insert(name);
+            if metadata.len() > MAX_FONT_FILE_BYTES {
+                continue;
             }
-            inventory.files.push(path);
+            for (face_offset, face_index, face) in read_font_faces(&path) {
+                faces.push(FontFace {
+                    path: path.clone(),
+                    face_offset,
+                    face_index,
+                    family: face.family,
+                    aliases: face.aliases,
+                    weight: face.weight,
+                    width: face.width,
+                    italic: face.italic,
+                    size: metadata.len(),
+                    coverage: OnceLock::new(),
+                });
+            }
         }
-        inventory
+        Self { faces }
     }
 
-    fn has(&self, family: &str) -> bool {
-        self.families.contains_key(&family_key(family))
+    /// kit SystemFontCatalog.match：按 fontFamilyPriority 的 rank、样式距离、路径排候选，
+    /// 再按文档码点一款款补覆盖。替身取选中列表第一款字面的 family。
+    fn match_family(&self, family: &str, code_points: &[u32]) -> FontMatch<'_> {
+        let requested: Vec<&str> = family
+            .split(';')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .collect();
+        let missing_family = requested.first().and_then(|primary| {
+            let key = normalize_name(primary);
+            let generic = GENERIC_FAMILIES.contains(&key.as_str());
+            let installed = self
+                .faces
+                .iter()
+                .any(|face| face.aliases.binary_search(&key).is_ok());
+            (!generic && !installed).then(|| (*primary).to_owned())
+        });
+        let has_symbol = code_points
+            .iter()
+            .any(|point| char::from_u32(*point).is_some_and(is_symbol_character));
+        let has_letter_or_number = code_points
+            .iter()
+            .any(|point| char::from_u32(*point).is_some_and(char::is_alphanumeric));
+        let priority: Vec<String> =
+            font_family_priority(&requested, has_symbol && !has_letter_or_number)
+                .into_iter()
+                .map(|family| normalize_name(&family))
+                .collect();
+        let mut ranked: Vec<&FontFace> = self.faces.iter().collect();
+        ranked.sort_by(|left, right| {
+            rank(left, &priority)
+                .cmp(&rank(right, &priority))
+                .then_with(|| style_distance(left).cmp(&style_distance(right)))
+                .then_with(|| left.path.cmp(&right.path))
+                .then_with(|| left.face_index.cmp(&right.face_index))
+        });
+        let mut missing: BTreeSet<u32> = code_points.iter().copied().collect();
+        let mut fonts = Vec::new();
+        let mut files = BTreeSet::new();
+        for face in ranked {
+            let covered: Vec<u32> = missing
+                .iter()
+                .copied()
+                .filter(|point| face.covers(*point))
+                .collect();
+            if !missing.is_empty() && covered.is_empty() {
+                continue;
+            }
+            if !files.contains(&face.path) {
+                files.insert(face.path.clone());
+                fonts.push(face);
+            }
+            for point in covered {
+                missing.remove(&point);
+            }
+            if missing.is_empty() {
+                break;
+            }
+        }
+        FontMatch {
+            fonts,
+            missing_family,
+        }
+    }
+
+    /// 文档声明的每个字体族各匹配一次，最后一个 sans-serif 兜底；结果按 kit 的写法去重。
+    fn select(&self, families: &[String], code_points: &[u32]) -> Result<FontSelection, String> {
+        let mut selection = FontSelection {
+            files: Vec::new(),
+            substitutions: Vec::new(),
+            missing: Vec::new(),
+        };
+        let mut seen_paths = BTreeSet::new();
+        let mut loaded_bytes = 0_u64;
+        for family in families {
+            let matched = self.match_family(family, code_points);
+            if let Some(missing_family) = &matched.missing_family {
+                selection.missing.push(missing_family.clone());
+                if let Some(first) = matched.fonts.first() {
+                    selection
+                        .substitutions
+                        .push((missing_family.clone(), first.family.clone()));
+                }
+            }
+            for face in matched.fonts {
+                if !seen_paths.insert(face.path.clone()) {
+                    continue;
+                }
+                loaded_bytes = loaded_bytes.saturating_add(face.size);
+                if loaded_bytes > MAX_LOADED_FONT_BYTES {
+                    return Err(format!(
+                        "这份文件要导入的字体超过 {MAX_LOADED_FONT_BYTES} 字节上限"
+                    ));
+                }
+                selection.files.push(face.path.clone());
+            }
+        }
+        Ok(selection)
     }
 }
 
-fn collect_font_files(dir: &Path, files: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 6 || files.len() >= MAX_ARCHIVE_ENTRIES {
+fn rank(face: &FontFace, priority: &[String]) -> usize {
+    priority
+        .iter()
+        .position(|family| face.aliases.binary_search(family).is_ok())
+        .unwrap_or(priority.len())
+}
+
+/// kit 的样式距离；preload 固定传 style 空、italic 0、pitch 0、width 5、weight 5(400)，
+/// 所以只留斜体惩罚、字重差和字宽差三项。放大 100 倍用整数比较。
+fn style_distance(face: &FontFace) -> i64 {
+    let italic = if face.italic { 100 } else { 0 };
+    i64::from(italic) * 100
+        + i64::from((400_i32 - i32::from(face.weight)).unsigned_abs())
+        + i64::from((5_i32 - i32::from(face.width)).unsigned_abs()) * 100
+}
+
+fn collect_font_files(dir: &Path, files: &mut Vec<PathBuf>, visited: &mut BTreeSet<PathBuf>) {
+    if files.len() >= MAX_FONT_FILES {
         return;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    // kit 先 realpath 再 stat：/Library/Fonts 里的软链要按真身算，重复目录也只扫一次。
+    let Ok(canonical) = fs::canonicalize(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+    if !visited.insert(canonical.clone()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&canonical) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    paths.sort();
+    for path in paths {
+        if files.len() >= MAX_FONT_FILES {
+            return;
+        }
+        let Ok(metadata) = fs::metadata(&path) else {
             continue;
         };
-        if file_type.is_dir() {
-            collect_font_files(&path, files, depth + 1);
-        } else if file_type.is_file() {
-            let extension = path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if matches!(extension.as_str(), "ttf" | "otf" | "ttc" | "otc") {
-                files.push(path);
-            }
+        if metadata.is_dir() {
+            collect_font_files(&path, files, visited);
+            continue;
+        }
+        if !metadata.is_file() || metadata.len() > MAX_FONT_FILE_BYTES {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(extension.as_str(), "ttf" | "otf" | "ttc" | "otc") {
+            continue;
+        }
+        if let Ok(canonical_file) = fs::canonicalize(&path) {
+            files.push(canonical_file);
         }
     }
 }
 
-/// 只读 sfnt 的 name 表，不把整份字体读进内存。
-#[allow(clippy::chunks_exact_to_as_chunks)]
-fn read_font_families(path: &Path) -> Option<Vec<String>> {
-    let mut file = File::open(path).ok()?;
+#[derive(Debug)]
+struct FontMetadata {
+    family: String,
+    aliases: Vec<String>,
+    weight: u16,
+    width: u16,
+    italic: bool,
+}
+
+/// 读 sfnt/TTC 每一款的 name/OS2/post；解析不了的款直接跳过（kit 也把坏字体排除在清单外）。
+fn read_font_faces(path: &Path) -> Vec<(u64, u32, FontMetadata)> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
     let mut header = [0_u8; 12];
-    file.read_exact(&mut header).ok()?;
+    if file.read_exact(&mut header).is_err() {
+        return Vec::new();
+    }
     let face_offsets: Vec<u64> = if &header[0..4] == b"ttcf" {
         let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
         if count == 0 || count > 64 {
-            return None;
+            return Vec::new();
         }
         let mut offsets = vec![0_u8; count * 4];
-        file.read_exact(&mut offsets).ok()?;
+        if file.read_exact(&mut offsets).is_err() {
+            return Vec::new();
+        }
         offsets
-            .chunks_exact(4)
-            .map(|offset| u32::from_be_bytes([offset[0], offset[1], offset[2], offset[3]]) as u64)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|offset| u32::from_be_bytes(*offset) as u64)
             .collect()
     } else {
         vec![0]
     };
-    let mut names = Vec::new();
-    for face_offset in face_offsets {
-        let Some(face_names) = read_face_families(&mut file, face_offset) else {
-            continue;
-        };
-        for name in face_names {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-    if names.is_empty() { None } else { Some(names) }
+    face_offsets
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, offset)| {
+            read_face_metadata(&mut file, offset).map(|metadata| (offset, index as u32, metadata))
+        })
+        .collect()
 }
 
-#[allow(clippy::chunks_exact_to_as_chunks)]
-fn read_face_families(file: &mut File, face_offset: u64) -> Option<Vec<String>> {
+fn read_face_metadata(file: &mut File, face_offset: u64) -> Option<FontMetadata> {
     file.seek(SeekFrom::Start(face_offset)).ok()?;
     let mut face = [0_u8; 12];
     file.read_exact(&mut face).ok()?;
@@ -1531,29 +2111,58 @@ fn read_face_families(file: &mut File, face_offset: u64) -> Option<Vec<String>> 
     }
     let mut records = vec![0_u8; table_count * 16];
     file.read_exact(&mut records).ok()?;
-    let name_offset = records.chunks_exact(16).find_map(|record| {
-        (&record[0..4] == b"name")
-            .then(|| u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as u64)
-    })?;
-    file.seek(SeekFrom::Start(name_offset)).ok()?;
-    let mut table = Vec::new();
-    file.take(4 * 1024 * 1024).read_to_end(&mut table).ok()?;
-    let name_header = table.get(0..6)?;
-    let count = u16::from_be_bytes([name_header[2], name_header[3]]) as usize;
-    let storage_offset = u16::from_be_bytes([name_header[4], name_header[5]]) as usize;
+    let mut name = None;
+    let mut os2 = None;
+    let mut post = None;
+    for record in records.as_chunks::<16>().0 {
+        let offset = u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as u64;
+        let length = u32::from_be_bytes([record[12], record[13], record[14], record[15]]) as u64;
+        match &record[0..4] {
+            b"name" => name = Some((offset, length)),
+            b"OS/2" => os2 = Some((offset, length)),
+            b"post" => post = Some((offset, length)),
+            _ => {}
+        }
+    }
+    let (name_offset, name_length) = name?;
+    let name_table = read_font_table(file, name_offset, name_length, 4 * 1024 * 1024)?;
+    let (family, aliases) = parse_font_names(&name_table)?;
+    let (weight, width) = os2
+        .and_then(|(offset, length)| read_font_table(file, offset, length, 1024))
+        .and_then(|data| Some((u16_at(&data, 4)?, u16_at(&data, 6)?)))
+        .unwrap_or((400, 5));
+    let italic = post
+        .and_then(|(offset, length)| read_font_prefix(file, offset, length, 16))
+        .and_then(|data| Some(u32_at(&data, 4)? != 0))
+        .unwrap_or(false);
+    Some(FontMetadata {
+        family,
+        aliases,
+        weight,
+        width,
+        italic,
+    })
+}
+
+fn parse_font_names(table: &[u8]) -> Option<(String, Vec<String>)> {
+    let count = usize::from(u16_at(table, 2)?);
+    let storage_offset = usize::from(u16_at(table, 4)?);
     if count == 0 || count > 4096 {
         return None;
     }
     let records = table.get(6..6 + count * 12)?;
-    let mut names = Vec::new();
-    for record in records.chunks_exact(12) {
+    let mut aliases = Vec::new();
+    let mut english = None;
+    let mut any = None;
+    for record in records.as_chunks::<12>().0 {
         let platform = u16::from_be_bytes([record[0], record[1]]);
+        let language = u16::from_be_bytes([record[4], record[5]]);
         let name_id = u16::from_be_bytes([record[6], record[7]]);
-        if name_id != 1 && name_id != 16 {
+        if !matches!(name_id, 1 | 4 | 6 | 16) {
             continue;
         }
-        let length = u16::from_be_bytes([record[8], record[9]]) as usize;
-        let offset = u16::from_be_bytes([record[10], record[11]]) as usize;
+        let length = usize::from(u16::from_be_bytes([record[8], record[9]]));
+        let offset = usize::from(u16::from_be_bytes([record[10], record[11]]));
         let Some(start) = storage_offset.checked_add(offset) else {
             continue;
         };
@@ -1563,39 +2172,184 @@ fn read_face_families(file: &mut File, face_offset: u64) -> Option<Vec<String>> 
         let Some(slice) = table.get(start..end) else {
             continue;
         };
-        let name = match platform {
-            0 | 3 => {
-                if slice.len() % 2 != 0 {
-                    continue;
-                }
-                let units: Vec<u16> = slice
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                    .collect();
-                let Ok(name) = String::from_utf16(&units) else {
-                    continue;
-                };
-                name
-            }
-            _ => String::from_utf8_lossy(slice).into_owned(),
+        let Some(name) = decode_font_name(platform, slice) else {
+            continue;
         };
         let name = name.trim().to_owned();
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
+        if name.is_empty() {
+            continue;
+        }
+        if name_id == 1 {
+            if english.is_none() && matches!(platform, 0 | 3) && language == 0x409 {
+                english = Some(name.clone());
+            }
+            if any.is_none() {
+                any = Some(name.clone());
+            }
+        }
+        let key = normalize_name(&name);
+        if !aliases.contains(&key) {
+            aliases.push(key);
         }
     }
-    if names.is_empty() { None } else { Some(names) }
+    aliases.sort();
+    aliases.dedup();
+    let family = english.or(any)?;
+    Some((family, aliases))
 }
 
-fn missing_families(declared: &[String], fonts: &FontInventory) -> Vec<String> {
-    declared
+fn decode_font_name(platform: u16, slice: &[u8]) -> Option<String> {
+    match platform {
+        0 | 3 => {
+            if !slice.len().is_multiple_of(2) {
+                return None;
+            }
+            let units: Vec<u16> = slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            String::from_utf16(&units).ok()
+        }
+        _ => Some(String::from_utf8_lossy(slice).into_owned()),
+    }
+}
+
+const GENERIC_FAMILIES: &[&str] = &[
+    "serif",
+    "sansserif",
+    "monospace",
+    "cursive",
+    "fantasy",
+    "systemui",
+    "symbol",
+];
+
+/// kit fontFamilyPriority：文档请求的族在前，命中的替身组和 generic 组按 kit 的表顺序接上。
+fn font_family_priority(requested: &[&str], symbols: bool) -> Vec<String> {
+    let original: Vec<String> = requested
         .iter()
-        .filter(|family| !fonts.has(family))
-        .cloned()
-        .collect()
+        .map(|family| normalize_name(family))
+        .collect();
+    let matched: Vec<&[&str]> = FONT_FALLBACKS
+        .iter()
+        .filter(|group| {
+            group.iter().any(|family| {
+                let key = normalize_name(family);
+                original.contains(&key)
+            })
+        })
+        .copied()
+        .collect();
+    let generic = if original.iter().any(|family| family == "monospace") {
+        "monospace".to_owned()
+    } else if original.iter().any(|family| family == "serif") {
+        "serif".to_owned()
+    } else {
+        matched
+            .iter()
+            .flat_map(|group| group.iter())
+            .map(|family| normalize_name(family))
+            .find(|family| matches!(family.as_str(), "serif" | "sansserif" | "monospace"))
+            .unwrap_or_else(|| "sansserif".to_owned())
+    };
+    let mut families: Vec<String> = requested
+        .iter()
+        .map(|family| (*family).to_owned())
+        .collect();
+    for group in &matched {
+        families.extend(group.iter().map(|family| (*family).to_owned()));
+    }
+    let kinds = if symbols {
+        vec!["symbol".to_owned(), generic]
+    } else {
+        vec![generic]
+    };
+    for kind in kinds {
+        for group in FONT_FALLBACKS {
+            if group.iter().any(|family| normalize_name(family) == kind) {
+                families.extend(group.iter().map(|family| (*family).to_owned()));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    families.retain(|family| seen.insert(normalize_name(family)));
+    families
 }
 
-/// kit FONT_FALLBACKS 原表（1362 起）；只用于往 profile 里写替身。
+/// 只用来判断「文档是不是只有符号、没有文字」。没有 Unicode 分类表，按常用符号区段近似；
+/// 影响的是符号字体组要不要排到 generic 前面，正文有字时这个分支不走。
+fn is_symbol_character(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x24 | 0x2b
+            | 0x3c..=0x3e
+            | 0x5e
+            | 0x60
+            | 0x7c
+            | 0x7e
+            | 0xa2..=0xa9
+            | 0xac
+            | 0xae..=0xb1
+            | 0xb4
+            | 0xb6..=0xb8
+            | 0xd7
+            | 0xf7
+            | 0x2b0..=0x2ff
+            | 0x375
+            | 0x384..=0x385
+            | 0x3f6
+            | 0x482
+            | 0x606..=0x608
+            | 0x60b
+            | 0x60e..=0x60f
+            | 0x6de
+            | 0x6e9
+            | 0x6fd..=0x6fe
+            | 0x2044
+            | 0x2052
+            | 0x207a..=0x207c
+            | 0x208a..=0x208c
+            | 0x20a0..=0x20cf
+            | 0x2100..=0x214f
+            | 0x2190..=0x23ff
+            | 0x2500..=0x27bf
+            | 0x27f0..=0x2bff
+            | 0x2e80..=0x2ef3
+            | 0x2f00..=0x2fd5
+            | 0x3004
+            | 0x3012..=0x3013
+            | 0x3020
+            | 0x3036..=0x3037
+            | 0x303e..=0x303f
+            | 0x309b..=0x309c
+            | 0x30a0
+            | 0x31c0..=0x31e3
+            | 0x3200..=0x33ff
+            | 0x4dc0..=0x4dff
+            | 0xa490..=0xa4c6
+            | 0xa700..=0xa716
+            | 0xa720..=0xa721
+            | 0xab5b
+            | 0xfb29
+            | 0xfbb2..=0xfbc2
+            | 0xfe62
+            | 0xfe64..=0xfe66
+            | 0xfe69
+            | 0xff04
+            | 0xff0b
+            | 0xff1c..=0xff1e
+            | 0xff3e
+            | 0xff40
+            | 0xff5c
+            | 0xff5e
+            | 0xffe0..=0xffe6
+            | 0x1f000..=0x1faff
+    )
+}
+
+/// kit FONT_FALLBACKS 原表（1362 起）：字体优先级和替身都查这张表。
 const FONT_FALLBACKS: &[&[&str]] = &[
     &["Calibri", "Carlito"],
     &["Calibri Light", "Carlito", "Calibri"],
@@ -1706,25 +2460,23 @@ const FONT_FALLBACKS: &[&[&str]] = &[
     ],
 ];
 
-fn substitutions(missing: &[String], fonts: &FontInventory) -> Vec<(String, String)> {
-    let mut result = Vec::new();
-    for family in missing {
-        let Some(group) = FONT_FALLBACKS
-            .iter()
-            .find(|group| family_key(group[0]) == family_key(family))
-        else {
-            continue;
-        };
-        if let Some(substitute) = group.iter().skip(1).find(|candidate| fonts.has(candidate)) {
-            let installed = fonts
-                .families
-                .get(&family_key(substitute))
-                .cloned()
-                .unwrap_or_else(|| (*substitute).to_owned());
-            result.push((family.clone(), installed));
-        }
+/// 只把这次选中的字体复制进临时目录；引擎拿到的 --font-file 全是副本，不直接看系统字体路径。
+fn install_fonts(scratch: &Path, files: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let directory = scratch.join("fonts");
+    fs::create_dir(&directory).map_err(|error| format!("建临时字体目录失败：{error}"))?;
+    let mut installed = Vec::with_capacity(files.len());
+    for (index, source) in files.iter().enumerate() {
+        let extension = source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| format!(".{extension}"))
+            .unwrap_or_default();
+        let target = directory.join(format!("{index}{extension}"));
+        fs::copy(source, &target)
+            .map_err(|error| format!("复制字体 {} 失败：{error}", source.display()))?;
+        installed.push(target);
     }
-    result
+    Ok(installed)
 }
 
 fn prepare_profile(profile: &Path, substitutions: &[(String, String)]) -> std::io::Result<()> {
@@ -1768,6 +2520,9 @@ fn cache_key(format: Format, generation: &str, bytes: &[u8]) -> String {
     context.update(&[0]);
     // 包版本进键：装了新引擎/字体后，旧 PDF 不再命中。
     context.update(generation.as_bytes());
+    context.update(&[0]);
+    // 字体选法版本也进键：只认本文件字体的新产物不跟全字体旧缓存混用。
+    context.update(FONT_SELECTION_GENERATION.as_bytes());
     context.update(&[0]);
     context.update(bytes);
     let digest = context.finish();
@@ -2018,6 +2773,63 @@ mod tests {
         path
     }
 
+    /// 记录参数、留一份字体副本的假引擎；用来核「交给引擎的字体」这一层。
+    fn fake_engine_capturing(
+        dir: &Path,
+        payload: &[u8],
+        args_log: &Path,
+        kept_fonts: &Path,
+        marker: &Path,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(kept_fonts).unwrap();
+        let encoded = base64(payload);
+        let script = r#"#!/bin/sh
+printf 'ARGS' >> '__ARGS__'
+for argument in "$@"; do printf ' %s' "$argument" >> '__ARGS__'; done
+printf '\n' >> '__ARGS__'
+out=""
+prof=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output-path) out="$2"; shift 2;;
+    --profile-directory) prof="$2"; shift 2;;
+    --font-file) cp "$2" '__KEPT__/'"$(basename "$2")"; shift 2;;
+    *) shift;;
+  esac
+done
+cat > /dev/null
+printf '%s\n' start >> '__MARKER__'
+mkdir -p "$prof/user"
+printf '%s' '__PDF__' | /usr/bin/base64 -D > "$out"
+printf '%s\n' '{"ok":true,"missingFonts":[]}'
+"#
+        .replace("__ARGS__", &args_log.display().to_string())
+        .replace("__KEPT__", &kept_fonts.display().to_string())
+        .replace("__MARKER__", &marker.display().to_string())
+        .replace("__PDF__", &encoded);
+        let path = dir.join("fake-capturing-dsoffice");
+        fs::write(&path, script).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    fn engine_font_arguments(args_log: &Path) -> Vec<PathBuf> {
+        let text = fs::read_to_string(args_log).unwrap_or_default();
+        let mut fonts = Vec::new();
+        for line in text.lines() {
+            let arguments: Vec<&str> = line.split_whitespace().collect();
+            for pair in arguments.windows(2) {
+                if pair[0] == "--font-file" {
+                    fonts.push(PathBuf::from(pair[1]));
+                }
+            }
+        }
+        fonts
+    }
+
     fn base64(bytes: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2150,30 +2962,228 @@ mod tests {
         cursor.into_inner()
     }
 
+    fn test_face(
+        path: &str,
+        family: &str,
+        aliases: &[&str],
+        code_points: &[(u32, u32)],
+    ) -> FontFace {
+        let groups = code_points
+            .iter()
+            .map(|(start, end)| Group12 {
+                start: *start,
+                end: *end,
+                glyph: 1,
+            })
+            .collect();
+        let mut aliases: Vec<String> = aliases.iter().map(|alias| normalize_name(alias)).collect();
+        aliases.sort();
+        FontFace {
+            path: PathBuf::from(path),
+            face_offset: 0,
+            face_index: 0,
+            family: family.to_owned(),
+            aliases,
+            weight: 400,
+            width: 5,
+            italic: false,
+            size: 1,
+            coverage: OnceLock::from(Some(Coverage::Groups {
+                constant: false,
+                groups,
+            })),
+        }
+    }
+
     #[test]
     fn declared_fonts_that_are_missing_are_listed_even_with_fallbacks() {
         let bytes = docx_with_fonts(&["Calibri", "等线", "Calibri Light", "微软雅黑"]);
-        let declared = inspect_ooxml(&bytes, Format::Docx, ArchiveLimits::default()).unwrap();
+        let document = inspect_ooxml(&bytes, Format::Docx, ArchiveLimits::default()).unwrap();
         assert_eq!(
-            declared,
+            document.families,
             vec!["Calibri", "等线", "Calibri Light", "微软雅黑"]
         );
+        assert!(!document.code_points.is_empty(), "正文码点要读出来");
         let fonts = FontInventory::default();
-        let missing = missing_families(&declared, &fonts);
-        assert_eq!(missing, declared);
-        let first = substitutions(&missing, &fonts);
-        assert!(first.is_empty(), "没有本机字体就不写替身");
-        let mut fonts = FontInventory::default();
-        fonts.families.insert("carlito".into(), "Carlito".into());
-        let with_carlito = substitutions(&missing, &fonts);
+        let families: Vec<String> = document
+            .families
+            .iter()
+            .cloned()
+            .chain(["sans-serif".to_owned()])
+            .collect();
+        let selection = fonts.select(&families, &document.code_points).unwrap();
+        assert_eq!(selection.missing, document.families);
+        assert!(selection.substitutions.is_empty(), "没有本机字体就不写替身");
+        assert!(selection.files.is_empty());
+
+        let fonts = FontInventory {
+            faces: vec![test_face(
+                "/pkg/Carlito-Regular.ttf",
+                "Carlito",
+                &["Carlito", "Carlito-Regular"],
+                &[(0x4e00, 0x9fff)],
+            )],
+        };
+        let selection = fonts.select(&families, &document.code_points).unwrap();
+        let substituted: Vec<(String, String)> = selection
+            .substitutions
+            .iter()
+            .filter(|(family, _)| family == "Calibri" || family == "Calibri Light")
+            .cloned()
+            .collect();
         assert_eq!(
-            with_carlito,
+            substituted,
             vec![
                 ("Calibri".to_owned(), "Carlito".to_owned()),
                 ("Calibri Light".to_owned(), "Carlito".to_owned())
             ],
             "有替身也列缺字体；Calibri 和 Calibri Light 都替到 Carlito"
         );
+    }
+
+    #[test]
+    fn font_priority_follows_kit_fallback_groups() {
+        let calibri: Vec<String> = font_family_priority(&["Calibri"], false)
+            .iter()
+            .map(|family| normalize_name(family))
+            .collect();
+        assert_eq!(
+            &calibri[..5],
+            &["calibri", "carlito", "calibrilight", "sansserif", "arial"]
+        );
+        assert_eq!(
+            calibri.iter().position(|family| family == "pingfangsc"),
+            Some(11),
+            "sans-serif 组里的 PingFang SC 要排在 kit 表的位置"
+        );
+        let deng: Vec<String> = font_family_priority(&["等线"], false)
+            .iter()
+            .map(|family| normalize_name(family))
+            .collect();
+        assert_eq!(&deng[..3], &["等线", "sansserif", "arial"]);
+    }
+
+    #[test]
+    fn matching_selects_faces_that_cover_the_document() {
+        let fonts = FontInventory {
+            faces: vec![
+                test_face(
+                    "/pkg/Carlito-Regular.ttf",
+                    "Carlito",
+                    &["Carlito"],
+                    &[(0x20, 0x7e)],
+                ),
+                test_face(
+                    "/pkg/PingFang.ttc",
+                    "PingFang SC",
+                    &["PingFang SC"],
+                    &[(0x4e00, 0x9fff)],
+                ),
+                test_face("/System/Arial.ttf", "Arial", &["Arial"], &[(0x20, 0x7e)]),
+            ],
+        };
+        let selection = fonts
+            .select(&["Calibri".to_owned()], &[0x41, 0x4e2d])
+            .unwrap();
+        assert_eq!(
+            selection.files,
+            vec![
+                PathBuf::from("/pkg/Carlito-Regular.ttf"),
+                PathBuf::from("/pkg/PingFang.ttc")
+            ],
+            "先选西文覆盖，再用中文覆盖补缺"
+        );
+        assert_eq!(
+            selection.substitutions,
+            vec![("Calibri".to_owned(), "Carlito".to_owned())],
+            "替身取 match 的第一款字面"
+        );
+        assert_eq!(selection.missing, vec!["Calibri".to_owned()]);
+    }
+
+    #[test]
+    fn render_font_selection_takes_one_sans_serif_face() {
+        let fonts = FontInventory {
+            faces: vec![
+                test_face("/System/Arial.ttf", "Arial", &["Arial"], &[(0x20, 0x7e)]),
+                test_face(
+                    "/System/PingFang.ttc",
+                    "PingFang SC",
+                    &["PingFang SC"],
+                    &[(0x4e00, 0x9fff)],
+                ),
+            ],
+        };
+        let selection = fonts.select(&["sans-serif".to_owned()], &[]).unwrap();
+        assert_eq!(selection.files, vec![PathBuf::from("/System/Arial.ttf")]);
+        assert!(selection.substitutions.is_empty());
+    }
+
+    #[test]
+    fn font_installation_stops_at_the_kit_byte_limit() {
+        let mut face = test_face("/System/Huge.ttf", "Huge", &["Huge"], &[(0x41, 0x41)]);
+        face.size = MAX_LOADED_FONT_BYTES + 1;
+        let fonts = FontInventory { faces: vec![face] };
+        let error = fonts.select(&["Huge".to_owned()], &[0x41]).unwrap_err();
+        assert!(error.contains("上限"), "{error}");
+    }
+
+    #[test]
+    fn cache_key_includes_the_font_selection_version() {
+        let bytes = docx_with_fonts(&[]);
+        let key = cache_key(Format::Docx, "pkg", &bytes);
+        let mut context = ring::digest::Context::new(&SHA256);
+        context.update(Format::Docx.as_str().as_bytes());
+        context.update(&[0]);
+        context.update(b"pkg");
+        context.update(&[0]);
+        context.update(&bytes);
+        let digest = context.finish();
+        let mut old = String::new();
+        for byte in digest.as_ref() {
+            old.push_str(&format!("{byte:02x}"));
+        }
+        assert_ne!(key, old, "字体选法版本必须参与缓存键");
+    }
+
+    #[test]
+    fn only_fonts_the_document_uses_are_installed_for_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("pkg");
+        let fonts_dir = package.join("pack/fonts");
+        fs::create_dir_all(&fonts_dir).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../skillstore/tests/fixtures/skill-samples/binary/canvas-fonts/Lora-Italic.ttf");
+        fs::copy(&fixture, fonts_dir.join("Lora-Italic.ttf")).unwrap();
+        fs::copy(&fixture, fonts_dir.join("Unused.ttf")).unwrap();
+        let args_log = dir.path().join("engine-args.log");
+        let kept_fonts = dir.path().join("kept-fonts");
+        let marker = dir.path().join("starts");
+        let engine =
+            fake_engine_capturing(dir.path(), &minimal_pdf(1), &args_log, &kept_fonts, &marker);
+        let mut config =
+            ConverterConfig::new(&package, dir.path().join("cache")).without_system_fonts();
+        config.scratch_root = dir.path().to_path_buf();
+        config.engine_executable = Some(engine);
+        config.program_directory = Some(dir.path().to_path_buf());
+        let converter = Converter::new(config);
+        let bytes = build_docx(
+            "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Lora\"/></w:rPr><w:t>Hello</w:t></w:r></w:p>",
+        );
+        let outcome = converter.convert("docx", &bytes);
+        assert!(
+            matches!(outcome, ConvertOutcome::Ready { .. }),
+            "{outcome:?}"
+        );
+        let fonts = engine_font_arguments(&args_log);
+        assert_eq!(fonts.len(), 1, "只交这份文件用到的字体：{fonts:?}");
+        assert_eq!(
+            fonts[0].file_name().and_then(|name| name.to_str()),
+            Some("0.ttf"),
+            "副本名照 kit 用序号"
+        );
+        let kept = fs::read(kept_fonts.join("0.ttf")).unwrap();
+        assert_eq!(kept, fs::read(&fixture).unwrap(), "交给引擎的是那份字体");
     }
 
     #[test]
@@ -2469,16 +3479,21 @@ mod tests {
     fn system_ttc_fonts_are_read_across_faces() {
         let songti = Path::new("/System/Library/Fonts/Songti.ttc");
         if songti.exists() {
-            let names = read_font_families(songti).expect("读 Songti.ttc");
+            let faces = read_font_faces(songti);
             assert!(
-                names.iter().any(|name| name.contains("Songti")),
-                "Songti.ttc 字族没读到：{names:?}"
+                faces
+                    .iter()
+                    .any(|(_, _, face)| face.family.contains("Songti")),
+                "Songti.ttc 字族没读到：{faces:?}"
             );
         }
         let arial = Path::new("/System/Library/Fonts/Supplemental/Arial.ttf");
         if arial.exists() {
-            let names = read_font_families(arial).expect("读 Arial.ttf");
-            assert!(names.iter().any(|name| name == "Arial"), "{names:?}");
+            let faces = read_font_faces(arial);
+            assert!(
+                faces.iter().any(|(_, _, face)| face.family == "Arial"),
+                "{faces:?}"
+            );
         }
     }
 
