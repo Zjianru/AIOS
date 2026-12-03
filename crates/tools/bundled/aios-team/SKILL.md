@@ -66,6 +66,7 @@ Rules for the draft:
 - `skills` and `knowledge` are always arrays. Write `[]` when there is nothing; never write `""`, put a single id in a bare string, or omit either field. `skills` only contains skill ids that exist in the ability library. If the user named a capability but no skill is installed, say so and propose the role without it or ask; do not make up an id.
 - If `propose_action` rejects a details field, fix that field and retry. Do not drop fields that the action needs.
 - `projectId` is a real project id when the user says this person belongs to one project; otherwise `null` (常驻). Do not put a project name in this field.
+- Optional fields stay optional: omit them when there is no value, and never write the string `"null"` into any field.
 - Drafting is not the write. The card's confirm button is the only write; after it, read the role back with `aios_query` topic `team` and id.
 
 ## Probation (先试岗)
