@@ -151,6 +151,8 @@ pub(crate) fn export(
     let skill_store = open_skills(data_dir)?;
     let roles = teams.all().map_err(share_error)?;
     let origins = skill_store.list_origins().map_err(share_error)?;
+    let all_flows = flow_store.list().map_err(share_error)?;
+    let usage = crate::skill_used_by::index(data_dir)?;
 
     let role_ids: BTreeSet<String> = roles.iter().map(|role| role.id.clone()).collect();
     let origin_ids: BTreeSet<String> = origins.iter().map(|origin| origin.id.clone()).collect();
@@ -324,6 +326,7 @@ pub(crate) fn export(
             version: version.version.to_string(),
             file,
             needs: item_needs,
+            used_by: role_used_by(&flow_store, &all_flows, &role.id)?,
             knowledge,
             permissions_included: false,
             brings: version
@@ -357,6 +360,7 @@ pub(crate) fn export(
             },
             file: file.trim_end_matches('/').to_owned(),
             needs: Vec::new(),
+            used_by: skill_used_by(&usage, &origin.id),
             knowledge: Vec::new(),
             permissions_included: false,
             brings: Vec::new(),
@@ -384,6 +388,7 @@ pub(crate) fn export(
             },
             file: file.trim_end_matches('/').to_owned(),
             needs: Vec::new(),
+            used_by: skill_used_by(&usage, &origin.id),
             knowledge: Vec::new(),
             permissions_included: false,
             brings: Vec::new(),
@@ -443,6 +448,7 @@ pub(crate) fn export(
             version: version.version.to_string(),
             file,
             needs: item_needs,
+            used_by: Vec::new(),
             knowledge: Vec::new(),
             permissions_included: false,
             brings: bring_roles
@@ -502,6 +508,45 @@ pub(crate) fn export(
         files: files.keys().cloned().collect(),
         bytes: u64::try_from(bytes.len()).unwrap_or(0),
     })
+}
+
+fn skill_used_by(index: &crate::skill_used_by::UsedByIndex, skill_id: &str) -> Vec<String> {
+    let used = index.get(skill_id);
+    let mut out = Vec::new();
+    for role in used.roles {
+        out.push(format!("角色 · {}", role.role_name));
+    }
+    for step in used.steps {
+        out.push(format!("流程「{}」› {}", step.flow_name, step.step_name));
+    }
+    out
+}
+
+fn role_used_by(
+    store: &flows::FlowStore,
+    flows: &[flows::Flow],
+    role_id: &str,
+) -> Result<Vec<String>, ServiceError> {
+    let mut out = Vec::new();
+    for flow in flows {
+        let Some(version) = store.current_version(&flow.id).map_err(share_error)? else {
+            continue;
+        };
+        for node in &version.graph.nodes {
+            if node
+                .who
+                .iter()
+                .chain(node.members.iter())
+                .any(|who| who == role_id)
+            {
+                let used = format!("流程「{}」› {}", flow.name, node.name);
+                if !out.contains(&used) {
+                    out.push(used);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn merge_used_by(target: &mut String, used_by: &str) {

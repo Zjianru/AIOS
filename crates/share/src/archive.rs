@@ -151,6 +151,7 @@ mod tests {
                 version: "2".to_owned(),
                 file: "flows/flow-1.json".to_owned(),
                 needs: Vec::new(),
+                used_by: Vec::new(),
                 knowledge: Vec::new(),
                 permissions_included: false,
                 brings: Vec::new(),

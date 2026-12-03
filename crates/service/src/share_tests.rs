@@ -21,7 +21,7 @@ fn profile(name: &str) -> RoleProfile {
         how: "先找一手来源".to_owned(),
         self_check: "每条都有出处".to_owned(),
         not_do: "不编造".to_owned(),
-        skills: Vec::new(),
+        skills: vec!["demo".to_owned()],
         model: None,
         write_files: true,
         run_commands: true,
@@ -256,6 +256,25 @@ fn round_trip_brings_used_role_and_skill_and_drops_knowledge_and_permissions() {
     assert_eq!(role_file["profile"]["writeFiles"], false);
     assert_eq!(role_file["profile"]["runCommands"], false);
     assert_eq!(role_file["profile"]["knowledge"], serde_json::json!([]));
+    let skill_item = archive
+        .manifest
+        .items
+        .iter()
+        .find(|item| item.kind == ItemKind::Skill)
+        .unwrap();
+    assert!(
+        skill_item.used_by.iter().any(|used| used == "角色 · 小禾"),
+        "能力的「被谁用到」和 .5 的 usedBy 同一份：{:?}",
+        skill_item.used_by
+    );
+    assert!(
+        skill_item
+            .used_by
+            .iter()
+            .any(|used| used.contains("流程「内容运营」› 收集")),
+        "流程那一步也算：{:?}",
+        skill_item.used_by
+    );
 
     let previewed = preview(target.path(), &bytes, "内容运营.aios");
     assert!(previewed.rejected.is_none());

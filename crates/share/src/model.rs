@@ -66,6 +66,9 @@ pub struct ManifestItem {
     pub file: String,
     #[serde(default)]
     pub needs: Vec<Need>,
+    /// 被谁用到：角色/流程步骤；和 .5 的 usedBy 同一份事实，不另算。
+    #[serde(default)]
+    pub used_by: Vec<String>,
     /// 角色的资料：默认不带，只写名字。
     #[serde(default)]
     pub knowledge: Vec<String>,
