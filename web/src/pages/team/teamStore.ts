@@ -1,5 +1,5 @@
 /**
- * 团队页的角色事实：名册和筛选都从这一份读；服务推 team/changed 才重读。
+ * 团队页的角色事实：名册和筛选都从这一份读；team/changed 和任务变化都重读。
  * 页面不另存角色副本，也不自己拼一个「默认角色」。
  */
 
@@ -38,11 +38,11 @@ export const useTeamStore = create<TeamState>()((set) => ({
   },
 }));
 
-/** 挂上 team/changed：入职/改版后不刷新页面也能看到名册变化。 */
+/** 挂上 team/changed 和 task-changed：入职/改版/任务进展都不用刷新页面。 */
 export function mountTeamLive(): () => void {
   void useTeamStore.getState().refresh();
   return subscribeRootFrames((frame) => {
-    if (frame.type === 'ready') {
+    if (frame.type === 'ready' || frame.type === 'task-changed') {
       void useTeamStore.getState().refresh();
       return;
     }
