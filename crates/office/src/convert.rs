@@ -199,8 +199,21 @@ fn default_font_dirs() -> Vec<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join("Library/Fonts"));
     }
-    for name in ["com_apple_MobileAsset_Font7", "com_apple_MobileAsset_Font8"] {
-        dirs.push(PathBuf::from("/System/Library/AssetsV2").join(name));
+    // 照 kit mobileAssetFontDirectories：AssetsV2 下所有 com_apple_MobileAsset_Font*。
+    let assets = Path::new("/System/Library/AssetsV2");
+    if let Ok(entries) = fs::read_dir(assets) {
+        let mut found: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("com_apple_MobileAsset_Font"))
+            })
+            .map(|entry| entry.path())
+            .collect();
+        found.sort();
+        dirs.extend(found);
     }
     dirs
 }
@@ -1060,6 +1073,17 @@ const FONT_FALLBACKS: &[&[&str]] = &[
         "Calibri",
         "Calibri Light",
         "Carlito",
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "微软雅黑",
+        "PingFang SC",
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "SimHei",
+        "黑体",
+        "Heiti SC",
+        "STHeiti",
     ],
     &[
         "serif",
@@ -1088,6 +1112,17 @@ const FONT_FALLBACKS: &[&[&str]] = &[
         "Courier",
         "NSimSun",
         "Noto Sans Mono CJK SC",
+        "Microsoft YaHei",
+        "Microsoft YaHei UI",
+        "微软雅黑",
+        "PingFang SC",
+        "Noto Sans CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "SimHei",
+        "黑体",
+        "Heiti SC",
+        "STHeiti",
     ],
     &[
         "Symbol",
