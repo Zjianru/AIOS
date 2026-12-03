@@ -79,11 +79,32 @@ test('流程列表 → 编辑器：检查挡住、一键补、存 v2、归档/�
     await expect(panel).toContainText('输入');
     await expect(panel).toContainText('输出');
     await expect(panel).toContainText('结果分几种');
+    // 输出改名：下游的引用跟着改；删被引用的输出先确认。
+    await page.locator('[data-kind="flow-node"]', { hasText: '收集' }).first().click();
+    const outputName = page.locator('[data-step-panel] [data-step-row="out"] input').first();
+    await expect(outputName).toHaveValue('原始条目');
+    await outputName.fill('原始条目改');
+    await page.locator('[data-kind="flow-node"]', { hasText: '清洗排序' }).first().click();
+    await expect(
+      page.locator('[data-step-panel] [data-step-row="in"] select').first().locator('option:checked'),
+    ).toContainText('收集.原始条目改');
+
+    page.once('dialog', (dialog) => void dialog.dismiss());
+    await page.locator('[data-kind="flow-node"]', { hasText: '收集' }).first().click();
+    await page.locator('[data-step-panel] button[aria-label="去掉原始条目改"]').click();
+    await expect(page.locator('[data-step-panel] [data-step-row="out"] input').first()).toHaveValue('原始条目改');
+
     await page.locator('[data-step-panel] button', { hasText: '上次运行' }).first().click();
     await expect(panel).toContainText('还没跑过');
 
     // 画布：小地图开关在；整理后位置仍在本机（localStorage），不写进流程版本。
-    await expect(page.locator('button[title="小地图开关"]')).toBeVisible();
+    const minimap = page.locator('button[title="小地图开关"]');
+    await expect(minimap).toBeVisible();
+    await expect(minimap).toHaveAttribute('aria-pressed', 'true');
+    await minimap.click();
+    await expect(minimap).toHaveAttribute('aria-pressed', 'false');
+    await minimap.click();
+    await expect(minimap).toHaveAttribute('aria-pressed', 'true');
     await page.locator('button', { hasText: '整理' }).first().click();
     await expect(page.locator('[data-kind="flow-node"]').first()).toBeVisible({ timeout: 20_000 });
     await expect

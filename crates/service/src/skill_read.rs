@@ -717,6 +717,15 @@ mod tests {
     }
 
     #[test]
+    fn held_by_marks_kind_and_default_roles_bundled_skills() {
+        assert_eq!(super::held_by("aios-guide").as_deref(), Some("Kind"));
+        assert_eq!(super::held_by("aios-flows").as_deref(), Some("Kind"));
+        assert_eq!(super::held_by("investigator").as_deref(), Some("默认角色"));
+        assert!(super::held_by("web").is_none(), "web 可以配给角色");
+        assert!(super::held_by("demo").is_none(), "用户装的技能可以配给角色");
+    }
+
+    #[test]
     fn the_oversized_sample_reports_its_absent_report_and_score_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../skillstore/tests/fixtures/skill-samples/oversized-or-nonutf8");
