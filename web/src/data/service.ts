@@ -980,3 +980,12 @@ export async function visionPackageStatus(): Promise<VisionPackageStatusResponse
 export async function visionPackageUninstall(input: VisionPackageUninstallRequest): Promise<VisionPackageUninstallResponse> {
   return post({ method: 'package-uninstall', ...input });
 }
+
+/** 设置 › 插件：包状态/卸载和看图那一节读同一份协议。 */
+export async function packageStatus(): Promise<VisionPackageStatusResponse> {
+  return post({ method: 'package-status' });
+}
+
+export async function packageUninstall(input: VisionPackageUninstallRequest): Promise<VisionPackageUninstallResponse> {
+  return post({ method: 'package-uninstall', ...input });
+}
