@@ -1784,7 +1784,7 @@ mod tests {
         let mut text = String::new();
         while Instant::now() < deadline {
             text = fs::read_to_string(&path).unwrap_or_default();
-            if text.contains("aios.office.convert") {
+            if text.contains("aios.office.convert") && text.contains("unsupported-format") {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
