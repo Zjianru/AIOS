@@ -113,9 +113,11 @@ impl QueryTool {
     /// 读的是 team_surface::read，和页面 team-read 同一个派生；工具只把结果序列化。
     fn team(&self, role_id: Option<&str>) -> Result<Value, ToolFailure> {
         let projects = tasks::ProjectStore::open(self.data_dir.join(tasks::PROJECTS_DB_FILE)).ok();
+        let task_store = tasks::Store::open(self.data_dir.join(crate::TASKS_DB_FILE)).ok();
         let response = crate::team_surface::read(
             &self.data_dir,
             projects.as_ref(),
+            task_store.as_ref(),
             crate::protocol::TeamReadRequest {
                 role_id: role_id.map(str::to_owned),
                 project_id: None,

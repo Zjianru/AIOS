@@ -34,6 +34,13 @@ function avatarLetter(name: string): string {
   return name.trim().slice(0, 1).toUpperCase() || '?';
 }
 
+/** 最近交付的日期：原型只写「11 月 26 日」。 */
+function recentDay(ms: number): string {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.getMonth() + 1 + ' 月 ' + date.getDate() + ' 日';
+}
+
 function PersonRow({ person }: { person: TeamPersonView }) {
   const disabled = person.status === 'disabled';
   const skills = person.skills.slice(0, 3);
@@ -93,9 +100,14 @@ function PersonRow({ person }: { person: TeamPersonView }) {
         </div>
       </div>
       <div className="w-[220px] shrink-0 text-right text-2 text-ink-3">
-        <div data-kind="team-work">{disabled ? '停用了' : '空着'}</div>
+        <div data-kind="team-work" className="truncate">
+          {disabled ? '停用了' : person.workingTask ? '在做 · ' + person.workingTask : '空着'}
+        </div>
         <div data-kind="team-recent" className="mt-0.5 text-1">
-          还没交过东西
+          {person.recent
+            ? person.recent.word +
+              (recentDay(person.recent.at) ? ' · ' + recentDay(person.recent.at) : '')
+            : '还没交过东西'}
         </div>
       </div>
     </div>

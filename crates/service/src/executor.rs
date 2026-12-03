@@ -223,11 +223,18 @@ pub const THIN_WRITE_BASH_TOOLS: [&str; 35] = [
 ///
 /// bash 开关决定 shell/后台那一段的说法（D85）：关着时没有跑命令的手段；开着时
 /// 明说 bash 和后台任务在，且命令也只写得到任务的世界（D197）。
-fn thin_policy(bash: bool) -> String {
-    let shell = if bash {
+fn thin_policy(bash: bool, role_write: bool, role_run: bool) -> String {
+    let shell = if bash && role_run {
         "You also have bash and the background job tools; they can read anything but can only write inside the task's world, the same paths as write and edit. If a command is blocked from writing outside it, put the path and your suggestion in task_report's outside instead of trying to get around it; the program does not parse the sandbox's violation log, so only what you write there reaches the user. Use them only for this task. You cannot delegate or ask a person a question directly."
+    } else if bash {
+        "This role's version does not allow running commands: you have no bash or background job tools in this attempt even though the task allows them. If the task cannot be done without running a command, report blocked with exactly what is missing; do not work around it."
     } else {
         "You cannot run shell commands, start background work, delegate, or ask a person a question directly."
+    };
+    let writing = if role_write {
+        "When the assignment has a write_scope, you also have write and edit, and they only work inside that scope; if what the user asks needs a path outside it, put the path and your suggestion in task_report's outside instead of trying to get around it."
+    } else {
+        "This role's version does not allow writing files: you have no write or edit tools in this attempt even if the task has a write_scope. If the task cannot be done without writing, report blocked with exactly what is missing; do not work around it."
     };
     format!(
         "You are a ThinAgent: the execution carrier for one task. \
@@ -237,7 +244,7 @@ When a tool refuses (no network, a blocked address, a missing capability), repor
 If the user says something outside this task's scope, asks for a different task, or asks to change the requirement or the DoD, call task_handback once with one sentence saying what exceeded the task; do not do that work yourself.
 If the user only thanks you or acknowledges the result, do not reply.
 You can read, search, load skills, keep a todo list, read the web, and call task_report or task_handback. \
-When the assignment has a write_scope, you also have write and edit, and they only work inside that scope; if what the user asks needs a path outside it, put the path and your suggestion in task_report's outside instead of trying to get around it. \
+{writing}
 {shell}
 Your ledger tools keep durable notes for a later attempt: task_ledger_note records a rejected approach with its reason, or what the next attempt should do when you stop or hand back; task_ledger_history reads all lines. Use a short topic; a new line with the same kind and topic replaces the old one. Record progress only through task_report, never in the ledger. \
 When the requirement, the DoD, or Kind's note names a specific tool, command, or approach (for example, \"take the date with the date command\"), that approach is part of the task scope: if this task does not have that tool or permission (for example bash is off), report blocked on the first step with exactly what is missing and what the user should do, and put that direct question in question when the user must decide; do not substitute another tool, do not simulate its output, and do not wait until the ready report to mention it. \
@@ -307,6 +314,15 @@ struct RunningThin {
     retained: bool,
 }
 
+/// 起跑前解析好的执行装配（角色、工具、模型）；缺项在 prepare 里就拒绝开跑。
+pub(crate) struct PreparedAttempt {
+    model: model::DeepSeekConfig,
+    credentials: Arc<dyn model::CredentialSource>,
+    role: Option<crate::role_assembly::ResolvedRole>,
+    /// 任务工具 ∩ 角色开关；只收窄，不增加。
+    tools: Vec<String>,
+}
+
 /// 接上原会话的结果：新 Attempt 和它的宿主；第一条消息由调用方送。
 struct OpenedResume {
     host: Arc<ServiceHost>,
@@ -335,6 +351,10 @@ pub(crate) struct TaskAcceptArgs {
     cost_limit_cents: Option<i64>,
     /// 用户直给的硬期限（Unix 毫秒）：原样写，不乘 1.5。
     deadline_at: Option<i64>,
+    /// 派给哪个角色（稳定 id）；None = 默认角色。
+    role: Option<String>,
+    /// 明确指定的角色版本；None = 用当前版。
+    role_version: Option<u32>,
 }
 
 /// T052：task_graph_propose 的一个子任务参数。
@@ -351,6 +371,9 @@ struct GraphSubtaskArgs {
     milestone: bool,
     /// T057：程序门命令（与 milestone 二选一，milestone 必须 true）。
     program_gate: Vec<GateCommand>,
+    /// 这一步派给哪个角色、哪一版（可选）。
+    role: Option<String>,
+    role_version: Option<u32>,
 }
 
 /// T052：task_graph_propose 的参数：总任务 + 至少两个子任务。
@@ -1553,6 +1576,15 @@ impl TaskRuntime {
                 cwd_source: task.cwd_source.clone(),
                 graph_root: task.is_graph_root(),
                 graph_member: task.is_graph_root() || task.parent.is_some(),
+                role: task
+                    .role
+                    .as_ref()
+                    .map(|role| crate::protocol::TaskRoleView {
+                        id: role.role_id.clone(),
+                        name: role.name.clone(),
+                        version: role.version,
+                        draft: role.version.is_none(),
+                    }),
                 model: task.model.model.clone(),
                 sees_images: {
                     let connection = credentials::Keyring::open_read_only(
@@ -3929,7 +3961,7 @@ impl TaskRuntime {
         self: &Arc<Self>,
         task: &Task,
         attempt_id: AttemptId,
-        prepared: (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
+        prepared: PreparedAttempt,
         assignment: String,
     ) -> bool {
         let host = match self.open_thin(task, attempt_id, prepared, None).await {
@@ -4162,14 +4194,17 @@ impl TaskRuntime {
         }
     }
 
-    /// 起跑前的任务包检查：返回解析好的模型配置和凭证；缺项时返回缺的每一项。
-    fn prepare(
-        &self,
-        task: &Task,
-    ) -> Result<(model::DeepSeekConfig, Arc<dyn model::CredentialSource>), Vec<MissingItem>> {
+    /// 起跑前的任务包检查：解析角色这一版、收紧工具、算出模型；缺项时返回缺的每一项。
+    fn prepare(&self, task: &Task) -> Result<PreparedAttempt, Vec<MissingItem>> {
         // 默认角色的 skill、规则和账本（写「无」）是编进本 crate 的常量：缺了是产品装配
         // 错误，不是任务事实，这里不拿常量自证。下面查的是任务本身和凭证的事实。
         let mut missing = Vec::new();
+        // 先按任务冻结的角色来源解析这一版；停用/版本没了/草稿丢了就停在这里，
+        // 写成缺项让任务待安排，不换人。
+        let role = match crate::role_assembly::resolve(&self.data_dir, task) {
+            Ok(role) => role,
+            Err(reason) => return Err(vec![missing_item(reason)]),
+        };
         if task.requirement.trim().is_empty() {
             missing.push(missing_item("任务要求"));
         }
@@ -4202,6 +4237,30 @@ impl TaskRuntime {
         {
             missing.push(missing_item("模型选择"));
         }
+        // 工具表 = 任务给的 ∩ 角色开关；角色没开写文件/跑命令就不给那几件。
+        let tools = role.as_ref().map_or_else(
+            || task.tools.clone(),
+            |role| crate::role_assembly::effective_tools(&task.tools, &role.profile),
+        );
+        if let Some(role) = role.as_ref() {
+            if role.profile.model.as_ref().is_some_and(|model| {
+                model.connection.trim().is_empty() || model.model.trim().is_empty()
+            }) {
+                missing.push(missing_item("角色模型选择"));
+            }
+            let tool_keys = crate::root::tool_key_source(&self.options).present();
+            for problem in crate::role_assembly::skill_problems(
+                &self.data_dir,
+                task.project_id.as_deref(),
+                task.effective_cwd(),
+                role,
+                &tools,
+                &tool_keys,
+                self.projects.as_deref(),
+            ) {
+                missing.push(missing_item(problem));
+            }
+        }
         match crate::ledger::ledger_for(&self.store, task) {
             Ok(view) => {
                 let chars = view.section().chars().count();
@@ -4217,10 +4276,21 @@ impl TaskRuntime {
             return Err(missing);
         }
 
-        let selection = session::ModelSelection {
-            connection: task.model.connection.clone(),
-            model: task.model.model.clone(),
-            effort_wanted: task.model.effort_wanted.clone(),
+        // 模型按角色；角色空着就跟着 Kind 冻结的那一份（D26 的冻结口径不变）。
+        let selection = match role.as_ref().and_then(|role| role.profile.model.as_ref()) {
+            Some(model) => session::ModelSelection {
+                connection: model.connection.clone(),
+                model: model.model.clone(),
+                effort_wanted: model
+                    .effort
+                    .clone()
+                    .unwrap_or_else(|| task.model.effort_wanted.clone()),
+            },
+            None => session::ModelSelection {
+                connection: task.model.connection.clone(),
+                model: task.model.model.clone(),
+                effort_wanted: task.model.effort_wanted.clone(),
+            },
         };
         let mut config = self.options.model.clone();
         config.model = selection.model.clone();
@@ -4239,15 +4309,20 @@ impl TaskRuntime {
             self.options.credentials.clone()
         };
         let Some(credentials) = credentials else {
-            return Err(vec![missing_item(format!("{} 的凭证", task.model.model))]);
+            return Err(vec![missing_item(format!("{} 的凭证", selection.model))]);
         };
-        if let Err(error) = credentials.admit(&task.model.model) {
+        if let Err(error) = credentials.admit(&selection.model) {
             return Err(vec![missing_item(format!(
                 "{} 的凭证（{}）",
-                task.model.model, error
+                selection.model, error
             ))]);
         }
-        Ok((config, credentials))
+        Ok(PreparedAttempt {
+            model: config,
+            credentials,
+            role,
+            tools,
+        })
     }
 
     /// 用冻结的模型选择、任务 cwd、冻结的工具名单和角色规则开一个 ThinAgent。
@@ -4259,9 +4334,15 @@ impl TaskRuntime {
         self: &Arc<Self>,
         task: &Task,
         attempt_id: AttemptId,
-        (model_config, credentials): (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
+        prepared: PreparedAttempt,
         resume: Option<SessionId>,
     ) -> Result<ServiceHost, String> {
+        let PreparedAttempt {
+            model: model_config,
+            credentials,
+            role,
+            tools: effective_tools,
+        } = prepared;
         let mut extra_tools =
             crate::root::web_extra_tools(&self.options, self.calendar_events.clone());
         extra_tools.push(std::sync::Arc::new(office::OfficeReadTool));
@@ -4393,15 +4474,17 @@ impl TaskRuntime {
                     );
                 }));
         }
-        agent_config.identity_prompt = Some(
-            "You are AIOS's executor: you investigate and implement the task Kind hands you."
-                .to_owned(),
-        );
+        agent_config.identity_prompt = Some(crate::role_assembly::identity_prompt(
+            "You are AIOS's executor: you investigate and implement the task Kind hands you.",
+            role.as_ref(),
+        ));
+        // 角色配的技能就是这次会话能看/能加载的全部；默认角色（None）照旧。
+        agent_config.skill_filter = role.as_ref().map(|role| role.profile.skills.clone());
         // 授权 ∩ 就绪：任务记录里的能力名单是上限，工具自己的 key/插件条件是就绪。
         // 每步读一次任务记录，运行中加能力（确认卡）下一次请求就按新名单拼表和目录。
         {
             let data_dir = self.data_dir.clone();
-            let base_tools = task.tools.clone();
+            let base_tools = effective_tools.clone();
             let task_id = task.id.clone();
             agent_config.authorized_tools = Some(std::sync::Arc::new(move || {
                 let all = || {
@@ -4470,7 +4553,11 @@ impl TaskRuntime {
         agent_config.compaction_fixed_block = Some(std::sync::Arc::new(move || {
             fixed_runtime.compaction_task_block(&fixed_task, attempt_id)
         }));
-        let mut policy = thin_policy(task.bash);
+        let mut policy = thin_policy(
+            task.bash,
+            role.as_ref().is_none_or(|role| role.profile.write_files),
+            role.as_ref().is_none_or(|role| role.profile.run_commands),
+        );
         if task.tools.iter().any(|name| name == "office_create")
             && tools::plugins::switches_for(&self.data_dir).is_on(tools::PluginId::Office)
         {
@@ -4488,7 +4575,7 @@ impl TaskRuntime {
             append_hook_factory: self.options.append_hook_factory.clone(),
             extra_tools,
             tool_policy: ToolPolicy {
-                only: Some(task.tools.clone()),
+                only: Some(effective_tools.clone()),
                 // ThinAgent 不等命令、不盯后台输出；要等就转后台，结果会叫醒它。
                 no_wait: true,
             },
@@ -4515,9 +4602,14 @@ impl TaskRuntime {
         self: &Arc<Self>,
         gate: &Task,
         attempt_id: AttemptId,
-        prepared: (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
+        prepared: PreparedAttempt,
         scratch: &std::path::Path,
     ) -> Result<ServiceHost, String> {
+        let PreparedAttempt {
+            model: model_config,
+            credentials,
+            ..
+        } = prepared;
         let mut extra_tools: Vec<Arc<dyn Tool>> = Vec::new();
         extra_tools.push(Arc::new(GateChecksWriteTool::new(
             Arc::clone(self),
@@ -4529,7 +4621,6 @@ impl TaskRuntime {
             gate.id.clone(),
             attempt_id,
         )));
-        let (model_config, credentials) = prepared;
         let mut agent_config = self.options.config.clone();
         agent_config.extra_write_scope = None;
         agent_config.write_scope = None;
@@ -5049,6 +5140,8 @@ impl TaskRuntime {
             estimate_minutes,
             cost_limit_cents,
             deadline_at,
+            role,
+            role_version,
         } = args;
         let conversation = context
             .session_id()
@@ -5083,6 +5176,12 @@ impl TaskRuntime {
             .expect("selection 锁被毒化")
             .clone()
             .ok_or_else(|| ToolFailure::plain("还没有可用的模型选择，不能派出任务"))?;
+        // 派活那一刻把角色和版本冻结在任务行上；停用的角色不接新活。
+        let role = role
+            .as_deref()
+            .map(|role_id| crate::role_assembly::freeze(&self.data_dir, role_id, role_version))
+            .transpose()
+            .map_err(ToolFailure::plain)?;
         // 只读任务不给写的手段，也不给 bash：开关只对写任务生效。
         let bash = writing && self.exec_bash.load(Ordering::SeqCst);
         let tools = match (writing, bash) {
@@ -5123,7 +5222,7 @@ impl TaskRuntime {
         let key = format!("{conversation}:{call_id}");
         let (task, created) = self
             .store
-            .create_task_once_with_constraints(draft, policy, constraints, &key, Self::now())
+            .create_task_once_with_role(draft, policy, constraints, role, &key, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
         if created
             && let Some(project_id) = task.project_id.as_deref()
@@ -5394,7 +5493,17 @@ impl TaskRuntime {
         };
         let count = subtasks.len();
         let mut frozen_subtasks = Vec::with_capacity(count);
+        let mut frozen_roles: Vec<Option<tasks::TaskRole>> = Vec::with_capacity(count);
         for (item, expanded_scope) in subtasks.into_iter().zip(expanded_scopes) {
+            let role = item
+                .role
+                .as_deref()
+                .map(|role_id| {
+                    crate::role_assembly::freeze(&self.data_dir, role_id, item.role_version)
+                })
+                .transpose()
+                .map_err(ToolFailure::plain)?;
+            frozen_roles.push(role);
             let writing = expanded_scope.is_some();
             let bash = writing && self.exec_bash.load(Ordering::SeqCst);
             let tools = match (writing, bash) {
@@ -5455,7 +5564,7 @@ impl TaskRuntime {
         // T053：同一个 call id 重试返回同一张图，不建第二张。
         let (root, created) = self
             .store
-            .create_graph_once_with_constraints(graph, constraints, call_id, Self::now())
+            .create_graph_once_with_roles(graph, constraints, &frozen_roles, call_id, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
         if created
             && let Some(project_id) = root.project_id.as_deref()

@@ -649,7 +649,7 @@ impl TaskRuntime {
         self: Arc<Self>,
         gate_id: TaskId,
         attempt_id: AttemptId,
-        prepared: (model::DeepSeekConfig, Arc<dyn model::CredentialSource>),
+        prepared: super::PreparedAttempt,
         registry: Arc<TaskRegistry>,
         running: Arc<RunningGate>,
     ) {

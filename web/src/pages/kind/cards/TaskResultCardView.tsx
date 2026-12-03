@@ -650,6 +650,11 @@ export function TaskResultCardView({ envelope, slots, host }: CardViewProps<Task
           <span className="truncate">{slots.status}</span>
         </span>
       </div>
+      {slots.assignee ? (
+        <div className="mt-1 text-1 leading-4 text-ink-3" data-kind="task-assignee">
+          谁做：{slots.assignee}
+        </div>
+      ) : null}
       {slots.lineText ? (
         <div className="mt-1 text-1 leading-4 text-ink-3" data-kind="task-dispatch-lines">
           {slots.lineText}

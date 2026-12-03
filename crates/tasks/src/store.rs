@@ -23,7 +23,7 @@ use crate::task::{
     GateVerdict, Handoff, Input, InputAttachment, InputSource, LeftoverProcess, MilestoneGate,
     MissingItem, Need, NewGraph, NewInput, NewReport, NewSubtask, NewTask, RedLineSettings, Report,
     ReportOrigin, ReportState, RequirementVersion, Run, SayOutcome, Task, TaskCancellation,
-    TaskPolicy, VerdictSource, VersionSource, Worktree, resolve_write_scope,
+    TaskPolicy, TaskRole, VerdictSource, VersionSource, Worktree, resolve_write_scope,
 };
 
 /// 任务库 schema 版本；比这新的库拒绝打开。
@@ -351,8 +351,14 @@ impl Store {
         let frozen = policy.freeze(&draft.cwd)?;
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let task =
-            self.insert_task_in_with_constraints(&transaction, draft, &frozen, constraints, now)?;
+        let task = self.insert_task_in_with_constraints(
+            &transaction,
+            draft,
+            &frozen,
+            constraints,
+            None,
+            now,
+        )?;
         transaction.commit()?;
         self.task_changed(&task.id);
         Ok(task)
@@ -383,6 +389,7 @@ impl Store {
             Vec::new(),
             None,
             None,
+            None,
             Vec::new(),
         )?;
         insert_task_row(&transaction, &task)?;
@@ -407,7 +414,7 @@ impl Store {
     ) -> Result<Task, TaskError> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let root = self.create_graph_in(&transaction, graph, constraints, now)?;
+        let root = self.create_graph_in(&transaction, graph, constraints, &[], now)?;
         transaction.commit()?;
         self.task_changed(&root.id);
         Ok(root)
@@ -431,6 +438,18 @@ impl Store {
         call_id: &str,
         now: i64,
     ) -> Result<(Task, bool), TaskError> {
+        self.create_graph_once_with_roles(graph, constraints, &[], call_id, now)
+    }
+
+    /// 按 call id 幂等建图，并给每个子任务冻结它派的角色（下标对齐 subtasks）。
+    pub fn create_graph_once_with_roles(
+        &self,
+        graph: NewGraph,
+        constraints: Vec<String>,
+        roles: &[Option<TaskRole>],
+        call_id: &str,
+        now: i64,
+    ) -> Result<(Task, bool), TaskError> {
         if call_id.trim().is_empty() {
             return Err(TaskError::EmptyAcceptKey);
         }
@@ -447,7 +466,7 @@ impl Store {
             transaction.commit()?;
             return Ok((root, false));
         }
-        let root = self.create_graph_in(&transaction, graph, constraints, now)?;
+        let root = self.create_graph_in(&transaction, graph, constraints, roles, now)?;
         transaction.execute(
             "INSERT INTO kv (key, value) VALUES (?1, ?2)",
             params![key, root.id.as_str()],
@@ -463,6 +482,7 @@ impl Store {
         transaction: &Connection,
         graph: NewGraph,
         constraints: Vec<String>,
+        roles: &[Option<TaskRole>],
         now: i64,
     ) -> Result<Task, TaskError> {
         graph.root.validate()?;
@@ -492,6 +512,7 @@ impl Store {
                 confirmed: None,
                 cancelled: None,
             }),
+            None,
             None,
             constraints,
         )?;
@@ -530,6 +551,7 @@ impl Store {
                 } else {
                     None
                 },
+                roles.get(index).cloned().flatten(),
                 Vec::new(),
             )?;
             insert_task_row(transaction, &task)?;
@@ -1544,6 +1566,19 @@ impl Store {
         accept_key: &str,
         now: i64,
     ) -> Result<(Task, bool), TaskError> {
+        self.create_task_once_with_role(draft, policy, constraints, None, accept_key, now)
+    }
+
+    /// 幂等建任务，并把派给的角色（正式 id@版本或试岗快照）冻结在任务行上。
+    pub fn create_task_once_with_role(
+        &self,
+        draft: NewTask,
+        policy: TaskPolicy,
+        constraints: Vec<String>,
+        role: Option<TaskRole>,
+        accept_key: &str,
+        now: i64,
+    ) -> Result<(Task, bool), TaskError> {
         draft.validate()?;
         if accept_key.trim().is_empty() {
             return Err(TaskError::EmptyAcceptKey);
@@ -1562,8 +1597,14 @@ impl Store {
             transaction.commit()?;
             return Ok((task, false));
         }
-        let task =
-            self.insert_task_in_with_constraints(&transaction, draft, &frozen, constraints, now)?;
+        let task = self.insert_task_in_with_constraints(
+            &transaction,
+            draft,
+            &frozen,
+            constraints,
+            role,
+            now,
+        )?;
         transaction.execute(
             "INSERT INTO kv (key, value) VALUES (?1, ?2)",
             params![key, task.id.as_str()],
@@ -1608,6 +1649,7 @@ impl Store {
             Vec::new(),
             None,
             None,
+            None,
             Vec::new(),
         )?;
         insert_task_row(&transaction, &task)?;
@@ -1626,6 +1668,7 @@ impl Store {
         draft: NewTask,
         policy: &FrozenPolicy,
         constraints: Vec<String>,
+        role: Option<TaskRole>,
         now: i64,
     ) -> Result<Task, TaskError> {
         let task = task_row(
@@ -1638,6 +1681,7 @@ impl Store {
             Vec::new(),
             None,
             None,
+            role,
             constraints,
         )?;
         insert_task_row(connection, &task)?;
@@ -3446,6 +3490,7 @@ fn task_row(
     needs: Vec<Need>,
     arrangement: Option<Arrangement>,
     gate: Option<MilestoneGate>,
+    role: Option<TaskRole>,
     constraints: Vec<String>,
 ) -> Result<Task, TaskError> {
     let versions = vec![RequirementVersion {
@@ -3473,6 +3518,7 @@ fn task_row(
         model: draft.model,
         tools: draft.tools,
         authorized: draft.authorized,
+        role,
         write_scope: policy.write_scope.clone(),
         bash: policy.bash,
         worktree: policy.worktree,

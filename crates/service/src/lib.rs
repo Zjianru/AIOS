@@ -112,6 +112,7 @@ mod protocol;
 pub(crate) mod red_line;
 mod result_cards;
 mod rewind;
+mod role_assembly;
 mod root_lifecycle;
 mod routing;
 mod sandbox_ops;

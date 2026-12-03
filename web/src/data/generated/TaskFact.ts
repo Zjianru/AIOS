@@ -18,7 +18,11 @@ projectId?: string | null,
 /**
  * 当前要求版本的写入范围；相对任务 cwd 显示；None = 只读调查任务。
  */
-writeScope?: string | null, version: number, attempts: number, createdAt: number,
+writeScope?: string | null,
+/**
+ * 谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色为空。
+ */
+assignee?: string | null, version: number, attempts: number, createdAt: number,
 /**
  * 最近一次 Attempt 还没结束，或 launch 还在排队。
  */

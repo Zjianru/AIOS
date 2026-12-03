@@ -60,12 +60,15 @@ impl SkillCatalogState {
         &mut self,
         skill_roots: &[PathBuf],
         bundled: &[BundledSkill],
+        filter: Option<&[String]>,
         tool_keys: &BTreeSet<ToolKey>,
         plugin_switches: &tools::PluginSwitches,
     ) -> Option<Message> {
+        let allowed = |name: &str| filter.is_none_or(|names| names.iter().any(|item| item == name));
         let available: Vec<BundledSkill> = bundled
             .iter()
             .copied()
+            .filter(|skill| allowed(skill.name))
             .filter(|skill| skill.available(tool_keys, plugin_switches))
             .collect();
         // 根由装配方按 place 算好；这里只按顺序发现，不再从 cwd 猜项目/复制版。
@@ -82,6 +85,7 @@ impl SkillCatalogState {
         let entries: Vec<SkillCatalogEntry> = discovery
             .skills
             .iter()
+            .filter(|skill| allowed(&skill.name))
             .map(|skill| SkillCatalogEntry {
                 name: skill.name.clone(),
                 description: catalog_description(&skill.description),
@@ -100,6 +104,7 @@ impl SkillCatalogState {
         let unavailable: Vec<BundledSkill> = bundled
             .iter()
             .copied()
+            .filter(|skill| allowed(skill.name))
             .filter(|skill| !skill.available(tool_keys, plugin_switches))
             .filter(|skill| !entries.iter().any(|entry| entry.name == skill.name))
             .collect();
@@ -294,6 +299,7 @@ mod tests {
             .prepare(
                 std::slice::from_ref(&roots),
                 &[],
+                None,
                 &BTreeSet::new(),
                 &tools::PluginSwitches::new(),
             )
@@ -318,6 +324,7 @@ mod tests {
             .prepare(
                 &[roots],
                 &[],
+                None,
                 &BTreeSet::new(),
                 &tools::PluginSwitches::new(),
             )

@@ -373,12 +373,16 @@ impl RootHost {
                     .map(Response::TaskSetProject)
             }
             // 角色库在根宿主；团队读写不依赖根会话是否可用。
-            Call::TeamRead(request) => crate::team_surface::read(
-                &self.options.data_dir,
-                self.projects().map(|store| store.as_ref()),
-                request,
-            )
-            .map(Response::TeamRead),
+            Call::TeamRead(request) => {
+                let tasks = self.task_runtime().map(|runtime| runtime.store().as_ref());
+                crate::team_surface::read(
+                    &self.options.data_dir,
+                    self.projects().map(std::sync::Arc::as_ref),
+                    tasks,
+                    request,
+                )
+                .map(Response::TeamRead)
+            }
             Call::TeamAction(request) => self.team_action(request).map(Response::TeamAction),
             Call::MonitorSnapshot(request) => {
                 let kind_events = {
@@ -577,16 +581,26 @@ impl RootHost {
         }
     }
 
-    /// 入职：页面 action-act 和 Kind 确认卡最终都到这里；写成功才发 team/changed。
+    /// 角色写入：页面 action-act 和 Kind 确认卡最终都到这里；写成功才发 team/changed。
     pub(crate) fn team_action(
         &self,
         request: crate::protocol::TeamActionRequest,
     ) -> Result<crate::protocol::TeamActionResponse, ServiceError> {
-        let response = crate::team_surface::onboard(
-            &self.options.data_dir,
-            self.projects().map(|store| store.as_ref()),
-            request,
-        )?;
+        let projects = self.projects().map(std::sync::Arc::as_ref);
+        let data_dir = &self.options.data_dir;
+        let response = match request.action.trim() {
+            "" | "onboard" => crate::team_surface::onboard(data_dir, projects, request)?,
+            "probation" => crate::team_surface::probation(data_dir, projects, request)?,
+            "onboard-draft" => crate::team_surface::onboard_draft(data_dir, request)?,
+            "discard-draft" => crate::team_surface::discard_draft(data_dir, request)?,
+            "update" => crate::team_surface::update(data_dir, request)?,
+            "set-status" => crate::team_surface::set_status(data_dir, request)?,
+            other => {
+                return Err(ServiceError::TeamUnavailable(format!(
+                    "不认识的角色动作：{other}"
+                )));
+            }
+        };
         self.emit_team_changed(&response.role_id);
         Ok(response)
     }

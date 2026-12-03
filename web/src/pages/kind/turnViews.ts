@@ -822,6 +822,15 @@ export function deriveTurnViews(
           const body = textOf(data.message) || textOfToolResult(data.message);
           const taskId = dispatchedTaskIdOf(body);
           const fact = turns.get(dispatch.turn)?.taskResults[dispatch.index];
+          const role = (step?.meta?.task_role ?? null) as
+            | { name?: unknown; version?: unknown }
+            | null;
+          if (fact && role && typeof role.name === 'string') {
+            fact.assignee =
+              typeof role.version === 'number'
+                ? role.name + ' 第 ' + role.version + ' 版'
+                : role.name + '（试岗草稿）';
+          }
           if (fact && taskId) {
             fact.taskId = taskId;
             fact.state = 'dispatched';

@@ -67,6 +67,28 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
     };
     let capabilities = parse_capabilities(args)?;
     let constraints = parse_constraints(args)?;
+    let role = match args.get("role") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()).filter(|value| !value.trim().is_empty()),
+        Some(_) => {
+            return Err(ToolFailure::plain("role 必须是角色 id 字符串"));
+        }
+    };
+    let role_version = match args.get("role_version") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => Some(
+            number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| ToolFailure::plain("role_version 必须是正整数"))?,
+        ),
+        Some(_) => {
+            return Err(ToolFailure::plain("role_version 必须是正整数"));
+        }
+    };
+    if role_version.is_some() && role.is_none() {
+        return Err(ToolFailure::plain("给 role_version 时也要给 role"));
+    }
     let estimate_cost_usd = estimate_arg(args, "estimate_cost_usd")?;
     let estimate_minutes = estimate_arg(args, "estimate_minutes")?;
     let cost_limit_cents = super::graph::direct_cost_cents(args)?;
@@ -94,6 +116,8 @@ pub(crate) fn parse_accept_args(args: &Value) -> Result<TaskAcceptArgs, ToolFail
         estimate_minutes,
         cost_limit_cents,
         deadline_at,
+        role,
+        role_version,
     })
 }
 
@@ -156,7 +180,9 @@ impl TaskAcceptTool {
                     "write_scope": {"type": "string", "description": "One path this task may write: a file, or a directory and everything under it. Write it in full, starting with / or ~/; copy it exactly from the user's message, including a leading ~/. If the user named a path, pass that exact raw path. If the user wants a file written but did not name a path, do not dispatch and do not call ask_user_question: first load skill aios-tasks, then propose_action once with action confirm_write_scope, write_scope set to one concrete / or ~/ path you propose, and task set to the full task_accept arguments; let the user confirm where to write. If the user named a path but did not say what to write, ask what to write instead of dispatching. Omit for a read-only investigation."},
                     "worktree": {"type": "boolean", "description": "Run the task in a new git worktree under the data directory. Only when the user explicitly asks for a worktree. Defaults to false."},
 
-                    "constraints": {"type": "array", "items": {"type": "string"}, "description": "The user's hard requirements (must/never rules), each copied verbatim from a user message. Omit when the user stated none. Every string is checked against the originating conversation and the whole call is rejected if one is not verbatim user text."}
+                    "constraints": {"type": "array", "items": {"type": "string"}, "description": "The user's hard requirements (must/never rules), each copied verbatim from a user message. Omit when the user stated none. Every string is checked against the originating conversation and the whole call is rejected if one is not verbatim user text."},
+                    "role": {"type": "string", "description": "Role id from the team facts when the user said a specific person should do this (\"让小禾做\", \"派给小禾\"). Copy the stable id, not the name. Omit for the default role. Never invent an id and never use a disabled role."},
+                    "role_version": {"type": "integer", "description": "Only when the user pinned a specific role version (\"小禾第 2 版\"); otherwise omit to use the current version."}
                 },
                 "required": ["title", "quote", "requirement", "dod"]
         });
@@ -215,13 +241,30 @@ impl Tool for TaskAcceptTool {
                             unready.join(", ")
                         )
                     };
-                    ToolResult::success(
-                        call.id,
-                        format!(
-                            "已派出任务 {}。{}结果会作为 task_report 消息送来；用户已经看到卡片，只按需回答。",
-                            task.id, note
+                    let assignee = task
+                        .role
+                        .as_ref()
+                        .map(|role| format!("谁做：{}。", role.label()))
+                        .unwrap_or_default();
+                    let text = format!(
+                        "已派出任务 {}。{}{}结果会作为 task_report 消息送来；用户已经看到卡片，只按需回答。",
+                        task.id, assignee, note
+                    );
+                    match task.role.as_ref() {
+                        Some(role) => ToolResult::success_with_meta(
+                            call.id,
+                            text,
+                            serde_json::json!({
+                                "task_role": {
+                                    "id": role.role_id,
+                                    "name": role.name,
+                                    "version": role.version,
+                                    "draft": role.version.is_none(),
+                                }
+                            }),
                         ),
-                    )
+                        None => ToolResult::success(call.id, text),
+                    }
                 }
                 Ok((task, false)) => ToolResult::success(
                     call.id,

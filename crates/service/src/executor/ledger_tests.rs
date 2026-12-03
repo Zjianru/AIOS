@@ -245,6 +245,8 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 estimate_minutes: None,
                 cost_limit_cents: None,
                 deadline_at: None,
+                role: None,
+                role_version: None,
             },
             false,
         )
@@ -272,6 +274,8 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 estimate_minutes: None,
                 cost_limit_cents: None,
                 deadline_at: None,
+                role: None,
+                role_version: None,
             },
             false,
         )
@@ -301,6 +305,8 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 after: Vec::new(),
                 milestone: false,
                 program_gate: Vec::new(),
+                role: None,
+                role_version: None,
             },
             GraphSubtaskArgs {
                 title: "二".to_owned(),
@@ -311,6 +317,8 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 after: Vec::new(),
                 milestone: false,
                 program_gate: Vec::new(),
+                role: None,
+                role_version: None,
             },
         ],
         constraints: vec!["别加新依赖".to_owned()],

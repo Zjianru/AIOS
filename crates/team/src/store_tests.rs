@@ -240,3 +240,129 @@ fn a_version_keeps_reference_ids_when_the_referenced_objects_are_gone() {
     assert_eq!(version.profile.skills, vec!["deleted-skill"]);
     assert_eq!(version.profile.knowledge[0].material_id, "deleted-material");
 }
+
+#[test]
+fn probation_draft_is_not_in_the_roster_and_onboarding_writes_the_first_version() {
+    let (_dir, store) = open();
+    let receipt = store
+        .start_probation(
+            "req-probation",
+            new_role("小禾", Some("project-a"), "先试岗看看"),
+            1_000,
+        )
+        .expect("先试岗");
+    assert_eq!(receipt.action, "probation");
+    assert_eq!(receipt.version, 0);
+
+    let role = store.get(&receipt.role_id).unwrap().expect("草稿角色在");
+    assert_eq!(role.status, RoleStatus::Probation);
+    assert_eq!(role.current_version, 0);
+    assert_eq!(role.project_id.as_deref(), Some("project-a"));
+    assert!(store.list().unwrap().is_empty(), "草稿不进名册");
+    assert!(store.current_version(&receipt.role_id).unwrap().is_none());
+    let draft = store.draft(&receipt.role_id).unwrap().expect("草稿快照在");
+    assert_eq!(draft.profile.name, "小禾");
+    assert_eq!(draft.reason, "先试岗看看");
+    assert_eq!(
+        store.receipt("req-probation").unwrap(),
+        Some(receipt.clone())
+    );
+
+    // 同一个请求号重试只生效一次。
+    let again = store
+        .start_probation(
+            "req-probation",
+            new_role("小禾", Some("project-a"), "先试岗看看"),
+            1_000,
+        )
+        .expect("重试");
+    assert_eq!(again, receipt);
+    assert_eq!(store.list().unwrap().len(), 0);
+
+    let onboarded = store
+        .onboard_draft("req-onboard-draft", &receipt.role_id, 2_000)
+        .expect("入职");
+    assert_eq!(onboarded.action, "onboard-draft");
+    assert_eq!(onboarded.version, 1);
+    let role = store.get(&receipt.role_id).unwrap().expect("角色在");
+    assert_eq!(role.status, RoleStatus::Active);
+    assert_eq!(role.current_version, 1);
+    assert!(store.draft(&receipt.role_id).unwrap().is_none());
+    assert_eq!(store.list().unwrap().len(), 1);
+    let version = store
+        .current_version(&receipt.role_id)
+        .unwrap()
+        .expect("第 1 版在");
+    assert_eq!(version.version, 1);
+    assert_eq!(version.change.summary, "入职");
+    assert_eq!(version.change.reason, "先试岗看看");
+    assert_eq!(version.change.decided_by, DecidedBy::Onboarding);
+    assert_eq!(version.profile.name, "小禾");
+
+    let replay = store
+        .onboard_draft("req-onboard-draft", &receipt.role_id, 2_000)
+        .expect("重试读回同一份");
+    assert_eq!(replay, onboarded);
+    assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn discarding_the_draft_removes_it_and_it_cannot_be_onboarded_afterwards() {
+    let (_dir, store) = open();
+    let receipt = store
+        .start_probation("req-p", new_role("小禾", None, "试岗"), 1_000)
+        .expect("先试岗");
+    let discarded = store
+        .discard_draft("req-discard", &receipt.role_id, 1_500)
+        .expect("不要了");
+    assert_eq!(discarded.action, "discard-draft");
+    assert_eq!(discarded.version, 0);
+    assert!(store.list().unwrap().is_empty());
+    assert!(store.get(&receipt.role_id).unwrap().is_none());
+    assert!(store.draft(&receipt.role_id).unwrap().is_none());
+    assert_eq!(store.receipt("req-discard").unwrap(), Some(discarded));
+
+    let error = store
+        .onboard_draft("req-onboard-after-discard", &receipt.role_id, 2_000)
+        .expect_err("草稿丢了不能再入职");
+    assert!(matches!(error, TeamError::NotFound(_)));
+}
+
+#[test]
+fn a_role_can_be_disabled_and_enabled_but_not_pushed_back_to_probation() {
+    let (_dir, store) = open();
+    let receipt = onboard(&store, "req-status", "小禾");
+    store
+        .set_status(&receipt.role_id, RoleStatus::Disabled, 2_000)
+        .expect("停用");
+    assert_eq!(
+        store.get(&receipt.role_id).unwrap().unwrap().status,
+        RoleStatus::Disabled
+    );
+    store
+        .set_status(&receipt.role_id, RoleStatus::Active, 2_100)
+        .expect("启用");
+    assert_eq!(
+        store.get(&receipt.role_id).unwrap().unwrap().status,
+        RoleStatus::Active
+    );
+    let error = store
+        .set_status(&receipt.role_id, RoleStatus::Probation, 2_200)
+        .expect_err("不能改回试岗");
+    assert!(matches!(error, TeamError::Invalid(_)));
+}
+
+#[test]
+fn only_a_probation_draft_can_be_discarded_or_onboarded_from_draft() {
+    let (_dir, store) = open();
+    let receipt = onboard(&store, "req-active", "小禾");
+    let discard = store
+        .discard_draft("req-discard-active", &receipt.role_id, 2_000)
+        .expect_err("正式角色不能按草稿丢");
+    assert!(matches!(discard, TeamError::Invalid(_)));
+    let onboard_again = store
+        .onboard_draft("req-onboard-active", &receipt.role_id, 2_000)
+        .expect_err("正式角色不能按草稿入职");
+    assert!(matches!(onboard_again, TeamError::Invalid(_)));
+    assert_eq!(store.list().unwrap().len(), 1);
+}

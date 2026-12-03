@@ -8,6 +8,33 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::TaskError;
 use crate::id::{AttemptId, ConversationId, InputId, ReportId, RunId, TaskId};
 
+/// 任务指派的角色：正式员工记 id@版本；试岗草稿记 id + 完整快照（不占正式版本）。
+///
+/// tasks 域只存形状，不解释档案内容；profile 的种类归服务/团队域。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRole {
+    pub role_id: String,
+    /// 派活时冻结的正式版本；试岗草稿没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// 派活那一刻的名字（显示用；改名不追旧任务）。
+    pub name: String,
+    /// 试岗草稿的完整档案快照（JSON）；正式版本为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<serde_json::Value>,
+}
+
+impl TaskRole {
+    /// 任务卡/页头的一句「谁做」：正式员工写第 N 版，试岗草稿写「试岗草稿」。
+    pub fn label(&self) -> String {
+        match self.version {
+            Some(version) => format!("{} 第 {} 版", self.name, version),
+            None => format!("{}（试岗草稿）", self.name),
+        }
+    }
+}
+
 /// 创建任务时冻结的模型选择；之后改默认模型不影响这个任务。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelChoice {
@@ -496,6 +523,9 @@ pub struct Task {
     /// 能用的能力 = 这里 ∩ 就绪（D191）；工具和技能目录每一步按它重算。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorized: Option<Vec<String>>,
+    /// 派给哪个角色、哪一版；旧任务行按 None 读（默认角色执行）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TaskRole>,
     /// 当前写入范围（已按 cwd 解析的绝对路径）；None = 只读调查任务（D85）。
     #[serde(default)]
     pub write_scope: Option<PathBuf>,

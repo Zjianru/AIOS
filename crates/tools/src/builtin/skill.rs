@@ -80,6 +80,13 @@ fn load(arguments: &str, context: &ToolContext) -> Result<SkillContent, ToolFail
     if !is_skill_name(name) {
         return Err(ToolFailure::plain(format!("invalid skill name \"{name}\"")));
     }
+    if let Some(allowed) = context.session().skill_filter()
+        && !allowed.iter().any(|item| item == name)
+    {
+        return Err(ToolFailure::plain(format!(
+            "skill \"{name}\" is not in this role's skills"
+        )));
+    }
     let Some(data_dir) = context.session().data_dir() else {
         return Err(ToolFailure::plain(
             "skill loading requires a session data directory",
