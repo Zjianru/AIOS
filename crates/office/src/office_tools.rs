@@ -343,8 +343,16 @@ impl Tool for OfficeCreateTool {
                     );
                 }
             };
-            // 读回失败只删「这次新写」的文件；同名旧文件被覆盖时不动，免得删用户的文件。
-            let existed = target.exists();
+            // verifier 只读生成的字节：先核对再落盘，核对没过就不写，同名旧文件保持原样。
+            let readback = match (self.verifier)(&bytes) {
+                Ok(sheet_names) => sheet_names,
+                Err(error) => {
+                    return ToolResult::error(
+                        call.id,
+                        ToolFailure::coded("OFFICE_VERIFY", format!("核对没过，没留文件：{error}")),
+                    );
+                }
+            };
             if let Err(error) = std::fs::write(&target, &bytes) {
                 return ToolResult::error(
                     call.id,
@@ -352,28 +360,10 @@ impl Tool for OfficeCreateTool {
                 );
             }
             let sheet_count = plan.sheets.len();
-            let readback = match (self.verifier)(&bytes) {
-                Ok(sheet_names) => sheet_names,
-                Err(error) => {
-                    if !existed && std::fs::remove_file(&target).is_err() {
-                        return ToolResult::error(
-                            call.id,
-                            ToolFailure::coded(
-                                "OFFICE_VERIFY",
-                                format!("核对没过，没留文件：{error}（删文件也失败了）"),
-                            ),
-                        );
-                    }
-                    return ToolResult::error(
-                        call.id,
-                        ToolFailure::coded("OFFICE_VERIFY", format!("核对没过，没留文件：{error}")),
-                    );
-                }
-            };
             let path_text = target.display().to_string();
             let mut receipt =
                 format!("已生成 {path_text}（{sheet_count} 个工作表，读回 {readback} 个）");
-            let mut meta = json!({ "diffs": [{ "path": path_text }] });
+            let mut meta = json!({ "diffs": [{ "path": path_text }], "visualViewed": false });
             if self.package_root.is_some() {
                 match self.render_preview(&bytes) {
                     Ok(ids) => {
@@ -381,8 +371,9 @@ impl Tool for OfficeCreateTool {
                         // 模型看不了图时不谎报「看过」，照 D134 的路子给附件 id。
                         meta["images"] = json!(ids);
                         meta["imageAttachments"] = json!(ids);
-                        // 结果卡/交付记录以后按这个字段写「出图看过 N 页」，不靠解析回执。
+                        // 结果卡/交付记录按这两个字段说话，不解析回执正文。
                         meta["visualPages"] = json!(ids.len());
+                        meta["visualViewed"] = json!(self.sees_images);
                         if self.sees_images {
                             receipt.push_str(&format!(" · 出图看过 {} 页", ids.len()));
                         } else {
@@ -537,9 +528,12 @@ else:
     }
 
     #[tokio::test]
-    async fn readback_failure_deletes_the_just_written_file() {
+    async fn failed_readback_leaves_an_existing_file_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path();
+        let target = data_dir.join("library/office/task-1/水果表.xlsx");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"old bytes").unwrap();
         let tool = OfficeCreateTool::new(data_dir, "task-1")
             .with_verifier(Arc::new(|_| Err("读回坏了".to_owned())));
         let result = tool.execute(call(), &context(data_dir)).await;
@@ -549,9 +543,24 @@ else:
             "{}",
             result.content
         );
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old bytes",
+            "核对没过不能覆盖同名旧文件"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_readback_creates_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let tool = OfficeCreateTool::new(data_dir, "task-1")
+            .with_verifier(Arc::new(|_| Err("读回坏了".to_owned())));
+        let result = tool.execute(call(), &context(data_dir)).await;
+        assert!(result.is_error, "{result:?}");
         assert!(
             !data_dir.join("library/office/task-1/水果表.xlsx").exists(),
-            "核对没过要删刚写的文件"
+            "核对没过不能写文件"
         );
     }
 
@@ -568,7 +577,9 @@ else:
             result.content
         );
         assert!(!result.content.contains("出图看过"), "{}", result.content);
-        assert!(result.meta.unwrap().get("images").is_none());
+        let meta = result.meta.unwrap();
+        assert!(meta.get("images").is_none());
+        assert_eq!(meta["visualViewed"], false, "没出图就不算看过");
     }
 
     #[tokio::test]
@@ -591,6 +602,7 @@ else:
         let images = meta["images"].as_array().expect("meta.images");
         assert_eq!(images.len(), 3, "PNG 张数 = min(页数,100)");
         assert_eq!(meta["visualPages"], 3, "出图页数进结构化字段");
+        assert_eq!(meta["visualViewed"], true, "能看图且出了图才算看过");
         for id in images {
             let stored = tools::attachments::read(data_dir, id.as_str().unwrap()).expect("附件在");
             assert_eq!(stored.mime.as_deref(), Some("image/png"));
@@ -633,6 +645,8 @@ else:
         assert!(!result.is_error, "{result:?}");
         assert!(result.content.contains("看不了图"), "{}", result.content);
         assert!(!result.content.contains("出图看过"), "{}", result.content);
-        assert_eq!(result.meta.unwrap()["images"].as_array().unwrap().len(), 2);
+        let meta = result.meta.unwrap();
+        assert_eq!(meta["images"].as_array().unwrap().len(), 2);
+        assert_eq!(meta["visualViewed"], false, "看不了图不能记成看过");
     }
 }
