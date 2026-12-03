@@ -48,6 +48,7 @@ mod report_tests;
 mod restart_tests;
 mod retained_background_tests;
 mod rewind_tests;
+mod role_assembly_tests;
 mod rules_injection_tests;
 mod skill_usage_tests;
 mod stop_tests;

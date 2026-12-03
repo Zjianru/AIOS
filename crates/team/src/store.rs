@@ -319,6 +319,29 @@ impl RoleStore {
         draft_in(&conn, role_id)
     }
 
+    /// 停用/启用（.3 的页面入口接上之前，域和测试先用这一个状态迁移）。
+    ///
+    /// 试岗草稿不在这条路上：草稿只有入职或丢掉两种结局。
+    pub fn set_status(&self, role_id: &str, status: RoleStatus, at: i64) -> Result<(), TeamError> {
+        if status == RoleStatus::Probation {
+            return Err(TeamError::Invalid("不能把已有角色改回试岗".to_owned()));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let role = role_in(&tx, role_id)?.ok_or_else(|| TeamError::NotFound(role_id.to_owned()))?;
+        if role.status == RoleStatus::Probation {
+            return Err(TeamError::Invalid(
+                "试岗草稿不能直接停用/启用；先入职或丢掉".to_owned(),
+            ));
+        }
+        tx.execute(
+            "UPDATE role SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status.as_str(), at, role_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 改一版：先核期望版本；过期的写入拒绝，正式版本保持原样。
     pub fn update(
         &self,

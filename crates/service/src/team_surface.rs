@@ -10,7 +10,8 @@ use crate::error::ServiceError;
 use crate::protocol::{
     TeamActionRequest, TeamActionResponse, TeamChangeView, TeamDecidedBy, TeamExperienceView,
     TeamKnowledgeMode, TeamKnowledgeView, TeamModelView, TeamPersonView, TeamReadRequest,
-    TeamReadResponse, TeamReceiptView, TeamRoleStatus, TeamRoleView, TeamVersionView,
+    TeamReadResponse, TeamReceiptView, TeamRecentView, TeamRoleStatus, TeamRoleView,
+    TeamVersionView,
 };
 use team::{
     DecidedBy, KnowledgeMode, KnowledgeRef, NewRole, Role, RoleModel, RoleProfile, RoleStatus,
@@ -21,6 +22,7 @@ use team::{
 pub(crate) fn read(
     data_dir: &Path,
     projects: Option<&tasks::ProjectStore>,
+    tasks: Option<&tasks::Store>,
     request: TeamReadRequest,
 ) -> Result<TeamReadResponse, ServiceError> {
     let store = open_store(data_dir)?;
@@ -39,7 +41,11 @@ pub(crate) fn read(
             .current_version(&role.id)
             .map_err(team_error)?
             .ok_or_else(|| ServiceError::TeamUnavailable(format!("角色 {} 没有当前版", role.id)))?;
-        people.push(person_view(role, &version, &names));
+        let (working_task, recent) = match tasks {
+            Some(tasks) => role_facts(tasks, &role.id)?,
+            None => (None, None),
+        };
+        people.push(person_view(role, &version, &names, working_task, recent));
     }
     let role = match request.role_id.as_deref().map(str::trim) {
         None | Some("") => None,
@@ -85,9 +91,123 @@ pub(crate) fn onboard(
     Ok(TeamActionResponse {
         role_id: receipt.role_id.clone(),
         version: receipt.version,
+        status: Some(TeamRoleStatus::Active),
         summary: format!("「{name}」入职了，第 1 版。"),
         receipt: receipt_view(&receipt),
     })
+}
+
+/// 先试岗：写草稿角色，不进名册；任务会把草稿快照抄进任务行。
+pub(crate) fn probation(
+    data_dir: &Path,
+    projects: Option<&tasks::ProjectStore>,
+    request: TeamActionRequest,
+) -> Result<TeamActionResponse, ServiceError> {
+    let request = normalize_request(request)?;
+    check_project(projects, request.project_id.as_deref())?;
+    let store = open_store(data_dir)?;
+    let name = request.name.clone();
+    let new = new_role(&request);
+    let receipt = store
+        .start_probation(&request.request_id, new, crate::projects::now_ms())
+        .map_err(team_error)?;
+    Ok(TeamActionResponse {
+        role_id: receipt.role_id.clone(),
+        version: receipt.version,
+        status: Some(TeamRoleStatus::Probation),
+        summary: format!("「{name}」先试岗：草稿不进名册，做完再定入不入职。"),
+        receipt: receipt_view(&receipt),
+    })
+}
+
+/// 试岗成功：草稿写正式第 1 版，进名册。
+pub(crate) fn onboard_draft(
+    data_dir: &Path,
+    request: TeamActionRequest,
+) -> Result<TeamActionResponse, ServiceError> {
+    let request = normalize_identity_request(request)?;
+    let role_id = request
+        .role_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ServiceError::TeamUnavailable("按草稿入职要带 roleId".to_owned()))?;
+    let store = open_store(data_dir)?;
+    let receipt = store
+        .onboard_draft(&request.request_id, role_id, crate::projects::now_ms())
+        .map_err(team_error)?;
+    let name = store
+        .current_version(role_id)
+        .ok()
+        .flatten()
+        .map(|version| version.profile.name)
+        .unwrap_or_else(|| role_id.to_owned());
+    Ok(TeamActionResponse {
+        role_id: receipt.role_id.clone(),
+        version: receipt.version,
+        status: Some(TeamRoleStatus::Active),
+        summary: format!("「{name}」入职了，第 1 版。"),
+        receipt: receipt_view(&receipt),
+    })
+}
+
+/// 试岗不要了：草稿和角色行一起丢；已派的任务留着自己的快照。
+pub(crate) fn discard_draft(
+    data_dir: &Path,
+    request: TeamActionRequest,
+) -> Result<TeamActionResponse, ServiceError> {
+    let request = normalize_identity_request(request)?;
+    let role_id = request
+        .role_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ServiceError::TeamUnavailable("不要草稿要带 roleId".to_owned()))?;
+    let store = open_store(data_dir)?;
+    let receipt = store
+        .discard_draft(&request.request_id, role_id, crate::projects::now_ms())
+        .map_err(team_error)?;
+    Ok(TeamActionResponse {
+        role_id: receipt.role_id.clone(),
+        version: receipt.version,
+        status: None,
+        summary: "试岗草稿丢掉了；没进名册，也没有正式版本。".to_owned(),
+        receipt: receipt_view(&receipt),
+    })
+}
+
+fn check_project(
+    projects: Option<&tasks::ProjectStore>,
+    project_id: Option<&str>,
+) -> Result<(), ServiceError> {
+    if let Some(project_id) = project_id {
+        let found = projects
+            .and_then(|store| store.get(project_id).ok().flatten())
+            .is_some();
+        if !found {
+            return Err(ServiceError::TeamUnavailable(format!(
+                "项目不存在：{project_id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 按草稿入职/丢掉只认 requestId + roleId；空名字等正式字段不参与。
+fn normalize_identity_request(
+    mut request: TeamActionRequest,
+) -> Result<TeamActionRequest, ServiceError> {
+    request.request_id = request.request_id.trim().to_owned();
+    if request.request_id.is_empty() {
+        return Err(ServiceError::TeamUnavailable(
+            "要带请求号；重试时原样再发，不能为空".to_owned(),
+        ));
+    }
+    request.role_id = request
+        .role_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    Ok(request)
 }
 
 /// 把 Kind 卡的 details 规范成落库用的同一份；校验失败回给模型看。
@@ -275,6 +395,8 @@ fn person_view(
     role: &Role,
     version: &RoleVersion,
     projects: &BTreeMap<String, String>,
+    working_task: Option<String>,
+    recent: Option<TeamRecentView>,
 ) -> TeamPersonView {
     TeamPersonView {
         id: role.id.clone(),
@@ -290,8 +412,76 @@ fn person_view(
             .cloned(),
         skills: version.profile.skills.clone(),
         current_version: role.current_version,
-        working: false,
+        working: working_task.is_some(),
+        working_task,
+        recent,
     }
+}
+
+/// T110.2：名册的「在做·任务名」「最近交了什么」从带 role id 的任务推，不另存。
+fn role_facts(
+    store: &tasks::Store,
+    role_id: &str,
+) -> Result<(Option<String>, Option<TeamRecentView>), ServiceError> {
+    let all = store
+        .all_tasks()
+        .map_err(|error| ServiceError::TeamUnavailable(format!("任务库读不出来：{error}")))?;
+    let mut working: Option<(i64, String)> = None;
+    let mut recent: Option<(i64, TeamRecentView)> = None;
+    for task in all.iter().filter(|task| {
+        task.role
+            .as_ref()
+            .is_some_and(|role| role.role_id == role_id)
+    }) {
+        let stage = task.stage(false);
+        if matches!(stage, tasks::Stage::Pending | tasks::Stage::Running)
+            && working
+                .as_ref()
+                .is_none_or(|(created, _)| task.created_at > *created)
+        {
+            working = Some((task.created_at, task.title.clone()));
+        }
+        let Some(report) = task
+            .latest_report()
+            .filter(|report| report.state == tasks::ReportState::Ready)
+        else {
+            continue;
+        };
+        let accepted = task
+            .acceptances
+            .iter()
+            .any(|acceptance| acceptance.report_id == report.id);
+        let mut word = if accepted { "通过" } else { "在等你看" };
+        let mut at = report.at;
+        if let Ok(Some(gate)) = store.guarding_gate(&task.id)
+            && let Some(verdict) = gate
+                .verdicts
+                .iter()
+                .rev()
+                .find(|verdict| verdict.candidate.report_id == report.id)
+            && verdict.conclusion == tasks::GateConclusion::NeedsFix
+        {
+            if accepted {
+                word = "打回后通过";
+            } else if verdict.at >= report.at {
+                word = "打回";
+                at = verdict.at;
+            }
+        }
+        let candidate = TeamRecentView {
+            task_id: task.id.as_str().to_owned(),
+            title: task.title.clone(),
+            word: word.to_owned(),
+            at,
+        };
+        if recent.as_ref().is_none_or(|(current, _)| at > *current) {
+            recent = Some((at, candidate));
+        }
+    }
+    Ok((
+        working.map(|(_, title)| title),
+        recent.map(|(_, view)| view),
+    ))
 }
 
 fn role_view(

@@ -386,6 +386,7 @@ impl Inner {
         let workspace_context = config.workspace_context;
         let absolute_paths_only = config.absolute_paths_only;
         tool_session.set_skill_roots(skill_roots.clone());
+        tool_session.set_skill_filter(config.skill_filter.clone());
         tool_session.set_absolute_paths_only(absolute_paths_only);
         tool_session.set_workspace_context(config.workspace_context);
         tool_session.set_bundled_skills(config.bundled_skills.clone());
@@ -555,6 +556,7 @@ impl Inner {
                 instruction_roots,
                 skill_roots,
                 bundled_skills,
+                skill_filter: config.skill_filter.clone(),
                 authorized_tools: config.authorized_tools.clone(),
                 plugin_switches,
                 fixed_block: fixed_block_state,

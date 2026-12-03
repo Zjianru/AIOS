@@ -92,9 +92,14 @@ impl StartTaskGraphAction {
                     None => "只读".to_owned(),
                 }
             };
+            let assignee = child
+                .role
+                .as_ref()
+                .map(|role| format!("；谁做：{}", role.label()))
+                .unwrap_or_default();
             facts.push(CardFact {
                 name: format!("{}. {}", index + 1, child.title),
-                value: format!("等：{waits}；写入范围：{scope}"),
+                value: format!("等：{waits}；写入范围：{scope}{assignee}"),
             });
         }
         Ok(facts)

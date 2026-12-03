@@ -1020,6 +1020,9 @@ pub struct TaskReadHeader {
     pub graph_member: bool,
     /// 创建任务时冻结的模型（只给显示名，切换模型不影响它）。
     pub model: String,
+    /// T110.2：派给谁（角色 id、名字、冻结的版本/试岗草稿）；None = 默认角色。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TaskRoleView>,
     /// 任务冻结的模型能不能看图（目录 input + 用户覆盖在服务端合成；查不到按看不了）。
     #[serde(default, rename = "seesImages")]
     pub sees_images: bool,
@@ -1128,6 +1131,20 @@ pub struct TaskReadResponse {
     /// T056.2：账本（约束、在用叙述条、历史）；旧任务为空数组，页面不显示。
     #[serde(default)]
     pub ledger: TaskReadLedger,
+}
+
+/// T110.2：任务指派的角色（只给显示和核对；档案内容在团队读口）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRoleView {
+    pub id: String,
+    pub name: String,
+    /// 冻结的正式版本；试岗草稿为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// 这一版是试岗草稿（没有正式版本）。
+    #[serde(default, rename = "draft")]
+    pub draft: bool,
 }
 
 /// T058：读一份交付记录；不挂 TaskRead，因为它只在需要时读一次。
@@ -3845,9 +3862,32 @@ pub struct TeamPersonView {
     #[serde(default)]
     pub skills: Vec<String>,
     pub current_version: u32,
-    /// 手上的事；.1 还没有派活，恒为 false。
+    /// 手上的事：有在跑/排队中的任务。
     #[serde(default)]
     pub working: bool,
+    /// T110.2：在做的那件事（任务名）；空着为 None。
+    #[serde(
+        default,
+        rename = "workingTask",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub working_task: Option<String>,
+    /// T110.2：最近交了什么（结果词照原型：通过/打回后通过/打回/在等你看）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<TeamRecentView>,
+}
+
+/// T110.2：名册上「最近交了什么」一行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRecentView {
+    #[serde(rename = "taskId")]
+    pub task_id: String,
+    pub title: String,
+    /// 结果词：通过 / 打回后通过 / 打回 / 在等你看。
+    pub word: String,
+    /// 交付时间（Unix 毫秒）。
+    pub at: i64,
 }
 
 /// 名册 + 可选的角色详情。角色详情和名册用同一份角色事实。
@@ -3964,6 +4004,9 @@ pub enum TeamKnowledgeMode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamActionRequest {
+    /// T110.2：onboard（默认，新角色入职）/ probation（先试岗）/ onboard-draft / discard-draft。
+    #[serde(default = "default_team_action")]
+    pub action: String,
     pub request_id: String,
     pub name: String,
     #[serde(default)]
@@ -3990,8 +4033,15 @@ pub struct TeamActionRequest {
     pub knowledge: Vec<TeamKnowledgeView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// T110.2：已有草稿的 id（onboard-draft / discard-draft 用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
     /// 用户的原话，写进第 1 版的「为什么」；程序核过非空。
     pub original_words: String,
+}
+
+fn default_team_action() -> String {
+    "onboard".to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -3999,6 +4049,9 @@ pub struct TeamActionRequest {
 pub struct TeamActionResponse {
     pub role_id: String,
     pub version: u32,
+    /// T110.2：动作后的角色状态；旧调用方不用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TeamRoleStatus>,
     pub summary: String,
     pub receipt: TeamReceiptView,
 }

@@ -28,6 +28,8 @@ pub(crate) struct SkillCapability {
     plugin_switches: tools::PluginSwitches,
     /// 每步求值的授权工具名单；None = 不按能力授权收紧。
     authorized_tools: Option<crate::AuthorizedTools>,
+    /// T110.2：这一版角色配的 skill 名字；None = 不按名字收窄。
+    filter: Option<Vec<String>>,
 }
 
 /// 装载带回来的两样：目录状态 + 用户根；自带的来源由调用方另存（能力不重复持有）。
@@ -54,6 +56,7 @@ impl SkillCapability {
     pub(crate) fn new(
         (state, roots, bundled, plugin_switches): Loaded,
         authorized_tools: Option<crate::AuthorizedTools>,
+        filter: Option<Vec<String>>,
     ) -> Self {
         Self {
             state,
@@ -61,7 +64,14 @@ impl SkillCapability {
             bundled,
             plugin_switches,
             authorized_tools,
+            filter,
         }
+    }
+
+    fn allowed(&self, name: &str) -> bool {
+        self.filter
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|item| item == name))
     }
 
     /// 能力授权允许出现的自带 skill；目录还要按凭证/插件把它们分成可用和缺项两种。
@@ -70,6 +80,7 @@ impl SkillCapability {
         self.bundled
             .iter()
             .copied()
+            .filter(|skill| self.allowed(skill.name))
             .filter(|skill| {
                 authorized
                     .as_ref()
@@ -122,7 +133,13 @@ impl Capability for SkillCapability {
                     .state
                     .lock()
                     .expect("agent skill 目录锁被毒化")
-                    .prepare(&self.roots, &authorized, &tool_keys, &self.plugin_switches);
+                    .prepare(
+                        &self.roots,
+                        &authorized,
+                        self.filter.as_deref(),
+                        &tool_keys,
+                        &self.plugin_switches,
+                    );
                 if let Some(message) = catalog {
                     host.append(&[EventKind::UserMessage {
                         turn: event.turn(),
@@ -151,6 +168,9 @@ impl Capability for SkillCapability {
                     };
                     for name in invoked_skill_names(text) {
                         if injected.iter().any(|existing| existing == &name) {
+                            continue;
+                        }
+                        if !self.allowed(&name) {
                             continue;
                         }
                         let Some(skill) =

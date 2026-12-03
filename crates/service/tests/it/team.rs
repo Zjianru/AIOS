@@ -4,12 +4,17 @@ use std::time::Duration;
 
 use service::{
     ActionActRequest, ActionDescribeRequest, Call, ProjectCreateRequest, Response, RootHost,
-    TeamActionRequest, TeamDecidedBy, TeamReadRequest, TeamRoleStatus,
+    TASKS_DB_FILE, TeamActionRequest, TeamDecidedBy, TeamReadRequest, TeamRoleStatus,
+};
+use tasks::{
+    ConversationId, ModelChoice, NewReport, NewTask, ReportOrigin, ReportState, Store, TaskPolicy,
+    TaskRole,
 };
 use tempfile::tempdir;
 
 fn draft(request_id: &str, name: &str, project_id: Option<String>) -> TeamActionRequest {
     TeamActionRequest {
+        action: "onboard".to_owned(),
         request_id: request_id.to_owned(),
         name: name.to_owned(),
         color: String::new(),
@@ -24,6 +29,7 @@ fn draft(request_id: &str, name: &str, project_id: Option<String>) -> TeamAction
         run_commands: false,
         knowledge: Vec::new(),
         project_id,
+        role_id: None,
         original_words: "招一个帮我核对资料的人".to_owned(),
     }
 }
@@ -265,4 +271,196 @@ async fn the_registered_h01_action_writes_the_same_first_version() {
     };
     assert_eq!(read.people.len(), 1);
     assert_eq!(read.people[0].name, "行动型");
+}
+
+#[tokio::test]
+async fn roster_derives_working_and_recent_delivery_from_role_tasks() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = RootHost::open(crate::common::options(&data), 1_000).await;
+    let created = host
+        .dispatch(Call::TeamAction(draft("req-roster", "小禾", None)))
+        .await
+        .unwrap();
+    let Response::TeamAction(created) = created else {
+        panic!("team-action 没回 TeamAction");
+    };
+    let store = Store::open(data.join(TASKS_DB_FILE)).unwrap();
+    let task = |title: &str| NewTask {
+        quote: None,
+        quote_source: None,
+        kind_note: None,
+        authorized: None,
+        project_id: None,
+        cwd_source: None,
+        title: title.to_owned(),
+        requirement: "把资料核对完".to_owned(),
+        dod: "有结论和出处".to_owned(),
+        cwd: data.clone(),
+        conversation: ConversationId::new("kind-roster"),
+        model: ModelChoice {
+            connection: "deepseek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            effort_wanted: "high".to_owned(),
+        },
+        tools: vec!["read".to_owned()],
+    };
+    let role = TaskRole {
+        role_id: created.role_id.clone(),
+        version: Some(1),
+        name: "小禾".to_owned(),
+        snapshot: None,
+    };
+    let (pending, _) = store
+        .create_task_once_with_role(
+            task("在做的事"),
+            TaskPolicy::default(),
+            Vec::new(),
+            Some(role.clone()),
+            "roster-pending",
+            1_000,
+        )
+        .unwrap();
+
+    let read = host
+        .dispatch(Call::TeamRead(TeamReadRequest::default()))
+        .await
+        .unwrap();
+    let Response::TeamRead(read) = read else {
+        panic!("team-read 没回 TeamRead");
+    };
+    let person = &read.people[0];
+    assert!(person.working, "排队/在跑的任务算在做");
+    assert_eq!(person.working_task.as_deref(), Some("在做的事"));
+    assert!(person.recent.is_none(), "还没交过东西");
+
+    let attempt = store.begin_attempt(&pending.id, 1_100).unwrap();
+    let report = store
+        .record_report(
+            &pending.id,
+            attempt,
+            NewReport {
+                state: ReportState::Ready,
+                origin: ReportOrigin::Executor,
+                summary: "交给你看".to_owned(),
+                question: None,
+                outside: Vec::new(),
+            },
+            1_200,
+        )
+        .unwrap();
+    let read = host
+        .dispatch(Call::TeamRead(TeamReadRequest::default()))
+        .await
+        .unwrap();
+    let Response::TeamRead(read) = read else {
+        panic!("team-read 没回 TeamRead");
+    };
+    let person = &read.people[0];
+    assert!(!person.working, "交了结果就不在「在做」");
+    let recent = person.recent.as_ref().expect("最近交了什么");
+    assert_eq!(recent.word, "在等你看");
+    assert_eq!(recent.title, "在做的事");
+    assert_eq!(recent.at, 1_200);
+
+    store.accept(&pending.id, &report, 1_300).unwrap();
+    let read = host
+        .dispatch(Call::TeamRead(TeamReadRequest::default()))
+        .await
+        .unwrap();
+    let Response::TeamRead(read) = read else {
+        panic!("team-read 没回 TeamRead");
+    };
+    let recent = read.people[0].recent.as_ref().expect("最近交了什么");
+    assert_eq!(recent.word, "通过");
+    assert_eq!(recent.title, "在做的事");
+}
+
+#[tokio::test]
+async fn probation_stays_off_the_roster_until_onboarded_and_can_be_discarded() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = RootHost::open(crate::common::options(&data), 1_000).await;
+    let mut trial = draft("req-probation", "小禾", None);
+    trial.action = "probation".to_owned();
+    let response = host.dispatch(Call::TeamAction(trial)).await.unwrap();
+    let Response::TeamAction(response) = response else {
+        panic!("team-action 没回 TeamAction");
+    };
+    assert_eq!(response.status, Some(TeamRoleStatus::Probation));
+    assert_eq!(response.version, 0);
+    let role_id = response.role_id;
+
+    let read = host
+        .dispatch(Call::TeamRead(TeamReadRequest::default()))
+        .await
+        .unwrap();
+    let Response::TeamRead(read) = read else {
+        panic!("team-read 没回 TeamRead");
+    };
+    assert!(read.people.is_empty(), "试岗草稿不进名册");
+    let detail = host
+        .dispatch(Call::TeamRead(TeamReadRequest {
+            role_id: Some(role_id.clone()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    let Response::TeamRead(detail) = detail else {
+        panic!("team-read 没回 TeamRead");
+    };
+    let role = detail.role.expect("草稿角色详情");
+    assert_eq!(role.status, TeamRoleStatus::Probation);
+    assert!(role.versions.is_empty(), "草稿没有正式版本");
+
+    let mut onboard = TeamActionRequest {
+        action: "onboard-draft".to_owned(),
+        request_id: "req-onboard-draft".to_owned(),
+        role_id: Some(role_id.clone()),
+        ..Default::default()
+    };
+    onboard.original_words = String::new();
+    let onboarded = host.dispatch(Call::TeamAction(onboard)).await.unwrap();
+    let Response::TeamAction(onboarded) = onboarded else {
+        panic!("team-action 没回 TeamAction");
+    };
+    assert_eq!(onboarded.status, Some(TeamRoleStatus::Active));
+    assert_eq!(onboarded.version, 1);
+    let read = host
+        .dispatch(Call::TeamRead(TeamReadRequest::default()))
+        .await
+        .unwrap();
+    let Response::TeamRead(read) = read else {
+        panic!("team-read 没回 TeamRead");
+    };
+    assert_eq!(read.people.len(), 1, "入职后进名册");
+    assert_eq!(read.people[0].current_version, 1);
+
+    let mut discard_trial = draft("req-discard-role", "阿木", None);
+    discard_trial.action = "probation".to_owned();
+    let discarded = host
+        .dispatch(Call::TeamAction(discard_trial))
+        .await
+        .unwrap();
+    let Response::TeamAction(discarded) = discarded else {
+        panic!("team-action 没回 TeamAction");
+    };
+    let discard = TeamActionRequest {
+        action: "discard-draft".to_owned(),
+        request_id: "req-discard".to_owned(),
+        role_id: Some(discarded.role_id.clone()),
+        ..Default::default()
+    };
+    let response = host.dispatch(Call::TeamAction(discard)).await.unwrap();
+    let Response::TeamAction(response) = response else {
+        panic!("team-action 没回 TeamAction");
+    };
+    assert!(response.status.is_none());
+    let detail = host
+        .dispatch(Call::TeamRead(TeamReadRequest {
+            role_id: Some(discarded.role_id),
+            ..Default::default()
+        }))
+        .await;
+    assert!(detail.is_err(), "丢掉的草稿按 id 读不到");
 }

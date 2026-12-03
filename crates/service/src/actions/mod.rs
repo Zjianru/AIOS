@@ -160,6 +160,15 @@ impl ActionRegistry {
         registry.register(Arc::new(team_actions::TeamOnboardAction::new(
             data_dir.clone(),
         )));
+        registry.register(Arc::new(team_actions::TeamProbationAction::new(
+            data_dir.clone(),
+        )));
+        registry.register(Arc::new(team_actions::TeamOnboardDraftAction::new(
+            data_dir.clone(),
+        )));
+        registry.register(Arc::new(team_actions::TeamDiscardAction::new(
+            data_dir.clone(),
+        )));
         registry.register(Arc::new(install_package::InstallPackageAction::new(
             data_dir.clone(),
         )));

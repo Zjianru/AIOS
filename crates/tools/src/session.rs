@@ -72,6 +72,8 @@ pub struct ToolSessionState {
     skill_roots: Mutex<Vec<PathBuf>>,
     /// 程序自带的 skill 来源（AgentConfig::bundled_skills）。
     bundled_skills: Mutex<Vec<crate::skills::BundledSkill>>,
+    /// T110.2：只认这些 skill 名字（角色配的那一版）；None = 不按名字收窄。
+    skill_filter: Mutex<Option<Vec<String>>>,
     /// 现在已存的工具凭证（AgentConfig::tool_keys）；自带 skill 缺凭证时不进目录。
     tool_keys: Mutex<crate::ToolKeySource>,
     /// 插件开关（共享 Arc）：自带 skill 按插件开关进/出目录。
@@ -97,6 +99,7 @@ impl ToolSessionState {
             data_dir: Some(data_dir.to_path_buf()),
             skill_roots: Mutex::new(Vec::new()),
             bundled_skills: Mutex::new(Vec::new()),
+            skill_filter: Mutex::new(None),
             tool_keys: Mutex::new(crate::ToolKeySource::none()),
             plugin_switches: Mutex::new(crate::PluginSwitches::new()),
             todos: Mutex::new(None),
@@ -177,6 +180,19 @@ impl ToolSessionState {
 
     pub fn workspace_context(&self) -> bool {
         self.workspace_context.load(Ordering::Relaxed)
+    }
+
+    /// Agent 建/续接会话时写入 skill 名字白名单（角色装配用）；None = 不收窄。
+    pub fn set_skill_filter(&self, filter: Option<Vec<String>>) {
+        *self.skill_filter.lock().expect("skill 白名单锁被毒化") = filter;
+    }
+
+    /// 现在允许的 skill 名字；None = 不按名字收窄。
+    pub(crate) fn skill_filter(&self) -> Option<Vec<String>> {
+        self.skill_filter
+            .lock()
+            .expect("skill 白名单锁被毒化")
+            .clone()
     }
 
     /// Agent 建/续接会话时写入程序自带的 skill 来源（排在用户根后面）。

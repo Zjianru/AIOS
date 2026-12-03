@@ -40,7 +40,9 @@ impl TaskGraphProposeTool {
                                 "worktree": {"type": "boolean", "description": "Only when the user explicitly asks for a worktree. Defaults to false."},
                                 "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes (0-based) of subtasks in this proposal that must have a result before this step starts."},
                                 "milestone": {"type": "boolean", "description": "True for a read-only check step the user judges: its after has exactly one index (the step it checks), it cannot write, and the user passes it or sends it back for fixes on its result card. Use it when the user says they want to look before continuing. Do not combine with program_gate."},
-                                "program_gate": {"type": "object", "description": "A read-only program gate that runs these commands in order after the checked step reports. Use only when the user names commands that decide pass/fail (all exit codes 0 = pass). Mutually exclusive with milestone.", "properties": {"commands": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"command": {"type": "string", "description": "The command exactly as the user said it, in bash -c syntax; do not rewrite or add arguments."}, "timeout_ms": {"type": "integer", "description": "Only set when the user named a timeout; otherwise omit (default 120 seconds, max 600000)."}}, "required": ["command"]}}}, "required": ["commands"]}
+                                "program_gate": {"type": "object", "description": "A read-only program gate that runs these commands in order after the checked step reports. Use only when the user names commands that decide pass/fail (all exit codes 0 = pass). Mutually exclusive with milestone.", "properties": {"commands": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"command": {"type": "string", "description": "The command exactly as the user said it, in bash -c syntax; do not rewrite or add arguments."}, "timeout_ms": {"type": "integer", "description": "Only set when the user named a timeout; otherwise omit (default 120 seconds, max 600000)."}}, "required": ["command"]}}}, "required": ["commands"]},
+                                "role": {"type": "string", "description": "Role id from the team facts when the user assigned this step to a specific person. Copy the stable id, not the name; omit for the default role or for program gates."},
+                                "role_version": {"type": "integer", "description": "Only when the user pinned a specific role version; otherwise omit."}
                             },
                             "required": ["title", "requirement", "dod"]
                         }
@@ -345,6 +347,43 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
             )));
         }
         let milestone = milestone || !program_gate.is_empty();
+        let role = match object.get("role") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => {
+                Some(value.clone()).filter(|value| !value.trim().is_empty())
+            }
+            Some(_) => {
+                return Err(ToolFailure::plain(format!(
+                    "subtasks[{index}].role 必须是角色 id 字符串"
+                )));
+            }
+        };
+        let role_version = match object.get("role_version") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => Some(
+                number
+                    .as_u64()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        ToolFailure::plain(format!("subtasks[{index}].role_version 必须是正整数"))
+                    })?,
+            ),
+            Some(_) => {
+                return Err(ToolFailure::plain(format!(
+                    "subtasks[{index}].role_version 必须是正整数"
+                )));
+            }
+        };
+        if role_version.is_some() && role.is_none() {
+            return Err(ToolFailure::plain(format!(
+                "subtasks[{index}] 给 role_version 时也要给 role"
+            )));
+        }
+        if role.is_some() && milestone {
+            return Err(ToolFailure::plain(format!(
+                "subtasks[{index}] 是只读检查/门，不能派给角色"
+            )));
+        }
         subtasks.push(GraphSubtaskArgs {
             title: subtask_title,
             requirement: subtask_requirement,
@@ -354,6 +393,8 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
             after,
             milestone,
             program_gate,
+            role,
+            role_version,
         });
     }
     let capabilities = parse_capabilities(args)?;

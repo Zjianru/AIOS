@@ -329,6 +329,30 @@ fn discarding_the_draft_removes_it_and_it_cannot_be_onboarded_afterwards() {
 }
 
 #[test]
+fn a_role_can_be_disabled_and_enabled_but_not_pushed_back_to_probation() {
+    let (_dir, store) = open();
+    let receipt = onboard(&store, "req-status", "小禾");
+    store
+        .set_status(&receipt.role_id, RoleStatus::Disabled, 2_000)
+        .expect("停用");
+    assert_eq!(
+        store.get(&receipt.role_id).unwrap().unwrap().status,
+        RoleStatus::Disabled
+    );
+    store
+        .set_status(&receipt.role_id, RoleStatus::Active, 2_100)
+        .expect("启用");
+    assert_eq!(
+        store.get(&receipt.role_id).unwrap().unwrap().status,
+        RoleStatus::Active
+    );
+    let error = store
+        .set_status(&receipt.role_id, RoleStatus::Probation, 2_200)
+        .expect_err("不能改回试岗");
+    assert!(matches!(error, TeamError::Invalid(_)));
+}
+
+#[test]
 fn only_a_probation_draft_can_be_discarded_or_onboarded_from_draft() {
     let (_dir, store) = open();
     let receipt = onboard(&store, "req-active", "小禾");
