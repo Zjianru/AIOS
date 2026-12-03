@@ -452,10 +452,7 @@ fn list_view(
 }
 
 /// 所有「到点开」起点的接下来 5 次；flow-check 和 flow-read 用同一份，页面和 Kind 都不另算。
-fn next_runs_for(
-    graph: &flows::FlowGraph,
-    now: i64,
-) -> BTreeMap<String, FlowNextRunsView> {
+fn next_runs_for(graph: &flows::FlowGraph, now: i64) -> BTreeMap<String, FlowNextRunsView> {
     let mut next_runs = BTreeMap::new();
     for node in &graph.nodes {
         if node.kind != FlowNodeKind::Start || node.start != Some(FlowStartMode::Cron) {

@@ -254,7 +254,10 @@ mod tests {
             "压缩后要小于上限，才是在测解压后的大小"
         );
         let error = read_archive(&bytes).expect_err("累计解压超过 64 MiB 要整份拒");
-        assert!(matches!(error, ShareError::UnpackedTooLarge { .. }), "{error}");
+        assert!(
+            matches!(error, ShareError::UnpackedTooLarge { .. }),
+            "{error}"
+        );
         assert!(error.to_string().contains("什么都没写"));
     }
 

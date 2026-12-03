@@ -1385,10 +1385,10 @@ mod tests {
             .as_array()
             .expect("Kind 读流程要带「接下来 5 次」");
         assert_eq!(runs.len(), flows::NEXT_RUNS);
-        assert!(runs.iter().all(|run| run["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("09:00")));
+        assert!(
+            runs.iter()
+                .all(|run| run["text"].as_str().unwrap_or_default().contains("09:00"))
+        );
     }
 
     #[test]
