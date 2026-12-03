@@ -21,6 +21,14 @@ pub struct PackageFile {
     /// tgz 解开后要逐文件核对的内层文件；target 相对解开目录。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inner: Vec<PackageInnerFile>,
+    /// 只解开 `inner` 列出的文件，打包附带的 README/ChangeLog 等不落盘；
+    /// 默认 false：解出的普通文件必须和 `inner` 完全一致。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub only_inner: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -66,6 +74,71 @@ const KIT_TGZ_SHA256: &str = "6a56ca010fd72ad84cfbb2c34da7d47d82bf504b5272d9a442
 const KIT_TGZ_BYTES: u64 = 69_762_616;
 /// kit 解开后的总字节数（812 个普通文件，2026-12-03 实解；内层清单同目录 JSON）。
 const KIT_UNPACKED_BYTES: u64 = 161_395_852;
+
+/// Liberation 2.1.5 官方 release 正文附件（不是 assets）；12 个 ttf + LICENSE。
+const LIBERATION_TGZ_URL: &str = "https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-2.1.5.tar.gz";
+const LIBERATION_TGZ_SHA256: &str =
+    "7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0";
+const LIBERATION_TGZ_BYTES: u64 = 2_385_008;
+/// 12 个 ttf（4,359,164）+ LICENSE（4,414）。
+const LIBERATION_UNPACKED_BYTES: u64 = 4_363_578;
+
+/// Liberation tarball 里要落盘的 12 个 ttf 和 LICENSE；README/ChangeLog/AUTHORS/TODO 不装。
+const LIBERATION_FONTS: &[(&str, &str)] = &[
+    (
+        "LiberationMono-Bold.ttf",
+        "bd62a0672d0b9b6710b01df434c80ad54fa5f0835207eb7b17b7a761463067bb",
+    ),
+    (
+        "LiberationMono-BoldItalic.ttf",
+        "79451f3c09fe25116098853b7a2ca6e2436220ccc11af022979adbcf195be130",
+    ),
+    (
+        "LiberationMono-Italic.ttf",
+        "605c01c711b44480a7508d349dfbf3264e81fa43d69e61cfa7d10b86e764c4d1",
+    ),
+    (
+        "LiberationMono-Regular.ttf",
+        "f2b83c763e8afd21709333370bed4774337fae82267937e2b5aea7e2fbd922c1",
+    ),
+    (
+        "LiberationSans-Bold.ttf",
+        "788abee4c806d660e8aee46689dd8540cd4bb98da03dcc9d171ce3efd99a9173",
+    ),
+    (
+        "LiberationSans-BoldItalic.ttf",
+        "698da70fc191cc5f33ad4d6d3fe830fe4624b898ea2e3169955928b7c491f1ee",
+    ),
+    (
+        "LiberationSans-Italic.ttf",
+        "e5bae5c4cde31f22142753855f4f8fb86da6ff39955ed3c0a11248b0d16948b0",
+    ),
+    (
+        "LiberationSans-Regular.ttf",
+        "76d04c18ea243f426b7de1f3ad208e927008f961dc5945e5aad352d0dfde8ee8",
+    ),
+    (
+        "LiberationSerif-Bold.ttf",
+        "d754ba427cfe0bca54ae052384baa8f842da5bd6550ad4da024ac441e7a7d5ce",
+    ),
+    (
+        "LiberationSerif-BoldItalic.ttf",
+        "f17db8af71e24d2066b587546021d4f0b296be389512b658dec3c09affeb11a7",
+    ),
+    (
+        "LiberationSerif-Italic.ttf",
+        "0e3dea9f8d613e006ccfa62201f33e265d19167bd0907725c3e145368b04fc2e",
+    ),
+    (
+        "LiberationSerif-Regular.ttf",
+        "058ea80864aef09a23f45cbec2bb5400bc3dfbdea01c3f10538a21fcb497fb74",
+    ),
+    (
+        "LICENSE",
+        "93fed46019c38bbe566b479d22148e2e8a1e85ada614accb0211c37b2c61c19b",
+    ),
+];
+
 const FONTS_COMMIT: &str = "659809eda7ec80537c26fcc286990c183a71dab0";
 
 /// Google Fonts 固定提交里的一个字体文件；URL 由 family/name 拼出，不追 main。
@@ -176,6 +249,7 @@ pub fn manifest() -> &'static [PackageSpec] {
                         version: "det@28fe5895".to_owned(),
                         kind: PackageFileKind::Plain,
                         inner: Vec::new(),
+                        only_inner: false,
                     },
                     PackageFile {
                         url: OCR_REC_URL.to_owned(),
@@ -186,6 +260,7 @@ pub fn manifest() -> &'static [PackageSpec] {
                         version: "rec@b8f84f0b".to_owned(),
                         kind: PackageFileKind::Plain,
                         inner: Vec::new(),
+                        only_inner: false,
                     },
                     PackageFile {
                         url: OCR_DICT_URL.to_owned(),
@@ -196,6 +271,7 @@ pub fn manifest() -> &'static [PackageSpec] {
                         version: "dict@dab3fe35".to_owned(),
                         kind: PackageFileKind::Plain,
                         inner: Vec::new(),
+                        only_inner: false,
                     },
                 ],
             },
@@ -204,10 +280,10 @@ pub fn manifest() -> &'static [PackageSpec] {
     })
 }
 
-/// 预览插件包：kit 引擎 tgz + Carlito/Caladea 四体 + 许可证原文。
+/// 预览插件包：kit 引擎 tgz + Carlito/Caladea/Liberation 字体与许可证原文。
 ///
-/// Liberation 2.1.5 的钉来源还没定（官方 tag 里没有 .ttf、release 没有资产），
-/// 来源定了再补四体和 OFL.txt，不猜 URL；缺的替身由 kit 的 FONT_FALLBACKS 兜底。
+/// Liberation 2.1.5 从官方 release 正文附件取；tarball 里另带 README 等文档，
+/// 只落 12 个 ttf 和 LICENSE。
 fn office_preview_spec() -> PackageSpec {
     let inner: Vec<PackageInnerFile> =
         serde_json::from_str(include_str!("installer_office_preview_inner.json"))
@@ -221,6 +297,7 @@ fn office_preview_spec() -> PackageSpec {
         version: "kit@0.2.4".to_owned(),
         kind: PackageFileKind::Tgz,
         inner,
+        only_inner: false,
     }];
     let mut font_bytes = 0_u64;
     for pin in FONT_PINS {
@@ -236,6 +313,7 @@ fn office_preview_spec() -> PackageSpec {
             version: font_version.clone(),
             kind: PackageFileKind::Plain,
             inner: Vec::new(),
+            only_inner: false,
         });
     }
     for (path, name, size, sha256) in FONT_LICENSES {
@@ -248,20 +326,41 @@ fn office_preview_spec() -> PackageSpec {
             version: font_version.clone(),
             kind: PackageFileKind::Plain,
             inner: Vec::new(),
+            only_inner: false,
         });
     }
+    let liberation_inner: Vec<PackageInnerFile> = LIBERATION_FONTS
+        .iter()
+        .map(|(name, sha256)| PackageInnerFile {
+            target: (*name).to_owned(),
+            sha256: (*sha256).to_owned(),
+        })
+        .collect();
+    files.push(PackageFile {
+        url: LIBERATION_TGZ_URL.to_owned(),
+        sha256: LIBERATION_TGZ_SHA256.to_owned(),
+        size: LIBERATION_TGZ_BYTES,
+        target: "pack/fonts/liberation".to_owned(),
+        version: "liberation@2.1.5".to_owned(),
+        kind: PackageFileKind::Tgz,
+        inner: liberation_inner,
+        only_inner: true,
+    });
     PackageSpec {
         id: "office-preview".to_owned(),
         name: "Office 预览插件包".to_owned(),
-        version: format!("kit@0.2.4 + carlito/caladea@{}", &FONTS_COMMIT[..8]),
+        version: format!(
+            "kit@0.2.4 + carlito/caladea@{} + liberation@2.1.5",
+            &FONTS_COMMIT[..8]
+        ),
         purpose: "把 Word、Excel、PowerPoint 转成 PDF 照原样预览；生成后出图自检，只读。"
             .to_owned(),
         source: format!(
-            "npm @deepseek-ai/libreoffice-kit-darwin-arm64@0.2.4（MPL-2.0）；Google Fonts carlito、caladea@{FONTS_COMMIT}（OFL-1.1）"
+            "npm @deepseek-ai/libreoffice-kit-darwin-arm64@0.2.4（MPL-2.0）；Google Fonts carlito、caladea@{FONTS_COMMIT}（OFL-1.1）；GitHub liberationfonts/liberation-fonts 2.1.5 release 附件（OFL-1.1）"
         ),
         license: "MPL-2.0 + OFL-1.1".to_owned(),
-        total_bytes: KIT_TGZ_BYTES + font_bytes,
-        unpacked_bytes: KIT_UNPACKED_BYTES + font_bytes,
+        total_bytes: KIT_TGZ_BYTES + font_bytes + LIBERATION_TGZ_BYTES,
+        unpacked_bytes: KIT_UNPACKED_BYTES + font_bytes + LIBERATION_UNPACKED_BYTES,
         files,
     }
 }
@@ -547,7 +646,7 @@ async fn install_into(
         }
         let target = stage.join(&file.target);
         if file.kind == PackageFileKind::Tgz {
-            unpack_tgz(&bytes, &target, &file.inner)?;
+            unpack_tgz(&bytes, &target, &file.inner, file.only_inner)?;
         } else {
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -616,10 +715,20 @@ const MAX_TGZ_UNPACKED_BYTES: u64 = 1 << 30;
 
 /// 把 tgz 解到 `dest` 目录，只留单根目录里的内容，保留普通文件权限位。
 /// 解完按 `expected` 逐文件核 sha256；失败由调用方当整包失败，不落最终目录。
-fn unpack_tgz(bytes: &[u8], dest: &Path, expected: &[PackageInnerFile]) -> Result<(), String> {
+/// `only_inner` 为真时只落清单列出的文件，tarball 里其它文档不写盘。
+fn unpack_tgz(
+    bytes: &[u8],
+    dest: &Path,
+    expected: &[PackageInnerFile],
+    only_inner: bool,
+) -> Result<(), String> {
     if expected.is_empty() {
         return Err("tgz 清单没有内层 sha256".to_owned());
     }
+    let expected_files: std::collections::BTreeSet<PathBuf> = expected
+        .iter()
+        .map(|inner| PathBuf::from(&inner.target))
+        .collect();
     let decoder = flate2::read::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
     let entries = archive
@@ -650,6 +759,9 @@ fn unpack_tgz(bytes: &[u8], dest: &Path, expected: &[PackageInnerFile]) -> Resul
             .into_owned();
         let relative = strip_single_root(&path, &mut root)?;
         if relative.as_os_str().is_empty() {
+            continue;
+        }
+        if only_inner && !expected_files.contains(&relative) {
             continue;
         }
         let target = dest.join(&relative);
@@ -708,11 +820,7 @@ fn unpack_tgz(bytes: &[u8], dest: &Path, expected: &[PackageInnerFile]) -> Resul
             return Err(format!("tgz 内层 sha256 不符：{}", inner.target));
         }
     }
-    // 逐文件核对：解出来的普通文件必须和内层清单一一对应，多一个少一个都不收。
-    let expected_files: std::collections::BTreeSet<PathBuf> = expected
-        .iter()
-        .map(|inner| PathBuf::from(&inner.target))
-        .collect();
+    // 逐文件核对：严格模式下解出来的普通文件必须和内层清单一一对应，多一个少一个都不收。
     if extracted != expected_files {
         return Err(format!(
             "tgz 内层清单和实际文件不一致：清单 {} 个，解开 {} 个",
@@ -914,6 +1022,7 @@ mod tests {
                 version: "v1".to_owned(),
                 kind: PackageFileKind::Plain,
                 inner: Vec::new(),
+                only_inner: false,
             }],
         }
     }
@@ -1004,11 +1113,25 @@ mod tests {
         out
     }
 
+    fn walk_files(dir: &Path, count: &mut usize, total: &mut u64) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                walk_files(&entry.path(), count, total);
+            } else {
+                *count += 1;
+                *total += meta.len();
+            }
+        }
+    }
+
     fn tgz_spec(
         server: &MockServer,
         body: &[u8],
         sha: &str,
         inner: Vec<PackageInnerFile>,
+        only_inner: bool,
     ) -> PackageSpec {
         PackageSpec {
             id: "test-tgz".to_owned(),
@@ -1027,6 +1150,7 @@ mod tests {
                 version: "v1".to_owned(),
                 kind: PackageFileKind::Tgz,
                 inner,
+                only_inner,
             }],
         }
     }
@@ -1052,7 +1176,7 @@ mod tests {
                 sha256: hex(digest(&SHA256, license).as_ref()),
             },
         ];
-        let spec = tgz_spec(&server, &body, &sha, inner);
+        let spec = tgz_spec(&server, &body, &sha, inner, false);
         let dir = tempfile::tempdir().unwrap();
         let installer = Installer::new(dir.path().to_path_buf());
         installer.install_spec(&spec).await.expect("tgz 安装");
@@ -1082,7 +1206,7 @@ mod tests {
             target: "bin/dsoffice".to_owned(),
             sha256: "00".repeat(32),
         }];
-        let spec = tgz_spec(&server, &body, &sha, inner);
+        let spec = tgz_spec(&server, &body, &sha, inner, false);
         let dir = tempfile::tempdir().unwrap();
         let installer = Installer::new(dir.path().to_path_buf());
         let error = installer
@@ -1112,19 +1236,6 @@ mod tests {
         let Ok(path) = std::env::var("AIOS_KIT_TGZ") else {
             return;
         };
-        fn walk(dir: &Path, count: &mut usize, total: &mut u64) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let entry = entry.unwrap();
-                let meta = entry.metadata().unwrap();
-                if meta.is_dir() {
-                    walk(&entry.path(), count, total);
-                } else {
-                    *count += 1;
-                    *total += meta.len();
-                }
-            }
-        }
-
         let bytes = std::fs::read(path).expect("读 kit tgz");
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("kit");
@@ -1135,7 +1246,7 @@ mod tests {
             .expect("kit 文件")
             .inner;
         assert_eq!(expected.len(), 812);
-        unpack_tgz(&bytes, &dest, &expected).expect("解真 kit 包");
+        unpack_tgz(&bytes, &dest, &expected, false).expect("解真 kit 包");
         let bin = dest.join("bin/dsoffice");
         assert_eq!(
             std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
@@ -1143,7 +1254,7 @@ mod tests {
         );
         let mut count = 0_usize;
         let mut total = 0_u64;
-        walk(&dest, &mut count, &mut total);
+        walk_files(&dest, &mut count, &mut total);
         assert_eq!(count, 812);
         assert_eq!(total, 161_395_852);
     }
@@ -1157,22 +1268,145 @@ mod tests {
             target: "bin/dsoffice".to_owned(),
             sha256: hex(digest(&SHA256, b"x").as_ref()),
         }];
-        let error = unpack_tgz(&body, &dest, &expected).expect_err("多出文件");
+        let error = unpack_tgz(&body, &dest, &expected, false).expect_err("多出文件");
         assert!(error.contains("清单和实际文件不一致"), "{error}");
+    }
+
+    #[test]
+    fn tgz_only_inner_skips_bundled_docs_and_checks_listed_files() {
+        let font = b"ttf";
+        let license = b"OFL";
+        let body = tgz_bytes(&[
+            ("LiberationSans-Regular.ttf", font, 0o644),
+            ("LICENSE", license, 0o644),
+            ("README.md", b"docs", 0o644),
+        ]);
+        let expected = vec![
+            PackageInnerFile {
+                target: "LiberationSans-Regular.ttf".to_owned(),
+                sha256: hex(digest(&SHA256, font).as_ref()),
+            },
+            PackageInnerFile {
+                target: "LICENSE".to_owned(),
+                sha256: hex(digest(&SHA256, license).as_ref()),
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("liberation");
+        unpack_tgz(&body, &dest, &expected, true).expect("只解字体和许可证");
+        assert!(dest.join("LiberationSans-Regular.ttf").is_file());
+        assert!(dest.join("LICENSE").is_file());
+        assert!(!dest.join("README.md").exists(), "README 不应落盘");
+    }
+
+    #[tokio::test]
+    async fn only_inner_install_skips_docs_and_lands_listed_files() {
+        let server = MockServer::start().await;
+        let font = b"ttf";
+        let license = b"OFL";
+        let body = tgz_bytes(&[
+            ("LiberationSans-Regular.ttf", font, 0o644),
+            ("LICENSE", license, 0o644),
+            ("README.md", b"docs", 0o644),
+        ]);
+        let sha = hex(digest(&SHA256, &body).as_ref());
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+        let inner = vec![
+            PackageInnerFile {
+                target: "LiberationSans-Regular.ttf".to_owned(),
+                sha256: hex(digest(&SHA256, font).as_ref()),
+            },
+            PackageInnerFile {
+                target: "LICENSE".to_owned(),
+                sha256: hex(digest(&SHA256, license).as_ref()),
+            },
+        ];
+        let spec = tgz_spec(&server, &body, &sha, inner, true);
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path().to_path_buf());
+        installer.install_spec(&spec).await.expect("tgz 安装");
+        let root = installer.version_root(&spec);
+        assert!(root.join("pack/kit/LiberationSans-Regular.ttf").is_file());
+        assert!(root.join("pack/kit/LICENSE").is_file());
+        assert!(!root.join("pack/kit/README.md").exists(), "README 不应落盘");
+        assert!(matches!(
+            installer.status_for_spec(&spec).state,
+            PackageState::Installed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_inner_sha_mismatch_leaves_no_final_dir() {
+        let server = MockServer::start().await;
+        let body = tgz_bytes(&[("LiberationSans-Regular.ttf", b"x", 0o644)]);
+        let sha = hex(digest(&SHA256, &body).as_ref());
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+        let inner = vec![PackageInnerFile {
+            target: "LiberationSans-Regular.ttf".to_owned(),
+            sha256: "00".repeat(32),
+        }];
+        let spec = tgz_spec(&server, &body, &sha, inner, true);
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path().to_path_buf());
+        let error = installer
+            .install_spec(&spec)
+            .await
+            .expect_err("内层 sha 不符");
+        assert!(error.contains("内层 sha256"), "{error}");
+        assert!(!installer.version_root(&spec).join("pack/kit").exists());
+        assert!(matches!(
+            installer.status_for_spec(&spec).state,
+            PackageState::Failed { .. }
+        ));
+    }
+
+    #[test]
+    #[ignore = "真包 2.4MB；AIOS_LIBERATION_TGZ 指本地 tgz 手动跑"]
+    fn real_liberation_tgz_unpacks_twelve_fonts_and_license() {
+        let Ok(path) = std::env::var("AIOS_LIBERATION_TGZ") else {
+            return;
+        };
+        let bytes = std::fs::read(path).expect("读 Liberation tgz");
+        let liberation = find("office-preview")
+            .unwrap()
+            .files
+            .iter()
+            .find(|file| file.target == "pack/fonts/liberation")
+            .expect("Liberation 在清单里");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("liberation");
+        unpack_tgz(&bytes, &dest, &liberation.inner, liberation.only_inner)
+            .expect("解真 Liberation 包");
+        let mut count = 0_usize;
+        let mut total = 0_u64;
+        walk_files(&dest, &mut count, &mut total);
+        assert_eq!(count, 13);
+        assert_eq!(total, LIBERATION_UNPACKED_BYTES);
+        assert!(dest.join("LICENSE").is_file());
+        assert!(!dest.join("README.md").exists(), "README 不应落盘");
     }
 
     #[test]
     fn office_preview_manifest_pins_kit_fonts_and_licenses() {
         let spec = find("office-preview").expect("office-preview 在清单里");
-        assert_eq!(spec.total_bytes, 72_838_905);
-        assert_eq!(spec.unpacked_bytes, 164_472_141);
+        assert_eq!(spec.total_bytes, 75_223_913);
+        assert_eq!(spec.unpacked_bytes, 168_835_719);
         assert_eq!(spec.license, "MPL-2.0 + OFL-1.1");
+        assert!(spec.version.contains("liberation@2.1.5"));
+        assert!(spec.source.contains("liberation-fonts"));
         let kit = &spec.files[0];
         assert_eq!(kit.url, KIT_TGZ_URL);
         assert_eq!(kit.sha256, KIT_TGZ_SHA256);
         assert_eq!(kit.size, KIT_TGZ_BYTES);
         assert_eq!(kit.kind, PackageFileKind::Tgz);
         assert_eq!(kit.inner.len(), 812);
+        assert!(!kit.only_inner);
         assert_eq!(
             kit.inner
                 .iter()
@@ -1184,23 +1418,49 @@ mod tests {
             assert!(!target_escapes(&inner.target), "{}", inner.target);
             assert_eq!(inner.sha256.len(), 64);
         }
-        let fonts: Vec<_> = spec
+        let google_fonts: Vec<_> = spec
             .files
             .iter()
-            .filter(|file| file.target.starts_with("pack/fonts/"))
-            .collect();
-        assert_eq!(fonts.len(), 10, "四体两套 + 两份许可证");
-        for file in fonts {
-            assert_eq!(file.sha256.len(), 64);
-            assert!(
+            .filter(|file| {
                 file.url
                     .starts_with("https://raw.githubusercontent.com/google/fonts/")
-                    && file.url.contains(FONTS_COMMIT),
-                "{}",
-                file.url
-            );
+            })
+            .collect();
+        assert_eq!(google_fonts.len(), 10, "四体两套 + 两份许可证");
+        for file in &google_fonts {
+            assert_eq!(file.sha256.len(), 64);
+            assert!(file.url.contains(FONTS_COMMIT), "{}", file.url);
             assert!(file.size > 0);
         }
+        let liberation = spec
+            .files
+            .iter()
+            .find(|file| file.target == "pack/fonts/liberation")
+            .expect("Liberation 在清单里");
+        assert_eq!(liberation.url, LIBERATION_TGZ_URL);
+        assert_eq!(liberation.sha256, LIBERATION_TGZ_SHA256);
+        assert_eq!(liberation.size, LIBERATION_TGZ_BYTES);
+        assert_eq!(liberation.kind, PackageFileKind::Tgz);
+        assert!(liberation.only_inner);
+        assert_eq!(liberation.inner.len(), 13);
+        assert_eq!(
+            liberation
+                .inner
+                .iter()
+                .filter(|file| file.target.ends_with(".ttf"))
+                .count(),
+            12
+        );
+        assert!(liberation.inner.iter().any(|file| file.target == "LICENSE"));
+        for inner in &liberation.inner {
+            assert!(!target_escapes(&inner.target), "{}", inner.target);
+            assert_eq!(inner.sha256.len(), 64);
+        }
+        let google_font_bytes = google_fonts.iter().map(|file| file.size).sum::<u64>();
+        assert_eq!(
+            spec.unpacked_bytes,
+            KIT_UNPACKED_BYTES + google_font_bytes + LIBERATION_UNPACKED_BYTES
+        );
         assert_eq!(
             spec.files.iter().map(|file| file.size).sum::<u64>(),
             spec.total_bytes
@@ -1240,6 +1500,7 @@ mod tests {
                     version: "v1".to_owned(),
                     kind: PackageFileKind::Plain,
                     inner: Vec::new(),
+                    only_inner: false,
                 },
                 PackageFile {
                     url: format!("{}/b.bin", server.uri()),
@@ -1249,6 +1510,7 @@ mod tests {
                     version: "v1".to_owned(),
                     kind: PackageFileKind::Plain,
                     inner: Vec::new(),
+                    only_inner: false,
                 },
             ],
         };

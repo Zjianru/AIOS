@@ -134,7 +134,7 @@ async fn package_uninstall_pushes_status_with_manifest_fields() {
     assert_eq!(event.data["state"], "not-installed");
     assert_eq!(event.data["name"], "Office 预览插件包");
     assert_eq!(event.data["license"], "MPL-2.0 + OFL-1.1");
-    assert_eq!(event.data["unpackedBytes"], 164_472_141_u64);
-    assert_eq!(event.data["totalBytes"], 72_838_905_u64);
+    assert_eq!(event.data["unpackedBytes"], 168_835_719_u64);
+    assert_eq!(event.data["totalBytes"], 75_223_913_u64);
     host.shutdown().await;
 }

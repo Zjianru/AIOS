@@ -368,6 +368,7 @@ mod tests {
                 version: "v-test".to_owned(),
                 kind: crate::installer::PackageFileKind::Plain,
                 inner: Vec::new(),
+                only_inner: false,
             }],
         };
         let dir = tempfile::tempdir().unwrap();
