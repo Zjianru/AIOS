@@ -443,6 +443,8 @@ async fn a_graph_confirmation_card_shows_who_does_each_step() {
     assert!(rendered.contains("谁做：小禾"), "{rendered}");
     assert!(rendered.contains("1. 第一步"), "{rendered}");
     assert!(rendered.contains("2. 第二步"), "{rendered}");
+    // 这一轮 Kind 还在收尾时测试就结束了会报 leaky；等它把第二段脚本跑完。
+    crate::common::wait_turns(&fixture.host, fixture.data(), 1).await;
 }
 
 /// 同一件任务被接着做（新 Attempt）时，用改档后的当前版；旧 Attempt 仍记旧版。
