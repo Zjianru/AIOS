@@ -799,6 +799,7 @@ export function TryAgainDialog({
               const accepted = await sendToKind(
                 '试岗：让' + name + '把「' + work.title + '」按原来的要求和 DoD 再做一遍' +
                   '（原任务 id：' + work.taskId + '；角色 id：' + role.id + '）。' +
+                  '原要求：' + work.requirement + '。DoD：' + work.dod + '。' +
                   '结果进它的履历；做完跟原来那件对比一下，把差别说给我听。',
                 'role:' + role.id + ':try-again',
                 '团队 › ' + name + ' › 试岗',

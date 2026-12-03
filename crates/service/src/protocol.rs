@@ -3958,6 +3958,12 @@ pub struct TeamRoleWorkView {
     /// 流程「X」› 某一步；任务来源字段还没接时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub where_text: Option<String>,
+    /// 派这件活时的要求原文；试岗重做要按它再派一次。
+    #[serde(default)]
+    pub requirement: String,
+    /// 派这件活时的 DoD 原文。
+    #[serde(default)]
+    pub dod: String,
 }
 
 /// 档案概况的三个数；和履历同一份派生。

@@ -575,6 +575,8 @@ async fn role_profile_derives_history_words_and_stats_from_role_tasks() {
     assert_eq!(bounced.gives, "三家的价格和来源");
     assert_eq!(bounced.why.as_deref(), Some("没比内存占用"));
     assert_eq!(bounced.at, 2_120, "打回时间记判定时间");
+    assert_eq!(bounced.requirement, "把资料核对完");
+    assert_eq!(bounced.dod, "有结论和出处");
     assert_eq!(role_view.stats.done, 1);
     assert_eq!(role_view.stats.delivered, 0);
     assert_eq!(role_view.stats.bounced, 1);

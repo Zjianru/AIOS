@@ -23,4 +23,12 @@ why?: string | null,
 /**
  * 流程「X」› 某一步；任务来源字段还没接时为空。
  */
-whereText?: string | null, };
+whereText?: string | null,
+/**
+ * 派这件活时的要求原文；试岗重做要按它再派一次。
+ */
+requirement: string,
+/**
+ * 派这件活时的 DoD 原文。
+ */
+dod: string, };

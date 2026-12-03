@@ -508,6 +508,15 @@ test('聊聊关掉就结束、不建任务；试岗重做最近一件进履历',
     await expect(dialog).toContainText('核对竞品定价');
     await dialog.locator('[data-kind="role-try-again-submit"]').click();
 
+    // 送出去的那句话带着原要求和 DoD，Kind 才有得比、有得照。
+    await page.goto(
+      fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind',
+    );
+    await expect(page.getByText('原要求：把三家竞品的公开定价核对完').first()).toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(page.getByText('DoD：三家的价格和来源都在').first()).toBeVisible();
+
     await expect.poll(async () => {
       const tasks = await workTasks(request, fixture);
       return tasks.find((task) => task.title === '重做：核对竞品定价')?.latest?.summary ?? 'missing';

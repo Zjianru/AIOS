@@ -193,6 +193,8 @@ fn work_of(
         why,
         // 流程 id@版本 › 步骤 id 的任务来源字段还没接；这里不编，页面留出位置。
         where_text: None,
+        requirement: task.requirement.clone(),
+        dod: task.dod.clone(),
     }))
 }
 
