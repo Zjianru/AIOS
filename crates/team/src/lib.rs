@@ -14,7 +14,7 @@ mod store;
 pub use error::TeamError;
 pub use model::{
     ChangeRecord, DecidedBy, ExperienceRef, KnowledgeMode, KnowledgeRef, NewRole,
-    ROLE_SCHEMA_VERSION, Role, RoleModel, RoleProfile, RoleStatus, RoleUpdate, RoleVersion,
-    TEAM_DB_FILE, WriteReceipt, palette_color,
+    ROLE_SCHEMA_VERSION, Role, RoleDraft, RoleModel, RoleProfile, RoleStatus, RoleUpdate,
+    RoleVersion, TEAM_DB_FILE, WriteReceipt, palette_color,
 };
 pub use store::{RoleStore, SCHEMA_VERSION};

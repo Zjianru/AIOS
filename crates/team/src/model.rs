@@ -283,6 +283,16 @@ pub struct RoleUpdate {
     pub change: ChangeRecord,
 }
 
+/// 试岗草稿：还没入职，不是正式版本，也不进名册。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleDraft {
+    pub role_id: String,
+    pub profile: RoleProfile,
+    /// 用户的原话，入职时写进第 1 版的「为什么」。
+    pub reason: String,
+    pub created_at: i64,
+}
+
 /// 一次写入的回执；同一个请求号读回同一份。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteReceipt {

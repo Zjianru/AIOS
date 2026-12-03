@@ -10,12 +10,12 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::TeamError;
 use crate::model::{
-    ChangeRecord, NewRole, ROLE_SCHEMA_VERSION, Role, RoleProfile, RoleStatus, RoleUpdate,
-    RoleVersion, WriteReceipt,
+    ChangeRecord, NewRole, ROLE_SCHEMA_VERSION, Role, RoleDraft, RoleProfile, RoleStatus,
+    RoleUpdate, RoleVersion, WriteReceipt,
 };
 
-/// 角色库 schema 版本；加字段/表时升。
-pub const SCHEMA_VERSION: u64 = 1;
+/// 角色库 schema 版本；加字段/表时升。2 = T110.2 试岗草稿表。
+pub const SCHEMA_VERSION: u64 = 2;
 const SCHEMA_KEY: &str = "schema_version";
 
 const CREATE_TABLES: &str = "
@@ -37,6 +37,12 @@ const CREATE_TABLES: &str = "
         change TEXT NOT NULL,
         created_at INTEGER NOT NULL,
         PRIMARY KEY (role_id, version)
+    );
+    CREATE TABLE IF NOT EXISTS role_draft (
+        role_id TEXT PRIMARY KEY,
+        profile TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS write_receipt (
         request_id TEXT PRIMARY KEY,
@@ -80,6 +86,13 @@ impl RoleStore {
                         found,
                         supported: SCHEMA_VERSION,
                     });
+                }
+                if found < SCHEMA_VERSION {
+                    // 只加表/加列的低版本：表已由 CREATE_TABLES 补齐，记下新版本。
+                    conn.execute(
+                        "UPDATE kv SET value = ?1 WHERE key = ?2",
+                        params![encode(SCHEMA_VERSION)?, SCHEMA_KEY],
+                    )?;
                 }
             }
         }
@@ -147,6 +160,165 @@ impl RoleStore {
         })
     }
 
+    /// 先试岗：写一个草稿角色（状态 probation、没有正式版本）；草稿不进名册。
+    ///
+    /// 任务把草稿快照抄进自己的行里，所以草稿之后入职或丢掉都不影响已派的活。
+    pub fn start_probation(
+        &self,
+        request_id: &str,
+        new: NewRole,
+        at: i64,
+    ) -> Result<WriteReceipt, TeamError> {
+        let request_id = checked_request_id(request_id)?;
+        let reason = new.reason.trim();
+        if reason.is_empty() {
+            return Err(TeamError::Invalid("试岗要写用户的原话".to_owned()));
+        }
+        let project_id = new
+            .project_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        let profile = new.profile.normalize()?;
+        let payload = encode(serde_json::json!({
+            "kind": "probation",
+            "projectId": project_id,
+            "profile": profile,
+            "reason": reason,
+        }))?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((action, existing, receipt)) = receipt_in(&tx, request_id)? {
+            if action != "probation" || existing != payload {
+                return Err(TeamError::RequestConflict(request_id.to_owned()));
+            }
+            tx.commit()?;
+            return Ok(receipt);
+        }
+        let role_id = format!("role-{}", uuid::Uuid::new_v4());
+        tx.execute(
+            "INSERT INTO role (id, status, project_id, current_version, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+            params![role_id, RoleStatus::Probation.as_str(), project_id, at],
+        )?;
+        tx.execute(
+            "INSERT INTO role_draft (role_id, profile, reason, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![role_id, encode(&profile)?, reason, at],
+        )?;
+        insert_receipt(&tx, request_id, "probation", &payload, &role_id, 0, at)?;
+        tx.commit()?;
+        Ok(WriteReceipt {
+            request_id: request_id.to_owned(),
+            action: "probation".to_owned(),
+            role_id,
+            version: 0,
+            created_at: at,
+        })
+    }
+
+    /// 试岗成功：草稿写正式第 1 版，状态转在职；草稿行删掉。
+    pub fn onboard_draft(
+        &self,
+        request_id: &str,
+        role_id: &str,
+        at: i64,
+    ) -> Result<WriteReceipt, TeamError> {
+        let request_id = checked_request_id(request_id)?;
+        let payload = encode(serde_json::json!({
+            "kind": "onboard-draft",
+            "roleId": role_id,
+        }))?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((action, existing, receipt)) = receipt_in(&tx, request_id)? {
+            if action != "onboard-draft" || existing != payload {
+                return Err(TeamError::RequestConflict(request_id.to_owned()));
+            }
+            tx.commit()?;
+            return Ok(receipt);
+        }
+        let role = role_in(&tx, role_id)?.ok_or_else(|| TeamError::NotFound(role_id.to_owned()))?;
+        if role.status != RoleStatus::Probation || role.current_version != 0 {
+            return Err(TeamError::Invalid(format!(
+                "「{role_id}」不在试岗状态，不能按草稿入职"
+            )));
+        }
+        let draft = draft_in(&tx, role_id)?
+            .ok_or_else(|| TeamError::Invalid(format!("「{role_id}」的试岗草稿不在了")))?;
+        let change = ChangeRecord {
+            summary: "入职".to_owned(),
+            reason: draft.reason.clone(),
+            decided_by: crate::DecidedBy::Onboarding,
+        };
+        insert_version(&tx, role_id, 1, &draft.profile, &change, at)?;
+        tx.execute(
+            "UPDATE role SET status = ?1, current_version = 1, updated_at = ?2 WHERE id = ?3",
+            params![RoleStatus::Active.as_str(), at, role_id],
+        )?;
+        tx.execute(
+            "DELETE FROM role_draft WHERE role_id = ?1",
+            params![role_id],
+        )?;
+        insert_receipt(&tx, request_id, "onboard-draft", &payload, role_id, 1, at)?;
+        tx.commit()?;
+        Ok(WriteReceipt {
+            request_id: request_id.to_owned(),
+            action: "onboard-draft".to_owned(),
+            role_id: role_id.to_owned(),
+            version: 1,
+            created_at: at,
+        })
+    }
+
+    /// 试岗不要了：草稿和角色行一起丢，不进名册、不留正式版本。
+    pub fn discard_draft(
+        &self,
+        request_id: &str,
+        role_id: &str,
+        at: i64,
+    ) -> Result<WriteReceipt, TeamError> {
+        let request_id = checked_request_id(request_id)?;
+        let payload = encode(serde_json::json!({
+            "kind": "discard-draft",
+            "roleId": role_id,
+        }))?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((action, existing, receipt)) = receipt_in(&tx, request_id)? {
+            if action != "discard-draft" || existing != payload {
+                return Err(TeamError::RequestConflict(request_id.to_owned()));
+            }
+            tx.commit()?;
+            return Ok(receipt);
+        }
+        let role = role_in(&tx, role_id)?.ok_or_else(|| TeamError::NotFound(role_id.to_owned()))?;
+        if role.status != RoleStatus::Probation {
+            return Err(TeamError::Invalid(format!(
+                "「{role_id}」不是试岗草稿，不能这样丢掉"
+            )));
+        }
+        tx.execute(
+            "DELETE FROM role_draft WHERE role_id = ?1",
+            params![role_id],
+        )?;
+        tx.execute("DELETE FROM role WHERE id = ?1", params![role_id])?;
+        insert_receipt(&tx, request_id, "discard-draft", &payload, role_id, 0, at)?;
+        tx.commit()?;
+        Ok(WriteReceipt {
+            request_id: request_id.to_owned(),
+            action: "discard-draft".to_owned(),
+            role_id: role_id.to_owned(),
+            version: 0,
+            created_at: at,
+        })
+    }
+
+    /// 一个试岗草稿；没有就 None。
+    pub fn draft(&self, role_id: &str) -> Result<Option<RoleDraft>, TeamError> {
+        let conn = self.lock()?;
+        draft_in(&conn, role_id)
+    }
+
     /// 改一版：先核期望版本；过期的写入拒绝，正式版本保持原样。
     pub fn update(
         &self,
@@ -212,9 +384,10 @@ impl RoleStore {
     /// 全部角色（名册用）；按入职时间、id 排。
     pub fn list(&self) -> Result<Vec<Role>, TeamError> {
         let conn = self.lock()?;
+        // 名册只有入职/停用的人；试岗草稿不进名册。
         let mut statement = conn.prepare(
             "SELECT id, status, project_id, current_version, created_at, updated_at
-             FROM role ORDER BY created_at, id",
+             FROM role WHERE status != 'probation' ORDER BY created_at, id",
         )?;
         let rows = statement.query_map([], role_from_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -339,6 +512,30 @@ fn receipt_in(
         )
         .optional()?;
     Ok(row)
+}
+
+fn draft_in(conn: &Connection, role_id: &str) -> Result<Option<RoleDraft>, TeamError> {
+    conn.query_row(
+        "SELECT role_id, profile, reason, created_at FROM role_draft WHERE role_id = ?1",
+        params![role_id],
+        |row| {
+            let profile: String = row.get(1)?;
+            Ok(RoleDraft {
+                role_id: row.get(0)?,
+                profile: serde_json::from_str(&profile).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
+                reason: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(TeamError::from)
 }
 
 fn role_in(conn: &Connection, role_id: &str) -> Result<Option<Role>, TeamError> {
