@@ -26,7 +26,7 @@ const PREVIEW_LIMIT: u64 = 256 * 1024;
 
 /// 能力「谁在用」里的 heldBy：Kind 自带的 aios-* 技能、默认角色带的 investigator。
 /// 不另存，和能力库同一份（D129）；步骤候选和「给角色配上」要按它排除。
-fn held_by(skill_id: &str) -> Option<String> {
+pub(crate) fn held_by(skill_id: &str) -> Option<String> {
     if skill_id == "investigator" {
         return Some("默认角色".to_owned());
     }
@@ -45,6 +45,7 @@ impl RootHost {
         _request: SkillListRequest,
     ) -> Result<SkillListResponse, ServiceError> {
         let store = self.skill_store()?;
+        let used_by = crate::skill_used_by::index(&self.options.data_dir)?;
         let mut skills = Vec::new();
         for origin in store.list_origins()? {
             let copies = u32::try_from(store.list_copies(&origin.id)?.len()).unwrap_or(u32::MAX);
@@ -60,6 +61,7 @@ impl RootHost {
                 returned: usage.returned,
                 has_upstream: store.pending_upstream(&origin.id)?.is_some(),
                 held_by: held_by(&origin.id),
+                used_by: used_by.get(&origin.id),
             });
         }
         Ok(SkillListResponse { skills })
@@ -139,15 +141,22 @@ impl RootHost {
                 })
                 .collect(),
         });
+        let used_by = crate::skill_used_by::index(&self.options.data_dir)?;
         let acts = store.acts(&owner, version)?;
+        // 角色名每次从角色库现查（改名显示新名）；库文件不在就照 id，不影响能力页。
+        let team_db = self.options.data_dir.join(team::TEAM_DB_FILE);
+        let roles = team_db
+            .exists()
+            .then(|| team::RoleStore::open(&team_db).ok())
+            .flatten();
         let recent_uses = match self.task_runtime() {
             Some(runtime) => crate::skill_recent::recent_uses(
                 &store,
                 runtime.store(),
                 self.projects().map(std::convert::AsRef::as_ref),
+                roles.as_ref(),
                 &origin.id,
-            )
-            .map_err(skill_error)?,
+            )?,
             None => Vec::new(),
         };
         let opens = tools::bundled_skills()
@@ -200,6 +209,7 @@ impl RootHost {
                 rejected_acts: acts.rejected_count,
                 recent_uses,
                 held_by: held_by(&origin.id),
+                used_by: used_by.get(&origin.id),
             },
         })
     }

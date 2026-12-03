@@ -126,6 +126,7 @@ mod skill_read;
 mod skill_recent;
 mod skill_upstream;
 mod skill_usage;
+mod skill_used_by;
 mod skill_write;
 pub(crate) mod snapshot;
 mod status;

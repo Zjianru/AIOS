@@ -7,10 +7,15 @@ import type { SkillStatsView } from "./SkillStatsView";
 import type { SkillUpstreamDecisionView } from "./SkillUpstreamDecisionView";
 import type { SkillUpstreamView } from "./SkillUpstreamView";
 import type { SkillUseView } from "./SkillUseView";
+import type { SkillUsedByView } from "./SkillUsedByView";
 import type { SkillVersionUsageView } from "./SkillVersionUsageView";
 
 export type SkillReadView = { id: string, name: string, place: string, version: number, versionLabel: string, sourceKind: string, managed: boolean, wholeHash: string, entryFile?: string | null, when: string, note?: ObjectNoteView | null, stats: SkillStatsView, opens: Array<string>, files: Array<SkillFileEntryView>, missing: Array<string>, outside: Array<string>, copies: Array<SkillCopyView>, originVersions: Array<SkillVersionUsageView>, upstream?: SkillUpstreamView | null, upstreamDecision?: SkillUpstreamDecisionView | null, acts: Array<SkillActView>, rejectedActs: number, recentUses: Array<SkillUseView>,
 /**
  * Kind / 默认角色 自己用的；页面「给角色配上」和步骤候选都不列。
  */
-heldBy?: string | null, };
+heldBy?: string | null,
+/**
+ * 谁在用：角色当前版的技能 + 流程当前版的步骤技能，每次现算，不另存（D129）。
+ */
+usedBy: SkillUsedByView, };

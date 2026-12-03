@@ -76,7 +76,7 @@ impl QueryTool {
                     "topic": {
                         "type": "string",
                         "enum": ["settings", "connections", "models", "usage", "product", "calendar", "work", "project", "skill", "team", "flow"],
-                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream. team: the same roster the team page reads (list without id; one role with id) — status, project, current version and version chain; the role side also has joinedAt, works (履历), active (手上的事), stats and skillFacts (技能来源/用不了). id is the skill id, or the role id with topic=team, or the flow id with topic=flow. flow: the same flow facts the flow page reads (list without id; one flow with id) — name, source, draft/archived, current version and version chain, steps, role ids, skill ids, the thirteen checks, and what the flow can do (能做成的事)."
+                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream, plus heldBy and usedBy (roles by current version and flow steps by current version; derived, never stored). team: the same roster the team page reads (list without id; one role with id) — status, project, current version and version chain; the role side also has joinedAt, works (履历), active (手上的事), stats and skillFacts (技能来源/用不了). id is the skill id, or the role id with topic=team, or the flow id with topic=flow. flow: the same flow facts the flow page reads (list without id; one flow with id) — name, source, draft/archived, current version and version chain, steps, role ids, skill ids, the thirteen checks, and what the flow can do (能做成的事)."
                     },
                     "id": {"type": "string", "description": "Project id with topic=project, or skill id with topic=skill. Use ids from the fixed block / ability page; never invent one."}
                 },
@@ -150,6 +150,8 @@ impl QueryTool {
     fn skill(&self, id: Option<&str>) -> Result<Value, ToolFailure> {
         let store = crate::skill_read::open_skill_store(&self.data_dir)
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        let used_by = crate::skill_used_by::index(&self.data_dir)
+            .map_err(|error| ToolFailure::plain(error.to_string()))?;
         let Some(id) = id else {
             let mut rows = Vec::new();
             for origin in store
@@ -175,6 +177,8 @@ impl QueryTool {
                         .pending_upstream(&origin.id)
                         .map_err(|error| ToolFailure::plain(error.to_string()))?
                         .is_some(),
+                    "heldBy": crate::skill_read::held_by(&origin.id),
+                    "usedBy": used_by_json(&used_by.get(&origin.id)),
                 }));
             }
             return Ok(json!({ "skills": rows }));
@@ -259,6 +263,8 @@ impl QueryTool {
             })).collect::<Vec<_>>(),
             "rejectedActs": acts.rejected_count,
             "upstream": upstream_view,
+            "heldBy": crate::skill_read::held_by(&origin.id),
+            "usedBy": used_by_json(&used_by.get(&origin.id)),
         }))
     }
 
@@ -790,6 +796,11 @@ fn project_work(response: &WorkResponse, now_ms: i64) -> Value {
     })
 }
 
+/// 「谁在用」的 Kind 读法：和 skill-read 的 usedBy 同一份形状（camelCase）。
+fn used_by_json(used: &crate::protocol::SkillUsedByView) -> Value {
+    serde_json::to_value(used).unwrap_or(Value::Null)
+}
+
 fn skill_when(origin: &skillstore::Origin) -> String {
     if let Some(when) = origin.when_text.as_deref()
         && !when.trim().is_empty()
@@ -1246,6 +1257,59 @@ mod tests {
         )
         .unwrap();
         std::fs::write(skill.join("notes.md"), "notes\n").unwrap();
+        // 同一份「谁在用」：一个角色当前版配着 demo，一张流程当前版的一步也配着 demo。
+        let team_store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
+        team_store
+            .onboard(
+                "req-skill-query-role",
+                team::NewRole {
+                    project_id: None,
+                    profile: team::RoleProfile {
+                        name: "小禾".to_owned(),
+                        color: String::new(),
+                        summary: "核对资料".to_owned(),
+                        responsible: "负责核对".to_owned(),
+                        how: "先找一手来源".to_owned(),
+                        self_check: "每条有出处".to_owned(),
+                        not_do: "不编造".to_owned(),
+                        skills: vec!["demo".to_owned()],
+                        model: None,
+                        write_files: false,
+                        run_commands: false,
+                        knowledge: Vec::new(),
+                        experience: Vec::new(),
+                    },
+                    reason: "招一个核对资料的人".to_owned(),
+                },
+                1_000,
+            )
+            .unwrap();
+        let flow_store = flows::FlowStore::open(data.path().join(flows::FLOWS_DB_FILE)).unwrap();
+        let graph: flows::FlowGraph = serde_json::from_value(serde_json::json!({
+            "nodes": [
+                {"id": "start", "kind": "start", "name": "起点", "start": "manual", "goal": "核对", "goalBy": "kind"},
+                {"id": "a", "kind": "station", "name": "收集", "skills": ["demo"]},
+                {"id": "end", "kind": "end", "name": "终点", "result": [{"name": "结论"}]}
+            ],
+            "edges": [
+                {"id": "e1", "source": "start", "target": "a"},
+                {"id": "e2", "source": "a", "target": "end"}
+            ]
+        }))
+        .unwrap();
+        flow_store
+            .create(
+                "req-skill-query-flow",
+                flows::NewFlow {
+                    name: "定价流程".to_owned(),
+                    source_kind: flows::FlowSourceKind::User,
+                    source: "你建的".to_owned(),
+                    graph,
+                },
+                1_000,
+            )
+            .unwrap();
+
         let tool = QueryTool::new(data.path(), None);
         let context = ToolContext::with_session(
             data.path(),
@@ -1258,12 +1322,19 @@ mod tests {
             .find(|row| row["id"] == "demo")
             .expect("列表里有 demo");
         assert_eq!(demo["when"], "演示");
+        assert_eq!(demo["usedBy"]["roles"][0]["roleName"], "小禾");
+        assert_eq!(demo["usedBy"]["steps"][0]["flowName"], "定价流程");
+        assert_eq!(demo["usedBy"]["steps"][0]["stepName"], "收集");
         let one = tool.skill(Some("demo")).unwrap();
         assert_eq!(one["id"], "demo");
         assert_eq!(one["files"], 2);
         assert_eq!(one["stats"]["copies"], 0);
         assert!(one["acts"].as_array().unwrap().is_empty());
         assert!(one["upstream"].is_null());
+        assert_eq!(
+            one["usedBy"], demo["usedBy"],
+            "Kind 读的「谁在用」和列表同一份"
+        );
     }
 
     #[test]
