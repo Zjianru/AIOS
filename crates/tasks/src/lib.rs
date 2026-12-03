@@ -7,6 +7,9 @@
 mod usage_wait_tests;
 
 #[cfg(test)]
+mod role_tests;
+
+#[cfg(test)]
 mod origin_tests;
 
 #[cfg(test)]
@@ -51,5 +54,6 @@ pub use task::{
     NewInput, NewReport, NewSubtask, NewTask, ObjectNote, OutsideChange, ProgramGateOutcome,
     QuoteSource, RedLinePause, RedLineSettings, RedLineSettlement, Report, ReportOrigin,
     ReportState, RequirementVersion, RoundEnd, Run, SayOutcome, Task, TaskCancellation, TaskPolicy,
-    VerdictSource, VersionSource, Worktree, validate_gate_check_items, validate_gate_commands,
+    TaskRole, VerdictSource, VersionSource, Worktree, validate_gate_check_items,
+    validate_gate_commands,
 };
