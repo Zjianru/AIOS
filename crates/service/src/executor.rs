@@ -319,6 +319,8 @@ pub(crate) struct PreparedAttempt {
     model: model::DeepSeekConfig,
     credentials: Arc<dyn model::CredentialSource>,
     role: Option<crate::role_assembly::ResolvedRole>,
+    /// 这次 Attempt 记下的角色事实（id/用版/试岗草稿）；默认角色为空。
+    role_ref: Option<tasks::AttemptRole>,
     /// 任务工具 ∩ 角色开关；只收窄，不增加。
     tools: Vec<String>,
 }
@@ -577,6 +579,18 @@ impl TaskRuntime {
         let meta = crate::rules::attempt_meta(&self.data_dir);
         if let Err(error) = self.store.set_attempt_meta(task_id, attempt_id, Some(meta)) {
             eprintln!("任务 {task_id} 的规则版本没写进 Attempt：{error}");
+        }
+    }
+
+    /// 开跑时把这次解析到的角色用版写进 Attempt；失败只记日志，不挡开跑。
+    fn record_attempt_role(
+        &self,
+        task_id: &tasks::TaskId,
+        attempt_id: tasks::AttemptId,
+        role: Option<tasks::AttemptRole>,
+    ) {
+        if let Err(error) = self.store.set_attempt_role(task_id, attempt_id, role) {
+            eprintln!("任务 {task_id} 的角色用版没写进 Attempt：{error}");
         }
     }
 
@@ -1206,10 +1220,12 @@ impl TaskRuntime {
         request: TaskReadRequest,
     ) -> Result<TaskReadResponse, ServiceError> {
         let task = self.task(&request.task_id)?;
-        let attempt = task
-            .latest_attempt()
-            .filter(|attempt| attempt.conversation.is_some())
-            .cloned();
+        // 事件只从有会话的最近 Attempt 取；页头的报告/在跑/用版看真正的最近 Attempt
+        // （没开成会话的缺项 Attempt 也要能把「待安排」和原因显示出来）。
+        let latest_attempt = task.latest_attempt().cloned();
+        let attempt = latest_attempt
+            .clone()
+            .filter(|attempt| attempt.conversation.is_some());
         let (all, selected, last_seq) = match &attempt {
             Some(attempt) => {
                 let conversation = attempt.conversation.clone().expect("上面筛过");
@@ -1278,7 +1294,7 @@ impl TaskRuntime {
                 ..crate::stats::SessionStats::default()
             },
         };
-        let attempt_id = attempt.as_ref().map(|attempt| attempt.id);
+        let attempt_id = latest_attempt.as_ref().map(|attempt| attempt.id);
         let latest_report = attempt_id.and_then(|attempt_id| {
             task.reports
                 .iter()
@@ -1567,6 +1583,11 @@ impl TaskRuntime {
                 cwd: task.cwd.to_string_lossy().into_owned(),
                 write_scope: crate::result_cards::write_scope_display(&task),
                 bash: task.bash,
+                missing: task
+                    .missing
+                    .iter()
+                    .map(|item| item.as_str().to_owned())
+                    .collect(),
                 rules_version: task
                     .latest_attempt()
                     .and_then(|attempt| attempt.meta.as_ref())
@@ -1582,8 +1603,9 @@ impl TaskRuntime {
                     .map(|role| crate::protocol::TaskRoleView {
                         id: role.role_id.clone(),
                         name: role.name.clone(),
-                        version: role.version,
-                        draft: role.version.is_none(),
+                        // 最近一次接手实际用的那一版；还没开跑时看固定选版。
+                        version: task.role_version_in_use(),
+                        draft: role.snapshot.is_some(),
                     }),
                 model: task.model.model.clone(),
                 sees_images: {
@@ -3364,7 +3386,7 @@ impl TaskRuntime {
                 )));
             }
         };
-        let prepared = match self.prepare(task) {
+        let prepared = match self.prepare(task, None) {
             Ok(prepared) => prepared,
             Err(missing) => {
                 self.record_missing(task, missing);
@@ -3381,6 +3403,7 @@ impl TaskRuntime {
                 return Err(ResumeBlock::PackageMissing);
             }
         };
+        self.record_attempt_role(&task.id, attempt_id, prepared.role_ref.clone());
         if self.shutting_down.load(Ordering::SeqCst) {
             best_effort(
                 "关机时没开的 Attempt 没收尾",
@@ -3770,6 +3793,8 @@ impl TaskRuntime {
             };
             self.record_attempt_trace(&task, attempt_id, &trigger);
             self.record_attempt_rules(&task.id, attempt_id);
+            // 检查/门任务不派角色（只读检查不许指派）；这里明确记空，和任务记录一致。
+            self.record_attempt_role(&task.id, attempt_id, None);
             let root = self
                 .data_dir
                 .join("gate-checks")
@@ -3804,7 +3829,7 @@ impl TaskRuntime {
                 self.finish_or_fail(&claim, Ok(()));
                 return false;
             };
-            let prepared = match self.prepare(&task) {
+            let prepared = match self.prepare(&task, None) {
                 Ok(prepared) => prepared,
                 Err(missing) => {
                     self.record_missing(&task, missing);
@@ -3841,6 +3866,8 @@ impl TaskRuntime {
             };
             self.record_attempt_trace(&task, attempt_id, &trigger);
             self.record_attempt_rules(&task.id, attempt_id);
+            // 检查/门任务不派角色（只读检查不许指派）；这里明确记空，和任务记录一致。
+            self.record_attempt_role(&task.id, attempt_id, None);
             let root = self
                 .data_dir
                 .join("gate-checks")
@@ -3870,7 +3897,7 @@ impl TaskRuntime {
             // 席位留到核验会话结束（报告/轮次结束释放）；检查跑完但开不出会话时由 runner 释放。
             return true;
         }
-        let prepared = match self.prepare(&task) {
+        let prepared = match self.prepare(&task, None) {
             Ok(prepared) => prepared,
             Err(missing) => {
                 self.record_missing(&task, missing);
@@ -3934,6 +3961,7 @@ impl TaskRuntime {
             };
         let attempt_trace = self.record_attempt_trace(&task, attempt_id, &trigger);
         self.record_attempt_rules(&task.id, attempt_id);
+        self.record_attempt_role(&task.id, attempt_id, prepared.role_ref.clone());
         // 任务开始拍一次影子快照（只读任务没有根，返回空）；失败照实记，不挡开跑。
         if let Err(error) = crate::snapshot::begin(&self.data_dir, &task) {
             eprintln!("任务 {} 的开始快照没拍成：{error}", task.id);
@@ -4194,17 +4222,27 @@ impl TaskRuntime {
         }
     }
 
-    /// 起跑前的任务包检查：解析角色这一版、收紧工具、算出模型；缺项时返回缺的每一项。
-    fn prepare(&self, task: &Task) -> Result<PreparedAttempt, Vec<MissingItem>> {
+    /// 起跑前的任务包检查：解析这次接手的角色用版、收紧工具、算出模型；缺项时返回缺的每一项。
+    ///
+    /// 新 Attempt 传 None：按当前有效版本（或用户固定选版）解析；同一个 Attempt 的
+    /// 后续调用传它的 Attempt：只按记下的那一版，不再看当前版（D26）。
+    fn prepare(
+        &self,
+        task: &Task,
+        attempt: Option<&Attempt>,
+    ) -> Result<PreparedAttempt, Vec<MissingItem>> {
         // 默认角色的 skill、规则和账本（写「无」）是编进本 crate 的常量：缺了是产品装配
         // 错误，不是任务事实，这里不拿常量自证。下面查的是任务本身和凭证的事实。
         let mut missing = Vec::new();
-        // 先按任务冻结的角色来源解析这一版；停用/版本没了/草稿丢了就停在这里，
+        // 先解析这次接手用的角色版本；停用/版本没了/草稿丢了就停在这里，
         // 写成缺项让任务待安排，不换人。
-        let role = match crate::role_assembly::resolve(&self.data_dir, task) {
+        let role = match crate::role_assembly::resolve(&self.data_dir, task, attempt) {
             Ok(role) => role,
             Err(reason) => return Err(vec![missing_item(reason)]),
         };
+        let role_ref = role
+            .as_ref()
+            .map(crate::role_assembly::ResolvedRole::attempt_role);
         if task.requirement.trim().is_empty() {
             missing.push(missing_item("任务要求"));
         }
@@ -4321,6 +4359,7 @@ impl TaskRuntime {
             model: config,
             credentials,
             role,
+            role_ref,
             tools,
         })
     }
@@ -4341,6 +4380,7 @@ impl TaskRuntime {
             model: model_config,
             credentials,
             role,
+            role_ref: _,
             tools: effective_tools,
         } = prepared;
         let mut extra_tools =
@@ -4474,10 +4514,22 @@ impl TaskRuntime {
                     );
                 }));
         }
-        agent_config.identity_prompt = Some(crate::role_assembly::identity_prompt(
-            "You are AIOS's executor: you investigate and implement the task Kind hands you.",
-            role.as_ref(),
-        ));
+        // 角色块作为可动态更新的固定块：系统提示按会话冻结不能改，角色却要在下一次
+        // 接手时用新版；内容变了就由动态块在末尾补一条（前面那版不再用）。
+        agent_config.identity_prompt = Some(
+            "You are AIOS's executor: you investigate and implement the task Kind hands you."
+                .to_owned(),
+        );
+        if let Some(role) = role.as_ref() {
+            let text = crate::role_assembly::role_block(role);
+            agent_config.dynamic_block = Some(Arc::new(move || {
+                Some(agent::DynamicBlock {
+                    title: "AIOS 角色配置（当前生效；同一个 Attempt 不换版）：".to_owned(),
+                    kind: "role".to_owned(),
+                    text: text.clone(),
+                })
+            }));
+        }
         // 角色配的技能就是这次会话能看/能加载的全部；默认角色（None）照旧。
         agent_config.skill_filter = role.as_ref().map(|role| role.profile.skills.clone());
         // 授权 ∩ 就绪：任务记录里的能力名单是上限，工具自己的 key/插件条件是就绪。
@@ -4756,7 +4808,7 @@ impl TaskRuntime {
                 _ => break,
             }
         }
-        let prepared = self.prepare(task).map_err(|missing| {
+        let prepared = self.prepare(task, Some(attempt)).map_err(|missing| {
             let detail = missing
                 .iter()
                 .map(|item| item.as_str().to_owned())

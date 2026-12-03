@@ -73,7 +73,7 @@ test('真 MiniMax：说让小禾做，Kind 带角色 id 派活，任务按第 1 
 
     const assignee = page.locator('[data-kind="task-assignee"]').last();
     try {
-      await expect(assignee).toContainText('谁做：小禾 第 1 版', { timeout: 180_000 });
+      await expect(assignee).toContainText('谁做：小禾', { timeout: 180_000 });
     } catch (error) {
       const text = await page.locator('[data-kind="kind-scene"], body').first().innerText();
       throw new Error('Kind 没有带角色派活；页面：' + text.slice(0, 3000));

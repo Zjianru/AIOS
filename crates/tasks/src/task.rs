@@ -8,14 +8,17 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::TaskError;
 use crate::id::{AttemptId, ConversationId, InputId, ReportId, RunId, TaskId};
 
-/// 任务指派的角色：正式员工记 id@版本；试岗草稿记 id + 完整快照（不占正式版本）。
+/// 任务指派的角色：只记稳定的角色 id；试岗草稿另记一份快照（不占正式版本）。
+///
+/// 正式员工用哪一版在每次 Attempt 开跑时解析，记在 Attempt 上（D26、04 篇 8.2）；
+/// 这里只保留用户明确点名某一版时的固定选版（04 篇 8.2「固定选了版本的引用保持原选择」）。
 ///
 /// tasks 域只存形状，不解释档案内容；profile 的种类归服务/团队域。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRole {
     pub role_id: String,
-    /// 派活时冻结的正式版本；试岗草稿没有。
+    /// 用户明确固定选的版本；普通派活不写（下一次接手按当前版解析）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
     /// 派活那一刻的名字（显示用；改名不追旧任务）。
@@ -26,12 +29,22 @@ pub struct TaskRole {
 }
 
 impl TaskRole {
-    /// 任务卡/页头的一句「谁做」：正式员工写第 N 版，试岗草稿写「试岗草稿」。
-    pub fn label(&self) -> String {
-        match self.version {
-            Some(version) => format!("{} 第 {} 版", self.name, version),
-            None => format!("{}（试岗草稿）", self.name),
+    /// 任务卡/页头的一句「谁做」：version 传最近一次接手实际用的那一版。
+    ///
+    /// 还没开跑（没有 Attempt）时传 None：只写名字；固定选版仍写第 N 版。
+    pub fn label_with(&self, version: Option<u32>) -> String {
+        if self.snapshot.is_some() {
+            return format!("{}（试岗草稿）", self.name);
         }
+        match version.or(self.version) {
+            Some(version) => format!("{} 第 {} 版", self.name, version),
+            None => self.name.clone(),
+        }
+    }
+
+    /// 没有接手记录时的「谁做」：试岗草稿写「试岗草稿」，固定选版写第 N 版，其余只写名字。
+    pub fn label(&self) -> String {
+        self.label_with(None)
     }
 }
 
@@ -523,7 +536,7 @@ pub struct Task {
     /// 能用的能力 = 这里 ∩ 就绪（D191）；工具和技能目录每一步按它重算。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorized: Option<Vec<String>>,
-    /// 派给哪个角色、哪一版；旧任务行按 None 读（默认角色执行）。
+    /// 派给哪个角色；旧任务行按 None 读（默认角色执行）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TaskRole>,
     /// 当前写入范围（已按 cwd 解析的绝对路径）；None = 只读调查任务（D85）。
@@ -873,6 +886,25 @@ pub struct Attempt {
     /// 开跑时记下的规则版本与规则 id@rev；旧行 None（未记录）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<AttemptMeta>,
+    /// 开跑时解析到的角色用版；旧行 None（未记录，按任务来源继续解析）。
+    /// 同一个 Attempt 只认这一份：请求前缀和角色块都按它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AttemptRole>,
+}
+
+/// 一次 Attempt 实际用的角色：只记 id、版本和是不是试岗草稿。
+///
+/// 正式员工的版本在开跑时解析（D26、04 篇 8.2），不写回任务；试岗草稿没有正式版本，
+/// 档案快照仍在任务行上。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttemptRole {
+    pub role_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// 这次用的是试岗草稿（version 为空）。
+    #[serde(default)]
+    pub draft: bool,
 }
 
 /// 一次运行开始时的规则事实：只记版本和 id@rev，不复制全文。
@@ -1428,6 +1460,23 @@ impl Task {
             .rev()
             .flat_map(|run| run.attempts.iter().rev())
             .next()
+    }
+
+    /// 任务卡「谁做：小禾 第 N 版」用的版本：最近一次接手实际用的那一版。
+    ///
+    /// 还没开跑时退回用户固定选的版本（固定选版），普通任务为空（只写名字）。
+    pub fn role_version_in_use(&self) -> Option<u32> {
+        self.latest_attempt()
+            .and_then(|attempt| attempt.role.as_ref())
+            .and_then(|role| role.version)
+            .or_else(|| self.role.as_ref().and_then(|role| role.version))
+    }
+
+    /// 任务卡的一句「谁做」；没指派角色为空。
+    pub fn role_label(&self) -> Option<String> {
+        self.role
+            .as_ref()
+            .map(|role| role.label_with(self.role_version_in_use()))
     }
 
     /// 最近一份报告只从最新的 Attempt 取：旧 Attempt 的迟到报告只当历史。

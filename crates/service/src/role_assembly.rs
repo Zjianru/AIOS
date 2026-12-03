@@ -1,5 +1,7 @@
-//! 按任务冻结的角色版本装配执行者——解析 id@版本、试岗快照，拼角色块，
-//! 只收窄工具和技能。
+//! 按任务解析角色用版、拼角色块、只收窄工具和技能。
+//!
+//! 任务只记角色 id（试岗另记草稿快照）；正式员工用哪一版在每次 Attempt 开跑时解析，
+//! 记在这次 Attempt 上（D26、04 篇 8.2）。同一个 Attempt 只认这一份。
 //!
 //! 边界：角色事实只从 team::RoleStore 读；这里不写库、不改任务，缺什么就返回缺项。
 
@@ -18,13 +20,37 @@ pub(crate) struct ResolvedRole {
     pub profile: RoleProfile,
 }
 
+impl ResolvedRole {
+    /// 这次 Attempt 记下的角色事实：id、用版、是不是试岗草稿。
+    pub(crate) fn attempt_role(&self) -> tasks::AttemptRole {
+        tasks::AttemptRole {
+            role_id: self.id.clone(),
+            version: self.version,
+            draft: self.version.is_none(),
+        }
+    }
+}
+
 /// 读一个任务指派的角色；任务没指派返回 None。
 ///
+/// attempt 是这次接手已经记下用版的 Attempt：有记录就只按那一版解析，同一个 Attempt
+/// 不换版；没有记录（新 Attempt）才解析当前有效版本或用户固定选的版本。
+///
 /// 停用、版本没了、草稿丢了都返回原因（调用方写成缺项，任务待安排，不换人）。
-pub(crate) fn resolve(data_dir: &Path, task: &tasks::Task) -> Result<Option<ResolvedRole>, String> {
+pub(crate) fn resolve(
+    data_dir: &Path,
+    task: &tasks::Task,
+    attempt: Option<&tasks::Attempt>,
+) -> Result<Option<ResolvedRole>, String> {
     let Some(source) = task.role.as_ref() else {
         return Ok(None);
     };
+    if source.version.is_some() && source.snapshot.is_some() {
+        return Err(format!(
+            "角色「{}」的任务记录同时有版本和草稿快照（记录不一致）",
+            source.name
+        ));
+    }
     let store = team::RoleStore::open(data_dir.join(team::TEAM_DB_FILE))
         .map_err(|error| format!("角色库读不出来：{error}"))?;
     let role = store
@@ -37,50 +63,76 @@ pub(crate) fn resolve(data_dir: &Path, task: &tasks::Task) -> Result<Option<Reso
             source.name
         ));
     }
-    match (source.version, source.snapshot.as_ref()) {
-        (Some(_), Some(_)) => Err(format!(
-            "角色「{}」的任务记录同时有版本和草稿快照（记录不一致）",
-            source.name
-        )),
-        (Some(version), None) => {
-            let found = store
-                .versions(&source.role_id)
-                .map_err(|error| format!("角色版本链读不出来：{error}"))?
-                .into_iter()
-                .find(|candidate| candidate.version == version)
-                .ok_or_else(|| {
-                    format!(
-                        "角色「{}」第 {} 版不在了（任务待安排，不换人）",
-                        source.name, version
-                    )
-                })?;
-            Ok(Some(ResolvedRole {
-                id: source.role_id.clone(),
-                name: found.profile.name.clone(),
-                version: Some(version),
-                profile: found.profile,
-            }))
+    // 这次 Attempt 已经记了用版：只按它解析，不重新看当前版（同一个 Attempt 不换版）。
+    if let Some(record) = attempt.and_then(|attempt| attempt.role.as_ref()) {
+        if record.role_id != source.role_id {
+            return Err(format!(
+                "角色「{}」的这次 Attempt 记录和任务记录不是同一个人（记录不一致）",
+                source.name
+            ));
         }
-        (None, Some(snapshot)) => {
-            let profile: RoleProfile =
-                serde_json::from_value(snapshot.clone()).map_err(|error| {
-                    format!("角色「{}」的试岗草稿快照读不出来：{error}", source.name)
-                })?;
-            Ok(Some(ResolvedRole {
-                id: source.role_id.clone(),
-                name: profile.name.clone(),
-                version: None,
-                profile,
-            }))
+        if record.draft {
+            return draft_role(source);
         }
-        (None, None) => Err(format!(
-            "角色「{}」的任务记录既没有版本也没有草稿快照",
-            source.name
-        )),
+        let version = record
+            .version
+            .ok_or_else(|| format!("角色「{}」的这次 Attempt 没有记版本", source.name))?;
+        return formal_role(&store, source, version);
     }
+    // 试岗任务：快照在任务行上，不占正式版本。
+    if source.snapshot.is_some() {
+        return draft_role(source);
+    }
+    // 用户固定选了版本就跟固定版；普通任务按当前有效版本解析。
+    let version = source.version.unwrap_or(role.current_version);
+    formal_role(&store, source, version)
 }
 
-/// 派活时解析一个角色 id（可选固定版本），冻结成任务上的角色来源。
+fn draft_role(source: &tasks::TaskRole) -> Result<Option<ResolvedRole>, String> {
+    let snapshot = source.snapshot.as_ref().ok_or_else(|| {
+        format!(
+            "角色「{}」的试岗草稿快照不在了（任务待安排，不换人）",
+            source.name
+        )
+    })?;
+    let profile: RoleProfile = serde_json::from_value(snapshot.clone())
+        .map_err(|error| format!("角色「{}」的试岗草稿快照读不出来：{error}", source.name))?;
+    Ok(Some(ResolvedRole {
+        id: source.role_id.clone(),
+        name: profile.name.clone(),
+        version: None,
+        profile,
+    }))
+}
+
+fn formal_role(
+    store: &team::RoleStore,
+    source: &tasks::TaskRole,
+    version: u32,
+) -> Result<Option<ResolvedRole>, String> {
+    let found = store
+        .versions(&source.role_id)
+        .map_err(|error| format!("角色版本链读不出来：{error}"))?
+        .into_iter()
+        .find(|candidate| candidate.version == version)
+        .ok_or_else(|| {
+            format!(
+                "角色「{}」第 {} 版不在了（任务待安排，不换人）",
+                source.name, version
+            )
+        })?;
+    Ok(Some(ResolvedRole {
+        id: source.role_id.clone(),
+        name: found.profile.name.clone(),
+        version: Some(version),
+        profile: found.profile,
+    }))
+}
+
+/// 派活时解析一个角色 id（可选固定版本），写成任务上的角色来源。
+///
+/// 普通派活不写版本：接手开跑时再解析；只有用户明确点名某一版才把固定选版记下来
+/// （04 篇 8.2「固定选了版本的引用保持原选择」）。
 pub(crate) fn freeze(
     data_dir: &Path,
     role_id: &str,
@@ -127,20 +179,20 @@ pub(crate) fn freeze(
         .ok_or_else(|| format!("「{role_id}」第 {wanted} 版不在了"))?;
     Ok(tasks::TaskRole {
         role_id: role_id.to_owned(),
-        version: Some(wanted),
+        // 普通派活只记 id；用户点名的那一版才写成固定选版。
+        version,
         name: found.profile.name.clone(),
         snapshot: None,
     })
 }
 
-/// 角色块进 identity_prompt：四栏 + 带着的资料引用；没事实就不编。
-pub(crate) fn identity_prompt(base: &str, role: Option<&ResolvedRole>) -> String {
-    let Some(role) = role else {
-        return base.to_owned();
-    };
+/// 角色块：四栏 + 带着的资料引用 + 一条范围说明；没事实就不编。
+///
+/// 这块作为可动态更新的固定块交给执行者：第一次接手时放在固定块位置，之后哪一次接手
+/// 解析到不同的版本，就在对话末尾补一条新的（前面那版不再用）。系统提示按会话冻结，
+/// 不能改；所以角色块不能塞进 system，否则下一次接手用不新版。
+pub(crate) fn role_block(role: &ResolvedRole) -> String {
     let mut lines = vec![
-        base.to_owned(),
-        String::new(),
         format!("你是「{}」{}。", role.name, role_version_phrase(role)),
         format!("负责什么：{}", or_empty(&role.profile.responsible)),
         format!("怎么做：{}", or_empty(&role.profile.how)),
@@ -183,15 +235,26 @@ fn or_empty(value: &str) -> &str {
 }
 
 /// 写文件/跑命令只收窄：角色这一版没开就不给对应工具，任务给的其他工具照旧。
+///
+/// 两类名单从 executor 的 ThinAgent 工具表差算，不另写一份：
+/// 写类 = 写任务表 - 只读表；命令类 = 开 bash 的写任务表 - 写任务表。
 pub(crate) fn effective_tools(task_tools: &[String], profile: &RoleProfile) -> Vec<String> {
-    const WRITE_TOOLS: [&str; 4] = ["write", "edit", "office_create", "vision_materialize"];
-    const RUN_TOOLS: [&str; 4] = ["bash", "job_output", "job_list", "job_kill"];
+    let write_tools: Vec<&str> = crate::executor::THIN_WRITE_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| !crate::executor::THIN_TOOLS.contains(name))
+        .collect();
+    let run_tools: Vec<&str> = crate::executor::THIN_WRITE_BASH_TOOLS
+        .iter()
+        .copied()
+        .filter(|name| !crate::executor::THIN_WRITE_TOOLS.contains(name))
+        .collect();
     task_tools
         .iter()
         .filter(|name| {
             let name = name.as_str();
-            (profile.write_files || !WRITE_TOOLS.contains(&name))
-                && (profile.run_commands || !RUN_TOOLS.contains(&name))
+            (profile.write_files || !write_tools.contains(&name))
+                && (profile.run_commands || !run_tools.contains(&name))
         })
         .cloned()
         .collect()

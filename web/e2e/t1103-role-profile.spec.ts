@@ -260,8 +260,9 @@ test('名册五列、六页、派活后在做什么和履历/计数从任务推'
       fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind',
     );
     await sendKind(page, '派一件给它：角色 id ' + roleId + '，核对竞品定价。');
+    // 派出时还没开跑，卡片只写名字；开跑后任务读口写接手用的那一版。
     await expect(page.locator('[data-kind="task-assignee"]').last()).toContainText(
-      '谁做：小禾 第 1 版',
+      '谁做：小禾',
       { timeout: 20_000 },
     );
     await expect(page.getByText('派好了。').first()).toBeVisible({ timeout: 20_000 });
@@ -475,7 +476,7 @@ test('聊聊关掉就结束、不建任务；试岗重做最近一件进履历',
     );
     await sendKind(page, '派一件给它：角色 id ' + roleId + '，核对竞品定价。');
     await expect(page.locator('[data-kind="task-assignee"]').last()).toContainText(
-      '谁做：小禾 第 1 版',
+      '谁做：小禾',
       { timeout: 20_000 },
     );
     await expect(page.getByText('派好了。').first()).toBeVisible({ timeout: 20_000 });

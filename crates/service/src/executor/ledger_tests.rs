@@ -186,7 +186,7 @@ fn prepare_reports_the_ledger_limit_as_a_blocking_missing_item() {
     let (directory, runtime) = open_runtime();
     let long = "要求".repeat(3001);
     let task = new_task(directory.path(), vec![long]);
-    let Err(missing) = runtime.prepare(&task) else {
+    let Err(missing) = runtime.prepare(&task, None) else {
         panic!("超限账本不该通过 prepare");
     };
     let text = missing

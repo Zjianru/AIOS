@@ -992,6 +992,9 @@ pub struct TaskReadHeader {
     /// 创建任务时冻结的 bash 开关；旧任务行按 false 读。
     #[serde(default)]
     pub bash: bool,
+    /// 任务包缺项（页头「待安排」的原因）；旧任务/不缺为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     /// 最近 Attempt 开跑时记下的 rules.version；旧任务/未记录为 None。
     #[serde(
         default,
@@ -1139,7 +1142,7 @@ pub struct TaskReadResponse {
 pub struct TaskRoleView {
     pub id: String,
     pub name: String,
-    /// 冻结的正式版本；试岗草稿为 None。
+    /// 最近一次接手实际用的版本；还没开跑时看固定选版，试岗草稿为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
     /// 这一版是试岗草稿（没有正式版本）。

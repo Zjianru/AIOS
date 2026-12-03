@@ -2354,6 +2354,7 @@ impl Store {
             end: None,
             stops: Vec::new(),
             meta: None,
+            role: None,
         };
         if let Some(run) = task.runs.last_mut() {
             run.attempts.push(attempt);
@@ -3466,6 +3467,7 @@ fn begin_followup_attempt(
         end: None,
         stops: Vec::new(),
         meta: None,
+        role: None,
     };
     match task.runs.last_mut() {
         Some(run) => run.attempts.push(attempt),
@@ -4316,6 +4318,36 @@ mod ledger_tests;
 mod program_gate_tests;
 
 impl Store {
+    /// 开跑时写这次 Attempt 解析到的角色用版；旧 Attempt 不写（None）。
+    pub fn set_attempt_role(
+        &self,
+        task_id: &TaskId,
+        attempt_id: AttemptId,
+        role: Option<crate::AttemptRole>,
+    ) -> Result<(), TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, task_id)?;
+        let Some(attempt) = task
+            .runs
+            .iter_mut()
+            .flat_map(|run| run.attempts.iter_mut())
+            .find(|attempt| attempt.id == attempt_id)
+        else {
+            return Err(TaskError::AttemptNotFound {
+                task: task_id.to_string(),
+                attempt: attempt_id.0,
+            });
+        };
+        // 同一个 Attempt 只记一次：已经有记录就不覆盖（同一个 Attempt 不换版）。
+        if attempt.role.is_none() {
+            attempt.role = role;
+            save_task(Some(self), &transaction, &task)?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
     /// 运行开始时写规则版本/id；旧 Attempt 不写（None）。
     pub fn set_attempt_meta(
         &self,

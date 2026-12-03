@@ -259,7 +259,7 @@ impl Tool for TaskAcceptTool {
                                     "id": role.role_id,
                                     "name": role.name,
                                     "version": role.version,
-                                    "draft": role.version.is_none(),
+                                    "draft": role.snapshot.is_some(),
                                 }
                             }),
                         ),
