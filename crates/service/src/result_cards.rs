@@ -103,6 +103,58 @@ pub(crate) fn changed_paths(events: &[Event], cwd: &Path) -> Vec<String> {
     changed
 }
 
+/// 一次 Attempt 里 office_create 的结构化出图事实：展示路径 → 页数/看没看过。
+///
+/// 只看成功回执（`meta.visualPages` 是程序写的）；「看没看过」仍只有回执正文能区分
+/// 「出了图且模型看过」和「图在附件里但看不了」。键和 changed 同口径（相对 cwd），
+/// 结果卡按交付文件路径直接查。
+pub(crate) fn visual_receipts(events: &[Event], cwd: &Path) -> Value {
+    let mut visuals = serde_json::Map::new();
+    for event in events {
+        let EventKind::ToolResult {
+            message,
+            error,
+            meta,
+            ..
+        } = &event.kind
+        else {
+            continue;
+        };
+        if error.is_some() || message.is_error == Some(true) {
+            continue;
+        }
+        let Some(meta) = meta.as_ref() else {
+            continue;
+        };
+        let Some(pages) = meta.get("visualPages").and_then(Value::as_u64) else {
+            continue;
+        };
+        if pages == 0 {
+            continue;
+        }
+        let output: String = message
+            .content
+            .iter()
+            .filter_map(ContentBlock::as_text)
+            .collect();
+        let viewed = output.contains("出图看过");
+        let Some(diffs) = meta.get("diffs").and_then(Value::as_array) else {
+            continue;
+        };
+        for diff in diffs {
+            let Some(path) = diff.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let display = display_path(cwd, Path::new(path));
+            visuals.insert(
+                display,
+                serde_json::json!({ "pages": pages, "viewed": viewed }),
+            );
+        }
+    }
+    Value::Object(visuals)
+}
+
 /// 写入范围在卡上的显示：相对任务 cwd；不在 cwd 里时用原路径。
 pub(crate) fn write_scope_display(task: &Task) -> Option<String> {
     task.write_scope

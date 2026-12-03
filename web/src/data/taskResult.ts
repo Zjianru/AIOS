@@ -180,7 +180,7 @@ export interface TaskResultFact {
   writeScope?: string;
   /** 写任务改过的文件（相对执行 cwd，服务去重后给）。 */
   changed?: string[];
-  /** 这一轮 office_create 的结构化出图状态（web 从工具步接过来，relay 里没有）。 */
+  /** office_create 的结构化出图状态：服务随 relay 带任务最近一次回执，Kind 轮工具步也补。 */
   visuals?: OfficeVisuals;
   /** 服务给的固定一行「改了 N 个文件（写入范围 X）」。 */
   changedLine?: string;
@@ -742,6 +742,8 @@ export function parseTaskRelay(
     ? body.changed.filter((path): path is string => typeof path === 'string')
     : undefined;
   const changedLine = typeof body.changed_line === 'string' ? body.changed_line : undefined;
+  // F3：服务从任务最新 office_create 回执里带出的出图事实；坏项逐条丢掉。
+  const visuals = parseVisuals(body.visuals);
   const attention = parseAttention(body.attention);
   const bashNote = typeof body.bash_note === 'string' ? body.bash_note : undefined;
   const worktreePath =
@@ -786,6 +788,7 @@ export function parseTaskRelay(
     ...(writeScope === undefined ? {} : { writeScope }),
     ...(changed === undefined ? {} : { changed }),
     ...(changedLine === undefined ? {} : { changedLine }),
+    ...(visuals === undefined ? {} : { visuals }),
     ...(attention === undefined ? {} : { attention }),
     ...(bashNote === undefined ? {} : { bashNote }),
     ...(worktreePath === undefined ? {} : { worktreePath }),
@@ -800,6 +803,19 @@ export function parseTaskRelay(
     ...(typeof seq === 'number' && Number.isFinite(seq) ? { seq } : {}),
     ...(cardState === undefined ? {} : { cardState }),
   };
+}
+
+/** relay 带出的出图事实：路径 → 页数/看没看过；页数不是正数的项丢掉。 */
+function parseVisuals(value: unknown): OfficeVisuals | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: OfficeVisuals = {};
+  for (const [path, item] of Object.entries(value)) {
+    if (!isRecord(item)) continue;
+    const pages = item.pages;
+    if (typeof pages !== 'number' || !Number.isFinite(pages) || pages <= 0) continue;
+    out[path] = { pages, viewed: item.viewed === true };
+  }
+  return Object.keys(out).length === 0 ? undefined : out;
 }
 
 /** relay 的第二层提醒行：坏项丢掉，不整卡退回文本。 */

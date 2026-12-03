@@ -314,6 +314,22 @@ impl TaskRuntime {
                         body["card_state"] = json!("review");
                     }
                 }
+                // F3：任务这次 Attempt 里最新 office_create 回执的结构化出图事实，
+                // 随结果卡给 Kind（真 ThinAgent 的 office_create 不在 Kind 轮的工具步里）。
+                if let Some(attempt) = task.attempt(report.attempt_id)
+                    && let Some(conversation) = &attempt.conversation
+                    && let Ok(session_id) = SessionId::parse(conversation.as_str())
+                    && let Ok(snapshot) =
+                        session::SessionStore::open_read_only(&self.data_dir, &session_id)
+                {
+                    let visuals = crate::result_cards::visual_receipts(
+                        snapshot.events(),
+                        task.effective_cwd(),
+                    );
+                    if visuals.as_object().is_some_and(|map| !map.is_empty()) {
+                        body["visuals"] = visuals;
+                    }
+                }
                 // 第二层提醒行：删掉/整个覆盖了开始快照里就有的文件（D197 ④），
                 // 加 task_report 的 outside（世界外没改、带建议）。卡上不列文件清单；
                 // 差异比不出来时不知道删没删，removed_or_overwritten 返回空。

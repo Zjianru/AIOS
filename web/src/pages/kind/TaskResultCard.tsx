@@ -22,10 +22,11 @@ export function TaskResultCard({
   const acceptResult = useKindStore((state) => state.acceptTaskResult);
   const judgeGate = useKindStore((state) => state.judgeGate);
   const modifyTaskResult = useKindStore((state) => state.modifyTaskResult);
-  const envelope = useMemo(
-    () => taskResultCardOf(visuals ? { ...fact, visuals } : fact),
-    [fact, visuals],
-  );
+  // 真 ThinAgent 的 office_create 不在 Kind 轮工具步里：这轮没抓到就用 relay 带来的那份。
+  const envelope = useMemo(() => {
+    const fromSteps = visuals && Object.keys(visuals).length > 0 ? visuals : undefined;
+    return taskResultCardOf(fromSteps ? { ...fact, visuals: fromSteps } : fact);
+  }, [fact, visuals]);
   if (!envelope) return null;
   return (
     <Card

@@ -1071,4 +1071,30 @@ const cardEmptyScope = taskEnvelope(relayMessage({ write_scope: '', changed: [] 
 assert.equal(cardEmptyScope.slots.write, false);
 assert.equal(cardEmptyScope.slots.status, '有结果');
 
+// F3：真 ThinAgent 的 office_create 不在 Kind 轮工具步里，服务随 relay 带出图事实；
+// 卡片要按交付文件路径拿到结构化页数，不再回落「未做视觉自检」。
+const cardVisuals = taskEnvelope(
+  relayMessage({
+    write_scope: 'deliverables',
+    changed: ['deliverables/水果表.xlsx'],
+    visuals: { 'deliverables/水果表.xlsx': { pages: 3, viewed: true } },
+  }),
+);
+assert.deepEqual(
+  cardVisuals.slots.visuals['deliverables/水果表.xlsx'],
+  { pages: 3, viewed: true },
+  'relay 带来的出图事实要进卡槽',
+);
+assert.equal(cardVisuals.slots.changed[0], 'deliverables/水果表.xlsx');
+
+// 坏出图字段逐项丢掉（0 页、非对象），不把卡整张退回文本。
+const cardBadVisuals = taskEnvelope(
+  relayMessage({
+    write_scope: 'deliverables',
+    changed: ['a.xlsx'],
+    visuals: { 'a.xlsx': { pages: 0, viewed: true }, 'b.xlsx': '不是对象' },
+  }),
+);
+assert.deepEqual(cardBadVisuals.slots.visuals, {});
+
 console.log('cards.test.mjs: all assertions passed');
