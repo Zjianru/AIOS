@@ -373,6 +373,45 @@ test('页面改档升版：保存卡必填为什么，过期拒绝后草稿还�
   }
 });
 
+
+test('装备浮层加技能：和改档同一个保存卡，升一版', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({ t1103: 'profile', skillStore: true });
+  try {
+    const roleId = await createRole(request, fixture);
+    await openRole(page, fixture, roleId);
+    await openTab(page, '装备');
+    await page.locator('[data-kind="role-add-skill"]').click();
+    const picker = page.locator('[data-kind="role-skill-picker"]');
+    await expect(picker).toBeVisible({ timeout: 20_000 });
+    await expect(picker).toContainText('demo-two', { timeout: 20_000 });
+    await picker.locator('[data-kind="role-skill-option"]').filter({ hasText: 'demo-two' }).click();
+    await picker.locator('[data-kind="role-skill-add"]').click();
+
+    const card = page.locator('[data-kind="role-save-card"]');
+    await expect(card).toBeVisible();
+    await expect(card).toContainText('第 1 版 → 第 2 版');
+    await expect(card).toContainText('demo-two');
+    await card.locator('[data-kind="role-save-why"]').fill('你说这个活要用它');
+    await card.locator('[data-kind="role-save-confirm"]').click();
+    await expect(page.locator('[data-kind="role-version"]')).toHaveText('第 2 版', {
+      timeout: 20_000,
+    });
+    await expect(page.locator('[data-kind="role-skills"]')).toContainText('demo-two');
+    await expect(page.locator('[data-kind="role-skills"]')).toContainText('你装的');
+
+    const read = await apiPost(request, fixture, { method: 'team-read', roleId });
+    const view = (await read.json()) as {
+      role: { currentVersion: number; versions: { skills: string[] }[] };
+    };
+    expect(view.role.currentVersion).toBe(2);
+    expect(view.role.versions[1].skills).toContain('demo-two');
+    expect(view.role.versions[1].skills).toContain('demo');
+  } finally {
+    await fixture.close();
+  }
+});
+
 test('停用进停用了组、新派活被挡；重新启用回常驻', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ t1103: 'profile', skillStore: true });
