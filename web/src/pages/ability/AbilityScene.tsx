@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
@@ -25,6 +25,8 @@ import type { SkillUseView } from '@/data/generated/SkillUseView';
 import type { SkillRowView } from '@/data/generated/SkillRowView';
 import { recentUseTimeOf } from '@/lib/numbers';
 import { cn } from '@/lib/utils';
+import { ImportMark, ShareButtons, ShareDialogs, type ShareItem } from '@/components/share/ShareDialogs';
+import { mountShareLive } from '@/components/share/shareStore';
 import { GiveRoleDialog } from './GiveRoleDialog';
 
 type SkillTab = 'overview' | 'files' | 'versions';
@@ -91,6 +93,7 @@ function SkillRow({ skill }: { skill: SkillRowView }) {
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
           <span className="truncate text-3 text-ink">{skill.name}</span>
+          <ImportMark kind="skill" id={skill.id} />
           <span className="shrink-0 rounded-badge border border-line px-1 py-[1px] text-1 text-ink-3">
             {sourceLabel(skill.sourceKind)}
           </span>
@@ -139,6 +142,19 @@ function AbilityLibrary() {
   const [skills, setSkills] = useState<SkillRowView[] | null>(null);
   const [pendingImport, setPendingImport] = useState<SkillImportView | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const shareItems = useMemo<ShareItem[]>(() =>
+    (skills ?? [])
+      .filter((skill) => skill.sourceKind !== 'bundled' && skill.sourceKind !== 'plugin')
+      .map((skill) => ({
+        id: skill.id,
+        kind: 'skill' as const,
+        name: skill.name,
+        version: 'v1',
+        brings: [],
+        needs: [],
+        knowledge: [],
+      })),
+  [skills]);
 
   useEffect(() => {
     return subscribeRootFrames((frame) => {
@@ -177,17 +193,20 @@ function AbilityLibrary() {
               技能、工具、连接与组合工具都在这里。技能点开看原件、复制版和文件；要改就跟 Kind 说。
             </p>
           </div>
-          <button
-            type="button"
-            data-action="skill-install"
+          <div className="flex items-center gap-2">
+            <ShareButtons kind="skill" items={shareItems} />
+            <button
+              type="button"
+              data-action="skill-install"
             onClick={() => {
               setPendingDraft('装技能：');
               go('kind');
             }}
-            className="rounded-btn border border-line-2 px-3 py-1.5 text-2 text-ink-2 transition-colors hover:bg-hover"
-          >
-            装技能（和 Kind 说）
-          </button>
+              className="rounded-btn border border-line-2 px-3 py-1.5 text-2 text-ink-2 transition-colors hover:bg-hover"
+            >
+              装技能（和 Kind 说）
+            </button>
+          </div>
         </div>
 
         {pendingImport ? (
@@ -217,6 +236,7 @@ function AbilityLibrary() {
         </section>
 
       </div>
+      <ShareDialogs />
     </div>
   );
 }
@@ -1184,6 +1204,7 @@ function SkillDetail({ skillId }: { skillId: string }) {
 
 export function AbilityScene() {
   const route = useRouteStore((state) => state.route);
+  useEffect(() => mountShareLive(), []);
   if (route.kind === 'ability' && route.id) return <SkillDetail skillId={route.id} />;
   return <AbilityLibrary />;
 }

@@ -225,12 +225,13 @@ test('新建流程、换角色、按建议补上：都走同一个写口', async
     expect(role.ok(), await role.text()).toBeTruthy();
     const roleId = ((await role.json()) as { roleId: string }).roleId;
 
-    // 新建流程：对话框写名字，进编辑器就是 v1；检查都过了。
+    // 新建流程：先选来源（空白），写名字，进编辑器就是 v1；检查都过了。
     await page.goto(
       fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#flow',
     );
     await page.locator('[data-kind="flow-new"]').click();
     await expect(page.locator('[data-kind="flow-new-dialog"]')).toBeVisible();
+    await page.locator('[data-kind="flow-new-source-blank"]').click();
     await page.locator('[data-kind="flow-new-name"]').fill('新的一条线');
     await page.locator('[data-kind="flow-new-create"]').click();
     await expect(page.locator('[data-kind="flow-title"]')).toHaveText('新的一条线', { timeout: 20_000 });

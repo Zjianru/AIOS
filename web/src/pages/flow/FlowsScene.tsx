@@ -10,6 +10,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, Plus, X } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { PageKind } from '@/components/kind/PageKind';
+import { ImportMark, ShareButtons, ShareDialogs, type ShareItem } from '@/components/share/ShareDialogs';
+import { mountShareLive } from '@/components/share/shareStore';
 import { useRouteStore } from '@/app/routeStore';
 import { mountTeamLive, useTeamStore } from '@/pages/team/teamStore';
 import type { FlowListView } from '@/data/generated/FlowListView';
@@ -68,6 +70,7 @@ function FlowRow({
         </span>
         {row.archived ? <span className="shrink-0 rounded-badge border border-dashed border-line-2 px-1 text-1 text-ink-3">已归档</span> : null}
         <span className="min-w-0 truncate text-1 text-ink-3">{row.source}</span>
+        <ImportMark kind="flow" id={row.id} />
         <span className="ml-auto flex shrink-0 items-center gap-3">
           <PartPeople people={roles} max={5} />
           <span className="text-right text-1 leading-4 text-ink-3">
@@ -132,12 +135,37 @@ function FlowList() {
     [rows, filterId],
   );
   const emptyText = filterId ? '还没有流程用在这个项目上。' : '还没有流程。';
+  const shareItems = useMemo<ShareItem[]>(() =>
+    (rows ?? []).map((row) => {
+      const brings: string[] = [];
+      for (const node of row.graph.nodes) {
+        for (const who of [...(node.who ?? []), ...(node.members ?? [])]) {
+          const label = '角色 · ' + (names.get(who) ?? who);
+          if (!brings.includes(label)) brings.push(label);
+        }
+        for (const skill of node.skills ?? []) {
+          const label = '技能 · ' + skill;
+          if (!brings.includes(label)) brings.push(label);
+        }
+      }
+      return {
+        id: row.id,
+        kind: 'flow' as const,
+        name: row.name,
+        version: String(row.version),
+        brings,
+        needs: [],
+        knowledge: [],
+      };
+    }),
+  [rows, names]);
 
   return (
     <div className="h-full overflow-y-auto" data-page="flows">
       <div className="mx-auto w-full max-w-[1000px] px-10 py-8">
         <div className="flex items-center gap-3">
           <h1 className="text-6 font-medium leading-8 text-ink">流程</h1>
+          <ShareButtons kind="flow" items={shareItems} />
           <button
             type="button"
             data-kind="flow-new"
@@ -151,7 +179,7 @@ function FlowList() {
         <p className="mt-2 max-w-[640px] text-3 leading-5 text-ink-2">
           一类事固定怎么做：几步、谁做哪一步、哪里设门、什么时候开一轮。用到一个项目上，每一步变成台账里的任务，在工作页的看板、任务图、日历里看。
         </p>
-        <p className="mt-1 text-2 text-ink-3">自己拖、跟 Kind 说，都进编辑器、存成版本。</p>
+        <p className="mt-1 text-2 text-ink-3">自己拖、让 Kind 生成、从做过的任务沉淀，或者导入别人发来的文件，都进编辑器、存成版本。</p>
         {filterId ? (
           <div className="mt-3 flex items-center gap-2" data-kind="flow-filter">
             <span className="inline-flex items-center gap-1 rounded-badge border border-line bg-hover px-2 py-1 text-1 text-ink-2">
@@ -198,6 +226,7 @@ function FlowList() {
         }}
       />
       <PageKind page={{ path: 'flow', where: '流程', group: 'flow' }} />
+      <ShareDialogs />
     </div>
   );
 }
@@ -206,6 +235,7 @@ export function FlowsScene() {
   const route = useRouteStore((state) => state.route);
   useEffect(() => mountFlowsLive(route.id || null), [route.id]);
   useEffect(() => mountTeamLive(), []);
+  useEffect(() => mountShareLive(), []);
   if (route.id) return <FlowEditor key={route.id} flowId={route.id} />;
   return <FlowList />;
 }
