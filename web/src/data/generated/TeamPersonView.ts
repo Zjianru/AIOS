@@ -15,6 +15,6 @@ working: boolean,
  */
 workingTask?: string | null,
 /**
- * 最近交了什么（结果词照原型：通过/打回后通过/打回/在等你看）。
+ * 最近交了什么；结果词只有通过、打回后通过、打回、在等你看。
  */
 recent?: TeamRecentView | null, };

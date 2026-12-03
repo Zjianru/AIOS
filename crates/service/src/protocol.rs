@@ -3872,7 +3872,7 @@ pub struct TeamPersonView {
         skip_serializing_if = "Option::is_none"
     )]
     pub working_task: Option<String>,
-    /// 最近交了什么（结果词照原型：通过/打回后通过/打回/在等你看）。
+    /// 最近交了什么；结果词只有通过、打回后通过、打回、在等你看。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recent: Option<TeamRecentView>,
 }
