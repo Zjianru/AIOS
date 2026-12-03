@@ -151,7 +151,8 @@ export function TeamScene() {
     return out;
   }, [filtered]);
 
-  const active = (filtered ?? []).filter((person) => person.status !== 'disabled').length;
+  // M 是「在做事」，不是「在职」：.1 还没有派活，所有角色都是 0。
+  const working = (filtered ?? []).filter((person) => person.working).length;
   const total = filtered?.length ?? 0;
 
   return (
@@ -161,7 +162,7 @@ export function TeamScene() {
           <div>
             <h1 className="text-6 font-medium leading-8 text-ink">团队</h1>
             <p data-kind="team-count" className="mt-1 text-2 text-ink-2">
-              {people ? total + ' 个人，' + active + ' 个在做事' : loading ? '正在读名册…' : ' '}
+              {people ? total + ' 个人，' + working + ' 个在做事' : loading ? '正在读名册…' : ' '}
             </p>
           </div>
           <div className="flex items-center gap-2">

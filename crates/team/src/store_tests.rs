@@ -212,3 +212,31 @@ fn an_empty_name_is_refused_before_anything_is_written() {
     assert!(store.list().unwrap().is_empty());
     assert_eq!(store.receipt("req-empty").unwrap(), None);
 }
+
+#[test]
+fn a_version_keeps_reference_ids_when_the_referenced_objects_are_gone() {
+    let (_dir, store) = open();
+    let mut wanted = profile("引用测试");
+    wanted.skills = vec!["deleted-skill".to_owned()];
+    wanted.knowledge = vec![KnowledgeRef {
+        material_id: "deleted-material".to_owned(),
+        mode: KnowledgeMode::Look,
+    }];
+    let receipt = store
+        .onboard(
+            "req-refs",
+            NewRole {
+                project_id: None,
+                profile: wanted,
+                reason: "招一个只用旧技能的人".to_owned(),
+            },
+            1_000,
+        )
+        .expect("入职");
+    let version = store
+        .current_version(&receipt.role_id)
+        .unwrap()
+        .expect("当前版在");
+    assert_eq!(version.profile.skills, vec!["deleted-skill"]);
+    assert_eq!(version.profile.knowledge[0].material_id, "deleted-material");
+}

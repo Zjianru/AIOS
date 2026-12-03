@@ -33,6 +33,7 @@ test('团队页：Kind 起草 → 改名字 → 入职进名册，刷新还在',
     const row = page.locator('[data-kind="team-row"]');
     await expect(row).toHaveCount(1, { timeout: 20_000 });
     await expect(row).toContainText('小禾');
+    await expect(page.locator('[data-kind="team-count"]')).toContainText('1 个人，0 个在做事');
     await expect(row.locator('[data-kind="team-work"]')).toHaveText('空着');
     await expect(row.locator('[data-kind="team-recent"]')).toHaveText('还没交过东西');
     await expect(row.locator('[data-kind="team-skill"]')).toContainText('web');
