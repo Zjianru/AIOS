@@ -27,7 +27,7 @@ import type { FlowCheckResponse } from '@/data/generated/FlowCheckResponse';
 import type { FlowGraphView } from '@/data/generated/FlowGraphView';
 import type { FlowListView } from '@/data/generated/FlowListView';
 import type { FlowView } from '@/data/generated/FlowView';
-import { cardAct, flowCheck } from '@/data/service';
+import { cardAct, flowCheck, ServiceHttpError } from '@/data/service';
 import { useKindStore } from '@/pages/kind/kindStore';
 import { useTeamStore } from '@/pages/team/teamStore';
 import { go } from '@/app/navigate';
@@ -194,6 +194,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
   const people = useTeamStore((state) => state.people);
   const kindViews = useKindStore((state) => state.views);
   const flowRef = useRef<Flow | null>(null);
+  const dirtyRef = useRef(false);
   const checkedRef = useRef<FlowCheckResponse | null>(null);
   const loadedKey = useRef('');
   const checkSeq = useRef(0);
@@ -203,6 +204,12 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
   const lastEditAt = useRef(0);
   flowRef.current = flow;
   checkedRef.current = checked;
+  dirtyRef.current = Boolean(flow?.draft) || history.length > 0;
+
+  const actionFailure = (caught: unknown): string => {
+    if (caught instanceof ServiceHttpError) return caught.detail ?? caught.message;
+    return caught instanceof Error ? caught.message : String(caught);
+  };
 
   const showNotice = (text: string): void => {
     setNotice(text);
@@ -215,6 +222,11 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
     if (!view || view.id !== flowId) return;
     const key = view.id + '@' + view.version;
     if (loadedKey.current === key) return;
+    // 页面有没保存的改动时，别被别处的写入悄悄覆盖；保存会照常被过期拒绝，草稿留着。
+    if (flowRef.current && dirtyRef.current && loadedKey.current) {
+      showNotice('流程在别处更新了；你的改动还在，保存会被拒绝');
+      return;
+    }
     loadedKey.current = key;
     let alive = true;
     void (async () => {
@@ -557,11 +569,12 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
       const version = Number(response.data.version ?? flow.version + 1);
       setFlow((prev) => (prev ? { ...prev, version, draft: false, versions: [{ version, at: '今天', note }, ...prev.versions] } : prev));
       setHistory([]);
+      loadedKey.current = '';
       setSaveOpen(false);
       writePositions(flow.id, flow.nodes);
       showNotice('已存为 v' + version + '：' + note);
     } catch (caught) {
-      setActionError(caught instanceof Error ? caught.message : String(caught));
+      setActionError(actionFailure(caught));
     } finally {
       setBusy(false);
     }
@@ -574,11 +587,13 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
     try {
       await archiveFlow(flow.id, !flow.archived);
       setFlow((prev) => (prev ? { ...prev, archived: !prev.archived } : prev));
+      setHistory([]);
+      loadedKey.current = '';
       setArchiveOpen(false);
       setMenuOpen(false);
       showNotice(flow.archived ? '「' + flow.name + '」已恢复' : '「' + flow.name + '」已归档');
     } catch (caught) {
-      setActionError(caught instanceof Error ? caught.message : String(caught));
+      setActionError(actionFailure(caught));
     } finally {
       setBusy(false);
     }
@@ -591,11 +606,13 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
     try {
       const response = await applyFixes({ flowId: flow.id, expectedVersion: flow.version });
       const version = Number(response.data.version ?? flow.version + 1);
-      setFlow((prev) => (prev ? { ...prev, version } : prev));
+      setFlow((prev) => (prev ? { ...prev, version, draft: false } : prev));
+      setHistory([]);
+      loadedKey.current = '';
       setFixOpen(false);
       showNotice('都按建议补上了，存为 v' + version);
     } catch (caught) {
-      setActionError(caught instanceof Error ? caught.message : String(caught));
+      setActionError(actionFailure(caught));
     } finally {
       setBusy(false);
     }
@@ -613,11 +630,13 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
         toRole: roleTo,
       });
       const version = Number(response.data.version ?? flow.version + 1);
-      setFlow((prev) => (prev ? { ...prev, version } : prev));
+      setFlow((prev) => (prev ? { ...prev, version, draft: false } : prev));
+      setHistory([]);
+      loadedKey.current = '';
       setRoleOpen(false);
       showNotice('换好了，存为 v' + version);
     } catch (caught) {
-      setActionError(caught instanceof Error ? caught.message : String(caught));
+      setActionError(actionFailure(caught));
     } finally {
       setBusy(false);
     }
@@ -648,7 +667,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
       setFitToken((value) => value + 1);
       showNotice('已接受 Kind 的修改');
     } catch (caught) {
-      showNotice(caught instanceof Error ? caught.message : String(caught));
+      showNotice(actionFailure(caught));
     } finally {
       setBusy(false);
     }
@@ -664,7 +683,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
       setFitToken((value) => value + 1);
       showNotice('没有接受这次修改');
     } catch (caught) {
-      showNotice(caught instanceof Error ? caught.message : String(caught));
+      showNotice(actionFailure(caught));
     } finally {
       setBusy(false);
     }

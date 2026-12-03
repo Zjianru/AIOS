@@ -27,6 +27,7 @@ export const API_ERROR_CODES = [
   'rewind/rejected',
   'skill/unavailable',
   'team/unavailable',
+  'flow/unavailable',
 ] as const;
 
 export const MODEL_ERROR_CODES = [
@@ -101,6 +102,7 @@ const API_REASONS: Record<string, string> = {
   'memory/unavailable': '记忆打不开（记忆库没开或读写失败）',
   'skill/unavailable': '技能库打不开（技能库没开或读写失败）',
   'team/unavailable': '团队数据打不开（角色库没开或读写失败）',
+  'flow/unavailable': '流程打不开（流程库没开、读写失败或写入被拒）',
   'rewind/rejected': '这句现在回退不了',
 };
 

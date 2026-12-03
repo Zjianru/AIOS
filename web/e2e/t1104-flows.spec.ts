@@ -269,3 +269,45 @@ test('新建流程、换角色、按建议补上：都走同一个写口', async
     await fixture.close();
   }
 });
+
+test('过期保存：页面草稿保留，保存被拒绝', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({ t1104: 'seed' });
+  try {
+    await page.goto(
+      fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#flow:flow-t1104-demo',
+    );
+    await expect(page.locator('[data-flow-editor]')).toContainText('内容运营', { timeout: 20_000 });
+    await page.locator('[aria-label="流程名"]').fill('我改的名字');
+    await expect(page.locator('[data-kind="flow-title"]')).toHaveText('我改的名字');
+
+    const read = await apiPost(request, fixture, {
+      method: 'flow-read',
+      flowId: 'flow-t1104-demo',
+    });
+    expect(read.ok(), await read.text()).toBeTruthy();
+    const graph = ((await read.json()) as { flow: { graph: Record<string, unknown> } }).flow.graph;
+    const saved = await apiPost(request, fixture, {
+      method: 'flow-action',
+      action: 'save',
+      requestId: 'req-t1104-elsewhere',
+      flowId: 'flow-t1104-demo',
+      expectedVersion: 1,
+      name: '内容运营（别处改的）',
+      note: '别处的写入',
+      graph,
+    });
+    expect(saved.ok(), await saved.text()).toBeTruthy();
+
+    await expect(page.getByText('流程在别处更新了；你的改动还在，保存会被拒绝')).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator('[data-kind="flow-title"]')).toHaveText('我改的名字');
+    await page.locator('[data-kind="flow-save"]').click();
+    await expect(page.locator('[data-kind="flow-confirm-dialog"]')).toBeVisible();
+    await page.locator('[data-kind="flow-confirm-act"]').click();
+    await expect(page.locator('[data-kind="flow-confirm-dialog"]')).toContainText('第 2 版', { timeout: 20_000 });
+    await expect(page.locator('[data-kind="flow-confirm-dialog"]')).toContainText('草稿没保存');
+    await expect(page.locator('[data-kind="flow-title"]')).toHaveText('我改的名字');
+  } finally {
+    await fixture.close();
+  }
+});
