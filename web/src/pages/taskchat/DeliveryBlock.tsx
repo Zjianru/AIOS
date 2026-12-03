@@ -83,10 +83,13 @@ function historyText(item: DeliveryHistoryItem): string {
 export function DeliveryBlock({
   delivery,
   visuals,
+  taskId,
 }: {
   delivery: DeliveryRecord | null;
   /** 这个任务会话里 office_create 的结构化出图状态；旧任务没有。 */
   visuals?: OfficeVisuals;
+  /** 交付清单里的相对路径按这个任务找 Office 文件。 */
+  taskId?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [checksOpen, setChecksOpen] = useState(false);
@@ -148,7 +151,12 @@ export function DeliveryBlock({
             {what.changed?.some((file) => officeKindOf(file) !== null) ? (
               <div className="mt-0.5 flex min-w-0 flex-wrap" data-kind="delivery-office-deliverables">
                 {what.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
-                  <OfficeDeliverable key={file} path={file} visual={officeVisualFor(visuals, file)} />
+                  <OfficeDeliverable
+                    key={file}
+                    path={file}
+                    taskId={taskId}
+                    visual={officeVisualFor(visuals, file)}
+                  />
                 ))}
               </div>
             ) : null}

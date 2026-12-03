@@ -951,7 +951,11 @@ export function TaskChatScene() {
               <Brief task={task} />
               {ledger ? <Ledger ledger={ledger} task={task} /> : null}
               {task.gate && !program ? <ReviewSection gate={task.gate} /> : null}
-              <DeliveryBlock delivery={delivery} visuals={officeVisualsFromEvents(events)} />
+              <DeliveryBlock
+                delivery={delivery}
+                visuals={officeVisualsFromEvents(events)}
+                taskId={taskId}
+              />
             </>
           )}
         </div>

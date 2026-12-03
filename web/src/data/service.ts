@@ -53,6 +53,8 @@ import type { SettingsUpdateResponse } from './generated/SettingsUpdateResponse'
 import type { PluginListResponse } from './generated/PluginListResponse';
 import type { FileReadBytesRequest } from './generated/FileReadBytesRequest';
 import type { FileReadBytesResponse } from './generated/FileReadBytesResponse';
+import type { OfficePreviewRequest } from './generated/OfficePreviewRequest';
+import type { OfficePreviewResponse } from './generated/OfficePreviewResponse';
 import type { PluginSetRequest } from './generated/PluginSetRequest';
 import type { StatusResponse } from './generated/StatusResponse';
 import type { StopMode } from './generated/StopMode';
@@ -901,6 +903,11 @@ export async function pluginSet(input: PluginSetRequest): Promise<PluginListResp
 /** 只读读一个文件的字节（路径或附件 id；预览用）。 */
 export async function fileReadBytes(input: FileReadBytesRequest): Promise<FileReadBytesResponse> {
   return post({ method: 'file_read_bytes', ...input });
+}
+
+/** Office 预览：一个读接口返回七态；转好了的 PDF 字节仍走 fileReadBytes。 */
+export async function officePreview(input: OfficePreviewRequest): Promise<OfficePreviewResponse> {
+  return post({ method: 'office_preview', ...input });
 }
 
 /** 只看一眼可用模型（打开选择器、补价格/窗口/档）：服务端不落盘，「新」的基准也不动。 */

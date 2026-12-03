@@ -1,9 +1,8 @@
 /** 交付清单里的 Office 文件：可点开预览 + 视觉自检状态（有结构化 visualPages 就照它说）。 */
 
-import { useState } from 'react';
 import { FileSpreadsheet } from 'lucide-react';
 import { officeKindOf, officeLabel } from './format';
-import { OfficePreviewDialog } from './OfficeDialogs';
+import { openOfficePreview } from './OfficeDialogs';
 import { officeVisualLabel, type OfficeVisual } from './visual';
 
 function baseName(path: string): string {
@@ -11,15 +10,31 @@ function baseName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
-export function OfficeDeliverable({ path, visual }: { path: string; visual?: OfficeVisual }) {
-  const [open, setOpen] = useState(false);
+export function OfficeDeliverable({
+  path,
+  visual,
+  taskId,
+}: {
+  path: string;
+  visual?: OfficeVisual;
+  /** 交付记录/结果卡给的是相对任务路径；预览时带上任务 id。 */
+  taskId?: string;
+}) {
   const kind = officeKindOf(path);
   const name = baseName(path);
+  const mime =
+    kind === 'xlsx'
+      ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      : kind === 'docx'
+        ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        : kind === 'pptx'
+          ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+          : null;
   return (
     <span className="mr-2 inline-flex min-w-0 items-center gap-1" data-kind="office-deliverable">
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        onClick={() => openOfficePreview({ id: path, name, bytes: 0, mime, taskId })}
         title={'点击预览：' + path + '（只读副本）'}
         className="inline-flex min-w-0 items-center gap-1 text-ink-2 hover:text-ink"
       >
@@ -38,11 +53,6 @@ export function OfficeDeliverable({ path, visual }: { path: string; visual?: Off
       >
         {officeVisualLabel(visual)}
       </span>
-      <OfficePreviewDialog
-        open={open}
-        file={{ id: path, name, bytes: 0, mime: kind === 'xlsx' ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : null }}
-        onClose={() => setOpen(false)}
-      />
     </span>
   );
 }
