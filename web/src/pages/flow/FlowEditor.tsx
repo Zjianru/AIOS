@@ -72,6 +72,7 @@ type Proposal = {
   optionId: string | null;
   said: string;
   preview: Flow;
+  proposed: Flow;
   summary: string;
   counts: { add: number; del: number; chg: number };
 };
@@ -223,7 +224,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
     const key = view.id + '@' + view.version;
     if (loadedKey.current === key) return;
     // 页面有没保存的改动时，别被别处的写入悄悄覆盖；保存会照常被过期拒绝，草稿留着。
-    if (flowRef.current && dirtyRef.current && loadedKey.current) {
+    if (flowRef.current && flowRef.current.id === view.id && dirtyRef.current && loadedKey.current) {
       showNotice('流程在别处更新了；你的改动还在，保存会被拒绝');
       return;
     }
@@ -360,12 +361,21 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
       if (edge.diff === 'add') counts.add += 1;
       if (edge.diff === 'del') counts.del += 1;
     }
+    const positions: Record<string, FlowPoint> = {};
+    for (const node of current.nodes) positions[node.id] = node.position;
+    const proposedFlow: Flow = {
+      ...current,
+      lines: pending.graph.lines,
+      nodes: withPositions(pending.graph.nodes as unknown as FlowNode[], positions),
+      edges: pending.graph.edges as unknown as FlowEdge[],
+    };
     setProposal({
       callId: pending.callId,
       toolId: pending.toolId,
       optionId: pending.optionId,
       said: '「' + pending.label + '」',
       preview: proposed,
+      proposed: proposedFlow,
       summary: pending.note,
       counts,
     });
@@ -647,7 +657,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
     setBusy(true);
     try {
       const result = await flowCheck({
-        graph: graphView(proposal.preview),
+        graph: graphView(proposal.proposed),
         flowName: flow.name,
       });
       if (result.errors.length) {
