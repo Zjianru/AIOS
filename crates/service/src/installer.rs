@@ -911,7 +911,8 @@ fn hex(bytes: &[u8]) -> String {
 /// 任意已装版本目录（兼容升级/测试预置）；优先清单版本目录。
 fn installed_version_dir(package_root: &Path, spec: &PackageSpec) -> Option<PathBuf> {
     let exact = package_root.join(version_dir(spec));
-    if spec.files.iter().all(|file| file_present(&exact, file)) {
+    // 空清单的 all() 恒真，必须先确认版本目录真的存在（测试清单可能没有文件）。
+    if exact.is_dir() && spec.files.iter().all(|file| file_present(&exact, file)) {
         return Some(exact);
     }
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(package_root)
@@ -1025,6 +1026,35 @@ mod tests {
                 only_inner: false,
             }],
         }
+    }
+
+    /// 空清单（测试用）不能让 all() 恒真把不存在的版本目录当已装；
+    /// 装完目录真的出现后才是已装。
+    #[tokio::test]
+    async fn empty_manifest_is_not_installed_before_a_version_dir_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path().to_path_buf());
+        let spec = PackageSpec {
+            id: "empty-pkg".to_owned(),
+            name: "空包".to_owned(),
+            version: "v-empty".to_owned(),
+            purpose: "测试".to_owned(),
+            source: "测试".to_owned(),
+            license: "Apache-2.0".to_owned(),
+            total_bytes: 0,
+            unpacked_bytes: 0,
+            files: Vec::new(),
+        };
+        assert!(matches!(
+            installer.status_for_spec(&spec).state,
+            PackageState::NotInstalled
+        ));
+        installer.install_spec(&spec).await.expect("空清单也能装");
+        assert!(matches!(
+            installer.status_for_spec(&spec).state,
+            PackageState::Installed { .. }
+        ));
+        assert!(installer.version_root(&spec).is_dir());
     }
 
     #[tokio::test]

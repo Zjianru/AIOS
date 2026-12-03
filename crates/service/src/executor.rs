@@ -4265,8 +4265,9 @@ impl TaskRuntime {
         let mut extra_tools =
             crate::root::web_extra_tools(&self.options, self.calendar_events.clone());
         extra_tools.push(std::sync::Arc::new(office::OfficeReadTool));
-        let mut create_tool = office::OfficeCreateTool::new(self.data_dir.clone(), task.id.as_str())
-            .with_sees_images(model_config.supports_images);
+        let mut create_tool =
+            office::OfficeCreateTool::new(self.data_dir.clone(), task.id.as_str())
+                .with_sees_images(model_config.supports_images);
         if let Some(package_root) =
             crate::installer::installed_dir(&self.data_dir, "office-preview")
         {

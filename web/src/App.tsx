@@ -4,6 +4,7 @@ import { AppShell } from '@/components/shell/AppShell';
 import { useAppStore } from '@/app/store';
 import { useSystemReducedMotion } from '@/app/useSystemReducedMotion';
 import { Toaster } from '@/components/ui/sonner';
+import { OfficePreviewHost } from '@/office/OfficeDialogs';
 
 // 动效用 Motion 的 LazyMotion + domAnimation（只用得到的那一组特性，不拉 domMax）。
 // 「减少动效」有两半：html[data-reduced-motion] 管 CSS，MotionConfig 管 Motion，
@@ -23,6 +24,7 @@ export default function App() {
         </Routes>
         {/* 第 1 期的 toast() 一直没挂载 Toaster（等于静默）；撤销提示条要靠它才看得见 */}
         <Toaster />
+        <OfficePreviewHost />
       </MotionConfig>
     </LazyMotion>
   );

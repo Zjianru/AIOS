@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ring::digest::SHA256;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,10 @@ pub const CONVERT_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 /// OOXML 解压总量上限（kit DEFAULT_LIMITS.maxUncompressedBytes）。
 pub const MAX_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+/// 转换缓存最多留几份（dsh-office-to-pdf lib/types/index.js:58-59 的 maxCachedEntries）。
+pub const MAX_CACHED_ENTRIES: usize = 8;
+/// 转换缓存最多占多少字节（同上 maxCachedBytes，128MiB）。
+pub const MAX_CACHED_BYTES: u64 = 128 * 1024 * 1024;
 
 const OLE_SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 /// 单个 XML 部件最多读这么多字节；防 512MB 总量里塞一个巨大 document.xml 撑爆内存。
@@ -173,6 +177,8 @@ impl ConversionObserver for MonitorObserver {
 /// 转换器配置。package_root 是装好的 office-preview 版本目录（含 pack/kit、pack/fonts）。
 pub struct ConverterConfig {
     pub package_root: PathBuf,
+    /// 装好的包版本（缓存键的一部分）；包更新后旧 PDF 不再命中。
+    pub generation: String,
     pub cache_dir: PathBuf,
     pub scratch_root: PathBuf,
     /// 系统字体目录；默认 macOS 四处（含 MobileAsset）。
@@ -188,8 +194,17 @@ pub struct ConverterConfig {
 
 impl ConverterConfig {
     pub fn new(package_root: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
+        let package_root = package_root.into();
+        // 装好的版本目录名带版本（kit@0.2.4 + 字体 commit …）；包一换目录名就换，
+        // 所以默认拿目录名当 generation。调用方有更准的版本也可以显式覆盖。
+        let generation = package_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("unknown")
+            .to_owned();
         Self {
-            package_root: package_root.into(),
+            package_root,
+            generation,
             cache_dir: cache_dir.into(),
             scratch_root: std::env::temp_dir(),
             font_dirs: default_font_dirs(),
@@ -202,10 +217,56 @@ impl ConverterConfig {
         }
     }
 
+    /// 显式指定缓存 generation（生产默认用安装版本目录名）。
+    pub fn with_generation(mut self, generation: impl Into<String>) -> Self {
+        self.generation = generation.into();
+        self
+    }
+
     /// 测试/无系统字体环境：不扫主机字体。
     pub fn without_system_fonts(mut self) -> Self {
         self.font_dirs.clear();
         self
+    }
+}
+
+/// 预览前置检查：不碰引擎、不依赖插件包，只按 spec 的规矩判格式/大小/OLE 头/OOXML 包。
+///
+/// 返回 Some 就是终态（格式不预览、有密码、打不开），调用方不该再起进程；
+/// None 才能继续转换或列「没装包」。convert 内部也走这一份，口径一致。
+pub fn preflight(extension: &str, bytes: &[u8]) -> Option<ConvertOutcome> {
+    preflight_with_limits(extension, bytes, MAX_INPUT_BYTES)
+}
+
+fn preflight_with_limits(
+    extension: &str,
+    bytes: &[u8],
+    max_input_bytes: u64,
+) -> Option<ConvertOutcome> {
+    let extension = extension.trim_start_matches('.').to_ascii_lowercase();
+    let format = Format::from_extension(&extension)?;
+    if bytes.len() as u64 > max_input_bytes {
+        return Some(ConvertOutcome::Unopenable {
+            reason: format!(
+                "文件 {} 字节，超过 {} 字节上限",
+                bytes.len(),
+                max_input_bytes
+            ),
+        });
+    }
+    if bytes.starts_with(&OLE_SIGNATURE) {
+        return Some(ConvertOutcome::PasswordProtected);
+    }
+    match inspect_ooxml(bytes, format, ArchiveLimits::default()) {
+        Ok(_) => None,
+        Err(reason) => Some(ConvertOutcome::Unopenable { reason }),
+    }
+}
+
+/// 缓存命中即最近使用；拿不到写权限就保持原 mtime（不影响读）。
+fn touch_cache_file(path: &Path) {
+    if let Ok(file) = OpenOptions::new().write(true).open(path) {
+        drop(file.set_modified(SystemTime::now()));
     }
 }
 
@@ -241,7 +302,10 @@ pub struct Converter {
     engine: PathBuf,
     program_dir: PathBuf,
     fonts: FontInventory,
+    generation: String,
     cache_dir: PathBuf,
+    /// 缓存写入/淘汰串行：并发转完两份时不能同时按旧清单算额度。
+    cache_lock: Mutex<()>,
     scratch_root: PathBuf,
     timeout: Duration,
     max_input_bytes: u64,
@@ -267,7 +331,9 @@ impl Converter {
             engine,
             program_dir,
             fonts: FontInventory::scan(&font_dirs),
+            generation: config.generation,
             cache_dir: config.cache_dir,
+            cache_lock: Mutex::new(()),
             scratch_root: config.scratch_root,
             timeout: config.timeout,
             max_input_bytes: config.max_input_bytes,
@@ -311,27 +377,18 @@ impl Converter {
     }
 
     fn convert_inner(&self, extension: &str, bytes: &[u8]) -> ConvertOutcome {
-        let format = match Format::from_extension(extension) {
-            Some(format) => format,
-            None => return ConvertOutcome::UnsupportedFormat,
+        let Some(format) = Format::from_extension(extension) else {
+            return ConvertOutcome::UnsupportedFormat;
         };
-        if bytes.len() as u64 > self.max_input_bytes {
-            return ConvertOutcome::Unopenable {
-                reason: format!(
-                    "文件 {} 字节，超过 {} 字节上限",
-                    bytes.len(),
-                    self.max_input_bytes
-                ),
-            };
-        }
-        if bytes.starts_with(&OLE_SIGNATURE) {
-            return ConvertOutcome::PasswordProtected;
-        }
-        let declared = match inspect_ooxml(bytes, format, ArchiveLimits::default()) {
-            Ok(families) => families,
-            Err(reason) => return ConvertOutcome::Unopenable { reason },
+        let declared = match preflight_with_limits(extension, bytes, self.max_input_bytes) {
+            Some(outcome) => return outcome,
+            None => match inspect_ooxml(bytes, format, ArchiveLimits::default()) {
+                Ok(families) => families,
+                // preflight 已经查过同一个包；这里只可能因为两次读之间文件被动过。
+                Err(reason) => return ConvertOutcome::Unopenable { reason },
+            },
         };
-        let key = cache_key(format, bytes);
+        let key = cache_key(format, &self.generation, bytes);
         if let Some(hit) = self.cache_lookup(&key) {
             return hit;
         }
@@ -360,6 +417,8 @@ impl Converter {
         if size == 0 || size > self.max_output_bytes {
             return None;
         }
+        // 磁盘命中就是最近使用：淘汰按 mtime 排序，这里把这份挪到最新。
+        touch_cache_file(&pdf_path);
         Some(ConvertOutcome::Ready {
             pdf_path,
             pages: meta.pages,
@@ -368,10 +427,63 @@ impl Converter {
         })
     }
 
+    /// 写入前按最近使用淘汰：份数、字节都收进上限（kit 的 maxCachedEntries/maxCachedBytes）。
+    /// 只算 PDF 字节，meta 跟着 PDF 一起删；同名 key 是覆盖写，不参与淘汰。
+    fn evict_cache(&self, incoming_key: &str, incoming_bytes: u64) {
+        let Ok(entries) = fs::read_dir(&self.cache_dir) else {
+            return;
+        };
+        let mut cached: Vec<(PathBuf, PathBuf, u64, SystemTime)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("pdf") {
+                continue;
+            }
+            let Some(stem) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if stem == incoming_key {
+                continue;
+            }
+            let Ok(metadata) = fs::metadata(&path) else {
+                continue;
+            };
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            cached.push((
+                path,
+                self.cache_dir.join(format!("{stem}.json")),
+                metadata.len(),
+                modified,
+            ));
+        }
+        // 旧文件在前；mtime 相同再按路径定序，测试里也能复现。
+        cached.sort_by(|left, right| left.3.cmp(&right.3).then_with(|| left.0.cmp(&right.0)));
+        let mut count = cached.len() + 1;
+        let mut bytes = cached.iter().map(|entry| entry.2).sum::<u64>() + incoming_bytes;
+        for (pdf, meta, size, _) in cached {
+            if count <= MAX_CACHED_ENTRIES && bytes <= MAX_CACHED_BYTES {
+                break;
+            }
+            drop(fs::remove_file(&pdf));
+            drop(fs::remove_file(&meta));
+            count = count.saturating_sub(1);
+            bytes = bytes.saturating_sub(size);
+        }
+    }
+
     fn store_cache(&self, key: &str, pdf: &[u8], pages: u32, missing: &[String]) {
         if fs::create_dir_all(&self.cache_dir).is_err() {
             return;
         }
+        let _guard = self
+            .cache_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.evict_cache(key, pdf.len() as u64);
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         let pdf_tmp = self.cache_dir.join(format!(".{key}.{sequence}.pdf.tmp"));
         let meta_tmp = self.cache_dir.join(format!(".{key}.{sequence}.json.tmp"));
@@ -1650,9 +1762,12 @@ fn xml_text(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn cache_key(format: Format, bytes: &[u8]) -> String {
+fn cache_key(format: Format, generation: &str, bytes: &[u8]) -> String {
     let mut context = ring::digest::Context::new(&SHA256);
     context.update(format.as_str().as_bytes());
+    context.update(&[0]);
+    // 包版本进键：装了新引擎/字体后，旧 PDF 不再命中。
+    context.update(generation.as_bytes());
     context.update(&[0]);
     context.update(bytes);
     let digest = context.finish();
@@ -2127,6 +2242,146 @@ mod tests {
         assert_eq!(engine_starts(&marker), 1, "缓存命中不能再起进程");
     }
 
+    fn build_converter_with_package(
+        engine: PathBuf,
+        package: &Path,
+        cache: &Path,
+        scratch: &Path,
+        marker: &Path,
+    ) -> Converter {
+        let mut config = ConverterConfig::new(package, cache).without_system_fonts();
+        config.scratch_root = scratch.to_path_buf();
+        config.engine_executable = Some(engine);
+        config.program_directory = Some(marker.to_path_buf());
+        Converter::new(config)
+    }
+
+    fn set_mtime(path: &Path, seconds: u64) {
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    /// 缓存最多 8 份：第 9 份写进来前，mtime 最老的那份（PDF + meta）一起删。
+    #[test]
+    fn cache_keeps_at_most_eight_and_evicts_the_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("starts");
+        let engine = fake_engine(dir.path(), &minimal_pdf(1), &marker, 0);
+        let cache = dir.path().join("cache");
+        let package = dir.path().join("pkg");
+        let converter = build_converter_with_package(engine, &package, &cache, dir.path(), &marker);
+        let mut keys = Vec::new();
+        for index in 0..8 {
+            let bytes = build_docx(&format!("<w:p><w:r><w:t>第 {index} 份</w:t></w:r></w:p>"));
+            assert!(matches!(
+                converter.convert("docx", &bytes),
+                ConvertOutcome::Ready { .. }
+            ));
+            let key = cache_key(Format::Docx, "pkg", &bytes);
+            // 让淘汰顺序可复现：每份的 mtime 依次变新。
+            set_mtime(&cache.join(format!("{key}.pdf")), 1_000 + index as u64);
+            keys.push(key);
+        }
+        assert_eq!(
+            fs::read_dir(&cache)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pdf"))
+                .count(),
+            8,
+            "写满 8 份后不该再多"
+        );
+
+        let ninth = build_docx("<w:p><w:r><w:t>第 9 份</w:t></w:r></w:p>");
+        assert!(matches!(
+            converter.convert("docx", &ninth),
+            ConvertOutcome::Ready { .. }
+        ));
+        let ninth_key = cache_key(Format::Docx, "pkg", &ninth);
+        assert!(
+            !cache.join(format!("{}.pdf", keys[0])).exists(),
+            "最旧的一份要被淘汰"
+        );
+        assert!(
+            !cache.join(format!("{}.json", keys[0])).exists(),
+            "meta 跟着 PDF 一起删"
+        );
+        for key in &keys[1..] {
+            assert!(cache.join(format!("{key}.pdf")).exists(), "其余 7 份要留着");
+        }
+        assert!(
+            cache.join(format!("{ninth_key}.pdf")).exists(),
+            "第 9 份要落盘"
+        );
+        assert_eq!(
+            fs::read_dir(&cache)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "pdf"))
+                .count(),
+            8,
+            "淘汰后仍是 8 份"
+        );
+    }
+
+    /// 同一个文件、同一个缓存目录，换了装好的包版本（目录名变）就不能命中旧 PDF。
+    #[test]
+    fn changing_the_installed_package_version_misses_the_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("starts");
+        let engine = fake_engine(dir.path(), &minimal_pdf(1), &marker, 0);
+        let cache = dir.path().join("cache");
+        let bytes = docx_with_fonts(&["Calibri"]);
+
+        let first = build_converter_with_package(
+            engine.clone(),
+            &dir.path().join("kit-0-2-4"),
+            &cache,
+            dir.path(),
+            &marker,
+        );
+        let ConvertOutcome::Ready {
+            from_cache: false, ..
+        } = first.convert("docx", &bytes)
+        else {
+            panic!("第一次应该真转");
+        };
+        assert_eq!(engine_starts(&marker), 1);
+
+        // 同一个包目录名 → 命中；换版本目录名 → 重新起进程。
+        let same = build_converter_with_package(
+            engine.clone(),
+            &dir.path().join("kit-0-2-4"),
+            &cache,
+            dir.path(),
+            &marker,
+        );
+        assert!(matches!(
+            same.convert("docx", &bytes),
+            ConvertOutcome::Ready {
+                from_cache: true,
+                ..
+            }
+        ));
+        assert_eq!(engine_starts(&marker), 1, "同版本缓存命中");
+
+        let newer = build_converter_with_package(
+            engine,
+            &dir.path().join("kit-0-2-5"),
+            &cache,
+            dir.path(),
+            &marker,
+        );
+        let ConvertOutcome::Ready {
+            from_cache: false, ..
+        } = newer.convert("docx", &bytes)
+        else {
+            panic!("换包版本后不该命中旧 PDF");
+        };
+        assert_eq!(engine_starts(&marker), 2, "换包版本要重新转");
+    }
+
     #[test]
     fn timeout_kills_process_and_removes_scratch() {
         let dir = tempfile::tempdir().unwrap();
@@ -2349,11 +2604,10 @@ mod tests {
             assert!(pages >= 1, "{name} 页数 {pages}");
             eprintln!("{name}: pages={pages} missing_fonts={missing_fonts:?}");
             if name == "sample.docx" {
-                let pdf = fs::read(
-                    converter
-                        .cache_dir
-                        .join(format!("{}.pdf", cache_key(Format::Docx, &bytes))),
-                )
+                let pdf = fs::read(converter.cache_dir.join(format!(
+                    "{}.pdf",
+                    cache_key(Format::Docx, &converter.generation, &bytes)
+                )))
                 .unwrap();
                 let fonts = pdf_font_names(&pdf);
                 eprintln!("sample.docx PDF fonts: {fonts:?}");

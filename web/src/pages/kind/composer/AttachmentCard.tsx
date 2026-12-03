@@ -9,7 +9,7 @@ import { useEffect, useState } from 'react';
 import { AppWindow, FileText, Quote, X } from 'lucide-react';
 import { officeKindOf, officeLabel } from '@/office/format';
 import { ensureOfficePluginLoaded, useOfficePluginStore } from '@/office/plugin';
-import { OfficeOffDialog, OfficePreviewDialog, type OfficeFileRef } from '@/office/OfficeDialogs';
+import { openOfficePreview, type OfficeFileRef } from '@/office/OfficeDialogs';
 import { attachmentGet } from '@/data/service';
 import type { SendAttachmentRef } from '@/data/service';
 import { cn } from '@/lib/utils';
@@ -193,36 +193,37 @@ interface FileCardProps {
 
 export function FileCard({ file, mime, onOpen, onRemove }: FileCardProps) {
   const officeKind = officeKindOf(file.name, mime);
+  // 老格式 .doc/.xls/.ppt 也进同一个浮层：office_preview 会写「这种格式不预览」。
+  const legacy = /\.(doc|xls|ppt)$/i.test(file.name)
+    ? (file.name.split('.').pop() ?? '').toUpperCase()
+    : null;
+  const isOffice = Boolean(officeKind) || legacy !== null;
   const pluginEnabled = useOfficePluginStore((state) => state.enabled);
   const pluginLoaded = useOfficePluginStore((state) => state.loaded);
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [offOpen, setOffOpen] = useState(false);
   useEffect(() => {
-    if (officeKind) ensureOfficePluginLoaded();
-  }, [officeKind]);
+    if (isOffice) ensureOfficePluginLoaded();
+  }, [isOffice]);
   const officeRef: OfficeFileRef = { id: file.id, name: file.name, bytes: file.bytes, mime };
-  const officeOff = Boolean(officeKind) && pluginLoaded && !pluginEnabled;
-  const type = officeKind
+  const officeOff = isOffice && pluginLoaded && !pluginEnabled;
+  const officeType = officeKind ? officeLabel(officeKind) : (legacy ?? 'Office');
+  const type = isOffice
     ? officeOff
-      ? officeLabel(officeKind) + ' · Office 插件没开'
-      : officeLabel(officeKind)
+      ? officeType + ' · Office 插件没开'
+      : officeType
     : fileTypeLabel(file.name, mime);
   const text =
-    !officeKind &&
+    !isOffice &&
     (!mime ||
       mime.startsWith('text/') ||
       ['application/json', 'application/xml', 'image/svg+xml'].includes(mime));
   const handleOpen = () => {
-    if (!officeKind) {
+    if (!isOffice) {
       onOpen();
       return;
     }
-    if (!pluginLoaded) {
-      ensureOfficePluginLoaded();
-      return;
-    }
-    if (pluginEnabled) setPreviewOpen(true);
-    else setOffOpen(true);
+    if (!pluginLoaded) ensureOfficePluginLoaded();
+    // 插件关着也打开同一个浮层：里面写「Office 插件没开」和去设置的入口。
+    openOfficePreview(officeRef);
   };
   return (
     <>
@@ -248,16 +249,6 @@ export function FileCard({ file, mime, onOpen, onRemove }: FileCardProps) {
           </button>
         ) : null}
       </span>
-      {officeKind ? (
-        <>
-          <OfficeOffDialog open={offOpen} file={officeRef} onClose={() => setOffOpen(false)} />
-          <OfficePreviewDialog
-            open={previewOpen}
-            file={officeRef}
-            onClose={() => setPreviewOpen(false)}
-          />
-        </>
-      ) : null}
     </>
   );
 }

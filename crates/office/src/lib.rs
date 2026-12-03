@@ -17,8 +17,8 @@ mod convert;
 mod office_tools;
 pub use convert::{
     CONVERT_TIMEOUT, ConversionEvent, ConversionObserver, ConvertOutcome, Converter,
-    ConverterConfig, MAX_CONCURRENCY, MAX_INPUT_BYTES, MAX_OUTPUT_BYTES, MAX_QUEUED, RenderOutcome,
-    RenderedImages,
+    ConverterConfig, MAX_CACHED_BYTES, MAX_CACHED_ENTRIES, MAX_CONCURRENCY, MAX_INPUT_BYTES,
+    MAX_OUTPUT_BYTES, MAX_QUEUED, RenderOutcome, RenderedImages, preflight,
 };
 pub use office_tools::{OfficeCreateTool, OfficeReadTool};
 

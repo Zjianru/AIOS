@@ -442,3 +442,45 @@
 @media (prefers-reduced-motion: reduce) {
   .graph-dash-flow, .graph-dash-back, .graph-dash-out { animation: none; }
 }
+
+
+/* ── Office 预览：pdf.js 文字层照 pdf_viewer.css 最小一份。
+   容器 --scale-factor 由页面缩放设置；span 的 left/top/font-size 由 pdf.js 写。 ── */
+.office-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  text-align: initial;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: CanvasText;
+  z-index: 1;
+}
+.office-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+.office-text-layer > :not(.markedContent) {
+  z-index: 1;
+}
+.office-text-layer span.markedContent {
+  top: 0;
+  height: 0;
+}
+.office-text-layer ::selection {
+  background: rgba(56, 132, 255, 0.28);
+}
+.office-text-layer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}

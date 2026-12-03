@@ -226,6 +226,7 @@ impl ServiceHost {
             | Call::PluginList(_)
             | Call::PluginSet(_)
             | Call::FileReadBytes(_)
+            | Call::OfficePreview(_)
             | Call::AttachmentPut(_)
             | Call::AttachmentGet(_)
             | Call::FileReferencesList(_)

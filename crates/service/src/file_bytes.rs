@@ -42,23 +42,7 @@ impl RootHost {
         let canonical = std::fs::canonicalize(&path).map_err(|error| {
             ServiceError::InvalidPath(format!("读不到 {}：{error}", path.display()))
         })?;
-        // 只读预览不越出两处受控根：根会话工作目录，以及 <data>/library/office（交付物）。
-        // 绝对路径也必须在其中；符号链接按 canonical 后判，cwd 内指向外部的也拒绝。
-        let cwd = std::fs::canonicalize(&self.options.cwd)
-            .map_err(|error| ServiceError::InvalidPath(format!("工作目录读不出来：{error}")))?;
-        let library =
-            std::fs::canonicalize(self.options.data_dir.join("library").join("office")).ok();
-        let in_cwd = canonical.starts_with(&cwd);
-        let in_library = library
-            .as_ref()
-            .is_some_and(|root| canonical.starts_with(root));
-        if !in_cwd && !in_library {
-            return Err(ServiceError::InvalidPath(format!(
-                "路径不在会话工作目录或 Office 交付目录内：{}（工作目录：{}）",
-                canonical.display(),
-                cwd.display()
-            )));
-        }
+        self.check_preview_path(&canonical)?;
         let metadata = std::fs::metadata(&canonical)
             .map_err(|error| ServiceError::InvalidPath(format!("读不到文件信息：{error}")))?;
         if !metadata.is_file() {
@@ -95,6 +79,40 @@ impl RootHost {
             content_version,
             text,
         })
+    }
+
+    /// 预览缓存目录（office_preview 转出来的 PDF 落这里；和 office_create 共用一份）。
+    pub(crate) fn preview_cache_dir(&self) -> std::path::PathBuf {
+        self.options.data_dir.join("office-preview").join("cache")
+    }
+
+    /// 只读预览不越出三处受控根：根会话工作目录、<data>/library/office（交付物）、
+    /// 预览缓存目录（office_preview 返回的 PDF）。绝对路径也必须在其中；符号链接按
+    /// canonical 后判，cwd 内指向外部的也拒绝。file_read_bytes 与 office_preview 共用。
+    pub(crate) fn check_preview_path(
+        &self,
+        canonical: &std::path::Path,
+    ) -> Result<(), ServiceError> {
+        let cwd = std::fs::canonicalize(&self.options.cwd)
+            .map_err(|error| ServiceError::InvalidPath(format!("工作目录读不出来：{error}")))?;
+        let library =
+            std::fs::canonicalize(self.options.data_dir.join("library").join("office")).ok();
+        let cache = std::fs::canonicalize(self.preview_cache_dir()).ok();
+        let in_cwd = canonical.starts_with(&cwd);
+        let in_library = library
+            .as_ref()
+            .is_some_and(|root| canonical.starts_with(root));
+        let in_cache = cache.as_ref().is_some_and(|root| {
+            canonical.starts_with(root) && canonical.extension().is_some_and(|ext| ext == "pdf")
+        });
+        if !in_cwd && !in_library && !in_cache {
+            return Err(ServiceError::InvalidPath(format!(
+                "路径不在会话工作目录、Office 交付目录或预览缓存内：{}（工作目录：{}）",
+                canonical.display(),
+                cwd.display()
+            )));
+        }
+        Ok(())
     }
 
     async fn read_attachment_bytes(&self, id: &str) -> Result<FileReadBytesResponse, ServiceError> {
