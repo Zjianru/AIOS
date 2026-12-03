@@ -2962,6 +2962,7 @@ dependencies = [
  "calamine",
  "docx-rs",
  "monitor",
+ "png 0.18.1",
  "quick-xml 0.42.0",
  "ring",
  "rust_xlsxwriter",
@@ -2969,6 +2970,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tools",
  "zip 9.8.2",
 ]

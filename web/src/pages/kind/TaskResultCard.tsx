@@ -7,14 +7,26 @@
 import { useMemo } from 'react';
 import type { TaskResultFact } from '@/data/taskResult';
 import { taskResultCardOf } from '@/data/taskResult';
+import type { OfficeVisuals } from '@/office/visual';
 import { Card } from './cards/Card';
 import { useKindStore } from './kindStore';
 
-export function TaskResultCard({ fact }: { fact: TaskResultFact }) {
+export function TaskResultCard({
+  fact,
+  visuals,
+}: {
+  fact: TaskResultFact;
+  /** 同一轮 office_create 的结构化出图状态；旧数据没有。 */
+  visuals?: OfficeVisuals;
+}) {
   const acceptResult = useKindStore((state) => state.acceptTaskResult);
   const judgeGate = useKindStore((state) => state.judgeGate);
   const modifyTaskResult = useKindStore((state) => state.modifyTaskResult);
-  const envelope = useMemo(() => taskResultCardOf(fact), [fact]);
+  // 真 ThinAgent 的 office_create 不在 Kind 轮工具步里：这轮没抓到就用 relay 带来的那份。
+  const envelope = useMemo(() => {
+    const fromSteps = visuals && Object.keys(visuals).length > 0 ? visuals : undefined;
+    return taskResultCardOf(fromSteps ? { ...fact, visuals: fromSteps } : fact);
+  }, [fact, visuals]);
   if (!envelope) return null;
   return (
     <Card

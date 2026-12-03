@@ -9,6 +9,7 @@
  */
 
 import { z } from 'zod';
+import type { OfficeVisuals } from '@/office/visual';
 import type { TaskReadReportOrigin } from './generated/TaskReadReportOrigin.ts';
 import type { TaskReadReportState } from './generated/TaskReadReportState.ts';
 import type { TaskReadUsageWait } from './generated/TaskReadUsageWait.ts';
@@ -179,6 +180,8 @@ export interface TaskResultFact {
   writeScope?: string;
   /** 写任务改过的文件（相对执行 cwd，服务去重后给）。 */
   changed?: string[];
+  /** office_create 的结构化出图状态：服务随 relay 带任务最近一次回执，Kind 轮工具步也补。 */
+  visuals?: OfficeVisuals;
   /** 服务给的固定一行「改了 N 个文件（写入范围 X）」。 */
   changedLine?: string;
   /** 开了 bash 的写任务，卡上的固定说明（服务给原文）。 */
@@ -244,6 +247,8 @@ export interface TaskResultSlots {
   writeScope: string;
   /** 改过的文件（服务去重后给）；只读任务为空。卡上不列清单，留给旧数据。 */
   changed: string[];
+  /** 文件路径 → 出图页数/看没看过；没有工具的旧数据为空。 */
+  visuals: OfficeVisuals;
   /** 第二层提醒行；没有就空数组。 */
   attention: TaskAttentionFact[];
   /** 固定一行；只读任务为空串。 */
@@ -314,6 +319,9 @@ export const taskResultSlotsSchema = z.object({
   write: z.boolean().catch(false),
   writeScope: textSlot,
   changed: z.array(z.string()).catch([]),
+  visuals: z
+    .record(z.string(), z.object({ pages: z.number().catch(0), viewed: z.boolean().catch(false) }))
+    .catch({}),
   attention: z
     .array(
       z.object({
@@ -416,6 +424,7 @@ const TASK_RESULT_FALLBACK_SLOTS: TaskResultSlots = {
   write: false,
   writeScope: '',
   changed: [],
+  visuals: {},
   attention: [],
   changedLine: '',
   bashNote: '',
@@ -632,6 +641,7 @@ export function taskResultCardOf(
     write: writeScope !== '',
     writeScope,
     changed,
+    visuals: fact.visuals ?? {},
     attention: fact.attention ?? [],
     // 服务给的固定行优先；旧数据没有就按同一句话拼。
     changedLine:
@@ -732,6 +742,8 @@ export function parseTaskRelay(
     ? body.changed.filter((path): path is string => typeof path === 'string')
     : undefined;
   const changedLine = typeof body.changed_line === 'string' ? body.changed_line : undefined;
+  // F3：服务从任务最新 office_create 回执里带出的出图事实；坏项逐条丢掉。
+  const visuals = parseVisuals(body.visuals);
   const attention = parseAttention(body.attention);
   const bashNote = typeof body.bash_note === 'string' ? body.bash_note : undefined;
   const worktreePath =
@@ -776,6 +788,7 @@ export function parseTaskRelay(
     ...(writeScope === undefined ? {} : { writeScope }),
     ...(changed === undefined ? {} : { changed }),
     ...(changedLine === undefined ? {} : { changedLine }),
+    ...(visuals === undefined ? {} : { visuals }),
     ...(attention === undefined ? {} : { attention }),
     ...(bashNote === undefined ? {} : { bashNote }),
     ...(worktreePath === undefined ? {} : { worktreePath }),
@@ -790,6 +803,19 @@ export function parseTaskRelay(
     ...(typeof seq === 'number' && Number.isFinite(seq) ? { seq } : {}),
     ...(cardState === undefined ? {} : { cardState }),
   };
+}
+
+/** relay 带出的出图事实：路径 → 页数/看没看过；页数不是正数的项丢掉。 */
+function parseVisuals(value: unknown): OfficeVisuals | undefined {
+  if (!isRecord(value)) return undefined;
+  const out: OfficeVisuals = {};
+  for (const [path, item] of Object.entries(value)) {
+    if (!isRecord(item)) continue;
+    const pages = item.pages;
+    if (typeof pages !== 'number' || !Number.isFinite(pages) || pages <= 0) continue;
+    out[path] = { pages, viewed: item.viewed === true };
+  }
+  return Object.keys(out).length === 0 ? undefined : out;
 }
 
 /** relay 的第二层提醒行：坏项丢掉，不整卡退回文本。 */

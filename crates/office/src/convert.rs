@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,6 +91,24 @@ impl ConvertOutcome {
             _ => None,
         }
     }
+}
+
+/// 出图结果：PDF 一共几页、这次出了几张、PNG 落在哪。只报事实，不判断图好不好看。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedImages {
+    /// PDF 页树里的总页数。
+    pub pdf_pages: u32,
+    /// 这次实际写出的 PNG（顺序从第 1 页起）。
+    pub image_paths: Vec<PathBuf>,
+    /// PNG 字节合计。
+    pub png_bytes: u64,
+}
+
+/// 出图结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderOutcome {
+    Rendered(RenderedImages),
+    Failed { reason: String },
 }
 
 /// 一条 ops 事件；服务侧转成 monitor::emit_ops("office.convert", ...)。
@@ -558,6 +576,392 @@ impl Converter {
             from_cache: false,
         }
     }
+
+    /// 把转换好的 PDF 每页出成 PNG：走 kit 0.2.4 renderImagesWithNative 的原生协议
+    /// （`--operation render-images`、`--input-format pdf`、dpi 默认 144），最多
+    /// `max_pages` 张，所以 PNG 张数 = min(PDF 页数, max_pages)。
+    ///
+    /// 每页发给引擎 `P <index> <part> <width> <height> <x> <y> <twipsW> <twipsH>`，
+    /// 引擎在临时目录吐 RGBA，这里编成 PNG；引擎给的路径必须就在临时目录里。
+    /// 输出目录在失败时整个删掉（调用方只拿到原因）；程序不判图好不好看。
+    pub fn render_images(
+        &self,
+        pdf_path: &Path,
+        output_dir: &Path,
+        max_pages: usize,
+        dpi: u32,
+    ) -> RenderOutcome {
+        let started = Instant::now();
+        let outcome = self.render_images_inner(pdf_path, output_dir, max_pages, dpi);
+        if let RenderOutcome::Failed { reason } = &outcome
+            && let Some(observer) = &self.observer
+        {
+            observer.record(&ConversionEvent {
+                extension: "pdf".to_owned(),
+                input_bytes: fs::metadata(pdf_path).map(|m| m.len()).unwrap_or(0),
+                state: "render-failed",
+                reason: Some(reason.clone()),
+                pages: None,
+                missing_fonts: 0,
+                from_cache: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        outcome
+    }
+
+    fn render_images_inner(
+        &self,
+        pdf_path: &Path,
+        output_dir: &Path,
+        max_pages: usize,
+        dpi: u32,
+    ) -> RenderOutcome {
+        if !(24..=600).contains(&dpi) {
+            return RenderOutcome::Failed {
+                reason: "dpi 必须在 24 到 600 之间".to_owned(),
+            };
+        }
+        if max_pages == 0 {
+            return RenderOutcome::Failed {
+                reason: "最多出 0 张图，没有页可出".to_owned(),
+            };
+        }
+        let pdf = match fs::read(pdf_path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return RenderOutcome::Failed {
+                    reason: format!("读不了要出图的 PDF：{error}"),
+                };
+            }
+        };
+        if pdf.len() as u64 > self.max_output_bytes {
+            return RenderOutcome::Failed {
+                reason: format!(
+                    "PDF {} 字节，超过 {} 字节上限",
+                    pdf.len(),
+                    self.max_output_bytes
+                ),
+            };
+        }
+        let permit = match self.gate.acquire() {
+            Ok(permit) => permit,
+            Err(()) => {
+                return RenderOutcome::Failed {
+                    reason: format!(
+                        "出图排队已满（同时 {MAX_CONCURRENCY} 份，最多等 {MAX_QUEUED} 份）"
+                    ),
+                };
+            }
+        };
+        let result = self.run_render(&pdf, output_dir, max_pages, dpi);
+        drop(permit);
+        result
+    }
+
+    fn run_render(
+        &self,
+        pdf: &[u8],
+        output_dir: &Path,
+        max_pages: usize,
+        dpi: u32,
+    ) -> RenderOutcome {
+        let created_output_dir = !output_dir.exists();
+        if let Err(error) = fs::create_dir_all(output_dir) {
+            return RenderOutcome::Failed {
+                reason: format!("建出图目录失败：{error}"),
+            };
+        }
+        let scratch = match tempfile::Builder::new()
+            .prefix("aios-office-images-")
+            .tempdir_in(&self.scratch_root)
+        {
+            Ok(dir) => dir,
+            Err(error) => {
+                if created_output_dir {
+                    drop(fs::remove_dir_all(output_dir));
+                }
+                return RenderOutcome::Failed {
+                    reason: format!("建临时目录失败：{error}"),
+                };
+            }
+        };
+        let profile = scratch.path().join("profile");
+        if let Err(error) = prepare_profile(&profile, &[]) {
+            if created_output_dir {
+                drop(fs::remove_dir_all(output_dir));
+            }
+            return RenderOutcome::Failed {
+                reason: format!("建临时 profile 失败：{error}"),
+            };
+        }
+        let mut command = Command::new(&self.engine);
+        command
+            .arg("--operation")
+            .arg("render-images")
+            .arg("--program-directory")
+            .arg(&self.program_dir)
+            .arg("--input-bytes")
+            .arg(pdf.len().to_string())
+            .arg("--input-format")
+            .arg("pdf")
+            .arg("--scratch-directory")
+            .arg(scratch.path())
+            .arg("--profile-directory")
+            .arg(&profile)
+            .arg("--max-output-bytes")
+            .arg(self.max_output_bytes.to_string())
+            .arg("--max-image-resolution")
+            .arg(dpi.to_string());
+        for path in &self.fonts.files {
+            command.arg("--font-file").arg(path);
+        }
+        command.env_clear().env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        );
+        for key in ["LANG", "LC_ALL", "TZ"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        command
+            .env("HOME", &profile)
+            .env("USERPROFILE", &profile)
+            .env("TMPDIR", &profile)
+            .env("TMP", &profile)
+            .env("TEMP", &profile)
+            .env("SAL_DISABLE_PRINTERLIST", "1")
+            .env("SAL_DISABLE_DEFAULTPRINTER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                if created_output_dir {
+                    drop(fs::remove_dir_all(output_dir));
+                }
+                return RenderOutcome::Failed {
+                    reason: format!("起 dsoffice 失败：{error}"),
+                };
+            }
+        };
+        let mut stdin = child.stdin.take().expect("stdin 已 piped");
+        let stdout = child.stdout.take().expect("stdout 已 piped");
+        let mut stderr = child.stderr.take().expect("stderr 已 piped");
+        // 输入字节照 kit 先写进 stdin，再走 P/DONE 命令（同一个管道）。
+        if let Err(error) = stdin.write_all(pdf).and_then(|()| stdin.flush()) {
+            drop(child.kill());
+            drop(child.wait());
+            if created_output_dir {
+                drop(fs::remove_dir_all(output_dir));
+            }
+            return RenderOutcome::Failed {
+                reason: format!("给引擎写 PDF 字节失败：{error}"),
+            };
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<String>();
+        let stdout_reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if sender.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            drop(stderr.by_ref().take(1 << 16).read_to_end(&mut buffer));
+            buffer
+        });
+        let deadline = Instant::now() + self.timeout;
+        let next = |stage: &str| -> Result<RenderEngineMessage, String> {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "出图超时（{} 秒）：等 {stage} 响应时到点",
+                    self.timeout.as_secs()
+                ));
+            }
+            let line = receiver.recv_timeout(remaining).map_err(|_| {
+                format!(
+                    "出图超时（{} 秒）：等 {stage} 响应时到点",
+                    self.timeout.as_secs()
+                )
+            })?;
+            serde_json::from_str(&line)
+                .map_err(|error| format!("出图引擎的 {stage} 响应不是 JSON：{error}"))
+        };
+        let result = (|| -> Result<RenderedImages, String> {
+            let mut ready = next("ready")?;
+            if !ready.ok {
+                return Err(render_engine_error(&ready, "ready"));
+            }
+            if ready.kind.as_deref() != Some("ready") {
+                return Err("出图引擎没有先报 ready".to_owned());
+            }
+            if ready.document_type.as_deref() != Some("pdf") {
+                return Err(format!(
+                    "出图引擎把输入当成 {:?}，不是 pdf",
+                    ready.document_type
+                ));
+            }
+            let pages = ready
+                .pages
+                .take()
+                .ok_or_else(|| "出图 ready 没有页尺寸".to_owned())?;
+            if pages.is_empty() {
+                return Err("PDF 没有可出的页".to_owned());
+            }
+            let total = pages.len() as u32;
+            let selected = pages.len().min(max_pages);
+            let mut image_paths = Vec::with_capacity(selected);
+            let mut png_bytes = 0u64;
+            for (index, page) in pages.iter().take(selected).enumerate() {
+                let width = render_pixels(page.width, dpi)?;
+                let height = render_pixels(page.height, dpi)?;
+                if u64::from(width) * u64::from(height).max(1) > 16_777_216 {
+                    return Err(format!(
+                        "第 {} 页像素超过 kit 上限（{width}x{height}）",
+                        index + 1
+                    ));
+                }
+                writeln!(
+                    stdin,
+                    "P {} 0 {width} {height} 0 0 {} {}",
+                    index + 1,
+                    page.width,
+                    page.height
+                )
+                .map_err(|error| format!("给引擎写出图命令失败：{error}"))?;
+                stdin
+                    .flush()
+                    .map_err(|error| format!("给引擎写出图命令失败：{error}"))?;
+                let paint = next("paint")?;
+                if !paint.ok {
+                    return Err(render_engine_error(&paint, "paint"));
+                }
+                if paint.kind.as_deref() != Some("paint")
+                    || paint.index != Some(index + 1)
+                    || paint.width != Some(width)
+                    || paint.height != Some(height)
+                {
+                    return Err(format!("第 {} 页的 paint 响应和请求对不上", index + 1));
+                }
+                let tile = paint
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| "paint 响应没有路径".to_owned())?;
+                let tile = PathBuf::from(tile);
+                if tile.parent() != Some(scratch.path()) {
+                    return Err("引擎给的 RGBA 不在临时目录里".to_owned());
+                }
+                let rgba =
+                    fs::read(&tile).map_err(|error| format!("读引擎的 RGBA 失败：{error}"))?;
+                let expected = usize::try_from(u64::from(width) * u64::from(height) * 4)
+                    .map_err(|_| "页像素太大".to_owned())?;
+                if rgba.len() != expected {
+                    return Err(format!(
+                        "第 {} 页像素不完整（{} != {expected}）",
+                        index + 1,
+                        rgba.len()
+                    ));
+                }
+                let target = output_dir.join(format!("page-{:04}.png", index + 1));
+                let size = write_rgba_png(&target, width, height, &rgba)?;
+                png_bytes += size;
+                if png_bytes > self.max_output_bytes {
+                    return Err(format!("PNG 合计超过 {} 字节上限", self.max_output_bytes));
+                }
+                image_paths.push(target);
+            }
+            writeln!(stdin, "DONE").map_err(|error| format!("给引擎写 DONE 失败：{error}"))?;
+            stdin
+                .flush()
+                .map_err(|error| format!("给引擎写 DONE 失败：{error}"))?;
+            let done = next("done")?;
+            if !done.ok {
+                return Err(render_engine_error(&done, "done"));
+            }
+            if done.kind.as_deref() != Some("done") {
+                return Err("出图引擎没有回 done".to_owned());
+            }
+            Ok(RenderedImages {
+                pdf_pages: total,
+                image_paths,
+                png_bytes,
+            })
+        })();
+        drop(stdin);
+        let result = result.and_then(|images| {
+            let status = child
+                .wait()
+                .map_err(|error| format!("等出图引擎退出失败：{error}"))?;
+            if status.success() {
+                Ok(images)
+            } else {
+                Err(format!("出图引擎退出码 {status}"))
+            }
+        });
+        if result.is_err() {
+            child.kill().ok();
+            child.wait().ok();
+        }
+        stdout_reader.join().ok();
+        stderr_reader.join().ok();
+        match result {
+            Ok(images) => RenderOutcome::Rendered(images),
+            Err(reason) => {
+                if created_output_dir {
+                    drop(fs::remove_dir_all(output_dir));
+                }
+                RenderOutcome::Failed { reason }
+            }
+        }
+    }
+}
+
+fn render_engine_error(response: &RenderEngineMessage, stage: &str) -> String {
+    format!(
+        "出图引擎 {stage} 失败（{}）：{}",
+        response.code.as_deref().unwrap_or("failed"),
+        response.error.as_deref().unwrap_or("没有原因")
+    )
+}
+
+fn render_pixels(twips: u64, dpi: u32) -> Result<u32, String> {
+    let pixels = (twips as f64 / 15.0) * (f64::from(dpi) / 96.0);
+    if !pixels.is_finite() || !(1.0..=8192.0).contains(&pixels) {
+        return Err(format!("页尺寸 {twips} twips 按 {dpi} dpi 出图超出上限"));
+    }
+    Ok(pixels.round() as u32)
+}
+
+/// 把一页 RGBA 写成 PNG（RGBA8、无交错）；返回文件字节数。
+fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<u64, String> {
+    let file = File::create_new(path).map_err(|error| format!("写 PNG 失败：{error}"))?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|error| format!("PNG 头写失败：{error}"))?;
+    writer
+        .write_image_data(rgba)
+        .map_err(|error| format!("PNG 数据写失败：{error}"))?;
+    writer
+        .finish()
+        .map_err(|error| format!("PNG 收尾失败：{error}"))?;
+    fs::metadata(path)
+        .map(|meta| meta.len())
+        .map_err(|error| format!("读 PNG 大小失败：{error}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -573,6 +977,36 @@ struct EngineResponse {
     code: Option<String>,
     #[serde(default)]
     error: Option<String>,
+}
+
+/// 出图原生协议的一行响应；ready/paint/done 共用，缺的字段是 None。
+#[derive(Debug, Deserialize)]
+struct RenderEngineMessage {
+    ok: bool,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default, rename = "documentType")]
+    document_type: Option<String>,
+    #[serde(default)]
+    pages: Option<Vec<RenderPageSize>>,
+    #[serde(default)]
+    index: Option<usize>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    width: Option<u32>,
+    #[serde(default)]
+    height: Option<u32>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenderPageSize {
+    width: u64,
+    height: u64,
 }
 
 /// 同时 2 份、等 8 份的闸门；拿到槽位才起进程，超时从拿到槽位算。
@@ -1959,6 +2393,147 @@ mod tests {
             assert!(
                 missing_fonts.iter().any(|font| font == expected),
                 "缺字体没列 {expected}: {missing_fonts:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fake_render_engine(dir: &Path, pages: u32) -> PathBuf {
+        let script = r#"#!/usr/bin/env python3
+import sys, json, os
+args = sys.argv[1:]
+def val(flag):
+    return args[args.index(flag) + 1]
+if '--operation' in args and val('--operation') == 'render-images':
+    scratch = val('--scratch-directory')
+    n = PAGES
+    pages = [{"width": 150, "height": 150} for _ in range(n)]
+    print(json.dumps({"ok": True, "kind": "ready", "documentType": "pdf", "tileMode": 0, "pages": pages}), flush=True)
+    for line in sys.stdin:
+        line = line.strip()
+        if line == 'DONE':
+            print(json.dumps({"ok": True, "kind": "done"}), flush=True)
+            sys.exit(0)
+        parts = line.split()
+        if parts and parts[0] == 'P':
+            index = int(parts[1]); width = int(parts[3]); height = int(parts[4])
+            path = os.path.join(scratch, 'tile-%d.rgba' % index)
+            with open(path, 'wb') as handle:
+                handle.write(b'\x10' * (width * height * 4))
+            print(json.dumps({"ok": True, "kind": "paint", "index": index, "path": path, "width": width, "height": height}), flush=True)
+else:
+    sys.stdin.buffer.read()
+    sys.exit(1)
+"#;
+        let script = script.replace("PAGES", &pages.to_string());
+        let path = dir.join("fake-render-dsoffice");
+        fs::write(&path, script).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    fn render_converter(dir: &Path, engine: PathBuf, pages: u32) -> Converter {
+        let _ = pages;
+        let mut config =
+            ConverterConfig::new(dir.join("pkg"), dir.join("cache")).without_system_fonts();
+        config.scratch_root = dir.to_path_buf();
+        config.engine_executable = Some(engine);
+        config.program_directory = Some(dir.to_path_buf());
+        Converter::new(config)
+    }
+
+    #[test]
+    fn render_images_caps_at_max_pages_and_writes_png() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = fake_render_engine(dir.path(), 150);
+        let converter = render_converter(dir.path(), engine, 150);
+        let pdf = dir.path().join("input.pdf");
+        fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        let out = dir.path().join("images");
+        let outcome = converter.render_images(&pdf, &out, 100, 144);
+        let RenderOutcome::Rendered(rendered) = outcome else {
+            panic!("要出图成功：{outcome:?}");
+        };
+        assert_eq!(rendered.pdf_pages, 150);
+        assert_eq!(rendered.image_paths.len(), 100, "张数 = min(页数,100)");
+        assert!(rendered.png_bytes > 0);
+        for path in &rendered.image_paths {
+            let bytes = fs::read(path).unwrap();
+            assert_eq!(
+                &bytes[..8],
+                &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+            );
+        }
+    }
+
+    #[test]
+    fn render_images_failure_removes_the_output_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = fake_render_engine(dir.path(), 0);
+        let converter = render_converter(dir.path(), engine, 0);
+        let pdf = dir.path().join("input.pdf");
+        fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        let out = dir.path().join("images");
+        let outcome = converter.render_images(&pdf, &out, 100, 144);
+        assert!(
+            matches!(outcome, RenderOutcome::Failed { .. }),
+            "{outcome:?}"
+        );
+        assert!(!out.exists(), "失败要删掉出图目录");
+    }
+}
+
+#[cfg(test)]
+mod render_real_tests {
+    use super::*;
+
+    /// 真引擎：本机 kit 缓存（AIOS_OFFICE_PREVIEW_ROOT 指向 pack 根），三份样例各转一次再出图，
+    /// 核 PNG 张数 = min(PDF 页数, 100)。不联网；没设环境变量就跳过。
+    #[test]
+    fn real_engine_renders_three_samples() {
+        let Some(root) = std::env::var_os("AIOS_OFFICE_PREVIEW_ROOT") else {
+            eprintln!("跳过真引擎出图：设置 AIOS_OFFICE_PREVIEW_ROOT 指向 pack 根目录");
+            return;
+        };
+        let root = PathBuf::from(root);
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures/office");
+        let cache = tempfile::tempdir().unwrap();
+        let converter = Converter::new(ConverterConfig::new(root, cache.path()));
+        for extension in ["docx", "xlsx", "pptx"] {
+            let bytes = fs::read(fixtures.join(format!("sample.{extension}"))).unwrap();
+            let ConvertOutcome::Ready {
+                pdf_path, pages, ..
+            } = converter.convert(extension, &bytes)
+            else {
+                panic!("{extension} 没转成");
+            };
+            let out = cache.path().join(format!("images-{extension}"));
+            let RenderOutcome::Rendered(rendered) =
+                converter.render_images(&pdf_path, &out, 100, 144)
+            else {
+                panic!("{extension} 没出图");
+            };
+            assert_eq!(rendered.pdf_pages, pages, "{extension}");
+            assert_eq!(
+                rendered.image_paths.len(),
+                pages.min(100) as usize,
+                "{extension} 张数 = min(页数,100)"
+            );
+            for path in &rendered.image_paths {
+                let png = fs::read(path).unwrap();
+                assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+            }
+            eprintln!(
+                "{extension}: pages={pages} png={} bytes={}",
+                rendered.image_paths.len(),
+                rendered.png_bytes
             );
         }
     }

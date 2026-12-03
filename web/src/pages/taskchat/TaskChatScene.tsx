@@ -24,6 +24,7 @@ import type { TaskReadLedger } from '@/data/generated/TaskReadLedger';
 import type { SessionStats } from '@/data/generated/SessionStats';
 import { useStreamStore } from '@/pages/kind/kindStore';
 import { DeliveryBlock } from './DeliveryBlock';
+import { officeVisualsFromEvents } from '@/office/visual';
 import { TurnRow, UserCards } from '@/pages/kind/TurnRow';
 import type { TurnUserView } from '@/pages/kind/turnViews';
 import { Composer } from '@/pages/kind/composer/Composer';
@@ -950,7 +951,7 @@ export function TaskChatScene() {
               <Brief task={task} />
               {ledger ? <Ledger ledger={ledger} task={task} /> : null}
               {task.gate && !program ? <ReviewSection gate={task.gate} /> : null}
-              <DeliveryBlock delivery={delivery} />
+              <DeliveryBlock delivery={delivery} visuals={officeVisualsFromEvents(events)} />
             </>
           )}
         </div>

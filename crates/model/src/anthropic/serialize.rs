@@ -59,11 +59,14 @@ struct WireMessage {
     content: Vec<WireBlock>,
 }
 
+/// tool_result 里的内容块：文字，或工具给的图片（模型能看图时直接给原图）。
 #[derive(Serialize)]
-struct WireText {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: String,
+#[serde(tag = "type")]
+enum WireToolContent {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image")]
+    Image { source: WireImageSource },
 }
 
 /// 文件块的模型可见文本（照 DSH \`llm/llm/src/content.ts\` 的 fileHandleText 原句）。
@@ -110,7 +113,7 @@ enum WireBlock {
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
-        content: Vec<WireText>,
+        content: Vec<WireToolContent>,
         #[serde(skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
     },
@@ -376,25 +379,43 @@ pub(super) fn request_body(
                     return Err(unsupported("tool 消息缺少 toolCallId"));
                 };
                 let mut content = Vec::new();
+                let mut omitted_images = Vec::new();
                 for block in &message.content {
                     match block {
                         ContentBlock::Text { text, .. } if !text.is_empty() => {
-                            content.push(WireText {
-                                kind: "text",
-                                text: text.clone(),
-                            });
+                            content.push(WireToolContent::Text { text: text.clone() });
                         }
                         ContentBlock::Text { .. } => {}
+                        // 工具给的图（office_create 的「出图看过」）：能看图就挂原图，
+                        // 看不了图就走 D120/D134 的文字说明，不悄悄丢。
+                        ContentBlock::Image {
+                            attachment_id,
+                            mime,
+                            path,
+                            ..
+                        } => {
+                            if config.supports_images
+                                && let Some(source) = image_source(mime.as_deref(), path.as_deref())
+                            {
+                                content.push(WireToolContent::Image { source });
+                            } else {
+                                omitted_images.push(attachment_id.clone());
+                            }
+                        }
                         ContentBlock::Reasoning { .. }
                         | ContentBlock::ToolCall { .. }
                         | ContentBlock::File { .. }
-                        | ContentBlock::Image { .. }
                         | ContentBlock::ObjectRef { .. }
                         | ContentBlock::Quote { .. }
                         | ContentBlock::ResultCard { .. } => {
-                            return Err(unsupported("tool 消息只能包含文本内容块"));
+                            return Err(unsupported("tool 消息只能包含文本和图片内容块"));
                         }
                     }
+                }
+                if !omitted_images.is_empty() {
+                    content.push(WireToolContent::Text {
+                        text: crate::image_omitted_text(&omitted_images),
+                    });
                 }
                 push_or_merge(
                     &mut wire_messages,
@@ -1413,6 +1434,92 @@ mod image_block_serialize_tests {
             .collect();
         assert_eq!(placeholders.len(), 1, "连续多张只留一条占位：{content:?}");
         assert!(content.iter().all(|block| block["type"] != "image"));
+        std::fs::remove_file(path).ok();
+    }
+}
+
+#[cfg(test)]
+mod tool_image_tests {
+    use super::*;
+    use crate::{ContentBlock, Message};
+
+    fn path() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "aios-model-tool-image-{}-{}.png",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("t").len()
+        ));
+        std::fs::write(&path, [0x89, b'P', b'N', b'G']).unwrap();
+        path
+    }
+
+    fn config(supports_images: bool) -> crate::DeepSeekConfig {
+        crate::DeepSeekConfig {
+            provider: "deepseek".to_owned(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            max_tokens: 2048,
+            context_window: 128_000,
+            effort: crate::Effort::new("low"),
+            tool_update: None,
+            supports_images,
+        }
+    }
+
+    fn messages(path: &std::path::Path) -> Vec<Message> {
+        let assistant = Message::assistant(
+            vec![ContentBlock::ToolCall {
+                id: "call_image".to_owned(),
+                name: "office_create".to_owned(),
+                arguments: "{}".to_owned(),
+            }],
+            "deepseek",
+            "deepseek-flash",
+        );
+        let mut tool = Message::tool_result("call_image", "出图看过 1 页", false);
+        tool.content.push(ContentBlock::Image {
+            attachment_id: "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+                .to_owned(),
+            name: "page-0001.png".to_owned(),
+            bytes: 4,
+            mime: Some("image/png".to_owned()),
+            path: Some(path.display().to_string()),
+            sent_as: None,
+        });
+        vec![assistant, tool]
+    }
+
+    fn tool_content(supports_images: bool) -> (serde_json::Value, std::path::PathBuf) {
+        let path = path();
+        let prepared = request_body(
+            &config(supports_images),
+            &messages(&path),
+            &crate::ToolRequest::default(),
+            None,
+            None,
+            false,
+        )
+        .expect("序列化");
+        let json: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap();
+        (json["messages"][1]["content"][0]["content"].clone(), path)
+    }
+
+    #[test]
+    fn tool_result_image_is_sent_when_the_model_sees_images() {
+        let (content, path) = tool_content(true);
+        assert_eq!(content[0]["text"], "出图看过 1 页");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn tool_result_image_becomes_omitted_text_when_the_model_cannot_see() {
+        let (content, path) = tool_content(false);
+        assert_eq!(content[0]["text"], "出图看过 1 页");
+        assert_eq!(content[1]["type"], "text");
+        let text = content[1]["text"].as_str().unwrap();
+        assert!(text.contains("sha256:abcdef01"), "{text}");
         std::fs::remove_file(path).ok();
     }
 }

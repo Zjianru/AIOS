@@ -27,6 +27,7 @@ import {
 import { go } from '@/app/navigate';
 import { officeKindOf } from '@/office/format';
 import { OfficeDeliverable } from '@/office/DeliverableList';
+import { officeVisualFor } from '@/office/visual';
 import { taskDelivery } from '@/data/service';
 import type { TaskDeliveryDiff } from '@/data/generated/TaskDeliveryDiff';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -187,7 +188,7 @@ function Changed({ slots }: { slots: TaskResultSlots }) {
         <ul className="mt-0.5" data-kind="task-office-deliverables">
           {slots.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
             <li key={file} className="flex min-w-0 items-center">
-              <OfficeDeliverable path={file} />
+              <OfficeDeliverable path={file} visual={officeVisualFor(slots.visuals, file)} />
             </li>
           ))}
         </ul>
@@ -308,7 +309,7 @@ function ChangesPop({ slots }: { slots: TaskResultSlots }) {
                 data-path={file.path}
               >
                 {officeKindOf(file.path) !== null ? (
-                  <OfficeDeliverable path={file.path} />
+                  <OfficeDeliverable path={file.path} visual={officeVisualFor(slots.visuals, file.path)} />
                 ) : (
                   <span className="process-path min-w-0 truncate">{file.path}</span>
                 )}
@@ -326,7 +327,7 @@ function ChangesPop({ slots }: { slots: TaskResultSlots }) {
                 data-kind="task-diff-office"
                 data-path={path}
               >
-                <OfficeDeliverable path={path} />
+                <OfficeDeliverable path={path} visual={officeVisualFor(slots.visuals, path)} />
                 <span className="shrink-0 text-1 text-ink-3">Office 文件，只说改了</span>
               </div>
             ))
