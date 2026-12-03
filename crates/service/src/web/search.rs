@@ -27,7 +27,8 @@ pub(crate) struct WebSearchConfig {
     pub(crate) identity: Option<PathBuf>,
     /// 任务执行者的工具没有根宿主可挂 meta：写权交给这里的根事件发送端，
     /// 跑了 provider health 就直接发 settings/changed（Kind 侧仍走工具结果 meta）。
-    pub(crate) settings_changed: Option<tokio::sync::broadcast::Sender<crate::protocol::ServiceEvent>>,
+    pub(crate) settings_changed:
+        Option<tokio::sync::broadcast::Sender<crate::protocol::ServiceEvent>>,
 }
 
 /// 联网搜索工具。
@@ -238,8 +239,9 @@ impl<'a> SearchRun<'a> {
         rank: usize,
         queries: &[usize],
     ) -> Vec<usize> {
-        let mut pending: Vec<tokio::task::JoinHandle<(usize, Result<Vec<SearchSource>, SearchError>)>> =
-            Vec::new();
+        let mut pending: Vec<
+            tokio::task::JoinHandle<(usize, Result<Vec<SearchSource>, SearchError>)>,
+        > = Vec::new();
         for &query_index in queries {
             let spec = row.spec;
             let host = row.host.clone();
@@ -708,7 +710,10 @@ fn mark_health_changed(result: &mut ToolResult, changed: bool) {
     }
     match &mut result.meta {
         Some(serde_json::Value::Object(object)) => {
-            object.insert("settingsChanged".to_owned(), serde_json::json!(["web_search"]));
+            object.insert(
+                "settingsChanged".to_owned(),
+                serde_json::json!(["web_search"]),
+            );
         }
         _ => result.meta = Some(serde_json::json!({ "settingsChanged": ["web_search"] })),
     }
@@ -871,7 +876,11 @@ mod tests {
                 });
             }
         });
-        assert_eq!(health(dir.path(), "exa").failures, 2, "5 次写不能丢成 0/1/3");
+        assert_eq!(
+            health(dir.path(), "exa").failures,
+            2,
+            "5 次写不能丢成 0/1/3"
+        );
     }
 
     #[test]

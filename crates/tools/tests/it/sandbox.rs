@@ -221,9 +221,17 @@ async fn cargo_build_works_inside_the_world() {
     .unwrap();
     std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
     let context = world(root.path());
-    let result = sh("cargo build --quiet --manifest-path gatebin/Cargo.toml", &context).await;
+    let result = sh(
+        "cargo build --quiet --manifest-path gatebin/Cargo.toml",
+        &context,
+    )
+    .await;
     assert!(!result.is_error, "{}", result.content);
-    assert!(project.join("target/debug/gatebin").exists(), "{}", result.content);
+    assert!(
+        project.join("target/debug/gatebin").exists(),
+        "{}",
+        result.content
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -320,4 +328,3 @@ async fn task_temp_dir_exports_tmpdir_and_package_caches_inside_the_world() {
     sh(&format!("printf x > {outside}"), &context).await;
     assert!(!std::path::Path::new(&outside).exists(), "/tmp 没被放行");
 }
-
