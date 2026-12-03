@@ -8,16 +8,14 @@
  * - 组件里不许直接 import 样例数据，只能从这里取。
  */
 
-import { kindSource, taskRunSource, getKindLog, inProgressProjects } from './generate';
+import { kindSource, taskRunSource } from './generate';
 import type { TurnSource } from './generate';
 import { COMPACTION_SUMMARY, DEMO_SCRIPTS, defaultScript } from './fixtures/kindLive';
 import type { LiveDemo, LiveScript } from './fixtures/kindLive';
 import { DISCOVERED_MODELS, modelSettingsFixture } from './fixtures/settings';
 import type { ConnectionView, ModelRow, ModelSettingsView, Protocol } from './keyring';
-import { projectDetail, readDoc, taskDetail } from './selectors';
-import type { ProjectDetail, ReadDoc, TaskDetail } from './selectors';
-import { artifacts, materials, projects, tasks } from './fixtures/workspace';
-import type { ArtifactFixture, MaterialFixture, ProjectFixture, TaskFixture } from './fixtures/workspace';
+import { readDoc } from './selectors';
+import type { ReadDoc } from './selectors';
 import type {
   ItemDelta, SortDirection, ThreadResumeParams, ThreadResumeResponse, ThreadTurnsListParams,
   TurnsListResponse, Turn, TurnItemsView, TurnsPage,
@@ -227,33 +225,6 @@ export function startMockReply(options: { threadId: string; totalMs?: number; te
   };
 }
 
-/* ───────────────────────── 其余只读对象（第 2、3 期用，这一期先建好） ───────────────────────── */
-
-export async function listProjects(): Promise<Record<string, ProjectFixture>> {
-  return transmit(projects);
-}
-
-export async function listTasks(): Promise<Record<string, TaskFixture>> {
-  return transmit(tasks);
-}
-
-export async function listMaterials(): Promise<MaterialFixture[]> {
-  return transmit(materials);
-}
-
-export async function listArtifacts(): Promise<Record<string, ArtifactFixture>> {
-  return transmit(artifacts);
-}
-
-export async function listKindLog() {
-  return transmit(getKindLog());
-}
-
-/** Kind 右栏「在做的事」：三个项目的根任务（地铁线小图）。 */
-export async function listInProgressTasks(): Promise<TaskFixture[]> {
-  return transmit(inProgressProjects());
-}
-
 /* ───────────────────────── 设置 › 模型与连接（Keyring） ───────────────────────── */
 
 /**
@@ -426,16 +397,6 @@ export function compactionSummary(): string {
 /** 阅读页（§8.6）：资料与成果共用一份；按类型给渲染方式。 */
 export async function getRead(fileName: string): Promise<ReadDoc | null> {
   return transmit(readDoc(fileName));
-}
-
-/** 项目页（§4.5 里程碑 / §4.6 成果）。 */
-export async function getProject(projectId: string): Promise<ProjectDetail | null> {
-  return transmit(projectDetail(projectId));
-}
-
-/** 任务页（§4.1–4.5）：站、节点层、账、里程碑。 */
-export async function getTaskDetail(taskId: string): Promise<TaskDetail | null> {
-  return transmit(taskDetail(taskId));
 }
 
 /* ───────────────────────── 原始记录（第三层，第 2 期） ───────────────────────── */

@@ -668,7 +668,7 @@ fn version_view(
     }
 }
 
-fn status_view(status: RoleStatus) -> TeamRoleStatus {
+pub(crate) fn status_view(status: RoleStatus) -> TeamRoleStatus {
     match status {
         RoleStatus::Probation => TeamRoleStatus::Probation,
         RoleStatus::Active => TeamRoleStatus::Active,

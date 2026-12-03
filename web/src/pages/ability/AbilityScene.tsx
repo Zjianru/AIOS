@@ -633,6 +633,9 @@ function SkillOverview({
                     className="rounded-badge border border-line px-1.5 text-2 leading-5 text-ink-2 hover:bg-hover hover:text-ink"
                   >
                     {role.roleName}
+                    {role.status === 'disabled' ? (
+                      <span className="ml-1 text-1 text-ink-3">停用了</span>
+                    ) : null}
                   </button>
                 ))}
               </div>

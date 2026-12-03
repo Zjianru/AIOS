@@ -1016,7 +1016,7 @@ pub struct TaskReadHeader {
     /// 创建任务时冻结的 bash 开关；旧任务行按 false 读。
     #[serde(default)]
     pub bash: bool,
-    /// 任务包缺项（页头「待安排」的原因）；旧任务/不缺为空。
+    /// 任务包缺项（页头「没开跑」的原因）；旧任务/不缺为空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
     /// 最近 Attempt 开跑时记下的 rules.version；旧任务/未记录为 None。
@@ -2709,6 +2709,9 @@ pub struct SkillUsedByView {
 pub struct SkillUsedByRoleView {
     pub role_id: String,
     pub role_name: String,
+    /// 停用的角色照列（档案还在），页面在名字后面跟「停用了」；旧数据没有按空读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TeamRoleStatus>,
 }
 
 /// 流程的一步在用：流程 id/名字、步骤 id/名字，都取当前版。

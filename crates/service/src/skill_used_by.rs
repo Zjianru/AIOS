@@ -51,6 +51,7 @@ fn collect_roles(data_dir: &Path, index: &mut UsedByIndex) -> Result<(), Service
                 entry.roles.push(SkillUsedByRoleView {
                     role_id: role.id.clone(),
                     role_name: version.profile.name.clone(),
+                    status: Some(crate::team_surface::status_view(role.status)),
                 });
             }
         }
