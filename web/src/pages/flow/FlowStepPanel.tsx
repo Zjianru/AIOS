@@ -14,6 +14,7 @@ import type { ReactNode } from 'react';
 import { Plus, Sparkles, X } from 'lucide-react';
 import type { Flow, FlowIn, FlowNode, FlowNodeKind, FlowOutcome, FlowRef, FlowSchedule, FlowVar } from './flowTypes';
 import { NODE_KIND_LABEL } from './flowTypes';
+import { go } from '@/app/navigate';
 import { useWhoOptions } from '@/pages/team/teamStore';
 import { useSkillOptions } from './skillOptions';
 import { cn } from '@/lib/utils';
@@ -971,32 +972,60 @@ function VarsEditor({ node, readOnly, edit }: { node: FlowNode; readOnly: boolea
 
 /* ───────────────────────── 上次运行 ───────────────────────── */
 
+/** 上次运行的时间：今天/昨天带钟点，更早只写日期（和最近用到同一口径）。 */
+function runTimeText(at: number): string {
+  const date = new Date(at);
+  const now = new Date();
+  const hm =
+    String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
+  const startOfDay = (value: Date) =>
+    new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
+  const days = Math.round((startOfDay(now) - startOfDay(date)) / 86_400_000);
+  if (days <= 0) return '今天 ' + hm;
+  if (days === 1) return '昨天 ' + hm;
+  return date.getMonth() + 1 + ' 月 ' + date.getDate() + ' 日';
+}
+
+function tookText(ms: number): string {
+  if (ms <= 0) return '';
+  if (ms < 60_000) return Math.max(1, Math.round(ms / 1000)) + ' 秒';
+  return Math.max(1, Math.round(ms / 60_000)) + ' 分钟';
+}
+
 function LastRun({ node }: { node: FlowNode }) {
   const run = node.lastRun;
   if (!run) return <p className="mt-4 text-2 text-ink-3">还没跑过。用流程跑一轮后，这里写它收到了什么、交出了什么、走了哪条。</p>;
-  const table = (rows: [string, string][]) => (
+  const table = (rows: { name: string; value: string }[]) => (
     <dl className="mt-1 grid grid-cols-[minmax(0,auto)_1fr] gap-x-3 gap-y-0.5 text-2">
-      {rows.map(([name, value]) => (
-        <div key={name} className="contents">
-          <dt className="text-ink-3">{name}</dt>
-          <dd className="text-ink">{value}</dd>
+      {rows.map((row) => (
+        <div key={row.name + ':' + row.value} className="contents">
+          <dt className="text-ink-3">{row.name}</dt>
+          <dd className="break-words text-ink">{row.value}</dd>
         </div>
       ))}
     </dl>
   );
+  const took = tookText(run.tookMs);
   return (
     <div className="mt-3" data-kind="last-run">
       <div className="brand-type text-1 text-ink-3">
-        {run.at} · {run.took}
+        {runTimeText(run.at)}
+        {took ? ' · ' + took : ''}
       </div>
       <div className={sub}>收到</div>
-      {table(run.ins)}
+      {run.ins.length ? table(run.ins) : <p className="mt-0.5 text-1 text-ink-3">没有上游交给它。</p>}
       <div className={sub}>交出</div>
-      {table(run.outs)}
+      {run.outs.length ? table(run.outs) : <p className="mt-0.5 text-1 text-ink-3">还没交出结果。</p>}
       <div className={sub}>走了哪条</div>
-      <div className="text-2 font-medium text-ink">{run.went}</div>
+      <div className="text-2 font-medium text-ink">{run.went || '还没记走哪条。'}</div>
       {run.why ? <p className="mt-1 rounded-card border-l-2 border-line-2 bg-pane px-2 py-1 text-2 text-ink-2">{run.why}</p> : null}
-      <p className="mt-3 text-1 leading-4 text-ink-3">完整过程在这一轮的任务里看。</p>
+      {run.taskId ? (
+        <button type="button" onClick={() => go('taskchat:' + run.taskId)} className="mt-3 text-1 leading-4 text-run hover:underline">
+          完整过程在这一轮的任务里看
+        </button>
+      ) : (
+        <p className="mt-3 text-1 leading-4 text-ink-3">完整过程在这一轮的任务里看。</p>
+      )}
     </div>
   );
 }

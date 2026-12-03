@@ -111,6 +111,8 @@ export interface FixtureOptions {
   t1104?: 'seed' | 'kind';
   /// T110.5：能力页最近用到。recents = Kind 派两件、ThinAgent 各加载 demo 后报 ready。
   t1105?: 'recents';
+  /// T110.6：用流程。use-flow = 预置项目+一张检查全过的流程，Kind 照图建图、ThinAgent 各报 ready。
+  t1106?: 'use-flow';
   /// 单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
   t123SettingsCard?: boolean;
   /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。
