@@ -108,9 +108,48 @@ pub struct ConversionEvent {
     pub elapsed_ms: u64,
 }
 
-/// 失败/成功都从这里出去；服务层接监控。
+/// 失败/成功都从这里出去；默认实现写 D192 的 ops 日志。
 pub trait ConversionObserver: Send + Sync {
     fn record(&self, event: &ConversionEvent);
+}
+
+/// 默认出口：monitor 的 ops sink；服务没装监控时 emit 静默丢弃。
+struct MonitorObserver;
+
+impl ConversionObserver for MonitorObserver {
+    fn record(&self, event: &ConversionEvent) {
+        use monitor::Severity;
+        let severity = if event.state == "ready" {
+            Severity::Info
+        } else {
+            Severity::Warn
+        };
+        let attributes = vec![
+            (
+                "aios.office.extension".to_owned(),
+                serde_json::json!(event.extension),
+            ),
+            (
+                "aios.office.state".to_owned(),
+                serde_json::json!(event.state),
+            ),
+            (
+                "aios.office.from_cache".to_owned(),
+                serde_json::json!(event.from_cache),
+            ),
+        ];
+        let body = serde_json::json!({
+            "extension": event.extension,
+            "state": event.state,
+            "reason": event.reason,
+            "pages": event.pages,
+            "missing_fonts": event.missing_fonts,
+            "from_cache": event.from_cache,
+            "input_bytes": event.input_bytes,
+            "elapsed_ms": event.elapsed_ms,
+        });
+        let _ = monitor::emit_ops("aios.office.convert", severity, attributes, body);
+    }
 }
 
 /// 转换器配置。package_root 是装好的 office-preview 版本目录（含 pack/kit、pack/fonts）。
@@ -141,7 +180,7 @@ impl ConverterConfig {
             timeout: CONVERT_TIMEOUT,
             max_input_bytes: MAX_INPUT_BYTES,
             max_output_bytes: MAX_OUTPUT_BYTES,
-            observer: None,
+            observer: Some(Arc::new(MonitorObserver)),
         }
     }
 
@@ -1692,6 +1731,30 @@ mod tests {
         let error = inspect_ooxml(&cursor.into_inner(), Format::Docx, ArchiveLimits::default())
             .unwrap_err();
         assert!(error.contains("缺部件"), "{error}");
+    }
+
+    #[test]
+    fn default_observer_writes_ops_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let monitor = monitor::Monitor::open(dir.path()).unwrap();
+        let marker = dir.path().join("starts");
+        let engine = fake_engine(dir.path(), &minimal_pdf(1), &marker, 0);
+        let converter = build_converter(engine, dir.path(), dir.path(), &marker);
+        converter.convert("doc", b"legacy");
+        let path = monitor.path();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut text = String::new();
+        while Instant::now() < deadline {
+            text = fs::read_to_string(&path).unwrap_or_default();
+            if text.contains("aios.office.convert") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            text.contains("aios.office.convert") && text.contains("unsupported-format"),
+            "ops 日志没写：{text}"
+        );
     }
 
     #[test]

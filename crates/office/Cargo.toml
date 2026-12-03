@@ -8,6 +8,7 @@ license.workspace = true
 calamine.workspace = true
 docx-rs.workspace = true
 quick-xml.workspace = true
+monitor = { path = "../monitor" }
 ring = "0.17"
 rust_xlsxwriter.workspace = true
 serde.workspace = true

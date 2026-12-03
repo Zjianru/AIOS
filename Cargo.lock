@@ -2961,6 +2961,7 @@ version = "0.0.0"
 dependencies = [
  "calamine",
  "docx-rs",
+ "monitor",
  "quick-xml 0.42.0",
  "ring",
  "rust_xlsxwriter",
