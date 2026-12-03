@@ -154,22 +154,6 @@ for (const t of Object.values(tasks)) {
 /** 根任务（没有 parent，也没有 children 的那批是叶子；这里的根是项目下的聚合任务）。 */
 export const rootTaskIds = ['daily', 'news', 'root'] as const;
 
-export interface RoleFixture {
-  name: string;
-  color: string;
-  duty: string;
-  tag: string;
-  abilities: string[];
-  since: string;
-}
-
-export const roles: RoleFixture[] = [
-  { name: '研究员', color: 'var(--line-w)', duty: '调研、对比、写结论；先找一手来源', tag: '常驻', abilities: ['网页搜索', '读取网页', '写作文档', '对比矩阵'], since: '已参与 7 项任务' },
-  { name: '评测员', color: 'var(--line-n)', duty: '把东西真正跑起来，拿实测证据', tag: '常驻', abilities: ['命令执行', '搜索引擎实测', '数据去重脚本'], since: '已参与 4 项任务' },
-  { name: '审查员', color: 'var(--line-d)', duty: '对照要求逐条检查，只认实际文件', tag: '常驻', abilities: ['读文件', '代码审查', '机器检查'], since: '已参与 5 项任务' },
-  { name: '源码解读者', color: 'var(--ink-3)', duty: '逐行读透 web-search-pro 的实现与契约', tag: '项目专属 · web-search-pro', abilities: ['读仓库', '结构图'], since: '已参与 2 项任务' },
-];
-
 export interface MaterialFixture {
   name: string;
   type: string;

@@ -99,6 +99,8 @@ export interface FixtureOptions {
   t014Confirm?: boolean;
   /// 单轮回放 propose_action rule_update，验证 Kind 规则确认卡。
   t103RuleCard?: boolean;
+  /// 团队页：Kind 起草一个角色并出 team_onboard 卡（假模型流）。
+  teamOnboard?: boolean;
   /// 单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
   t123SettingsCard?: boolean;
   /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。

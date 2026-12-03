@@ -22,6 +22,7 @@ import { AbilityScene } from '@/pages/ability/AbilityScene';
 import { NowScene } from '@/pages/now/NowScene';
 import { WorkScene } from '@/pages/work/WorkScene';
 import { ProjectScene } from '@/pages/project/ProjectScene';
+import { TeamScene } from '@/pages/team/TeamScene';
 import { ReadScene } from '@/pages/read/ReadScene';
 import { TraceScene } from '@/pages/task/TraceScene';
 import { TaskChatScene } from '@/pages/taskchat/TaskChatScene';
@@ -78,7 +79,8 @@ export function AppShell() {
       scene !== 'now' &&
       scene !== 'memory' &&
       scene !== 'monitor' &&
-      scene !== 'project'
+      scene !== 'project' &&
+      scene !== 'team'
     ) {
       go('now');
     }
@@ -104,6 +106,7 @@ export function AppShell() {
       if (scene === 'now') return <NowScene />;
       if (scene === 'work') return <WorkScene pane={paneId} />;
       if (scene === 'project' && route.kind === 'project') return <ProjectScene pane={paneId} />;
+      if (scene === 'team') return <TeamScene />;
       if (scene === 'read') return <ReadScene pane={paneId} />;
       if (scene === 'taskchat') return <TaskChatScene />;
       if (scene === 'trace') return <TraceScene />;

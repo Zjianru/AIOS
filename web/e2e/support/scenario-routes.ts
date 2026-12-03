@@ -53,6 +53,7 @@ export function replaySelection(options: FixtureOptions): ReplaySelection {
   if (options.t014Query) return { file: 't014-query' };
   if (options.t014Confirm) return { file: 't014-confirm' };
   if (options.t103RuleCard) return { file: 't103-rule-card' };
+  if (options.teamOnboard) return { file: 't110-team-onboard' };
   if (options.t123SettingsCard) return { file: 't123-settings-card' };
   if (options.t123PluginCard) return { file: 't123-plugin-card' };
   if (options.t014Mask) return { file: 't014-mask' };
