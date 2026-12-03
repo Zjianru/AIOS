@@ -86,6 +86,8 @@ pub fn manifest() -> &'static [PackageSpec] {
                     size: 9_880_512,
                     target: "det.onnx".to_owned(),
                     version: "det@28fe5895".to_owned(),
+                    kind: PackageFileKind::Plain,
+                    inner: Vec::new(),
                 },
                 PackageFile {
                     url: OCR_REC_URL.to_owned(),
@@ -94,6 +96,8 @@ pub fn manifest() -> &'static [PackageSpec] {
                     size: 21_159_378,
                     target: "rec.onnx".to_owned(),
                     version: "rec@b8f84f0b".to_owned(),
+                    kind: PackageFileKind::Plain,
+                    inner: Vec::new(),
                 },
                 PackageFile {
                     url: OCR_DICT_URL.to_owned(),
@@ -102,6 +106,8 @@ pub fn manifest() -> &'static [PackageSpec] {
                     size: 74_947,
                     target: "dict.txt".to_owned(),
                     version: "dict@dab3fe35".to_owned(),
+                    kind: PackageFileKind::Plain,
+                    inner: Vec::new(),
                 },
             ],
         }]
