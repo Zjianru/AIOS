@@ -24,6 +24,21 @@ use crate::root_lifecycle::RootHost;
 
 const PREVIEW_LIMIT: u64 = 256 * 1024;
 
+/// 能力「谁在用」里的 heldBy：Kind 自带的 aios-* 技能、默认角色带的 investigator。
+/// 不另存，和能力库同一份（D129）；步骤候选和「给角色配上」要按它排除。
+fn held_by(skill_id: &str) -> Option<String> {
+    if skill_id == "investigator" {
+        return Some("默认角色".to_owned());
+    }
+    let bundled = tools::bundled_skills()
+        .iter()
+        .any(|skill| skill.name == skill_id);
+    if bundled && skill_id.starts_with("aios-") {
+        return Some("Kind".to_owned());
+    }
+    None
+}
+
 impl RootHost {
     pub(crate) fn skill_list(
         &self,
@@ -44,6 +59,7 @@ impl RootHost {
                 uses: usage.uses,
                 returned: usage.returned,
                 has_upstream: store.pending_upstream(&origin.id)?.is_some(),
+                held_by: held_by(&origin.id),
             });
         }
         Ok(SkillListResponse { skills })
@@ -183,6 +199,7 @@ impl RootHost {
                     .collect(),
                 rejected_acts: acts.rejected_count,
                 recent_uses,
+                held_by: held_by(&origin.id),
             },
         })
     }

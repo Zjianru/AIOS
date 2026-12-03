@@ -99,6 +99,7 @@ mod events;
 mod exa;
 mod executor;
 mod file_bytes;
+mod flow_surface;
 mod input;
 pub mod installer;
 pub(crate) mod kind_output;

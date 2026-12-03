@@ -173,6 +173,15 @@ pub fn bundled_skills() -> &'static [BundledSkill] {
             plugin: None,
         },
         BundledSkill {
+            name: "aios-flows",
+            raw: include_str!("../bundled/aios-flows/SKILL.md"),
+            requires: None,
+            tools: &["aios_query", "propose_action"],
+            read_only: false,
+            unavailable_hint: "",
+            plugin: None,
+        },
+        BundledSkill {
             name: "aios-guide",
             raw: include_str!("../bundled/aios-guide/SKILL.md"),
             requires: None,

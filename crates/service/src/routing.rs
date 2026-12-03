@@ -384,6 +384,14 @@ impl RootHost {
                 .map(Response::TeamRead)
             }
             Call::TeamAction(request) => self.team_action(request).map(Response::TeamAction),
+            // 流程库也在根宿主；读和写都不依赖根会话是否可用。
+            Call::FlowRead(request) => {
+                crate::flow_surface::read(&self.options.data_dir, request).map(Response::FlowRead)
+            }
+            Call::FlowCheck(request) => {
+                crate::flow_surface::check(request).map(Response::FlowCheck)
+            }
+            Call::FlowAction(request) => self.flow_action(request).map(Response::FlowAction),
             Call::MonitorSnapshot(request) => {
                 let kind_events = {
                     let guard = self.inner.lock().await;
@@ -602,6 +610,16 @@ impl RootHost {
             }
         };
         self.emit_team_changed(&response.role_id);
+        Ok(response)
+    }
+
+    /// 流程写入：页面 action-act 和 Kind 确认卡最终都到这里；写成功才发 flows/changed。
+    pub(crate) fn flow_action(
+        &self,
+        request: crate::protocol::FlowActionRequest,
+    ) -> Result<crate::protocol::FlowActionResponse, ServiceError> {
+        let response = crate::flow_surface::action(&self.options.data_dir, request)?;
+        self.emit_flow_changed(&response.flow_id);
         Ok(response)
     }
 }

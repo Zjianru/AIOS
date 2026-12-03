@@ -1,0 +1,49 @@
+[
+  {
+    "id": "c-start",
+    "index": 1,
+    "color": "#1AA3BA",
+    "name": "攒素材",
+    "drafted": true,
+    "trigger": "每 2 小时",
+    "takes": "",
+    "gives": "攒下的条目",
+    "steps": [
+      "c1",
+      "c2",
+      "pool"
+    ],
+    "shared": [],
+    "feeds": [
+      "c-start2"
+    ],
+    "fedBy": []
+  },
+  {
+    "id": "c-start2",
+    "index": 2,
+    "color": "#7C5CF5",
+    "name": "每天一篇，发到三个平台",
+    "drafted": true,
+    "trigger": "每天 10:00",
+    "takes": "攒下的条目",
+    "gives": "发出的链接",
+    "steps": [
+      "pool",
+      "c3",
+      "c4",
+      "c5",
+      "c6a",
+      "c6b",
+      "c6c",
+      "c-join",
+      "c7",
+      "c8"
+    ],
+    "shared": [],
+    "feeds": [],
+    "fedBy": [
+      "c-start"
+    ]
+  }
+]

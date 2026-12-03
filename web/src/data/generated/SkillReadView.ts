@@ -9,4 +9,8 @@ import type { SkillUpstreamView } from "./SkillUpstreamView";
 import type { SkillUseView } from "./SkillUseView";
 import type { SkillVersionUsageView } from "./SkillVersionUsageView";
 
-export type SkillReadView = { id: string, name: string, place: string, version: number, versionLabel: string, sourceKind: string, managed: boolean, wholeHash: string, entryFile?: string | null, when: string, note?: ObjectNoteView | null, stats: SkillStatsView, opens: Array<string>, files: Array<SkillFileEntryView>, missing: Array<string>, outside: Array<string>, copies: Array<SkillCopyView>, originVersions: Array<SkillVersionUsageView>, upstream?: SkillUpstreamView | null, upstreamDecision?: SkillUpstreamDecisionView | null, acts: Array<SkillActView>, rejectedActs: number, recentUses: Array<SkillUseView>, };
+export type SkillReadView = { id: string, name: string, place: string, version: number, versionLabel: string, sourceKind: string, managed: boolean, wholeHash: string, entryFile?: string | null, when: string, note?: ObjectNoteView | null, stats: SkillStatsView, opens: Array<string>, files: Array<SkillFileEntryView>, missing: Array<string>, outside: Array<string>, copies: Array<SkillCopyView>, originVersions: Array<SkillVersionUsageView>, upstream?: SkillUpstreamView | null, upstreamDecision?: SkillUpstreamDecisionView | null, acts: Array<SkillActView>, rejectedActs: number, recentUses: Array<SkillUseView>,
+/**
+ * Kind / 默认角色 自己用的；页面「给角色配上」和步骤候选都不列。
+ */
+heldBy?: string | null, };

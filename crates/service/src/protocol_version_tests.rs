@@ -4,7 +4,7 @@ use super::*;
 fn protocol_version_is_69() {
     assert_eq!(
         PROTOCOL_VERSION, 69,
-        "协议 69：团队页首次接内核——team-read、team-action、team/changed（只带改了的 roleId）；69 还含后续角色/流程/能力命令（同一 69 里只追加，不重复升号）。 在 69 内只增字段：TaskReadHeader.role（TaskRoleView）、TaskReadHeader.missing（待安排原因）、TaskFact.assignee、TeamPersonView.workingTask/recent（TeamRecentView）、TeamActionRequest.action/roleId、TeamActionResponse.status、TeamRoleView 的 joinedAt/works/active/stats/skillFacts（TeamRoleWorkView/TeamRoleStatsView/TeamSkillFactView）、TeamRecentView.summary、TeamExperienceView.taskTitle、TeamActionRequest.decidedBy，以及 team_revise / team_set_status 两个登记动作的 details。68 是包状态推送（package/status 事件，PackageStatusView 只增字段），并加 office_preview 七态读命令；67 是压缩后上下文（compaction/summary 加 context，只增可选字段）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff，60 是 RewindRequest.taskId，59 是 RewindApplied.files，58 是 MonitorSnapshotResponse.personalRings，57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        "协议 69：团队页首次接内核——team-read、team-action、team/changed（只带改了的 roleId）；69 还含后续角色/流程/能力命令（同一 69 里只追加，不重复升号）。 在 69 内只增字段：TaskReadHeader.role（TaskRoleView）、TaskReadHeader.missing（待安排原因）、TaskFact.assignee、TeamPersonView.workingTask/recent（TeamRecentView）、TeamActionRequest.action/roleId、TeamActionResponse.status、TeamRoleView 的 joinedAt/works/active/stats/skillFacts（TeamRoleWorkView/TeamRoleStatsView/TeamSkillFactView）、TeamRecentView.summary、TeamExperienceView.taskTitle、TeamActionRequest.decidedBy，以及 team_revise / team_set_status 两个登记动作的 details；flows/changed 只带 flowId；flow-read/flow-check/flow-action 与 flow_create/flow_save/flow_archive/flow_restore/flow_replace_role/flow_apply_fixes 六个登记动作；SkillRowView/SkillReadView 加 heldBy（只增可选字段）。68 是包状态推送（package/status 事件，PackageStatusView 只增字段），并加 office_preview 七态读命令；67 是压缩后上下文（compaction/summary 加 context，只增可选字段）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff，60 是 RewindRequest.taskId，59 是 RewindApplied.files，58 是 MonitorSnapshotResponse.personalRings，57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
     );
 }
 
@@ -212,6 +212,45 @@ fn team_calls_use_the_specified_wire_methods() {
     assert_eq!(response["method"], "team-action");
     assert_eq!(response["receipt"]["requestId"], "req-1");
     assert_eq!(response["receipt"]["version"], 1);
+}
+
+/// 流程读/检查/写的 wire 方法；图的形状和原型 flows.ts 对齐。
+#[test]
+fn flow_calls_use_the_specified_wire_methods() {
+    let read: Call = serde_json::from_str(r#"{"method":"flow-read","flowId":"flow-1"}"#).unwrap();
+    let Call::FlowRead(request) = read else {
+        panic!("flow-read 没解成 Call::FlowRead");
+    };
+    assert_eq!(request.flow_id.as_deref(), Some("flow-1"));
+
+    let check: Call = serde_json::from_str(
+        r#"{"method":"flow-check","flowName":"定价流程","graph":{"nodes":[{"id":"start","kind":"start","name":"起点"}]}}"#,
+    )
+    .unwrap();
+    let Call::FlowCheck(request) = check else {
+        panic!("flow-check 没解成 Call::FlowCheck");
+    };
+    assert_eq!(request.flow_name.as_deref(), Some("定价流程"));
+    assert_eq!(request.graph.nodes[0].kind, "start");
+
+    let action: Call = serde_json::from_str(
+        r#"{"method":"flow-action","action":"save","requestId":"req-1","flowId":"flow-1","expectedVersion":2,"note":"加一步","graph":{"nodes":[],"edges":[]}}"#,
+    )
+    .unwrap();
+    let Call::FlowAction(request) = action else {
+        panic!("flow-action 没解成 Call::FlowAction");
+    };
+    assert_eq!(request.action, "save");
+    assert_eq!(request.expected_version, Some(2));
+
+    let response = serde_json::to_value(Response::FlowRead(FlowReadResponse {
+        generated_at: 10,
+        flows: Vec::new(),
+        flow: None,
+    }))
+    .unwrap();
+    assert_eq!(response["method"], "flow-read");
+    assert!(response.get("flow").is_none());
 }
 
 /// 旧的角色行/旧页没有 working 也读得回来；新字段只增。

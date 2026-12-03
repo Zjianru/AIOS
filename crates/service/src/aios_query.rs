@@ -16,7 +16,7 @@ use tools::{Tool, ToolCall, ToolCondition, ToolContext, ToolFailure, ToolFuture,
 use crate::protocol::WorkResponse;
 use crate::work::{TaskFact, WaitItem};
 
-/// 查询的十个主题。
+/// 查询的十一个主题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Topic {
     Settings,
@@ -29,6 +29,7 @@ enum Topic {
     Project,
     Skill,
     Team,
+    Flow,
 }
 
 impl Topic {
@@ -44,6 +45,7 @@ impl Topic {
             "project" => Some(Self::Project),
             "skill" => Some(Self::Skill),
             "team" => Some(Self::Team),
+            "flow" => Some(Self::Flow),
             _ => None,
         }
     }
@@ -73,8 +75,8 @@ impl QueryTool {
                 "properties": {
                     "topic": {
                         "type": "string",
-                        "enum": ["settings", "connections", "models", "usage", "product", "calendar", "work", "project", "skill", "team"],
-                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream. team: the same roster the team page reads (list without id; one role with id) — status, project, current version and version chain; the role side also has joinedAt, works (履历), active (手上的事), stats and skillFacts (技能来源/用不了). id is the skill id, or the role id with topic=team."
+                        "enum": ["settings", "connections", "models", "usage", "product", "calendar", "work", "project", "skill", "team", "flow"],
+                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream. team: the same roster the team page reads (list without id; one role with id) — status, project, current version and version chain; the role side also has joinedAt, works (履历), active (手上的事), stats and skillFacts (技能来源/用不了). id is the skill id, or the role id with topic=team, or the flow id with topic=flow. flow: the same flow facts the flow page reads (list without id; one flow with id) — name, source, draft/archived, current version and version chain, steps, role ids, skill ids, the thirteen checks, and what the flow can do (能做成的事)."
                     },
                     "id": {"type": "string", "description": "Project id with topic=project, or skill id with topic=skill. Use ids from the fixed block / ability page; never invent one."}
                 },
@@ -105,6 +107,7 @@ impl QueryTool {
             Topic::Project => self.project(project_id),
             Topic::Skill => self.skill(project_id),
             Topic::Team => self.team(project_id),
+            Topic::Flow => self.flow(project_id),
         }
     }
 
@@ -126,6 +129,20 @@ impl QueryTool {
         .map_err(|error| ToolFailure::plain(error.to_string()))?;
         serde_json::to_value(response)
             .map_err(|error| ToolFailure::plain(format!("团队事实没法序列化成 JSON：{error}")))
+    }
+
+    /// 流程主题：和 #{flow} 页同一份流程事实（列表；带 id 时一张流程的当前版/版本链/
+    /// 检查/能做成的事）。读的是 flow_surface::read，和页面 flow-read 同一个派生。
+    fn flow(&self, flow_id: Option<&str>) -> Result<Value, ToolFailure> {
+        let response = crate::flow_surface::read(
+            &self.data_dir,
+            crate::protocol::FlowReadRequest {
+                flow_id: flow_id.map(str::to_owned),
+            },
+        )
+        .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        serde_json::to_value(response)
+            .map_err(|error| ToolFailure::plain(format!("流程事实没法序列化成 JSON：{error}")))
     }
 
     /// 技能主题：和 #{ability} 页同一份 SkillStore 事实（列表；带 id 时一个技能的概况/文件数/

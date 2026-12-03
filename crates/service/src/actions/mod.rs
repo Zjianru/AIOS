@@ -9,6 +9,7 @@ mod calendar_actions;
 mod cancel_tasks;
 mod confirm_write_scope;
 mod create_project;
+mod flow_actions;
 mod install_package;
 mod mask;
 mod memory_actions;
@@ -173,6 +174,26 @@ impl ActionRegistry {
             data_dir.clone(),
         )));
         registry.register(Arc::new(team_actions::TeamSetStatusAction::new(
+            data_dir.clone(),
+        )));
+        registry.register(Arc::new(flow_actions::FlowCreateAction::new(
+            data_dir.clone(),
+        )));
+        registry.register(Arc::new(flow_actions::FlowSaveAction::new(
+            data_dir.clone(),
+        )));
+        registry.register(Arc::new(flow_actions::FlowArchiveAction::new(
+            data_dir.clone(),
+            true,
+        )));
+        registry.register(Arc::new(flow_actions::FlowArchiveAction::new(
+            data_dir.clone(),
+            false,
+        )));
+        registry.register(Arc::new(flow_actions::FlowReplaceRoleAction::new(
+            data_dir.clone(),
+        )));
+        registry.register(Arc::new(flow_actions::FlowApplyFixesAction::new(
             data_dir.clone(),
         )));
         registry.register(Arc::new(install_package::InstallPackageAction::new(

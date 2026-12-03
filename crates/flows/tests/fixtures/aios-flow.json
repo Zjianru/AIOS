@@ -1,0 +1,846 @@
+{
+  "id": "aios-product",
+  "name": "AIOS 产品",
+  "version": 2,
+  "source": "你自建",
+  "used": 3,
+  "lines": [
+    {
+      "id": "s1",
+      "index": 1,
+      "name": "新功能",
+      "what": "你说一句就开",
+      "color": "#1AA3BA"
+    },
+    {
+      "id": "s2",
+      "index": 2,
+      "name": "内核稳定",
+      "what": "每天 9:00 分拣问题",
+      "color": "#7C5CF5"
+    },
+    {
+      "id": "s3",
+      "index": 3,
+      "name": "线上运维",
+      "what": "每小时看一次",
+      "color": "#B9764A"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "a-start-1",
+      "kind": "start",
+      "name": "起点",
+      "goal": "新功能上线",
+      "goalBy": "kind",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 0,
+        "y": -120
+      },
+      "start": "manual",
+      "vars": [
+        {
+          "name": "一句需求",
+          "type": "文字",
+          "required": true,
+          "by": "kind"
+        }
+      ]
+    },
+    {
+      "id": "n1",
+      "kind": "station",
+      "name": "需求澄清",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 108,
+        "y": -120
+      },
+      "who": [
+        "researcher"
+      ],
+      "skills": [
+        "brainstorming"
+      ],
+      "recv": "你的一句需求",
+      "give": "需求说明、验收标准、子任务",
+      "ins": [
+        {
+          "name": "一句需求",
+          "ref": {
+            "node": "a-start-1",
+            "out": "一句需求"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "需求说明",
+          "desc": "要做什么、不做什么"
+        },
+        {
+          "name": "验收标准",
+          "desc": "每条需求一条，能查",
+          "list": true
+        },
+        {
+          "name": "子任务",
+          "desc": "每件写明要改的文件",
+          "list": true
+        }
+      ],
+      "dod": [
+        {
+          "text": "每条需求都有验收标准",
+          "auto": true
+        },
+        {
+          "text": "不做的写进需求说明",
+          "auto": false
+        }
+      ]
+    },
+    {
+      "id": "n2",
+      "kind": "stack",
+      "name": "实现",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 216,
+        "y": -120
+      },
+      "fan": "每件子任务一个",
+      "over": {
+        "node": "n1",
+        "out": "子任务"
+      },
+      "limit": {
+        "max": 20,
+        "parallel": 3
+      },
+      "onFail": "stop",
+      "who": [
+        "engineer"
+      ],
+      "skills": [
+        "aios-rust",
+        "tdd"
+      ],
+      "recv": "一件子任务和它要改的文件",
+      "give": "改动、测试、交接说明",
+      "ins": [
+        {
+          "name": "这一件子任务",
+          "ref": {
+            "node": "n1",
+            "out": "子任务"
+          }
+        },
+        {
+          "name": "验收标准",
+          "ref": {
+            "node": "n1",
+            "out": "验收标准"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "改动",
+          "desc": "提交和改了哪些文件"
+        },
+        {
+          "name": "测试",
+          "desc": "新加的测试和跑的输出"
+        },
+        {
+          "name": "交接说明",
+          "desc": "改了什么、怎么验"
+        }
+      ],
+      "dod": [
+        {
+          "text": "只改子任务里写的文件",
+          "auto": true
+        },
+        {
+          "text": "新测试先红后绿",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "a-start-2",
+      "kind": "start",
+      "name": "起点",
+      "goal": "问题修好",
+      "goalBy": "kind",
+      "lines": [
+        "s2"
+      ],
+      "position": {
+        "x": 216,
+        "y": 0
+      },
+      "start": "cron",
+      "rhythm": "每天 9:00",
+      "schedule": {
+        "freq": "day",
+        "time": "09:00",
+        "tz": "Asia/Shanghai"
+      }
+    },
+    {
+      "id": "m1",
+      "kind": "station",
+      "name": "问题分拣",
+      "lines": [
+        "s2",
+        "s3"
+      ],
+      "position": {
+        "x": 324,
+        "y": 0
+      },
+      "who": [
+        "debugger"
+      ],
+      "skills": [],
+      "recv": "问题池里攒下的问题",
+      "give": "修复单，每件附复现步骤",
+      "ins": [
+        {
+          "name": "待分拣的问题",
+          "ref": {
+            "node": "pool2",
+            "out": "待分拣的问题"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "修复单",
+          "desc": "每件附复现步骤和根因",
+          "list": true
+        }
+      ],
+      "dod": [
+        {
+          "text": "每件都能复现",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "m2",
+      "kind": "stack",
+      "name": "修复",
+      "lines": [
+        "s2",
+        "s3"
+      ],
+      "position": {
+        "x": 432,
+        "y": 0
+      },
+      "fan": "每件修复单一个",
+      "over": {
+        "node": "m1",
+        "out": "修复单"
+      },
+      "limit": {
+        "max": 20,
+        "parallel": 3
+      },
+      "onFail": "gap",
+      "who": [
+        "engineer"
+      ],
+      "skills": [
+        "aios-rust",
+        "tdd"
+      ],
+      "recv": "一件修复单",
+      "give": "改动、回归测试",
+      "ins": [
+        {
+          "name": "这一件修复单",
+          "ref": {
+            "node": "m1",
+            "out": "修复单"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "改动",
+          "desc": "提交和改了哪些文件"
+        },
+        {
+          "name": "回归测试",
+          "desc": "复现这个问题的测试和跑的输出"
+        }
+      ],
+      "dod": [
+        {
+          "text": "回归测试先红后绿",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "a-start-3",
+      "kind": "start",
+      "name": "起点",
+      "goal": "线上问题不漏",
+      "goalBy": "kind",
+      "lines": [
+        "s3"
+      ],
+      "position": {
+        "x": 0,
+        "y": 120
+      },
+      "start": "cron",
+      "rhythm": "每小时",
+      "schedule": {
+        "freq": "hour",
+        "every": 1,
+        "time": "00:00",
+        "tz": "Asia/Shanghai"
+      }
+    },
+    {
+      "id": "o1",
+      "kind": "station",
+      "name": "发布后观察",
+      "lines": [
+        "s3"
+      ],
+      "position": {
+        "x": 108,
+        "y": 120
+      },
+      "who": [
+        "ops"
+      ],
+      "skills": [],
+      "recv": "最近发布的版本",
+      "give": "发现的问题，放进问题池",
+      "ins": [
+        {
+          "name": "最近发布的版本",
+          "text": "从发布记录里读"
+        }
+      ],
+      "outs": [
+        {
+          "name": "发现的问题",
+          "desc": "每个带报错原文和出现的版本",
+          "list": true
+        }
+      ],
+      "dod": [
+        {
+          "text": "每次发布后 24 小时内看过一遍",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "pool2",
+      "kind": "pool",
+      "name": "问题池",
+      "lines": [
+        "s3",
+        "s2"
+      ],
+      "position": {
+        "x": 216,
+        "y": 120
+      },
+      "note": "线上运维发现的问题先攒在池里；内核稳定线的问题分拣每天 9:00 来取。",
+      "recv": "发布后观察放进来的问题",
+      "give": "问题分拣来取时一次给它",
+      "ins": [
+        {
+          "name": "发现的问题",
+          "ref": {
+            "node": "o1",
+            "out": "发现的问题"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "待分拣的问题",
+          "desc": "上次取走之后放进来的全部",
+          "list": true
+        }
+      ]
+    },
+    {
+      "id": "g1",
+      "kind": "gate",
+      "name": "评审门",
+      "lines": [
+        "s1",
+        "s2",
+        "s3"
+      ],
+      "position": {
+        "x": 540,
+        "y": 0
+      },
+      "members": [
+        "reviewer",
+        "security"
+      ],
+      "rule": "全部通过",
+      "fail": "退回实现或修复，两人的意见一起带回；同一件第 3 次没过，停下问你。",
+      "recv": "改动、测试",
+      "give": "过审的改动、审读意见",
+      "ins": [
+        {
+          "name": "新功能的改动",
+          "ref": {
+            "node": "n2",
+            "out": "改动"
+          }
+        },
+        {
+          "name": "修复的改动",
+          "ref": {
+            "node": "m2",
+            "out": "改动"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "过审的改动",
+          "desc": "两人都过的",
+          "list": true
+        },
+        {
+          "name": "审读意见",
+          "desc": "每人一份，写明位置",
+          "list": true
+        }
+      ],
+      "outcomes": [
+        {
+          "id": "fail",
+          "label": "没过 · 新功能",
+          "when": "按「全部通过」算，新功能的改动有人没过",
+          "max": 3
+        },
+        {
+          "id": "fail-fix",
+          "label": "没过 · 修复",
+          "when": "按「全部通过」算，修复的改动有人没过",
+          "max": 3
+        }
+      ],
+      "dod": [
+        {
+          "text": "两人都给出结论",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "g2",
+      "kind": "gate",
+      "name": "质量门",
+      "lines": [
+        "s1",
+        "s2",
+        "s3"
+      ],
+      "position": {
+        "x": 648,
+        "y": 0
+      },
+      "members": [
+        "程序"
+      ],
+      "rule": "全部通过",
+      "fail": "停下问你，测试报告一起带上。",
+      "recv": "过审的改动",
+      "give": "测试报告、验收证据",
+      "ins": [
+        {
+          "name": "过审的改动",
+          "ref": {
+            "node": "g1",
+            "out": "过审的改动"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "测试报告",
+          "desc": "跑了哪些测试、结果"
+        },
+        {
+          "name": "验收证据",
+          "desc": "每条验收标准对应的命令和输出",
+          "list": true
+        }
+      ],
+      "dod": [
+        {
+          "text": "全部测试通过",
+          "auto": true
+        },
+        {
+          "text": "每条验收标准都有证据",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "g3",
+      "kind": "gate",
+      "name": "运维门",
+      "lines": [
+        "s1",
+        "s2",
+        "s3"
+      ],
+      "position": {
+        "x": 756,
+        "y": 0
+      },
+      "members": [
+        "程序"
+      ],
+      "rule": "发布检查全过",
+      "fail": "停下问你。",
+      "recv": "测试报告",
+      "give": "可以发布的版本",
+      "ins": [
+        {
+          "name": "测试报告",
+          "ref": {
+            "node": "g2",
+            "out": "测试报告"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "可以发布的版本",
+          "desc": "版本号和打好的包"
+        }
+      ],
+      "dod": [
+        {
+          "text": "发布检查全过",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "r0",
+      "kind": "ask",
+      "name": "等你点头",
+      "lines": [
+        "s1",
+        "s2",
+        "s3"
+      ],
+      "position": {
+        "x": 864,
+        "y": 0
+      },
+      "who": [
+        "你"
+      ],
+      "give": "你的决定",
+      "ask": {
+        "show": "这一版可以发了：{运维门.可以发布的版本}。点「发」才会对外发布。",
+        "fields": [],
+        "days": 3
+      },
+      "outcomes": [
+        {
+          "id": "b-ok",
+          "label": "发",
+          "when": ""
+        },
+        {
+          "id": "b-hold",
+          "label": "先不发",
+          "when": ""
+        }
+      ],
+      "outs": [
+        {
+          "name": "你的决定",
+          "desc": "点了哪个按钮"
+        }
+      ]
+    },
+    {
+      "id": "r1",
+      "kind": "station",
+      "name": "发布",
+      "lines": [
+        "s1",
+        "s2",
+        "s3"
+      ],
+      "position": {
+        "x": 972,
+        "y": 0
+      },
+      "who": [
+        "程序"
+      ],
+      "ext": true,
+      "skills": [],
+      "recv": "可以发布的版本",
+      "give": "版本号、更新说明",
+      "ins": [
+        {
+          "name": "可以发布的版本",
+          "ref": {
+            "node": "g3",
+            "out": "可以发布的版本"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "版本号",
+          "desc": "发出去的版本"
+        },
+        {
+          "name": "更新说明",
+          "desc": "这一版改了什么"
+        }
+      ],
+      "dod": [
+        {
+          "text": "版本号和更新说明都在",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "a-end",
+      "kind": "end",
+      "name": "终点",
+      "lines": [
+        "s1",
+        "s2",
+        "s3"
+      ],
+      "position": {
+        "x": 1080,
+        "y": 0
+      },
+      "result": [
+        {
+          "name": "上线的版本",
+          "ref": {
+            "node": "r1",
+            "out": "版本号"
+          }
+        },
+        {
+          "name": "更新说明",
+          "ref": {
+            "node": "r1",
+            "out": "更新说明"
+          }
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "id": "ae1",
+      "source": "a-start-1",
+      "target": "n1",
+      "lineId": "s1"
+    },
+    {
+      "id": "ae2",
+      "source": "n1",
+      "target": "n2",
+      "lineId": "s1"
+    },
+    {
+      "id": "ae3",
+      "source": "n2",
+      "target": "g1",
+      "lineId": "s1"
+    },
+    {
+      "id": "ae4",
+      "source": "a-start-2",
+      "target": "m1",
+      "lineId": "s2"
+    },
+    {
+      "id": "ae5",
+      "source": "m1",
+      "target": "m2",
+      "lineId": "s2"
+    },
+    {
+      "id": "ae6",
+      "source": "m2",
+      "target": "g1",
+      "lineId": "s2"
+    },
+    {
+      "id": "ae7",
+      "source": "a-start-3",
+      "target": "o1",
+      "lineId": "s3"
+    },
+    {
+      "id": "ae8",
+      "source": "o1",
+      "target": "pool2",
+      "lineId": "s3"
+    },
+    {
+      "id": "ae9",
+      "source": "pool2",
+      "target": "m1",
+      "lineId": "s3"
+    },
+    {
+      "id": "ae9b",
+      "source": "g1",
+      "target": "n2",
+      "lineId": "s1",
+      "outcome": "fail"
+    },
+    {
+      "id": "ae9c",
+      "source": "g1",
+      "target": "m2",
+      "lineId": "s2",
+      "outcome": "fail-fix"
+    },
+    {
+      "id": "ae10",
+      "source": "g1",
+      "target": "g2",
+      "lineId": "s1",
+      "lineIds": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "id": "ae11",
+      "source": "g2",
+      "target": "g3",
+      "lineId": "s1",
+      "lineIds": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "id": "ae12",
+      "source": "g3",
+      "target": "r0",
+      "lineId": "s1",
+      "lineIds": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "id": "ae12b",
+      "source": "r0",
+      "target": "r1",
+      "lineId": "s1",
+      "lineIds": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    },
+    {
+      "id": "ae12c",
+      "source": "r0",
+      "target": "a-end",
+      "lineId": "s1",
+      "lineIds": [
+        "s1",
+        "s2",
+        "s3"
+      ],
+      "outcome": "b-hold"
+    },
+    {
+      "id": "ae13",
+      "source": "r1",
+      "target": "a-end",
+      "lineId": "s1",
+      "lineIds": [
+        "s1",
+        "s2",
+        "s3"
+      ]
+    }
+  ],
+  "versions": [
+    {
+      "version": 2,
+      "at": "10-25",
+      "note": "三条线共用评审门、质量门和运维门"
+    },
+    {
+      "version": 1,
+      "at": "10-19",
+      "note": "新功能一条线"
+    }
+  ],
+  "instances": [
+    {
+      "id": "a1",
+      "name": "这一轮",
+      "version": 2,
+      "state": "run",
+      "stateText": "进行中  在评审门",
+      "nodeStates": {
+        "a-start-1": "done",
+        "n1": "done",
+        "n2": "done",
+        "a-start-2": "done",
+        "m1": "done",
+        "m2": "run",
+        "a-start-3": "done",
+        "o1": "done",
+        "pool2": "done",
+        "g1": "run",
+        "g2": "todo",
+        "g3": "todo",
+        "r0": "todo",
+        "r1": "todo",
+        "a-end": "todo"
+      }
+    }
+  ]
+}

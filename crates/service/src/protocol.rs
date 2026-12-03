@@ -219,6 +219,12 @@ pub enum Call {
     TeamRead(TeamReadRequest),
     /// 团队页：入职，写正式角色和第 1 版（和 Kind 卡同一个 H01 动作）。
     TeamAction(TeamActionRequest),
+    /// 流程页：读列表/一个流程（步骤、角色 id、技能 id、检查、能做成的事）。
+    FlowRead(FlowReadRequest),
+    /// 流程编辑器：编辑中的图送同一份核算（能做成的事 + 十三条检查 + 一键补）。
+    FlowCheck(FlowCheckRequest),
+    /// 流程写：新建、保存新版本、归档/恢复（和 Kind 卡同一个动作）。
+    FlowAction(FlowActionRequest),
 }
 
 /// 调用的结果（与 Call 一一对应）。
@@ -356,6 +362,9 @@ pub enum Response {
     TeamRead(TeamReadResponse),
     /// 入职的回执（同一个请求号读回同一份）。
     TeamAction(TeamActionResponse),
+    FlowRead(FlowReadResponse),
+    FlowCheck(FlowCheckResponse),
+    FlowAction(FlowActionResponse),
 }
 
 /// 发消息（DSH session-controller 的 prompt）。requestId 是幂等键：同一 id 只进一次。
@@ -2626,6 +2635,9 @@ pub struct SkillRowView {
     pub uses: u64,
     pub returned: u64,
     pub has_upstream: bool,
+    /// Kind / 默认角色 自己用的；步骤候选要排除（.4 只给这一件事）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
 }
 
 /// 能力页：一个技能；place = origin / personal / project:<id>。
@@ -2677,6 +2689,9 @@ pub struct SkillReadView {
     pub acts: Vec<SkillActView>,
     pub rejected_acts: u64,
     pub recent_uses: Vec<SkillUseView>,
+    /// Kind / 默认角色 自己用的；页面「给角色配上」和步骤候选都不列。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -4161,6 +4176,448 @@ pub struct TeamReceiptView {
     pub created_at: i64,
 }
 
+/* ───────────────────────── 流程 ───────────────────────── */
+
+/// 流程页：不带 flowId 读列表；带 flowId 同时读一张流程（同一份事实给页面和 Kind）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowReadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<String>,
+}
+
+/// 列表 + 可选的编辑器事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowReadResponse {
+    pub generated_at: i64,
+    pub flows: Vec<FlowListView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<FlowView>,
+}
+
+/// 列表一张卡：名字、版本、来源、角色、在跑、用过、能做成的事、小线路图、零件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowListView {
+    pub id: String,
+    pub name: String,
+    pub version: u32,
+    pub source_kind: String,
+    pub source: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub archived: bool,
+    /// 图里出现的角色 id；页面照团队现在的名字显示。
+    #[serde(default)]
+    pub role_ids: Vec<String>,
+    /// 在跑几轮：.6 才接真实实例，本票 0。
+    #[serde(default)]
+    pub running: u32,
+    /// 用过几次：.6 才接，本票 0。
+    #[serde(default)]
+    pub used: u64,
+    /// 重算过线路的图（小线路图用）。
+    pub graph: FlowGraphView,
+    pub values: Vec<FlowValueView>,
+}
+
+/// 编辑器一张流程：当前版、版本链、检查、能做成的事和步骤里的角色/技能 id。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowView {
+    pub id: String,
+    pub name: String,
+    pub version: u32,
+    pub source_kind: String,
+    pub source: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub archived: bool,
+    pub versions: Vec<FlowVersionView>,
+    /// 重算过线路的当前图；位置不在这里。
+    pub graph: FlowGraphView,
+    pub values: Vec<FlowValueView>,
+    pub checks: FlowCheckView,
+    #[serde(default)]
+    pub role_ids: Vec<String>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowVersionView {
+    pub version: u32,
+    pub schema_version: u32,
+    pub note: String,
+    pub decided_by: String,
+    pub created_at: i64,
+}
+
+/// 能做成的一件事。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowValueView {
+    pub id: String,
+    pub index: u32,
+    pub color: String,
+    pub name: String,
+    pub drafted: bool,
+    pub trigger: String,
+    pub takes: String,
+    pub gives: String,
+    pub steps: Vec<String>,
+    pub shared: Vec<FlowSharedView>,
+    pub feeds: Vec<String>,
+    pub fed_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowSharedView {
+    pub with: String,
+    pub steps: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowCheckView {
+    pub errors: Vec<FlowIssueView>,
+    pub infos: Vec<FlowIssueView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowIssueView {
+    pub id: String,
+    pub ref_id: String,
+    pub message: String,
+    pub fix_label: String,
+    /// error / info。
+    pub kind: String,
+}
+
+/// 编辑器送一张图来算：能做成的事、十三条检查和每条的一键补结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowCheckRequest {
+    pub graph: FlowGraphView,
+    /// 流程名字：只有一个起点、起点又没写「这一轮做成什么」时，事情的名字用它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowCheckResponse {
+    /// 重算过线路的图；页面照着画，不自算。
+    pub graph: FlowGraphView,
+    pub values: Vec<FlowValueView>,
+    pub errors: Vec<FlowCheckIssueView>,
+    pub infos: Vec<FlowCheckIssueView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowCheckIssueView {
+    pub id: String,
+    pub ref_id: String,
+    pub message: String,
+    pub fix_label: String,
+    pub kind: String,
+    /// 按这一条补完之后的图；补不了为空（例如要让 Kind 先补）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_graph: Option<FlowGraphView>,
+}
+
+/// 流程写入：页面按钮和 Kind 确认卡带同一份 details；同一个 requestId 重试只生效一次。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowActionRequest {
+    /// create（默认）/ save / archive / restore / replace-role / apply-fixes。
+    #[serde(default = "default_flow_action")]
+    pub action: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_id: Option<String>,
+    /// save/archive/restore/replace-role/apply-fixes 要带；过期拒绝。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<u32>,
+    /// create/save 改名字用；save 不传就保留旧名字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// create 的来源：builtin / user / imported；缺省 user。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// create/save 的整张图；create 不传就写一张只有起点和终点的空图。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<FlowGraphView>,
+    /// 这一版改了什么；save 缺省写「手动改了 N 处」由页面填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// user / kind-approved；缺省 user。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    /// archive/restore 的目标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    /// replace-role：把哪个角色 id 换成哪个。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_role: Option<String>,
+}
+
+fn default_flow_action() -> String {
+    "create".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowActionResponse {
+    pub flow_id: String,
+    pub version: u32,
+    pub summary: String,
+    pub receipt: FlowReceiptView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowReceiptView {
+    pub request_id: String,
+    pub action: String,
+    pub flow_id: String,
+    pub version: u32,
+    pub created_at: i64,
+}
+
+/// 一版流程的整张图（协议形状和原型 flows.ts 对齐；位置只在本机，读回时为空）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowGraphView {
+    #[serde(default)]
+    pub lines: Vec<FlowLineView>,
+    #[serde(default)]
+    pub nodes: Vec<FlowNodeView>,
+    #[serde(default)]
+    pub edges: Vec<FlowEdgeView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowPositionView {
+    pub x: f64,
+    pub y: f64,
+}
+
+// 位置是有限坐标；Eq 只给包含它的图做相等比较用。
+impl Eq for FlowPositionView {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowLineView {
+    pub id: String,
+    pub index: u32,
+    pub name: String,
+    #[serde(default)]
+    pub what: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowNodeView {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<FlowPositionView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub who: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recv: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub give: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dod: Vec<FlowDodView>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fan: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<FlowLimitView>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rhythm: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default)]
+    pub user: bool,
+    #[serde(default)]
+    pub ext: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "loop")]
+    pub loop_: Option<FlowLoopView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rule: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ins: Vec<FlowInView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outs: Vec<FlowOutView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outcomes: Vec<FlowOutcomeView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<FlowAskView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub over: Option<FlowRefView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_fail: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<FlowScheduleView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vars: Vec<FlowVarView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result: Vec<FlowInView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowDodView {
+    pub text: String,
+    pub auto: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRefView {
+    pub node: String,
+    pub out: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowInView {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "ref")]
+    pub ref_: Option<FlowRefView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowOutView {
+    pub name: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub list: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowOutcomeView {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub when: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowAskView {
+    #[serde(default)]
+    pub show: String,
+    #[serde(default)]
+    pub fields: Vec<FlowOutView>,
+    pub days: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowScheduleView {
+    pub freq: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<u32>,
+    #[serde(default)]
+    pub time: String,
+    #[serde(default)]
+    pub days: Vec<u32>,
+    #[serde(default)]
+    pub cron: String,
+    #[serde(default)]
+    pub tz: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowVarView {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowLoopView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    #[serde(default)]
+    pub until: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowLimitView {
+    pub max: u32,
+    pub parallel: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowEdgeView {
+    pub id: String,
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub line_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+}
 /// 设置›执行的新任务默认红线阈值/开关；None = 不改。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

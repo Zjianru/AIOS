@@ -1,0 +1,96 @@
+[
+  {
+    "id": "a-start-1",
+    "index": 1,
+    "color": "#1AA3BA",
+    "name": "新功能上线",
+    "drafted": true,
+    "trigger": "你说开始",
+    "takes": "一句需求",
+    "gives": "上线的版本、更新说明",
+    "steps": [
+      "n1",
+      "n2",
+      "m2",
+      "g1",
+      "g2",
+      "g3",
+      "r0",
+      "r1"
+    ],
+    "shared": [
+      {
+        "with": "a-start-2",
+        "steps": [
+          "n2",
+          "m2",
+          "g1",
+          "g2",
+          "g3",
+          "r0",
+          "r1"
+        ]
+      }
+    ],
+    "feeds": [],
+    "fedBy": []
+  },
+  {
+    "id": "a-start-3",
+    "index": 2,
+    "color": "#7C5CF5",
+    "name": "线上问题不漏",
+    "drafted": true,
+    "trigger": "每小时",
+    "takes": "",
+    "gives": "待分拣的问题",
+    "steps": [
+      "o1",
+      "pool2"
+    ],
+    "shared": [],
+    "feeds": [
+      "a-start-2"
+    ],
+    "fedBy": []
+  },
+  {
+    "id": "a-start-2",
+    "index": 3,
+    "color": "#B9764A",
+    "name": "问题修好",
+    "drafted": true,
+    "trigger": "每天 9:00",
+    "takes": "待分拣的问题",
+    "gives": "上线的版本、更新说明",
+    "steps": [
+      "n2",
+      "pool2",
+      "m1",
+      "m2",
+      "g1",
+      "g2",
+      "g3",
+      "r0",
+      "r1"
+    ],
+    "shared": [
+      {
+        "with": "a-start-1",
+        "steps": [
+          "n2",
+          "m2",
+          "g1",
+          "g2",
+          "g3",
+          "r0",
+          "r1"
+        ]
+      }
+    ],
+    "feeds": [],
+    "fedBy": [
+      "a-start-3"
+    ]
+  }
+]

@@ -22,6 +22,8 @@ session = { path = "../session" }
 tasks = { path = "../tasks" }
 # 角色域：员工档案、版本链和入职；服务只做视图和命令。
 team = { path = "../team" }
+# 流程域：定义、整图版本链、能做成的事和用前检查。
+flows = { path = "../flows" }
 # 运维日志的 trace 登记和判断事件出口。
 monitor = { path = "../monitor" }
 memory = { path = "../memory" }
