@@ -203,7 +203,8 @@ pub(crate) fn effective_tools(task_tools: &[String], profile: &RoleProfile) -> V
 /// 凭证、插件三样。
 pub(crate) fn skill_problems(
     data_dir: &Path,
-    task: &tasks::Task,
+    project_id: Option<&str>,
+    cwd: &Path,
     role: &ResolvedRole,
     tools: &[String],
     tool_keys: &BTreeSet<tools::ToolKey>,
@@ -213,12 +214,12 @@ pub(crate) fn skill_problems(
     if role.profile.skills.is_empty() {
         return problems;
     }
-    let place = match task.project_id.as_deref() {
+    let place = match project_id {
         Some(project_id) => {
             let root = projects
                 .and_then(|store| store.get(project_id).ok().flatten())
                 .and_then(|project| project.dir)
-                .or_else(|| tools::project_root(task.effective_cwd()));
+                .or_else(|| tools::project_root(cwd));
             tools::SkillPlace::Project {
                 id: project_id.to_owned(),
                 root,
@@ -262,4 +263,133 @@ pub(crate) fn skill_problems(
         }
     }
     problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn role_with(skills: &[&str]) -> ResolvedRole {
+        ResolvedRole {
+            id: "role-test".to_owned(),
+            name: "小禾".to_owned(),
+            version: Some(1),
+            profile: team::RoleProfile {
+                name: "小禾".to_owned(),
+                color: String::new(),
+                summary: String::new(),
+                responsible: String::new(),
+                how: String::new(),
+                self_check: String::new(),
+                not_do: String::new(),
+                skills: skills.iter().map(|skill| (*skill).to_owned()).collect(),
+                model: None,
+                write_files: false,
+                run_commands: false,
+                knowledge: Vec::new(),
+                experience: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_role_skill_found_in_the_origins_is_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill = dir.path().join("skills").join("demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: demo\ndescription: d\n---\n",
+        )
+        .unwrap();
+        let problems = skill_problems(
+            dir.path(),
+            None,
+            dir.path(),
+            &role_with(&["demo"]),
+            &["read".to_owned()],
+            &BTreeSet::new(),
+            None,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn a_missing_role_skill_is_a_package_problem_not_a_silent_skip() {
+        let dir = tempfile::tempdir().unwrap();
+        let problems = skill_problems(
+            dir.path(),
+            None,
+            dir.path(),
+            &role_with(&["deleted-skill"]),
+            &["read".to_owned()],
+            &BTreeSet::new(),
+            None,
+        );
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("deleted-skill"), "{problems:?}");
+        assert!(problems[0].contains("不在了"), "{problems:?}");
+        assert!(problems[0].contains("任务待安排"), "{problems:?}");
+    }
+
+    #[test]
+    fn a_bundled_skill_that_needs_a_key_is_a_problem_until_the_key_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let role = role_with(&["web"]);
+        let tools = [
+            "read".to_owned(),
+            "web_search_sources".to_owned(),
+            "web_search".to_owned(),
+            "web_fetch".to_owned(),
+        ];
+        let missing = skill_problems(
+            dir.path(),
+            None,
+            dir.path(),
+            &role,
+            &tools,
+            &BTreeSet::new(),
+            None,
+        );
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].contains("web"), "{missing:?}");
+        assert!(missing[0].contains("缺 key"), "{missing:?}");
+
+        let mut keys = BTreeSet::new();
+        keys.insert(tools::ToolKey::WebSearch);
+        let ready = skill_problems(dir.path(), None, dir.path(), &role, &tools, &keys, None);
+        assert!(ready.is_empty(), "{ready:?}");
+    }
+
+    #[test]
+    fn write_and_run_tools_are_removed_by_the_role_switches_only() {
+        let tools = [
+            "read".to_owned(),
+            "write".to_owned(),
+            "edit".to_owned(),
+            "office_create".to_owned(),
+            "bash".to_owned(),
+            "job_output".to_owned(),
+            "task_report".to_owned(),
+        ];
+        let all_off = effective_tools(
+            &tools,
+            &team::RoleProfile {
+                name: "小禾".to_owned(),
+                color: String::new(),
+                summary: String::new(),
+                responsible: String::new(),
+                how: String::new(),
+                self_check: String::new(),
+                not_do: String::new(),
+                skills: Vec::new(),
+                model: None,
+                write_files: false,
+                run_commands: false,
+                knowledge: Vec::new(),
+                experience: Vec::new(),
+            },
+        );
+        assert_eq!(all_off, vec!["read", "task_report"]);
+    }
 }

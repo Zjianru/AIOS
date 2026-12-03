@@ -4251,7 +4251,8 @@ impl TaskRuntime {
             let tool_keys = crate::root::tool_key_source(&self.options).present();
             for problem in crate::role_assembly::skill_problems(
                 &self.data_dir,
-                task,
+                task.project_id.as_deref(),
+                task.effective_cwd(),
                 role,
                 &tools,
                 &tool_keys,

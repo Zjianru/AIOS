@@ -4,6 +4,7 @@
 use super::*;
 
 use model::{DeepSeekConfig, Effort};
+use service::ActionDescribeRequest;
 
 const TITLE_V1: &str = "角色装配第一件";
 const TITLE_V2: &str = "角色装配第二件";
@@ -361,4 +362,74 @@ async fn a_role_task_assembles_the_frozen_version_and_a_new_dispatch_uses_the_ne
         bodies_for(&router, TITLE_DISABLED).is_empty(),
         "停用的角色不该开出 ThinAgent 会话"
     );
+}
+
+#[tokio::test]
+async fn a_graph_confirmation_card_shows_who_does_each_step() {
+    let fixture = Fixture::new_with_actions().await;
+    let role_store = team::RoleStore::open(fixture.data().join(team::TEAM_DB_FILE)).unwrap();
+    let receipt = role_store
+        .onboard("role-graph-card", new_role("小禾", "先找一手页面"), 1_000)
+        .unwrap();
+    let args = serde_json::json!({
+        "title": "两步",
+        "quote": "派个图",
+        "requirement": "按顺序做两步",
+        "dod": "两步都做完",
+        "subtasks": [
+            {"title": "第一步", "requirement": "先查", "dod": "查完", "role": receipt.role_id},
+            {"title": "第二步", "requirement": "再写", "dod": "写完", "role": receipt.role_id}
+        ],
+        "estimate_cost_usd": 0.05,
+        "estimate_minutes": 10,
+    });
+    fixture.router.push_kind(crate::common::tool_use_sse(
+        0,
+        "call-graph-role",
+        "task_graph_propose",
+        &args.to_string(),
+    ));
+    fixture
+        .router
+        .push_kind(crate::common::text_sse("图建好了"));
+    fixture
+        .host
+        .dispatch(Call::Send(send(&fixture.host, "kind-graph-role", "派个图")))
+        .await
+        .expect("发送");
+    let store = tasks_store(fixture.data());
+    wait_until("任务图落到库里", || {
+        store.all_tasks().is_ok_and(|tasks| {
+            tasks
+                .iter()
+                .any(|task| task.title == "两步" && task.arrangement.is_some())
+        })
+    })
+    .await;
+    let root = store
+        .all_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.title == "两步")
+        .unwrap();
+    let response = fixture
+        .host
+        .dispatch(Call::ActionDescribe(ActionDescribeRequest {
+            action: "start_task_graph".to_owned(),
+            details: serde_json::json!({ "task_id": root.id }),
+        }))
+        .await
+        .expect("看确认卡");
+    let Response::ActionDescribe(describe) = response else {
+        panic!("ActionDescribe 响应形状不对");
+    };
+    let rendered = describe
+        .facts
+        .iter()
+        .map(|fact| format!("{}={}", fact.name, fact.value))
+        .collect::<Vec<_>>()
+        .join("；");
+    assert!(rendered.contains("谁做：小禾 第 1 版"), "{rendered}");
+    assert!(rendered.contains("1. 第一步"), "{rendered}");
+    assert!(rendered.contains("2. 第二步"), "{rendered}");
 }
