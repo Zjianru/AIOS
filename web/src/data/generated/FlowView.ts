@@ -2,6 +2,7 @@
 import type { FlowCheckView } from "./FlowCheckView";
 import type { FlowGraphView } from "./FlowGraphView";
 import type { FlowInstanceView } from "./FlowInstanceView";
+import type { FlowNextRunsView } from "./FlowNextRunsView";
 import type { FlowValueView } from "./FlowValueView";
 import type { FlowVersionView } from "./FlowVersionView";
 
@@ -16,4 +17,8 @@ graph: FlowGraphView, values: Array<FlowValueView>, checks: FlowCheckView, roleI
 /**
  * 照这个流程跑过的每一轮（从任务图推；全关的也算，最多最近 20 轮）。
  */
-instances: Array<FlowInstanceView>, };
+instances: Array<FlowInstanceView>,
+/**
+ * 每个「到点开」起点的接下来 5 次，按节点 id；和 flow-check 同一份，页面和 Kind 照抄。
+ */
+nextRuns?: { [key in string]: FlowNextRunsView }, };

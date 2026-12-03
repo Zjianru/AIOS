@@ -111,7 +111,7 @@ A step that the flow marks as 门 or 等你确认 is a check, not a piece of wor
 
 ## 到点开、逐条展开、等你确认、池 (no new machinery)
 
-- 到点开: use the existing calendar appointments. When the flow's start is scheduled, propose the appointment with the existing card and ask the user to confirm the time; when it fires, that is the trigger to build the next round's graph as above. Do not invent a scheduler.
+- 到点开: use the existing calendar appointments. Read the flow with `aios_query` topic `flow` and the id; its `nextRuns` already has the next 5 times per scheduled start, computed by the same `flows::next_runs` the page uses. Propose the appointment(s) from those 5 times with the existing card and ask the user to confirm the time; do not parse the rhythm, frequency, or cron yourself and do not compute times to fill in for a missing `nextRuns`. When it fires, that is the trigger to build the next round's graph as above. Do not invent a scheduler.
 - 等你确认: express it with a read-only milestone the user judges, or a task that stops and asks; never add a waiting runner.
 - 逐条展开: there is no batch runner. The flow's limit (最多几份、同时几份) is what you carry onto the card. Build one subtask per item, in batches up to the limit, give them the usual `after` links, and stop to ask when there are more items than the limit or a batch fails in a way the flow says to stop at.
 - 池: a handoff between two things the flow can do. Express it with `after` links; you read the finished tasks and choose what the next thing takes. Do not add a pool runner.

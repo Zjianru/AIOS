@@ -31,5 +31,5 @@ pub use model::{
     FlowOnFail, FlowOut, FlowOutcome, FlowRef, FlowSchedule, FlowSourceKind, FlowStartMode,
     FlowUpdate, FlowVar, FlowVersion, NewFlow, WriteReceipt,
 };
-pub use schedule::{NextRun, next_runs};
+pub use schedule::{NEXT_RUNS, NextRun, next_runs};
 pub use store::{FlowStore, SCHEMA_VERSION};

@@ -161,6 +161,50 @@ fn build_graph(flow_id: &str, version: u32, project: Option<String>) -> NewGraph
 }
 
 #[test]
+fn read_and_check_share_the_same_next_runs() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let mut graph = graph_with(&["Kind"], false);
+    let start = graph
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == "start")
+        .unwrap();
+    start.start = Some(flows::FlowStartMode::Cron);
+    start.schedule = Some(
+        serde_json::from_value(json!({"freq": "day", "time": "09:00", "tz": "Asia/Shanghai"}))
+            .unwrap(),
+    );
+    let (flow_id, _) = saved_flow(dir, "内容运营", graph);
+
+    let read = crate::flow_surface::read(
+        dir,
+        FlowReadRequest {
+            flow_id: Some(flow_id.clone()),
+        },
+    )
+    .unwrap();
+    let flow = read.flow.expect("带 id 读一张");
+    let runs = flow.next_runs.get("start").expect("起点要有接下来 5 次");
+    assert_eq!(runs.runs.len(), flows::NEXT_RUNS);
+    assert!(runs.problem.is_none(), "{:?}", runs.problem);
+    assert!(runs.runs.iter().all(|run| run.text.contains("09:00")));
+
+    let checked = crate::flow_surface::check(
+        dir,
+        FlowCheckRequest {
+            graph: flow.graph.clone(),
+            flow_name: Some(flow.name.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        checked.next_runs, flow.next_runs,
+        "flow-read 和 flow-check 的接下来 5 次必须是同一份"
+    );
+}
+
+#[test]
 fn use_checks_accept_a_clean_saved_flow() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();

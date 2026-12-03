@@ -69,7 +69,7 @@ pub(crate) fn read(
                 .map(|facts| facts.last_runs(&found, &current.graph))
                 .unwrap_or_default();
             Some(view(
-                &found, &versions, current, instances, &last_runs, &roles,
+                &found, &versions, current, instances, &last_runs, &roles, now,
             )?)
         }
     };
@@ -108,42 +108,13 @@ pub(crate) fn check(
         Some(graph_view(&fixed)?)
     };
     let now = crate::projects::now_ms();
-    let mut next_runs = BTreeMap::new();
-    for node in &graph.nodes {
-        if node.kind != FlowNodeKind::Start || node.start != Some(FlowStartMode::Cron) {
-            continue;
-        }
-        let view = match node.schedule.as_ref() {
-            Some(schedule) => match flows::next_runs(schedule, now) {
-                Ok(runs) => FlowNextRunsView {
-                    runs: runs
-                        .into_iter()
-                        .map(|run| FlowNextRunView {
-                            at: run.at,
-                            text: run.text,
-                        })
-                        .collect(),
-                    problem: None,
-                },
-                Err(problem) => FlowNextRunsView {
-                    runs: Vec::new(),
-                    problem: Some(problem),
-                },
-            },
-            None => FlowNextRunsView {
-                runs: Vec::new(),
-                problem: Some("没写到点开的时刻".to_owned()),
-            },
-        };
-        next_runs.insert(node.id.clone(), view);
-    }
     Ok(FlowCheckResponse {
         graph: graph_view(&derived)?,
         values: values_view(&values)?,
         errors,
         infos,
         fixed_graph,
-        next_runs,
+        next_runs: next_runs_for(&graph, now),
     })
 }
 
@@ -480,6 +451,43 @@ fn list_view(
     })
 }
 
+/// 所有「到点开」起点的接下来 5 次；flow-check 和 flow-read 用同一份，页面和 Kind 都不另算。
+fn next_runs_for(
+    graph: &flows::FlowGraph,
+    now: i64,
+) -> BTreeMap<String, FlowNextRunsView> {
+    let mut next_runs = BTreeMap::new();
+    for node in &graph.nodes {
+        if node.kind != FlowNodeKind::Start || node.start != Some(FlowStartMode::Cron) {
+            continue;
+        }
+        let view = match node.schedule.as_ref() {
+            Some(schedule) => match flows::next_runs(schedule, now) {
+                Ok(runs) => FlowNextRunsView {
+                    runs: runs
+                        .into_iter()
+                        .map(|run| FlowNextRunView {
+                            at: run.at,
+                            text: run.text,
+                        })
+                        .collect(),
+                    problem: None,
+                },
+                Err(problem) => FlowNextRunsView {
+                    runs: Vec::new(),
+                    problem: Some(problem),
+                },
+            },
+            None => FlowNextRunsView {
+                runs: Vec::new(),
+                problem: Some("没写到点开的时刻".to_owned()),
+            },
+        };
+        next_runs.insert(node.id.clone(), view);
+    }
+    next_runs
+}
+
 fn view(
     flow: &Flow,
     versions: &[flows::FlowVersion],
@@ -487,6 +495,7 @@ fn view(
     instances: &[FlowInstanceView],
     last_runs: &BTreeMap<String, FlowLastRunView>,
     roles: &RoleFacts,
+    now: i64,
 ) -> Result<FlowView, ServiceError> {
     let (derived, values) = derive_values(&current.graph, &flow.name).map_err(flow_error)?;
     let found = checks(&current.graph);
@@ -523,6 +532,7 @@ fn view(
         role_ids: role_ids(&derived),
         skill_ids: skill_ids(&derived),
         instances: instances.to_vec(),
+        next_runs: next_runs_for(&current.graph, now),
     })
 }
 

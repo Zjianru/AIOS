@@ -1341,6 +1341,19 @@ mod tests {
     fn flow_topic_reads_the_same_store_as_the_flow_page() {
         let data = tempfile::tempdir().unwrap();
         let store = flows::FlowStore::open(data.path().join(flows::FLOWS_DB_FILE)).unwrap();
+        let mut graph = flows::starter_graph();
+        let start = graph
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "start")
+            .unwrap();
+        start.start = Some(flows::FlowStartMode::Cron);
+        start.schedule = Some(
+            serde_json::from_value(serde_json::json!({
+                "freq": "day", "time": "09:00", "tz": "Asia/Shanghai"
+            }))
+            .unwrap(),
+        );
         let receipt = store
             .create(
                 "req-flow-query",
@@ -1348,7 +1361,7 @@ mod tests {
                     name: "核对定价".to_owned(),
                     source_kind: flows::FlowSourceKind::User,
                     source: "你建的".to_owned(),
-                    graph: flows::starter_graph(),
+                    graph,
                 },
                 1_000,
             )
@@ -1368,6 +1381,14 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let runs = one["flow"]["nextRuns"]["start"]["runs"]
+            .as_array()
+            .expect("Kind 读流程要带「接下来 5 次」");
+        assert_eq!(runs.len(), flows::NEXT_RUNS);
+        assert!(runs.iter().all(|run| run["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("09:00")));
     }
 
     #[test]
