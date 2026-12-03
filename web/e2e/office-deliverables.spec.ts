@@ -44,6 +44,12 @@ test('Office 生成：任务出 xlsx，结果卡和交付记录可点开预览�
     await expect(card.locator('[data-kind="office-deliverable"]')).toBeVisible({ timeout: 30_000 });
     await expect(card.locator('[data-kind="no-visual-check"]')).toContainText('未做视觉自检');
 
+    // 结果卡入口：同一份七态组件（没装包 → 没有保真预览）。
+    await card.locator('[data-kind="office-deliverable"] button').click();
+    await expect(page.locator('[data-kind="office-preview"]')).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator('[data-kind="office-no-fidelity"]')).toContainText('没有保真预览');
+    await page.getByRole('button', { name: '关闭预览' }).click();
+
     // 改动浮框里 Office 只写「改了」，不出逐行差异。
     const changed = card.locator('[data-kind="task-diff"]');
     await expect(changed).toContainText(/改了 \d+ 个文件/);
