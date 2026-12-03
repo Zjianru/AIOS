@@ -725,7 +725,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
             <button type="button" onClick={() => setTab('flow')} aria-pressed={tab === 'flow'} className={cn('h-6 rounded-[4px] px-2.5 text-1', tab === 'flow' ? 'bg-ink font-semibold text-content' : 'text-ink-2')}>
               流程
             </button>
-            <button type="button" disabled aria-pressed={false} title="实例在 T110.6 接；本票 0 个空状态" className="h-6 cursor-not-allowed rounded-[4px] px-2.5 text-1 text-ink-3">
+            <button type="button" disabled aria-pressed={false} title="实例在任务图接线后接；现在 0 个，空状态" className="h-6 cursor-not-allowed rounded-[4px] px-2.5 text-1 text-ink-3">
               实例
             </button>
           </div>

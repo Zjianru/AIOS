@@ -218,6 +218,33 @@ test('新建流程、换角色、按建议补上：都走同一个写口', async
     await page.locator('[data-kind="flow-node"]', { hasText: '收集' }).first().click();
     await expect(page.locator('[data-step-panel]')).toContainText('小禾');
 
+    // 角色改名：流程页订 team/changed，步骤面板显示新名字，不缓存旧名。
+    const renamed = await apiPost(request, fixture, {
+      method: 'team-action',
+      action: 'update',
+      requestId: 'req-t1104-role-rename',
+      roleId,
+      expectedVersion: 1,
+      name: '小禾二',
+      summary: '核对公开定价',
+      responsible: '负责核对',
+      how: '先找一手来源',
+      selfCheck: '每条有出处',
+      notDo: '不编造',
+      originalWords: '',
+      skills: [],
+      writeFiles: false,
+      runCommands: false,
+      knowledge: [],
+      projectId: null,
+      color: '',
+      changeSummary: '改名',
+      changeReason: 'e2e 看流程页跟着改名',
+      decidedBy: 'user',
+    });
+    expect(renamed.ok(), await renamed.text()).toBeTruthy();
+    await expect(page.locator('[data-step-panel]')).toContainText('小禾二', { timeout: 20_000 });
+
     // 按建议补上：也是页面卡 + 同一个动作，补完存新版本。
     const broken = await apiPost(request, fixture, {
       method: 'flow-action',

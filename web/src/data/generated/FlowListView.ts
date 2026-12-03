@@ -11,11 +11,11 @@ export type FlowListView = { id: string, name: string, version: number, sourceKi
  */
 roleIds: Array<string>,
 /**
- * 在跑几轮：.6 才接真实实例，本票 0。
+ * 在跑几轮：从带流程来源的任务推（任务图接线后接），现在 0。
  */
 running: number,
 /**
- * 用过几次：.6 才接，本票 0。
+ * 用过几次：从带流程来源的任务推（任务图接线后接），现在 0。
  */
 used: number,
 /**

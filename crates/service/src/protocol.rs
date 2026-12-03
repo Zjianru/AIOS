@@ -4215,10 +4215,10 @@ pub struct FlowListView {
     /// 图里出现的角色 id；页面照团队现在的名字显示。
     #[serde(default)]
     pub role_ids: Vec<String>,
-    /// 在跑几轮：.6 才接真实实例，本票 0。
+    /// 在跑几轮：从带流程来源的任务推（任务图接线后接），现在 0。
     #[serde(default)]
     pub running: u32,
-    /// 用过几次：.6 才接，本票 0。
+    /// 用过几次：从带流程来源的任务推（任务图接线后接），现在 0。
     #[serde(default)]
     pub used: u64,
     /// 重算过线路的图（小线路图用）。
