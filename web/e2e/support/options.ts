@@ -101,6 +101,10 @@ export interface FixtureOptions {
   t103RuleCard?: boolean;
   /// 团队页：Kind 起草一个角色并出 team_onboard 卡（假模型流）。
   teamOnboard?: boolean;
+  /// T110.2：按角色派活（任务卡写谁做、改版后新派活用新版）。
+  t1102Dispatch?: boolean;
+  /// T110.2：先试岗（草稿派小事 → 跑完出入职/不要了卡）。
+  t1102Trial?: boolean;
   /// 单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
   t123SettingsCard?: boolean;
   /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。

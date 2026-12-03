@@ -111,6 +111,13 @@ export function t057RouteFile(options: FixtureOptions): string | null {
 }
 
 
+/** T110.2：按角色派活/先试岗的回放路由（Kind 走脚本，ThinAgent 交 ready）。 */
+export function t1102RouteFile(options: FixtureOptions): string | null {
+  if (options.t1102Trial) return 't1102-routes-trial.json';
+  if (options.t1102Dispatch) return 't1102-routes-dispatch.json';
+  return null;
+}
+
 /** ：账本场景的回放路由（Kind 带约束派任务，ThinAgent 记账本再报 ready）。 */
 export function t056RouteFile(options: FixtureOptions): string | null {
   if (options.t056 !== 'ledger') return null;

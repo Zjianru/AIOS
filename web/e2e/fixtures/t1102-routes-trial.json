@@ -1,0 +1,14 @@
+{
+  "routes": [
+    {
+      "contains": "You are a ThinAgent",
+      "file": "t024-thin-ready.jsonl",
+      "paceMs": 20
+    },
+    {
+      "contains": "You are Kind",
+      "file": "t1102-trial-kind.jsonl",
+      "paceMs": 10
+    }
+  ]
+}
