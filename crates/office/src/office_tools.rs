@@ -381,6 +381,8 @@ impl Tool for OfficeCreateTool {
                         // 模型看不了图时不谎报「看过」，照 D134 的路子给附件 id。
                         meta["images"] = json!(ids);
                         meta["imageAttachments"] = json!(ids);
+                        // 结果卡/交付记录以后按这个字段写「出图看过 N 页」，不靠解析回执。
+                        meta["visualPages"] = json!(ids.len());
                         if self.sees_images {
                             receipt.push_str(&format!(" · 出图看过 {} 页", ids.len()));
                         } else {
@@ -588,6 +590,7 @@ else:
         let meta = result.meta.unwrap();
         let images = meta["images"].as_array().expect("meta.images");
         assert_eq!(images.len(), 3, "PNG 张数 = min(页数,100)");
+        assert_eq!(meta["visualPages"], 3, "出图页数进结构化字段");
         for id in images {
             let stored = tools::attachments::read(data_dir, id.as_str().unwrap()).expect("附件在");
             assert_eq!(stored.mime.as_deref(), Some("image/png"));
