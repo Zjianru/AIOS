@@ -946,14 +946,36 @@ fn read_font_families(path: &Path) -> Option<Vec<String>> {
     let mut file = File::open(path).ok()?;
     let mut header = [0_u8; 12];
     file.read_exact(&mut header).ok()?;
-    let face_offset = if &header[0..4] == b"ttcf" {
-        let mut offset = [0_u8; 4];
-        file.seek(SeekFrom::Start(12)).ok()?;
-        file.read_exact(&mut offset).ok()?;
-        u32::from_be_bytes(offset) as u64
+    let face_offsets: Vec<u64> = if &header[0..4] == b"ttcf" {
+        let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
+        if count == 0 || count > 64 {
+            return None;
+        }
+        let mut offsets = vec![0_u8; count * 4];
+        file.read_exact(&mut offsets).ok()?;
+        offsets
+            .chunks_exact(4)
+            .map(|offset| u32::from_be_bytes([offset[0], offset[1], offset[2], offset[3]]) as u64)
+            .collect()
     } else {
-        0
+        vec![0]
     };
+    let mut names = Vec::new();
+    for face_offset in face_offsets {
+        let Some(face_names) = read_face_families(&mut file, face_offset) else {
+            continue;
+        };
+        for name in face_names {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    if names.is_empty() { None } else { Some(names) }
+}
+
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn read_face_families(file: &mut File, face_offset: u64) -> Option<Vec<String>> {
     file.seek(SeekFrom::Start(face_offset)).ok()?;
     let mut face = [0_u8; 12];
     file.read_exact(&mut face).ok()?;
@@ -1751,6 +1773,24 @@ mod tests {
         assert_eq!(events[1].state, "ready");
         assert!(events[1].pages == Some(1));
         assert!(events[2].from_cache);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_ttc_fonts_are_read_across_faces() {
+        let songti = Path::new("/System/Library/Fonts/Songti.ttc");
+        if songti.exists() {
+            let names = read_font_families(songti).expect("读 Songti.ttc");
+            assert!(
+                names.iter().any(|name| name.contains("Songti")),
+                "Songti.ttc 字族没读到：{names:?}"
+            );
+        }
+        let arial = Path::new("/System/Library/Fonts/Supplemental/Arial.ttf");
+        if arial.exists() {
+            let names = read_font_families(arial).expect("读 Arial.ttf");
+            assert!(names.iter().any(|name| name == "Arial"), "{names:?}");
+        }
     }
 
     #[test]
