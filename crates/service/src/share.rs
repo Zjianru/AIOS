@@ -22,8 +22,7 @@ use crate::protocol::{
     ShareBatchItemView, ShareBatchView, ShareConflictView, ShareDeleteRequest, ShareDeleteResponse,
     ShareExportRequest, ShareExportResponse, ShareImportChoice, ShareImportPreviewRequest,
     ShareImportPreviewResponse, ShareImportRequest, ShareImportResponse, ShareImportedItemView,
-    ShareNeedView, SharePick, SharePreviewItemView, ShareReadResponse, ShareRejectView,
-    ShareTemplateView,
+    ShareNeedView, SharePreviewItemView, ShareReadResponse, ShareRejectView, ShareTemplateView,
 };
 use crate::root_lifecycle::RootHost;
 
@@ -121,12 +120,20 @@ fn safe_segment(raw: &str) -> String {
     }
 }
 
-fn file_label(picks: &[SharePick]) -> String {
-    let first = picks.iter().find_map(|pick| match pick.kind.as_str() {
-        "flow" => None,
-        _ => Some(pick.id.clone()),
-    });
-    first.unwrap_or_else(|| "分享".to_owned())
+fn label_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars().take(24) {
+        if ch == '/' || ch == '\\' || ch.is_control() || ch.is_whitespace() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        "分享".to_owned()
+    } else {
+        out
+    }
 }
 
 /// 导出；同一 requestId 重试覆盖同一文件名，不另生成。
@@ -388,12 +395,9 @@ pub(crate) fn export(
         for node in &version.graph.nodes {
             for who in node.who.iter().chain(node.members.iter()) {
                 if role_ids.contains(who) {
-                    item_needs.push(Need {
-                        what: format!("角色 · {who}"),
-                        how: "一起带上".to_owned(),
-                        used_by: format!("流程「{}」› {}", flow.name, node.name),
-                    });
-                } else if who != "Kind" && who != "你" && who != "程序" {
+                    continue;
+                }
+                if who != "Kind" && who != "你" && who != "程序" {
                     add_need(
                         Need {
                             what: format!("角色 · {who}"),
@@ -405,22 +409,18 @@ pub(crate) fn export(
                 }
             }
             for skill in &node.skills {
-                if skill_store.origin(skill).map_err(share_error)?.is_some() {
-                    item_needs.push(Need {
-                        what: format!("技能 · {skill}"),
-                        how: "一起带上".to_owned(),
-                        used_by: format!("流程「{}」› {}", flow.name, node.name),
-                    });
-                } else if !bundled_skill(skill) {
-                    add_need(
-                        Need {
-                            what: format!("技能 · {skill}"),
-                            how: "还没连上".to_owned(),
-                            used_by: format!("流程「{}」› {}", flow.name, node.name),
-                        },
-                        &mut item_needs,
-                    );
+                if skill_store.origin(skill).map_err(share_error)?.is_some() || bundled_skill(skill)
+                {
+                    continue;
                 }
+                add_need(
+                    Need {
+                        what: format!("技能 · {skill}"),
+                        how: "还没连上".to_owned(),
+                        used_by: format!("流程「{}」› {}", flow.name, node.name),
+                    },
+                    &mut item_needs,
+                );
             }
         }
         let body = serde_json::json!({
@@ -473,11 +473,25 @@ pub(crate) fn export(
     fs::create_dir_all(&downloads)
         .map_err(|error| share_error(format!("建不了 ~/Downloads：{error}")))?;
     let stamp = if request.request_id.trim().is_empty() {
-        now.to_string()
+        (now / 1_000).to_string()
     } else {
-        safe_segment(request.request_id.trim())
+        hash_suffix(request.request_id.trim())
     };
-    let label = safe_segment(&file_label(&request.items));
+    let label_source = selected_flows
+        .first()
+        .map(|flow| flow.name.clone())
+        .or_else(|| {
+            selected_roles.first().and_then(|role| {
+                teams
+                    .current_version(&role.id)
+                    .ok()
+                    .flatten()
+                    .map(|version| version.profile.name)
+            })
+        })
+        .or_else(|| selected_skills.first().map(|origin| origin.id.clone()))
+        .unwrap_or_else(|| "分享".to_owned());
+    let label = label_segment(&label_source);
     let file_name = format!("aios-{label}-{stamp}.aios");
     let path = downloads.join(&file_name);
     fs::write(&path, &bytes).map_err(|error| share_error(format!("文件没写出来：{error}")))?;
