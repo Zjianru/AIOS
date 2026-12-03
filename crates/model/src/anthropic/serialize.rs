@@ -59,11 +59,14 @@ struct WireMessage {
     content: Vec<WireBlock>,
 }
 
+/// tool_result 里的内容块：文字，或工具给的图片（模型能看图时直接给原图）。
 #[derive(Serialize)]
-struct WireText {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: String,
+#[serde(tag = "type")]
+enum WireToolContent {
+    #[serde(rename = "text")]
+    Text { text: String },
+    #[serde(rename = "image")]
+    Image { source: WireImageSource },
 }
 
 /// 文件块的模型可见文本（照 DSH \`llm/llm/src/content.ts\` 的 fileHandleText 原句）。
@@ -110,7 +113,7 @@ enum WireBlock {
     #[serde(rename = "tool_result")]
     ToolResult {
         tool_use_id: String,
-        content: Vec<WireText>,
+        content: Vec<WireToolContent>,
         #[serde(skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
     },
@@ -376,25 +379,43 @@ pub(super) fn request_body(
                     return Err(unsupported("tool 消息缺少 toolCallId"));
                 };
                 let mut content = Vec::new();
+                let mut omitted_images = Vec::new();
                 for block in &message.content {
                     match block {
                         ContentBlock::Text { text, .. } if !text.is_empty() => {
-                            content.push(WireText {
-                                kind: "text",
-                                text: text.clone(),
-                            });
+                            content.push(WireToolContent::Text { text: text.clone() });
                         }
                         ContentBlock::Text { .. } => {}
+                        // 工具给的图（office_create 的「出图看过」）：能看图就挂原图，
+                        // 看不了图就走 D120/D134 的文字说明，不悄悄丢。
+                        ContentBlock::Image {
+                            attachment_id,
+                            mime,
+                            path,
+                            ..
+                        } => {
+                            if config.supports_images
+                                && let Some(source) = image_source(mime.as_deref(), path.as_deref())
+                            {
+                                content.push(WireToolContent::Image { source });
+                            } else {
+                                omitted_images.push(attachment_id.clone());
+                            }
+                        }
                         ContentBlock::Reasoning { .. }
                         | ContentBlock::ToolCall { .. }
                         | ContentBlock::File { .. }
-                        | ContentBlock::Image { .. }
                         | ContentBlock::ObjectRef { .. }
                         | ContentBlock::Quote { .. }
                         | ContentBlock::ResultCard { .. } => {
-                            return Err(unsupported("tool 消息只能包含文本内容块"));
+                            return Err(unsupported("tool 消息只能包含文本和图片内容块"));
                         }
                     }
+                }
+                if !omitted_images.is_empty() {
+                    content.push(WireToolContent::Text {
+                        text: crate::image_omitted_text(&omitted_images),
+                    });
                 }
                 push_or_merge(
                     &mut wire_messages,

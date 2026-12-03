@@ -1180,7 +1180,28 @@ pub(super) async fn run_step(
             })
             .await?;
         let content = dispatch.content.unwrap_or_else(|| result.content.clone());
-        let message = Message::tool_result(result.call_id.clone(), content, result.is_error);
+        let mut message = Message::tool_result(result.call_id.clone(), content, result.is_error);
+        // 工具的 meta.images 是附件 id（T100 的约定）：模型能看图时把原图挂进工具结果；
+        // 看不了图的由模型层换成说明。附件读不到就不挂，回执里还有 id。
+        if let Some(ids) = result
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("images"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for id in ids.iter().filter_map(serde_json::Value::as_str) {
+                if let Ok(stored) = tools::attachments::read(&inner.data_dir, id) {
+                    message.content.push(model::ContentBlock::Image {
+                        attachment_id: stored.id,
+                        name: stored.name,
+                        bytes: stored.bytes as u64,
+                        mime: stored.mime,
+                        path: Some(stored.path.display().to_string()),
+                        sent_as: None,
+                    });
+                }
+            }
+        }
         inner
             .append(&[EventKind::ToolResult {
                 turn,

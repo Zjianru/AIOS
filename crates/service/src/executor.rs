@@ -4265,10 +4265,14 @@ impl TaskRuntime {
         let mut extra_tools =
             crate::root::web_extra_tools(&self.options, self.calendar_events.clone());
         extra_tools.push(std::sync::Arc::new(office::OfficeReadTool));
-        extra_tools.push(std::sync::Arc::new(office::OfficeCreateTool::new(
-            self.data_dir.clone(),
-            task.id.as_str(),
-        )));
+        let mut create_tool = office::OfficeCreateTool::new(self.data_dir.clone(), task.id.as_str())
+            .with_sees_images(model_config.supports_images);
+        if let Some(package_root) =
+            crate::installer::installed_dir(&self.data_dir, "office-preview")
+        {
+            create_tool = create_tool.with_preview_package(package_root);
+        }
+        extra_tools.push(std::sync::Arc::new(create_tool));
         extra_tools.push(Arc::new(TaskReportTool::new(
             Arc::clone(self),
             task.id.clone(),
@@ -4470,7 +4474,7 @@ impl TaskRuntime {
             && tools::plugins::switches_for(&self.data_dir).is_on(tools::PluginId::Office)
         {
             policy.push_str(
-                "\nOffice plugin is on: you also have office_create for new xlsx files. It writes under the AIOS library/office/<taskId>/ area; after it succeeds, read the file back before reporting, and always say the receipt is not a visual self-check.",
+                "\nOffice plugin is on: you also have office_create for new xlsx files. It writes under the AIOS library/office/<taskId>/ area; after it succeeds, read the file back before reporting. When the preview package is installed it also renders pages for a visual self-check; the receipt itself says 出图看过 N 页 or 未做视觉自检 — repeat what the receipt says. Never claim a visual check the receipt does not say.",
             );
         }
         let agent = agent::Agent::open(AgentOpenOptions {
