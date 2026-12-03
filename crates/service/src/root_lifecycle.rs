@@ -982,7 +982,7 @@ impl RootHost {
     }
 
     /// 技能内容/记录变了：seq=0 的合成事件，能力页/现在页收到重读。
-    /// 同时发 `abilities/changed`（T110 的流程页按它重读技能名；69 内只增，旧页照旧听 skill/changed）。
+    /// 同时发 `abilities/changed`（流程页按它重读技能名；69 内只增，旧页照旧听 skill/changed）。
     pub(crate) fn emit_skill_changed(&self, skill_id: &str) {
         let event = ServiceEvent {
             seq: 0,
