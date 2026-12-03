@@ -134,7 +134,7 @@ export interface FlowNode {
   kind: FlowNodeKind;
   name: string;
   /**
-   * 经过这一步的「事」（起点 id）。不手标：显示前由 deriveValues 从起点顺着连线重算，
+   * 经过这一步的「事」（起点 id）。不手标：由 flow-check 返回（从起点顺着连线算），
    * 存下的值不作数。两件以上都经过的步画成换乘站。
    */
   lines: string[];
@@ -196,7 +196,7 @@ export interface FlowEdge {
   target: string;
   lineId: string;
   /**
-   * 共用路段：一段路被几件事同时经过（由 deriveValues 算）。
+   * 共用路段：一段路被几件事同时经过（由 flow-check 返回）。
    * 仍然是一条连线（检查、汇合、排版都按一条算），只是画的时候每条线各画一条并排的。
    */
   lineIds?: string[];

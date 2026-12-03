@@ -40,7 +40,8 @@ function useSkillUpstreams(): { skills: SkillReadView[]; reload: () => void } {
   const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     return subscribeRootFrames((frame) => {
-      if (frame.type === 'event' && frame.event.type === 'skill/changed') {
+      // 上游有没有新版也是能力变化：只跟 abilities/changed（不再另发 skill/changed）。
+      if (frame.type === 'event' && frame.event.type === 'abilities/changed') {
         setReloadKey((value) => value + 1);
       }
     });

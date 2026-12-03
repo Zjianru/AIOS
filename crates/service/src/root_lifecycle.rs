@@ -981,21 +981,8 @@ impl RootHost {
         .map_err(|error| format!("程序消息没送出去：{error}"))
     }
 
-    /// 技能内容/记录变了：seq=0 的合成事件，能力页/现在页收到重读。
-    /// 同时发 `abilities/changed`（流程页按它重读技能名；69 内只增，旧页照旧听 skill/changed）。
-    pub(crate) fn emit_skill_changed(&self, skill_id: &str) {
-        let event = ServiceEvent {
-            seq: 0,
-            time: 0,
-            event_type: "skill/changed".to_owned(),
-            data: serde_json::json!({ "skillId": skill_id }),
-            cause: None,
-        };
-        let _delivered = self.events.send(event).unwrap_or(0);
-        self.emit_ability_changed(skill_id);
-    }
-
-    /// 能力内容/名字变了：`abilities/changed` 只带 id；流程页收到重读。
+    /// 能力的内容/名字/上游版本变了：seq=0 的合成事件，只带改了的能力 id；
+    /// 能力页、流程页、现在页都听它重读（一个事实一个推送）。
     pub(crate) fn emit_ability_changed(&self, skill_id: &str) {
         let event = ServiceEvent {
             seq: 0,

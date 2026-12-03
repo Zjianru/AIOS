@@ -85,8 +85,7 @@ export function mountFlowsLive(flowId: string | null): () => void {
     if (
       type === 'flows/changed' ||
       type === 'team/changed' ||
-      type === 'abilities/changed' ||
-      type === 'skill/changed'
+      type === 'abilities/changed'
     ) {
       void useFlowStore.getState().load(flowId);
     }

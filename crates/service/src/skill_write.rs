@@ -56,7 +56,7 @@ impl RootHost {
         let json = serde_json::to_string(&response)
             .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
         store.remember_write(request_id, "skill-copy-change", &json, now_ms())?;
-        self.emit_skill_changed(&origin_id);
+        self.emit_ability_changed(&origin_id);
         Ok(response)
     }
 
@@ -92,7 +92,7 @@ impl RootHost {
         let json = serde_json::to_string(&response)
             .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
         store.remember_write(request_id, "skill-copy-undo", &json, now_ms())?;
-        self.emit_skill_changed(&origin_id);
+        self.emit_ability_changed(&origin_id);
         Ok(response)
     }
 }

@@ -422,10 +422,11 @@ pub(crate) fn spawn_startup_check(
             Ok(Ok(reports)) => {
                 for (origin_id, report) in reports {
                     if matches!(report, CheckReport::NewVersion(_)) {
+                        // 上游有新版也是能力变化：只发 abilities/changed（和 RootHost 同名），现在页按它重读。
                         let event = crate::protocol::ServiceEvent {
                             seq: 0,
                             time: 0,
-                            event_type: "skill/changed".to_owned(),
+                            event_type: "abilities/changed".to_owned(),
                             data: json!({ "skillId": origin_id }),
                             cause: None,
                         };

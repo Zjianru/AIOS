@@ -1,5 +1,5 @@
 //! T110.2 派活与按角色装配（真内核 + 假模型流）：
-//! 派角色打「谁做」、开跑时解析当前版（暂停中改档，开跑用新版）、停用后任务待安排、先试岗草稿不占第 1 版。
+//! 派角色打「谁做」、开跑时解析当前版（暂停中改档，开跑用新版）、停用后任务没开跑、先试岗草稿不占第 1 版。
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
@@ -188,7 +188,7 @@ test('派角色：任务只记角色 id，开跑时解析当前版；暂停中�
   }
 });
 
-test('停用角色：已派的任务待安排写原因，不换人', async ({ page, request }) => {
+test('停用角色：已派的任务没开跑写原因，不换人', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ t1102Dispatch: true });
   try {
@@ -233,7 +233,7 @@ test('停用角色：已派的任务待安排写原因，不换人', async ({ pa
     // 没开成会话的 Attempt 没有用版；任务行也不写版本。
     expect(header.role?.version).toBeUndefined();
 
-    // 页头写「待安排」和原因，不把停用说成普通卡住。
+    // 页头写「没开跑」，原因行另写「待安排」和缺口，不把停用说成普通卡住。
     await page.goto(
       fixture.baseUrl +
         '/?token=' +
@@ -241,7 +241,7 @@ test('停用角色：已派的任务待安排写原因，不换人', async ({ pa
         '#taskchat:' +
         task!.id,
     );
-    await expect(page.locator('[data-kind="task-state"]')).toHaveText('待安排', {
+    await expect(page.locator('[data-kind="task-state"]')).toHaveText('没开跑', {
       timeout: 20_000,
     });
     await expect(page.locator('[data-kind="task-arrangement"]')).toContainText('停用了');
