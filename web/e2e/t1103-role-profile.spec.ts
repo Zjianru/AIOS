@@ -5,6 +5,18 @@ import type { Page } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
 import type { KernelFixture } from './service-fixture';
 
+/** 每个用例都收 pageerror；页面自己的异常不能靠断言漏过去。 */
+const pageErrors = new WeakMap<Page, string[]>();
+
+test.beforeEach(async ({ page }) => {
+  pageErrors.set(page, []);
+  page.on('pageerror', (error) => pageErrors.get(page)!.push(error.message));
+});
+
+test.afterEach(async ({ page }) => {
+  expect(pageErrors.get(page) ?? []).toEqual([]);
+});
+
 const PROFILE = {
   color: '#7C5CF5',
   summary: '核对公开定价，写对比表',
