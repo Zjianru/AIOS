@@ -1440,6 +1440,14 @@ pub(crate) fn read(
     identity: Option<&Path>,
 ) -> Result<ShareReadResponse, ServiceError> {
     let store = open_share(data_dir)?;
+    let stored = store.list_batches().map_err(share_error)?;
+    // 没有导入过就不打开角色/流程/技能库：打开能力页不该多出几个空 sqlite。
+    if stored.is_empty() {
+        return Ok(ShareReadResponse {
+            batches: Vec::new(),
+            templates: template_views(),
+        });
+    }
     let teams = open_team(data_dir)?;
     let skills = open_skills(data_dir)?;
     let available = connections(data_dir, identity);
@@ -1452,8 +1460,8 @@ pub(crate) fn read(
         items: Vec::new(),
         needs: Vec::new(),
     };
-    let mut batches = Vec::new();
-    for batch in store.list_batches().map_err(share_error)? {
+    let mut batches: Vec<ShareBatchView> = Vec::new();
+    for batch in stored {
         let mut items = Vec::new();
         for item in &batch.items {
             let role_status = if item.kind == ItemKind::Role {
@@ -1505,15 +1513,19 @@ pub(crate) fn read(
     }
     Ok(ShareReadResponse {
         batches,
-        templates: TEMPLATES
-            .iter()
-            .map(|template| ShareTemplateView {
-                key: template.key.to_owned(),
-                title: template.title.to_owned(),
-                description: template.description.to_owned(),
-            })
-            .collect(),
+        templates: template_views(),
     })
+}
+
+fn template_views() -> Vec<ShareTemplateView> {
+    TEMPLATES
+        .iter()
+        .map(|template| ShareTemplateView {
+            key: template.key.to_owned(),
+            title: template.title.to_owned(),
+            description: template.description.to_owned(),
+        })
+        .collect()
 }
 
 /// 按来源删一批；只撤这批带进来的，用户自己建的不动。

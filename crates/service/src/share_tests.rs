@@ -869,3 +869,26 @@ fn template_import_creates_flow_and_a_role_draft() {
             .is_empty()
     );
 }
+#[test]
+fn reading_sources_on_an_empty_dir_does_not_create_domain_databases() {
+    let dir = data_dir();
+    let read = super::share::read(dir.path(), None).unwrap();
+    assert!(read.batches.is_empty());
+    assert!(!read.templates.is_empty());
+    assert!(
+        !dir.path().join(team::TEAM_DB_FILE).exists(),
+        "没导入过不建角色库"
+    );
+    assert!(
+        !dir.path().join(flows::FLOWS_DB_FILE).exists(),
+        "没导入过不建流程库"
+    );
+    assert!(
+        !dir.path().join(skillstore::SKILLS_DB_FILE).exists(),
+        "没导入过不建技能库"
+    );
+    assert!(
+        dir.path().join(share::SHARE_DB_FILE).exists(),
+        "来源库自己可以在"
+    );
+}
