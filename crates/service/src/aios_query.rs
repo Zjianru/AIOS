@@ -109,99 +109,21 @@ impl QueryTool {
     }
 
     /// 团队主题：和 #{team} 页同一份角色事实（名册；带 id 时一个角色的当前版/版本链）。
+    ///
+    /// 读的是 team_surface::read，和页面 team-read 同一个派生；工具只把结果序列化。
     fn team(&self, role_id: Option<&str>) -> Result<Value, ToolFailure> {
-        let store = team::RoleStore::open(self.data_dir.join(team::TEAM_DB_FILE))
-            .map_err(|error| ToolFailure::plain(error.to_string()))?;
-        let projects = tasks::ProjectStore::open(self.data_dir.join(tasks::PROJECTS_DB_FILE))
-            .ok()
-            .and_then(|store| store.list().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|project| (project.id, project.name))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let roles = store
-            .list()
-            .map_err(|error| ToolFailure::plain(error.to_string()))?;
-        let Some(role_id) = role_id else {
-            let mut rows = Vec::with_capacity(roles.len());
-            for role in roles {
-                let version = store
-                    .current_version(&role.id)
-                    .map_err(|error| ToolFailure::plain(error.to_string()))?
-                    .ok_or_else(|| ToolFailure::plain(format!("角色 {} 没有当前版", role.id)))?;
-                rows.push(json!({
-                    "id": role.id,
-                    "name": version.profile.name,
-                    "summary": version.profile.summary,
-                    "status": role.status.as_str(),
-                    "projectId": role.project_id,
-                    "projectName": role.project_id.as_deref().and_then(|id| projects.get(id)),
-                    "currentVersion": role.current_version,
-                    "skills": version.profile.skills,
-                    "working": false,
-                }));
-            }
-            return Ok(json!({ "people": rows }));
-        };
-        let role = store
-            .get(role_id)
-            .map_err(|error| ToolFailure::plain(error.to_string()))?
-            .ok_or_else(|| ToolFailure::plain(format!("角色不存在：{role_id}")))?;
-        let versions = store
-            .versions(role_id)
-            .map_err(|error| ToolFailure::plain(error.to_string()))?;
-        let versions = versions
-            .iter()
-            .map(|version| {
-                let model = match version.profile.model.as_ref() {
-                    None => Value::Null,
-                    Some(model) => json!({
-                        "connection": model.connection,
-                        "model": model.model,
-                        "effort": model.effort,
-                    }),
-                };
-                json!({
-                    "version": version.version,
-                    "schemaVersion": version.schema_version,
-                    "current": version.version == role.current_version,
-                    "name": version.profile.name,
-                    "color": version.profile.color,
-                    "summary": version.profile.summary,
-                    "responsible": version.profile.responsible,
-                    "how": version.profile.how,
-                    "selfCheck": version.profile.self_check,
-                    "notDo": version.profile.not_do,
-                    "skills": version.profile.skills,
-                    "model": model,
-                    "writeFiles": version.profile.write_files,
-                    "runCommands": version.profile.run_commands,
-                    "knowledge": version.profile.knowledge.iter().map(|item| json!({
-                        "materialId": item.material_id,
-                        "mode": item.mode.as_str(),
-                    })).collect::<Vec<_>>(),
-                    "experience": version.profile.experience.iter().map(|item| json!({
-                        "taskId": item.task_id,
-                        "taskVersion": item.task_version,
-                        "note": item.note,
-                    })).collect::<Vec<_>>(),
-                    "change": {
-                        "summary": version.change.summary,
-                        "reason": version.change.reason,
-                        "decidedBy": version.change.decided_by.as_str(),
-                    },
-                    "createdAt": version.created_at,
-                })
-            })
-            .collect::<Vec<_>>();
-        Ok(json!({
-            "id": role.id,
-            "status": role.status.as_str(),
-            "projectId": role.project_id,
-            "projectName": role.project_id.as_deref().and_then(|id| projects.get(id)),
-            "currentVersion": role.current_version,
-            "versions": versions,
-        }))
+        let projects = tasks::ProjectStore::open(self.data_dir.join(tasks::PROJECTS_DB_FILE)).ok();
+        let response = crate::team_surface::read(
+            &self.data_dir,
+            projects.as_ref(),
+            crate::protocol::TeamReadRequest {
+                role_id: role_id.map(str::to_owned),
+                project_id: None,
+            },
+        )
+        .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        serde_json::to_value(response)
+            .map_err(|error| ToolFailure::plain(format!("团队事实没法序列化成 JSON：{error}")))
     }
 
     /// 技能主题：和 #{ability} 页同一份 SkillStore 事实（列表；带 id 时一个技能的概况/文件数/
@@ -1361,8 +1283,11 @@ mod tests {
         assert_eq!(rows[0]["name"], "小禾");
         assert_eq!(rows[0]["currentVersion"], 1);
         let one = tool.team(Some(&receipt.role_id)).unwrap();
-        assert_eq!(one["id"], receipt.role_id);
-        assert_eq!(one["versions"][0]["change"]["decidedBy"], "onboarding");
-        assert_eq!(one["versions"][0]["schemaVersion"], 1);
+        assert_eq!(one["role"]["id"], receipt.role_id);
+        assert_eq!(
+            one["role"]["versions"][0]["change"]["decidedBy"],
+            "onboarding"
+        );
+        assert_eq!(one["role"]["versions"][0]["schemaVersion"], 1);
     }
 }
