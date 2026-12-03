@@ -27,8 +27,8 @@ import {
 import { go } from '@/app/navigate';
 import { officeKindOf } from '@/office/format';
 import { OfficeDeliverable } from '@/office/DeliverableList';
-import { officeVisualFor } from '@/office/visual';
-import { taskDelivery } from '@/data/service';
+import { officeVisualFor, officeVisualsFromEvents, type OfficeVisuals } from '@/office/visual';
+import { monitorTask, taskDelivery } from '@/data/service';
 import type { TaskDeliveryDiff } from '@/data/generated/TaskDeliveryDiff';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { DiffFileBlock } from './ToolViews';
@@ -143,7 +143,7 @@ function AttentionRow({
  * （和任务对话改文件那张卡同一副样子），不用进任务对话；卡上不列清单。
  * 差异由服务按开始快照算，前端只画；Office 只记「改了」，不比行数。
  */
-function Changed({ slots }: { slots: TaskResultSlots }) {
+function Changed({ slots, visuals }: { slots: TaskResultSlots; visuals: OfficeVisuals }) {
   const hasChanges = slots.changed.length > 0;
   return (
     <div className="mt-2 text-2 leading-5" data-kind="task-changed">
@@ -176,7 +176,7 @@ function Changed({ slots }: { slots: TaskResultSlots }) {
             className="w-[min(640px,80vw)] p-0"
             data-kind="task-diff-pop"
           >
-            <ChangesPop slots={slots} />
+            <ChangesPop slots={slots} visuals={visuals} />
           </PopoverContent>
         </Popover>
       ) : (
@@ -188,7 +188,7 @@ function Changed({ slots }: { slots: TaskResultSlots }) {
         <ul className="mt-0.5" data-kind="task-office-deliverables">
           {slots.changed.filter((file) => officeKindOf(file) !== null).map((file) => (
             <li key={file} className="flex min-w-0 items-center">
-              <OfficeDeliverable path={file} visual={officeVisualFor(slots.visuals, file)} />
+              <OfficeDeliverable path={file} visual={officeVisualFor(visuals, file)} />
             </li>
           ))}
         </ul>
@@ -231,7 +231,7 @@ function toDiffSlot(file: TaskDeliveryDiff['files'][number]): DiffFileSlot {
  * 改文件那张卡一样；Office 文件只说改了。差异从交付读接口拿同一份开始快照对比，
  * 比不出来就只写「改动没比出来」。
  */
-function ChangesPop({ slots }: { slots: TaskResultSlots }) {
+function ChangesPop({ slots, visuals }: { slots: TaskResultSlots; visuals: OfficeVisuals }) {
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [diff, setDiff] = useState<TaskDeliveryDiff | null>(null);
   useEffect(() => {
@@ -309,7 +309,7 @@ function ChangesPop({ slots }: { slots: TaskResultSlots }) {
                 data-path={file.path}
               >
                 {officeKindOf(file.path) !== null ? (
-                  <OfficeDeliverable path={file.path} visual={officeVisualFor(slots.visuals, file.path)} />
+                  <OfficeDeliverable path={file.path} visual={officeVisualFor(visuals, file.path)} />
                 ) : (
                   <span className="process-path min-w-0 truncate">{file.path}</span>
                 )}
@@ -327,7 +327,7 @@ function ChangesPop({ slots }: { slots: TaskResultSlots }) {
                 data-kind="task-diff-office"
                 data-path={path}
               >
-                <OfficeDeliverable path={path} visual={officeVisualFor(slots.visuals, path)} />
+                <OfficeDeliverable path={path} visual={officeVisualFor(visuals, path)} />
                 <span className="shrink-0 text-1 text-ink-3">Office 文件，只说改了</span>
               </div>
             ))
@@ -572,6 +572,27 @@ export function TaskResultCardView({ envelope, slots, host }: CardViewProps<Task
         : STATE_TONE.waiting
     : STATE_TONE[slots.state];
   const Icon = program ? Terminal : tone.icon;
+  // 结果卡在 Kind 轮里拿不到任务会话的 tool/result；交付文件是 office 且缺出图状态时，
+  // 只读翻一次任务事实（monitor-task 的 events），按同一份结构化 visualPages 显示。
+  const [toolVisuals, setToolVisuals] = useState<OfficeVisuals>({});
+  const officeFiles = slots.changed.filter((file) => officeKindOf(file) !== null);
+  const needsVisuals =
+    officeFiles.length > 0 && officeFiles.some((file) => officeVisualFor(visuals, file) === undefined);
+  useEffect(() => {
+    if (!needsVisuals || slots.taskId === '') return;
+    let live = true;
+    void monitorTask(slots.taskId)
+      .then((response) => {
+        if (live) setToolVisuals(officeVisualsFromEvents(response.events ?? []));
+      })
+      .catch(() => {
+        // 读不到就保持旧说法，不猜。
+      });
+    return () => {
+      live = false;
+    };
+  }, [needsVisuals, slots.taskId]);
+  const visuals = { ...slots.visuals, ...toolVisuals };
   const composerResultCard = useKindStore((state) => state.composerResultCard);
   const inComposer =
     composerResultCard !== null &&
@@ -755,7 +776,7 @@ export function TaskResultCardView({ envelope, slots, host }: CardViewProps<Task
           上游有新结果，待按新结果核对
         </div>
       ) : null}
-      {slots.write ? <Changed slots={slots} /> : null}
+      {slots.write ? <Changed slots={slots} visuals={visuals} /> : null}
       {gatePending ? (
         <div className="mt-3" data-kind="gate-actions">
           {writingFix ? (
