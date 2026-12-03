@@ -3105,7 +3105,7 @@ pub struct SkillFileReadView {
 ///   estimated/blocks/sections，只增可选字段；旧页/旧日志忽略，页面等压缩后第一条
 ///   assistant/message）。
 /// - 68：包状态推送——package/status 事件（seq=0，data 是 PackageStatusView；下载进度、
-///   核对中、已装、失败都推，设置页和安装卡不再轮询）；PackageStatusView 加
+///   核对中、已装、失败都推，设置页的预览插件包行直接用它更新）；PackageStatusView 加
 ///   name/source/license/unpackedBytes（只增字段，旧页忽略）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发

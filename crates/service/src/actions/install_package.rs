@@ -90,6 +90,14 @@ impl ActionKind for InstallPackageAction {
                 value: human_size(spec.total_bytes),
             },
             CardFact {
+                name: "装好占".to_owned(),
+                value: human_size(if spec.unpacked_bytes == 0 {
+                    spec.total_bytes
+                } else {
+                    spec.unpacked_bytes
+                }),
+            },
+            CardFact {
                 name: "来源".to_owned(),
                 value: spec.source.clone(),
             },
@@ -292,6 +300,7 @@ mod tests {
             .expect_err("清单外 id");
         assert!(error.contains("清单外"), "{error}");
         assert!(action.details(&json!({"id": "pp-ocrv6-small"})).is_ok());
+        assert!(action.details(&json!({"id": "office-preview"})).is_ok());
     }
 
     #[test]
@@ -307,6 +316,7 @@ mod tests {
             "包",
             "版本",
             "大小",
+            "装好占",
             "来源",
             "许可",
             "装到哪",

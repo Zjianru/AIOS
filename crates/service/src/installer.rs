@@ -449,17 +449,12 @@ impl Installer {
             on_status,
             PackageState::Downloading { done, total },
         );
-        match install_into(spec, &stage, &tmp, &mut done, on_status).await {
+        let outcome = match install_into(spec, &stage, &tmp, &mut done, on_status).await {
+            Ok(()) => finalize_install(&stage, &version_root),
+            Err(reason) => Err(reason),
+        };
+        match outcome {
             Ok(()) => {
-                // 这个版本目录若残留半包，换掉它；别的版本目录不动。
-                if version_root.exists()
-                    && let Err(error) = std::fs::remove_dir_all(&version_root)
-                {
-                    return Err(format!("清理旧版本目录失败：{error}"));
-                }
-                if let Err(error) = std::fs::rename(&stage, &version_root) {
-                    return Err(format!("原子落盘失败：{error}"));
-                }
                 drop(std::fs::remove_dir_all(&tmp));
                 on_status(&self.status_for_spec(spec));
                 Ok(())
@@ -479,6 +474,15 @@ impl Installer {
             }
         }
     }
+}
+
+/// 整目录换进最终版本目录；这个版本目录若残留半包，换掉它，别的版本目录不动。
+fn finalize_install(stage: &Path, version_root: &Path) -> Result<(), String> {
+    if version_root.exists() {
+        std::fs::remove_dir_all(version_root)
+            .map_err(|error| format!("清理旧版本目录失败：{error}"))?;
+    }
+    std::fs::rename(stage, version_root).map_err(|error| format!("原子落盘失败：{error}"))
 }
 
 /// 清单内文件不允许目标路径逃逸。
