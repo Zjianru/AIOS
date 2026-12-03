@@ -21,6 +21,10 @@ pub struct TaskRole {
     /// 用户明确固定选的版本；普通派活不写（下一次接手按当前版解析）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
+    /// 这个版本是用户明确固定选的；旧任务行里自动冻的 version 没有这个标记，
+    /// 解析时按当前有效版本走（D26）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// 派活那一刻的名字（显示用；改名不追旧任务）。
     pub name: String,
     /// 试岗草稿的完整档案快照（JSON）；正式版本为空。
@@ -36,7 +40,8 @@ impl TaskRole {
         if self.snapshot.is_some() {
             return format!("{}（试岗草稿）", self.name);
         }
-        match version.or(self.version) {
+        let pinned = if self.pinned { self.version } else { None };
+        match version.or(pinned) {
             Some(version) => format!("{} 第 {} 版", self.name, version),
             None => self.name.clone(),
         }
@@ -1469,7 +1474,12 @@ impl Task {
         self.latest_attempt()
             .and_then(|attempt| attempt.role.as_ref())
             .and_then(|role| role.version)
-            .or_else(|| self.role.as_ref().and_then(|role| role.version))
+            .or_else(|| {
+                self.role
+                    .as_ref()
+                    .filter(|role| role.pinned)
+                    .and_then(|role| role.version)
+            })
     }
 
     /// 任务卡的一句「谁做」；没指派角色为空。

@@ -359,6 +359,7 @@ async fn roster_derives_working_and_recent_delivery_from_role_tasks() {
     let role = TaskRole {
         role_id: created.role_id.clone(),
         version: Some(1),
+        pinned: true,
         name: "小禾".to_owned(),
         snapshot: None,
     };
@@ -486,6 +487,7 @@ async fn role_profile_derives_history_words_and_stats_from_role_tasks() {
     let role = TaskRole {
         role_id: created.role_id.clone(),
         version: Some(1),
+        pinned: true,
         name: "小禾".to_owned(),
         snapshot: None,
     };

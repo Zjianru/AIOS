@@ -40,6 +40,7 @@ fn task_role_records_the_role_id_and_an_explicit_pinned_version() {
     let role = TaskRole {
         role_id: "role-xiaohe".to_owned(),
         version: Some(2),
+        pinned: true,
         name: "小禾".to_owned(),
         snapshot: None,
     };
@@ -86,6 +87,7 @@ fn probation_task_keeps_the_draft_snapshot_and_label() {
     let role = TaskRole {
         role_id: "role-draft".to_owned(),
         version: None,
+        pinned: false,
         name: "小禾".to_owned(),
         snapshot: Some(serde_json::json!({
             "name": "小禾",
@@ -142,6 +144,7 @@ fn attempt_records_the_role_version_it_resolved() {
     let role = TaskRole {
         role_id: "role-xiaohe".to_owned(),
         version: None,
+        pinned: false,
         name: "小禾".to_owned(),
         snapshot: None,
     };
@@ -204,12 +207,14 @@ fn graph_freezes_a_role_per_subtask() {
         Some(TaskRole {
             role_id: "role-a".to_owned(),
             version: Some(1),
+            pinned: true,
             name: "小禾".to_owned(),
             snapshot: None,
         }),
         Some(TaskRole {
             role_id: "role-b".to_owned(),
             version: Some(3),
+            pinned: true,
             name: "阿木".to_owned(),
             snapshot: None,
         }),

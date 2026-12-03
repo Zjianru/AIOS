@@ -83,9 +83,9 @@ pub(crate) fn resolve(
     if source.snapshot.is_some() {
         return draft_role(source);
     }
-    // 用户固定选了版本就跟固定版；普通任务按当前有效版本解析。
-    let version = source.version.unwrap_or(role.current_version);
-    formal_role(&store, source, version)
+    // 用户明确固定选了版本就跟固定版；普通任务（含旧行自动冻的 version）按当前有效版本解析。
+    let pinned = if source.pinned { source.version } else { None };
+    formal_role(&store, source, pinned.unwrap_or(role.current_version))
 }
 
 fn draft_role(source: &tasks::TaskRole) -> Result<Option<ResolvedRole>, String> {
@@ -162,6 +162,7 @@ pub(crate) fn freeze(
         return Ok(tasks::TaskRole {
             role_id: role_id.to_owned(),
             version: None,
+            pinned: false,
             name: draft.profile.name.clone(),
             snapshot: Some(
                 serde_json::to_value(&draft.profile)
@@ -181,6 +182,7 @@ pub(crate) fn freeze(
         role_id: role_id.to_owned(),
         // 普通派活只记 id；用户点名的那一版才写成固定选版。
         version,
+        pinned: version.is_some(),
         name: found.profile.name.clone(),
         snapshot: None,
     })
@@ -454,5 +456,117 @@ mod tests {
             },
         );
         assert_eq!(all_off, vec!["read", "task_report"]);
+    }
+
+    fn plain_profile(how: &str) -> team::RoleProfile {
+        team::RoleProfile {
+            name: "小禾".to_owned(),
+            color: String::new(),
+            summary: String::new(),
+            responsible: "核对资料".to_owned(),
+            how: how.to_owned(),
+            self_check: String::new(),
+            not_do: String::new(),
+            skills: Vec::new(),
+            model: None,
+            write_files: false,
+            run_commands: false,
+            knowledge: Vec::new(),
+            experience: Vec::new(),
+        }
+    }
+
+    fn new_task(dir: &Path) -> tasks::NewTask {
+        tasks::NewTask {
+            title: "旧任务".to_owned(),
+            requirement: "按要求做".to_owned(),
+            dod: "做完".to_owned(),
+            cwd: dir.to_path_buf(),
+            conversation: tasks::ConversationId::new("kind-role-legacy"),
+            model: tasks::ModelChoice {
+                connection: "deepseek".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                effort_wanted: "high".to_owned(),
+            },
+            tools: vec!["read".to_owned()],
+            authorized: None,
+            quote: None,
+            quote_source: None,
+            kind_note: None,
+            project_id: None,
+            cwd_source: None,
+        }
+    }
+
+    /// 旧任务行里自动冻的 version（pinned=false）不再当固定选版：接手时按当前版解析；
+    /// 用户明确固定选的版本（pinned=true）仍跟那一版（04 篇 8.2）。
+    #[test]
+    fn an_old_auto_frozen_version_is_not_a_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let team_store = team::RoleStore::open(dir.path().join(team::TEAM_DB_FILE)).unwrap();
+        let receipt = team_store
+            .onboard(
+                "role-legacy",
+                team::NewRole {
+                    project_id: None,
+                    profile: plain_profile("先找一手页面"),
+                    reason: "旧任务".to_owned(),
+                },
+                1_000,
+            )
+            .unwrap();
+        team_store
+            .update(
+                "role-legacy-update",
+                &receipt.role_id,
+                1,
+                team::RoleUpdate {
+                    profile: plain_profile("先看二手来源再回头核一手"),
+                    change: team::ChangeRecord {
+                        summary: "换了做法".to_owned(),
+                        reason: "测试".to_owned(),
+                        decided_by: team::DecidedBy::User,
+                    },
+                },
+                2_000,
+            )
+            .unwrap();
+        let task_store = tasks::Store::open(dir.path().join("tasks.sqlite")).unwrap();
+        let legacy_role = tasks::TaskRole {
+            role_id: receipt.role_id.clone(),
+            version: Some(1),
+            pinned: false,
+            name: "小禾".to_owned(),
+            snapshot: None,
+        };
+        let (task, _) = task_store
+            .create_task_once_with_role(
+                new_task(dir.path()),
+                tasks::TaskPolicy::default(),
+                Vec::new(),
+                Some(legacy_role.clone()),
+                "legacy-task",
+                3_000,
+            )
+            .unwrap();
+        let resolved = resolve(dir.path(), &task, None).unwrap().unwrap();
+        assert_eq!(resolved.version, Some(2), "旧任务下次接手用当前版");
+        assert!(resolved.profile.how.contains("先看二手来源"));
+
+        let (pinned_task, _) = task_store
+            .create_task_once_with_role(
+                new_task(dir.path()),
+                tasks::TaskPolicy::default(),
+                Vec::new(),
+                Some(tasks::TaskRole {
+                    pinned: true,
+                    ..legacy_role
+                }),
+                "pinned-task",
+                4_000,
+            )
+            .unwrap();
+        let pinned = resolve(dir.path(), &pinned_task, None).unwrap().unwrap();
+        assert_eq!(pinned.version, Some(1), "固定选版仍跟第 1 版");
     }
 }

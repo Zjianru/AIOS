@@ -258,7 +258,8 @@ impl Tool for TaskAcceptTool {
                                 "task_role": {
                                     "id": role.role_id,
                                     "name": role.name,
-                                    "version": role.version,
+                                    // 派出时只可能有固定选版；普通任务的版本等接手后写。
+                                    "version": if role.pinned { role.version } else { None },
                                     "draft": role.snapshot.is_some(),
                                 }
                             }),
