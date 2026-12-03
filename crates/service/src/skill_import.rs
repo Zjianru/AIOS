@@ -380,7 +380,7 @@ impl RootHost {
             changed.insert(item.origin_id.clone());
         }
         for skill_id in changed {
-            self.emit_skill_changed(&skill_id);
+            self.emit_ability_changed(&skill_id);
         }
         Ok(response)
     }

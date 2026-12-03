@@ -146,7 +146,6 @@ function AbilityLibrary() {
       // 「谁在用」从角色当前版和流程当前版推：团队/流程一改就重读，页面不自己拼。
       if (
         frame.event.type === 'abilities/changed' ||
-        frame.event.type === 'skill/changed' ||
         frame.event.type === 'team/changed' ||
         frame.event.type === 'flows/changed'
       ) {
@@ -1091,14 +1090,13 @@ function SkillDetail({ skillId }: { skillId: string }) {
   useEffect(() => {
     return subscribeRootFrames((frame) => {
       if (frame.type !== 'event') return;
-      // 团队/流程一改，「谁在用」跟着变；技能自己的改动也重读。
-      if (frame.event.type === 'abilities/changed' || frame.event.type === 'team/changed' || frame.event.type === 'flows/changed') {
-        setReloadKey((value) => value + 1);
-        return;
-      }
-      if (frame.event.type !== 'skill/changed') return;
-      const changed = (frame.event.data as { skillId?: string } | undefined)?.skillId;
-      if (changed === undefined || changed === skillId) {
+      // 团队/流程一改，「谁在用」跟着变；能力自己的改动（名字/内容/上游新版）也重读。
+      // 技能变化只发 abilities/changed，不再另听 skill/changed。
+      if (
+        frame.event.type === 'abilities/changed' ||
+        frame.event.type === 'team/changed' ||
+        frame.event.type === 'flows/changed'
+      ) {
         setReloadKey((value) => value + 1);
       }
     });

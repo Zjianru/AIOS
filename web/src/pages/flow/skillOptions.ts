@@ -45,10 +45,7 @@ export function useSkillOptions(): SkillOption[] {
     };
     refresh(false);
     const unsubscribe = subscribeRootFrames((frame) => {
-      if (
-        frame.type === 'event' &&
-        (frame.event.type === 'abilities/changed' || frame.event.type === 'skill/changed')
-      ) {
+      if (frame.type === 'event' && frame.event.type === 'abilities/changed') {
         refresh(true);
       }
     });

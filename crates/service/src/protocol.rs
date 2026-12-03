@@ -3202,7 +3202,7 @@ pub struct SkillFileReadView {
 ///   team/changed 事件（只带改了的 roleId）。只增，旧页忽略；69 还含后续角色/流程/能力
 ///   命令（同一 69 里只追加，不重复升号）。流程页接内核：flow-read / flow-check / flow-action、
 ///   flows/changed（只带 flowId）和 flow_create/flow_save/flow_archive/flow_restore/
-///   flow_replace_role/flow_apply_fixes 六个登记动作；abilities/changed 和 skill/changed 并行发（只增）。
+///   flow_replace_role/flow_apply_fixes 六个登记动作；技能变化只发 abilities/changed（只带改了的能力 id）。
 ///   69 内只增：TeamRoleView 加入职日/履历/手上的事/
 ///   计数/用不了的技能（TeamRoleWorkView、TeamRoleStatsView、TeamSkillProblemView），
 ///   TeamRecentView 加交付摘要，TeamExperienceView 加来源任务标题，TeamActionRequest 加

@@ -4,6 +4,10 @@
 //   阅读页（阅读样例票）；原始记录页（通知/设置补齐票）。
 // 构建产物里这两个标记只可能来自被排除的样例页，因此 dist 里只放过这两个词，
 // 其余标记照旧查。
+//
+// 页面字符串（src/pages）另查「原型」「在产品里」：给用户看的说明句里不能对原型说话。
+// 已算标记的（原型：、（原型）、第 3 期）由上面的标记检查负责，这里不重复报；
+// 注释不算页面字符串。dist 是构建产物，源里没有就不会有，由标记检查兜底。
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
@@ -39,13 +43,70 @@ function walk(target) {
   }
 }
 for (const root of roots) walk(root);
+
+// 页面字符串例外只收已经有主、正在还的样例句；每项写明谁会删（归属见工作区 handback）。
+const pageWords = ['原型', '在产品里'];
+const pageExceptions = [
+  ['src/pages/read/ReadScene.tsx', '（原型里是写好的样例）', '阅读页接真数据时删'],
+  ['src/pages/read/ReadScene.tsx', '（原型里只做样子）', '阅读页接真数据时删'],
+  ['src/pages/read/ReadScene.tsx', '（原型用色块占位）', '阅读页接真数据时删'],
+  ['src/pages/read/ReadScene.tsx', '（原型用骨架占位；真实实现用保真渲染）', '阅读页接真数据时删'],
+  ['src/pages/flow/FlowStepPanel.tsx', 'cron 的接下来几次在产品里按表达式算。', '起点 5 次改 flow-check 时删'],
+];
+const pageHits = [];
+const pageSkipped = [];
+function stripComments(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '))
+    .split('\n')
+    .map((line) => line.replace(/\/\/.*/, ''))
+    .join('\n');
+}
+function walkPages(target) {
+  const stat = statSync(target, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (stat.isDirectory()) {
+    for (const entry of readdirSync(target)) walkPages(path.join(target, entry));
+    return;
+  }
+  if (!/\.(tsx?|jsx?)$/.test(target)) return;
+  const normalised = target.split(path.sep).join('/');
+  const text = stripComments(readFileSync(target, 'utf8'));
+  text.split('\n').forEach((line, index) => {
+    // 标记形式的「原型」由上面的 markers 检查负责，这里只看漏网的说明句。
+    const plain = line.replace(/原型：|（原型）|第 3 期/g, '');
+    for (const word of pageWords) {
+      if (!plain.includes(word)) continue;
+      const exception = pageExceptions.find(
+        ([file, sentence]) => file === normalised && line.includes(sentence),
+      );
+      if (exception) {
+        pageSkipped.push(`${normalised}:${index + 1}（${exception[2]}）`);
+      } else {
+        pageHits.push(`${normalised}:${index + 1}: ${word}`);
+      }
+    }
+  });
+}
+walkPages('src/pages');
+
 if (skipped.length > 0) {
   console.log('排除清单：');
   for (const line of skipped) console.log('  ' + line);
 }
-if (hits.length > 0) {
-  console.error(hits.join('\n'));
-  console.error(`原型专属标记 ${hits.length} 处（应为 0）`);
+if (pageSkipped.length > 0) {
+  console.log('页面字符串例外：');
+  for (const line of pageSkipped) console.log('  ' + line);
+}
+if (hits.length > 0 || pageHits.length > 0) {
+  if (hits.length > 0) {
+    console.error(hits.join('\n'));
+    console.error(`原型专属标记 ${hits.length} 处（应为 0）`);
+  }
+  if (pageHits.length > 0) {
+    console.error(pageHits.join('\n'));
+    console.error(`页面字符串原型说明 ${pageHits.length} 处（应为 0）`);
+  }
   process.exit(1);
 }
-console.log('原型专属标记 0 处');
+console.log('原型专属标记 0 处；页面字符串原型说明 0 处');

@@ -211,7 +211,7 @@ export function TraceScene() {
 
       <footer className="flex shrink-0 items-center gap-2 border-t border-line px-4 py-2 text-1 text-ink-3">
         <span>{loadingOlder ? '正在取更早的记录…' : hasOlder ? '往上滚加载更早的记录' : '已经是全部记录'}</span>
-        <span className="ml-auto">筛选只作用于已加载的部分；原型里运行记录是 500 轮样例。</span>
+        <span className="ml-auto">筛选只作用于已加载的部分。</span>
       </footer>
     </div>
   );

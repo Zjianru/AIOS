@@ -135,7 +135,7 @@ impl ActionKind for SkillCopyChangeAction {
                 Some(format!("card:skill-copy-change:{}", now_ms())),
             )
             .map_err(|error| error.to_string())?;
-            host.emit_skill_changed(&origin.id);
+            host.emit_ability_changed(&origin.id);
             Ok(ActionOutcome {
                 summary: format!("已记成 v{}：{}", change.version, change.what),
                 data: json!({
@@ -306,7 +306,7 @@ impl ActionKind for SkillCopyPinAction {
                 let outcome = store
                     .apply_upstream(upstream.id, now_ms())
                     .map_err(|error| error.to_string())?;
-                host.emit_skill_changed(&skill);
+                host.emit_ability_changed(&skill);
                 let summary = match outcome {
                     skillstore::UpstreamApply::Applied(applied) => format!(
                         "{} 留在 v{version}；原件换到 v{}，其余处按你的选择处理",
@@ -336,7 +336,7 @@ impl ActionKind for SkillCopyPinAction {
                     }),
                 });
             }
-            host.emit_skill_changed(&skill);
+            host.emit_ability_changed(&skill);
             Ok(ActionOutcome {
                 summary: format!("{} 已钉在 v{version}（{reason}）", place.label()),
                 data: json!({
@@ -447,7 +447,7 @@ impl ActionKind for SkillMergeResolveAction {
                 .map_err(|error| error.to_string())?
             {
                 skillstore::UpstreamApply::Applied(applied) => {
-                    host.emit_skill_changed(&applied.origin_id);
+                    host.emit_ability_changed(&applied.origin_id);
                     let places: Vec<String> =
                         applied.replaced.iter().map(upstream_place_label).collect();
                     Ok(ActionOutcome {

@@ -378,7 +378,7 @@ impl RootHost {
                 .remember_write(request_id, "skill-upstream-decide", &json, now_ms())
                 .map_err(|error| ServiceError::SkillUnavailable(error.to_string()))?;
         }
-        self.emit_skill_changed(&state.origin_id);
+        self.emit_ability_changed(&state.origin_id);
         Ok(response)
     }
 

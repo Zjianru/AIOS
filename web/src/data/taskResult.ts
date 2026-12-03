@@ -482,9 +482,9 @@ export function taskStatusOf(
       // 重启打断也是程序给的固定结果；不自动重跑（D84）。
       return '被打断了';
     case 'blocked':
-      // 包缺项是没开跑：任务页头按票面写「待安排」（下面带原因）；卡片仍是「没开跑」。
+      // 包缺项是没开跑：页头和卡片都写「没开跑」，下面另起一行写缺什么。
       // 其余 blocked（agent 卡住、执行者派发失败）都算卡住了。
-      return origin === 'package' ? (surface === 'head' ? '待安排' : '没开跑') : '卡住了';
+      return origin === 'package' ? '没开跑' : '卡住了';
   }
 }
 
