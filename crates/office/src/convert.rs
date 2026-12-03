@@ -1,10 +1,10 @@
-//! T108.2a 转换内核：OOXML 前置检查、dsoffice 进程、字体、队列与缓存。
+//! 预览转换内核：OOXML 前置检查、dsoffice 进程、字体、队列与缓存。
 //!
-//! 只做预览用 PDF（生成后 PNG 归 T108.2b）。入口 Converter::convert 按顺序：
+//! 只做预览用 PDF（生成后 PNG 归出图那条线）。入口 Converter::convert 按顺序：
 //! 扩展名 → 50MB 上限 → OLE 头（有密码）→ OOXML 包检查 → 内容 sha256 缓存 →
 //! 队列（同时 2、等 8）→ 独立进程 + 临时 profile（60 秒超时）→ 输出上限 →
 //! PDF 页树页数。失败原因按 spec 的七种状态归并，ops 事件经 ConversionObserver
-//! 交给调用方（服务在 T108.3 接 monitor::emit_ops）。
+//! 交给调用方（服务层接 monitor::emit_ops）。
 //!
 //! 参数照 kit 0.2.4 lib/index.js 的 runNative（858-890）与
 //! prepareNativeFontProfile（750-763）；字体替身表照 FONT_FALLBACKS（1362）；
@@ -41,7 +41,7 @@ const OLE_SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 /// 单个 XML 部件最多读这么多字节；防 512MB 总量里塞一个巨大 document.xml 撑爆内存。
 const MAX_XML_PART_BYTES: u64 = 64 * 1024 * 1024;
 
-/// 转换结果。状态值给 office_preview（T108.3）直接映射页面七态。
+/// 转换结果。状态值给 office_preview 直接映射页面七态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum ConvertOutcome {
@@ -108,7 +108,7 @@ pub struct ConversionEvent {
     pub elapsed_ms: u64,
 }
 
-/// 失败/成功都从这里出去；T108.3 接服务监控。
+/// 失败/成功都从这里出去；服务层接监控。
 pub trait ConversionObserver: Send + Sync {
     fn record(&self, event: &ConversionEvent);
 }
@@ -319,8 +319,8 @@ impl Converter {
             Ok(())
         })();
         if stored.is_err() {
-            let _ = fs::remove_file(&pdf_tmp);
-            let _ = fs::remove_file(&meta_tmp);
+            drop(fs::remove_file(&pdf_tmp));
+            drop(fs::remove_file(&meta_tmp));
         }
     }
 
@@ -407,16 +407,16 @@ impl Converter {
         let mut stderr = child.stderr.take().expect("stderr 已 piped");
         let input = bytes.to_vec();
         let writer = std::thread::spawn(move || {
-            let _ = stdin.write_all(&input);
+            drop(stdin.write_all(&input));
         });
         let stdout_reader = std::thread::spawn(move || {
             let mut buffer = Vec::new();
-            let _ = stdout.by_ref().take(1 << 20).read_to_end(&mut buffer);
+            drop(stdout.by_ref().take(1 << 20).read_to_end(&mut buffer));
             buffer
         });
         let stderr_reader = std::thread::spawn(move || {
             let mut buffer = Vec::new();
-            let _ = stderr.by_ref().take(1 << 16).read_to_end(&mut buffer);
+            drop(stderr.by_ref().take(1 << 16).read_to_end(&mut buffer));
             buffer
         });
         let deadline = Instant::now() + self.timeout;
@@ -427,19 +427,19 @@ impl Converter {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        let _ = child.kill();
+                        drop(child.kill());
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(_) => {
-                    let _ = child.kill();
+                    drop(child.kill());
                     break;
                 }
             }
         }
         let status = child.wait();
-        let _ = writer.join();
+        drop(writer.join());
         let stdout = stdout_reader.join().unwrap_or_default();
         let stderr = stderr_reader.join().unwrap_or_default();
         if timed_out {
@@ -456,7 +456,9 @@ impl Converter {
                 return ConvertOutcome::NotConverted {
                     reason: format!(
                         "引擎返回的不是 JSON（退出码 {}）：{error}；stderr：{}",
-                        status.map(|status| status.code().unwrap_or(-1)).unwrap_or(-1),
+                        status
+                            .map(|status| status.code().unwrap_or(-1))
+                            .unwrap_or(-1),
                         String::from_utf8_lossy(&stderr).trim()
                     ),
                 };
@@ -544,7 +546,10 @@ impl Gate {
     }
 
     fn acquire(&self) -> Result<Permit<'_>, ()> {
-        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.running < MAX_CONCURRENCY {
             state.running += 1;
             return Ok(Permit(self));
@@ -557,7 +562,7 @@ impl Gate {
             state = self
                 .ready
                 .wait(state)
-                .unwrap_or_else(|poison| poison.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         state.waiting -= 1;
         state.running += 1;
@@ -571,7 +576,7 @@ impl Drop for Permit<'_> {
             .0
             .state
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.running -= 1;
         self.0.ready.notify_one();
     }
@@ -667,10 +672,7 @@ fn inspect_ooxml(
             return Err(format!("包内条目超过 {} 个上限", limits.max_entries));
         }
         if total > limits.max_uncompressed {
-            return Err(format!(
-                "解压总量超过 {} 字节上限",
-                limits.max_uncompressed
-            ));
+            return Err(format!("解压总量超过 {} 字节上限", limits.max_uncompressed));
         }
     }
     for required in ["[Content_Types].xml", "_rels/.rels", format.main_part()] {
@@ -700,7 +702,7 @@ fn inspect_ooxml(
         let Ok(data) = read_part(&mut archive, name, MAX_XML_PART_BYTES) else {
             continue;
         };
-        collect_declared_families(&data, &mut families, &mut seen);
+        collect_declared_families(&data, format, &mut families, &mut seen);
     }
     Ok(families)
 }
@@ -723,6 +725,7 @@ fn read_part(
 
 fn collect_declared_families(
     xml: &[u8],
+    format: Format,
     families: &mut Vec<String>,
     seen: &mut BTreeSet<String>,
 ) {
@@ -740,9 +743,11 @@ fn collect_declared_families(
                     let key = attribute.key.local_name();
                     let key = key.as_ref();
                     let value = attribute.value.to_string();
-                    let wanted = match tag {
-                        "rFonts" => matches!(key, "ascii" | "hAnsi" | "eastAsia" | "cs"),
-                        "name" => key == "val",
+                    let wanted = match (format, tag) {
+                        (Format::Docx, "rFonts") => {
+                            matches!(key, "ascii" | "hAnsi" | "eastAsia" | "cs")
+                        }
+                        (Format::Xlsx, "name") => key == "val",
                         _ => key == "typeface",
                     };
                     if wanted {
@@ -773,8 +778,49 @@ fn collect_declared_families(
     }
 }
 
+/// 照 kit fontSearchName：全角转半角、小写、去掉标点，再查 LibreOffice 的
+/// 本地化名字表（只收中文相关的；表外名字原样返回）。
 fn family_key(family: &str) -> String {
-    family.trim().to_lowercase()
+    let mut normalized = String::new();
+    for character in family.trim().chars() {
+        let character = if ('\u{ff00}'..='\u{ff5e}').contains(&character) {
+            char::from_u32(character as u32 - 0xfee0).unwrap_or(character)
+        } else {
+            character
+        };
+        let lower = character.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric()
+            || matches!(lower, ';' | '(' | ')')
+            || ('\u{80}'..='\u{ffff}').contains(&lower)
+        {
+            normalized.push(lower);
+        }
+    }
+    localized_font_search_name(&normalized)
+        .map(str::to_owned)
+        .unwrap_or(normalized)
+}
+
+fn localized_font_search_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "宋体" => "simsun",
+        "新宋体" => "nsimsun",
+        "黑体" => "simhei",
+        "楷体" => "simkai",
+        "中易宋体" => "zycjksun",
+        "中易黑体" => "zycjkhei",
+        "中易楷体" => "zycjkkai",
+        "方正黑体" => "fzhei",
+        "方正楷体" => "fzkai",
+        "方正宋一" => "fzsong",
+        "方正书宋" => "fzshusong",
+        "方正仿宋" => "fzfangsong",
+        "微软雅黑" => "microsoftyahei",
+        "微軟正黑體" => "microsoftjhenghei",
+        "細明體" => "mingliu",
+        "新細明體" => "pmingliu",
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -840,6 +886,7 @@ fn collect_font_files(dir: &Path, files: &mut Vec<PathBuf>, depth: usize) {
 }
 
 /// 只读 sfnt 的 name 表，不把整份字体读进内存。
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn read_font_families(path: &Path) -> Option<Vec<String>> {
     let mut file = File::open(path).ok()?;
     let mut header = [0_u8; 12];
@@ -862,23 +909,20 @@ fn read_font_families(path: &Path) -> Option<Vec<String>> {
     let mut records = vec![0_u8; table_count * 16];
     file.read_exact(&mut records).ok()?;
     let name_offset = records.chunks_exact(16).find_map(|record| {
-        (&record[0..4] == b"name").then(|| {
-            u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as u64
-        })
+        (&record[0..4] == b"name")
+            .then(|| u32::from_be_bytes([record[8], record[9], record[10], record[11]]) as u64)
     })?;
     file.seek(SeekFrom::Start(name_offset)).ok()?;
-    let mut name_header = [0_u8; 6];
-    file.read_exact(&mut name_header).ok()?;
+    let mut table = Vec::new();
+    file.take(4 * 1024 * 1024).read_to_end(&mut table).ok()?;
+    let name_header = table.get(0..6)?;
     let count = u16::from_be_bytes([name_header[2], name_header[3]]) as usize;
     let storage_offset = u16::from_be_bytes([name_header[4], name_header[5]]) as usize;
     if count == 0 || count > 4096 {
         return None;
     }
-    let mut records = vec![0_u8; count * 12];
-    file.read_exact(&mut records).ok()?;
+    let records = table.get(6..6 + count * 12)?;
     let mut names = Vec::new();
-    let mut table = Vec::new();
-    file.take(4 * 1024 * 1024).read_to_end(&mut table).ok()?;
     for record in records.chunks_exact(12) {
         let platform = u16::from_be_bytes([record[0], record[1]]);
         let name_id = u16::from_be_bytes([record[6], record[7]]);
@@ -1020,15 +1064,19 @@ const FONT_FALLBACKS: &[&[&str]] = &[
 fn substitutions(missing: &[String], fonts: &FontInventory) -> Vec<(String, String)> {
     let mut result = Vec::new();
     for family in missing {
-        let key = family_key(family);
         let Some(group) = FONT_FALLBACKS
             .iter()
-            .find(|group| family_key(group[0]) == key)
+            .find(|group| family_key(group[0]) == family_key(family))
         else {
             continue;
         };
         if let Some(substitute) = group.iter().skip(1).find(|candidate| fonts.has(candidate)) {
-            result.push((family.clone(), (*substitute).to_owned()));
+            let installed = fonts
+                .families
+                .get(&family_key(substitute))
+                .cloned()
+                .unwrap_or_else(|| (*substitute).to_owned());
+            result.push((family.clone(), installed));
         }
     }
     result
@@ -1041,7 +1089,7 @@ fn prepare_profile(profile: &Path, substitutions: &[(String, String)]) -> std::i
     for (family, substitute) in substitutions {
         nodes.push_str(&format!(
             "<node oor:name=\"{}\" oor:op=\"replace\"><prop oor:name=\"SubstFonts\" oor:op=\"fuse\"><value>{}</value></prop></node>",
-            xml_text(family),
+            xml_text(&family_key(family)),
             xml_text(substitute)
         ));
     }
@@ -1089,11 +1137,11 @@ fn pdf_page_count(pdf: &[u8]) -> Result<u32, String> {
     }
     let window_start = pdf.len().saturating_sub(8192);
     let window = &pdf[window_start..];
-    let tail = String::from_utf8_lossy(window);
-    let Some(startxref) = tail.rfind("startxref") else {
+    let Some(startxref) = rfind_bytes(window, b"startxref") else {
         return Err("文件末尾没有 startxref".to_owned());
     };
-    let rest = tail[startxref + "startxref".len()..].trim();
+    let rest = String::from_utf8_lossy(&window[startxref + "startxref".len()..]);
+    let rest = rest.trim();
     let mut parts = rest.split_whitespace();
     let table_offset: usize = parts
         .next()
@@ -1114,7 +1162,7 @@ fn pdf_page_count(pdf: &[u8]) -> Result<u32, String> {
     let root =
         reference(&pdf[trailer..startxref_absolute], b"/Root").ok_or("trailer 里没有 /Root")?;
     let catalog = indirect_object(pdf, &offsets, root)?;
-    if !catalog.windows(8).any(|window| window == b"/Catalog") {
+    if !has_type(catalog, b"/Catalog") {
         return Err("/Root 不是 catalog".to_owned());
     }
     let pages_reference = reference(catalog, b"/Pages").ok_or("catalog 里没有 /Pages")?;
@@ -1123,10 +1171,31 @@ fn pdf_page_count(pdf: &[u8]) -> Result<u32, String> {
     Ok(count)
 }
 
+fn has_type(object: &[u8], kind: &[u8]) -> bool {
+    let mut search = 0;
+    while let Some(position) = find_bytes(&object[search..], b"/Type") {
+        let mut index = search + position + b"/Type".len();
+        while index < object.len() && object[index].is_ascii_whitespace() {
+            index += 1;
+        }
+        if object[index..].starts_with(kind) {
+            return true;
+        }
+        search += position + b"/Type".len();
+    }
+    false
+}
+
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+fn rfind_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .rposition(|window| window == needle)
 }
 
 fn parse_xref(pdf: &[u8], offset: usize, trailer: usize) -> Result<BTreeMap<u32, usize>, String> {
@@ -1222,16 +1291,40 @@ fn indirect_object<'a>(
 }
 
 fn direct_count(pages: &[u8]) -> Option<u32> {
-    if !pages.windows(12).any(|window| window == b"/Type /Pages") {
+    if !has_type(pages, b"/Pages") {
         return None;
     }
-    let position = find_bytes(pages, b"/Count")?;
-    let rest = String::from_utf8_lossy(&pages[position + "/Count".len()..]);
-    let mut parts = rest.split_whitespace();
-    let count: u32 = parts.next()?.parse().ok()?;
-    let next = parts.next()?;
-    if next.chars().all(|character| character.is_ascii_digit()) && parts.next() == Some("R") {
+    let mut position = find_bytes(pages, b"/Count")? + b"/Count".len();
+    while position < pages.len() && pages[position].is_ascii_whitespace() {
+        position += 1;
+    }
+    let digits_start = position;
+    while position < pages.len() && pages[position].is_ascii_digit() {
+        position += 1;
+    }
+    if position == digits_start {
         return None;
+    }
+    let count: u32 = std::str::from_utf8(&pages[digits_start..position])
+        .ok()?
+        .parse()
+        .ok()?;
+    let mut after = position;
+    while after < pages.len() && pages[after].is_ascii_whitespace() {
+        after += 1;
+    }
+    if after < pages.len() && pages[after].is_ascii_digit() {
+        let mut end = after;
+        while end < pages.len() && pages[end].is_ascii_digit() {
+            end += 1;
+        }
+        let mut tail = end;
+        while tail < pages.len() && pages[tail].is_ascii_whitespace() {
+            tail += 1;
+        }
+        if tail < pages.len() && pages[tail] == b'R' {
+            return None;
+        }
     }
     Some(count)
 }
@@ -1239,7 +1332,6 @@ fn direct_count(pages: &[u8]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn minimal_pdf(pages: u32) -> Vec<u8> {
         let mut pdf = b"%PDF-1.4\n".to_vec();
@@ -1303,14 +1395,9 @@ mod tests {
         output
     }
 
-    fn build_converter(
-        engine: PathBuf,
-        cache: &Path,
-        scratch: &Path,
-        marker: &Path,
-    ) -> Converter {
-        let mut config = ConverterConfig::new(cache.join("pkg"), cache.join("cache"))
-            .without_system_fonts();
+    fn build_converter(engine: PathBuf, cache: &Path, scratch: &Path, marker: &Path) -> Converter {
+        let mut config =
+            ConverterConfig::new(cache.join("pkg"), cache.join("cache")).without_system_fonts();
         config.scratch_root = scratch.to_path_buf();
         config.engine_executable = Some(engine);
         config.program_directory = Some(marker.to_path_buf());
@@ -1332,13 +1419,16 @@ mod tests {
         let mut config = ConverterConfig::new(dir.path().join("pkg"), dir.path().join("cache"))
             .without_system_fonts();
         config.scratch_root = dir.path().to_path_buf();
-        config.engine_executable = Some(engine);
+        config.engine_executable = Some(engine.clone());
         config.program_directory = Some(dir.path().to_path_buf());
-        config.max_input_bytes = 8;
         let converter = Converter::new(config);
         assert_eq!(
             converter.convert("doc", b"legacy"),
             ConvertOutcome::UnsupportedFormat
+        );
+        assert_eq!(
+            ConvertOutcome::UnsupportedFormat.message(),
+            "这种格式不预览"
         );
         let mut ole = OLE_SIGNATURE.to_vec();
         ole.resize(512, 0);
@@ -1346,8 +1436,19 @@ mod tests {
             converter.convert("docx", &ole),
             ConvertOutcome::PasswordProtected
         );
+        assert_eq!(
+            ConvertOutcome::PasswordProtected.message(),
+            "文件有密码，打不开"
+        );
+        let mut small = ConverterConfig::new(dir.path().join("pkg"), dir.path().join("cache2"))
+            .without_system_fonts();
+        small.scratch_root = dir.path().to_path_buf();
+        small.engine_executable = Some(engine);
+        small.program_directory = Some(dir.path().to_path_buf());
+        small.max_input_bytes = 8;
+        let small = Converter::new(small);
         assert!(matches!(
-            converter.convert("docx", b"123456789"),
+            small.convert("docx", b"123456789"),
             ConvertOutcome::Unopenable { .. }
         ));
         assert!(matches!(
@@ -1357,7 +1458,23 @@ mod tests {
         assert_eq!(engine_starts(&marker), 0, "前置检查不能起进程");
     }
 
+    fn docx_with_east_asian_font() -> Vec<u8> {
+        build_docx(
+            "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:eastAsia=\"宋体\"/></w:rPr><w:t>中文测试</w:t></w:r></w:p>",
+        )
+    }
+
     fn docx_with_fonts(families: &[&str]) -> Vec<u8> {
+        let mut body = String::new();
+        for family in families {
+            body.push_str(&format!(
+                "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"{family}\"/></w:rPr><w:t>文字</w:t></w:r></w:p>"
+            ));
+        }
+        build_docx(&body)
+    }
+
+    fn build_docx(body: &str) -> Vec<u8> {
         use std::io::Write as _;
         let mut cursor = Cursor::new(Vec::new());
         {
@@ -1366,17 +1483,19 @@ mod tests {
             writer.start_file("[Content_Types].xml", options).unwrap();
             writer
                 .write_all(
-                    b"<Types><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
+                    b"<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
                 )
                 .unwrap();
             writer.start_file("_rels/.rels", options).unwrap();
-            writer.write_all(b"<Relationships/>").unwrap();
+            writer
+                .write_all(
+                    b"<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>",
+                )
+                .unwrap();
             writer.start_file("word/document.xml", options).unwrap();
-            let mut xml = String::from("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>");
-            for family in families {
-                xml.push_str(&format!("<w:rFonts w:ascii=\"{family}\"/>"));
-            }
-            xml.push_str("</w:body></w:document>");
+            let xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{body}</w:body></w:document>"
+            );
             writer.write_all(xml.as_bytes()).unwrap();
             writer.finish().unwrap();
         }
@@ -1387,7 +1506,10 @@ mod tests {
     fn declared_fonts_that_are_missing_are_listed_even_with_fallbacks() {
         let bytes = docx_with_fonts(&["Calibri", "等线", "Calibri Light", "微软雅黑"]);
         let declared = inspect_ooxml(&bytes, Format::Docx, ArchiveLimits::default()).unwrap();
-        assert_eq!(declared, vec!["Calibri", "等线", "Calibri Light", "微软雅黑"]);
+        assert_eq!(
+            declared,
+            vec!["Calibri", "等线", "Calibri Light", "微软雅黑"]
+        );
         let fonts = FontInventory::default();
         let missing = missing_families(&declared, &fonts);
         assert_eq!(missing, declared);
@@ -1396,8 +1518,14 @@ mod tests {
         let mut fonts = FontInventory::default();
         fonts.families.insert("carlito".into(), "Carlito".into());
         let with_carlito = substitutions(&missing, &fonts);
-        assert_eq!(with_carlito.len(), 1);
-        assert_eq!(with_carlito[0], ("Calibri".into(), "Carlito".into()));
+        assert_eq!(
+            with_carlito,
+            vec![
+                ("Calibri".to_owned(), "Carlito".to_owned()),
+                ("Calibri Light".to_owned(), "Carlito".to_owned())
+            ],
+            "有替身也列缺字体；Calibri 和 Calibri Light 都替到 Carlito"
+        );
     }
 
     #[test]
@@ -1473,9 +1601,8 @@ mod tests {
         let scratch = dir.path().join("scratch");
         fs::create_dir(&scratch).unwrap();
         let engine = fake_engine(dir.path(), &minimal_pdf(1), &marker, 5);
-        let mut config =
-            ConverterConfig::new(dir.path().join("pkg"), dir.path().join("cache"))
-                .without_system_fonts();
+        let mut config = ConverterConfig::new(dir.path().join("pkg"), dir.path().join("cache"))
+            .without_system_fonts();
         config.scratch_root = scratch.clone();
         config.engine_executable = Some(engine);
         config.program_directory = Some(dir.path().to_path_buf());
@@ -1486,7 +1613,11 @@ mod tests {
         assert!(matches!(outcome, ConvertOutcome::NotConverted { .. }));
         assert!(outcome.reason().unwrap().contains("超时"));
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0, "临时 profile 不能残留");
+        assert_eq!(
+            fs::read_dir(&scratch).unwrap().count(),
+            0,
+            "临时 profile 不能残留"
+        );
     }
 
     #[test]
@@ -1494,9 +1625,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("starts");
         let engine = fake_engine(dir.path(), &minimal_pdf(1), &marker, 0);
-        let mut config =
-            ConverterConfig::new(dir.path().join("pkg"), dir.path().join("cache"))
-                .without_system_fonts();
+        let mut config = ConverterConfig::new(dir.path().join("pkg"), dir.path().join("cache"))
+            .without_system_fonts();
         config.scratch_root = dir.path().to_path_buf();
         config.engine_executable = Some(engine);
         config.program_directory = Some(dir.path().to_path_buf());
@@ -1527,9 +1657,8 @@ mod tests {
         let marker = dir.path().join("starts");
         let engine = fake_engine(dir.path(), &minimal_pdf(1), &marker, 0);
         let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
-        let mut config =
-            ConverterConfig::new(dir.path().join("pkg"), dir.path().join("cache"))
-                .without_system_fonts();
+        let mut config = ConverterConfig::new(dir.path().join("pkg"), dir.path().join("cache"))
+            .without_system_fonts();
         config.scratch_root = dir.path().to_path_buf();
         config.engine_executable = Some(engine);
         config.program_directory = Some(dir.path().to_path_buf());
@@ -1545,6 +1674,24 @@ mod tests {
         assert_eq!(events[1].state, "ready");
         assert!(events[1].pages == Some(1));
         assert!(events[2].from_cache);
+    }
+
+    #[test]
+    fn missing_main_part_is_unopenable() {
+        use std::io::Write as _;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("[Content_Types].xml", options).unwrap();
+            writer.write_all(b"<Types/>").unwrap();
+            writer.start_file("_rels/.rels", options).unwrap();
+            writer.write_all(b"<Relationships/>").unwrap();
+            writer.finish().unwrap();
+        }
+        let error = inspect_ooxml(&cursor.into_inner(), Format::Docx, ArchiveLimits::default())
+            .unwrap_err();
+        assert!(error.contains("缺部件"), "{error}");
     }
 
     #[test]
@@ -1572,6 +1719,35 @@ mod tests {
         assert!(error.contains("解压总量"), "{error}");
     }
 
+    fn pdf_font_names(pdf: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut search = 0;
+        while let Some(position) = find_bytes(&pdf[search..], b"/BaseFont") {
+            let mut start = search + position + b"/BaseFont".len();
+            while start < pdf.len() && pdf[start].is_ascii_whitespace() {
+                start += 1;
+            }
+            if start < pdf.len() && pdf[start] == b'/' {
+                start += 1;
+            }
+            let mut end = start;
+            while end < pdf.len()
+                && !pdf[end].is_ascii_whitespace()
+                && !matches!(pdf[end], b'/' | b'>' | b'<' | b'(')
+            {
+                end += 1;
+            }
+            if let Ok(name) = std::str::from_utf8(&pdf[start..end])
+                && !name.is_empty()
+                && !names.iter().any(|known| known == name)
+            {
+                names.push(name.to_owned());
+            }
+            search = search + position + b"/BaseFont".len();
+        }
+        names
+    }
+
     #[test]
     fn real_engine_converts_three_samples_when_package_root_is_set() {
         let Some(root) = std::env::var_os("AIOS_OFFICE_PREVIEW_ROOT") else {
@@ -1582,11 +1758,7 @@ mod tests {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/e2e/fixtures/office");
         let cache = tempfile::tempdir().unwrap();
         let converter = Converter::new(ConverterConfig::new(&root, cache.path()));
-        for (name, expected_missing) in [
-            ("sample.docx", Some("Calibri")),
-            ("sample.xlsx", None),
-            ("sample.pptx", None),
-        ] {
+        for name in ["sample.docx", "sample.xlsx", "sample.pptx"] {
             let bytes = fs::read(fixtures.join(name)).unwrap();
             let extension = name.rsplit('.').next().unwrap();
             let outcome = converter.convert(extension, &bytes);
@@ -1600,12 +1772,53 @@ mod tests {
                 panic!("{name} 没转成");
             };
             assert!(pages >= 1, "{name} 页数 {pages}");
-            if let Some(expected) = expected_missing {
-                assert!(
-                    missing_fonts.iter().any(|font| font == expected),
-                    "{name} 缺字体没列 {expected}: {missing_fonts:?}"
-                );
+            eprintln!("{name}: pages={pages} missing_fonts={missing_fonts:?}");
+            if name == "sample.docx" {
+                let pdf = fs::read(
+                    converter
+                        .cache_dir
+                        .join(format!("{}.pdf", cache_key(Format::Docx, &bytes))),
+                )
+                .unwrap();
+                let fonts = pdf_font_names(&pdf);
+                eprintln!("sample.docx PDF fonts: {fonts:?}");
             }
+        }
+        let chinese_docx = docx_with_east_asian_font();
+        let outcome = converter.convert("docx", &chinese_docx);
+        let ConvertOutcome::Ready { pdf_path, .. } = &outcome else {
+            panic!("中文样例没转成：{outcome:?}");
+        };
+        let fonts = pdf_font_names(&fs::read(pdf_path).unwrap());
+        eprintln!("中文样例 PDF fonts: {fonts:?}");
+        assert!(
+            fonts.iter().any(|font| [
+                "PingFang",
+                "Songti",
+                "STSong",
+                "STHeiti",
+                "Heiti",
+                "Hiragino",
+                "Noto",
+                "SourceHan",
+                "SimSun"
+            ]
+            .iter()
+            .any(|hint| font.contains(hint))),
+            "中文样例 PDF 里没有中文字体：{fonts:?}"
+        );
+
+        let declared = docx_with_fonts(&["Calibri", "等线", "Calibri Light", "微软雅黑"]);
+        let outcome = converter.convert("docx", &declared);
+        let ConvertOutcome::Ready { missing_fonts, .. } = outcome else {
+            panic!("四个字体样例没转成：{outcome:?}");
+        };
+        eprintln!("four declared fonts missing: {missing_fonts:?}");
+        for expected in ["Calibri", "等线", "Calibri Light", "微软雅黑"] {
+            assert!(
+                missing_fonts.iter().any(|font| font == expected),
+                "缺字体没列 {expected}: {missing_fonts:?}"
+            );
         }
     }
 }

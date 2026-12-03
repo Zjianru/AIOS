@@ -2962,6 +2962,7 @@ dependencies = [
  "calamine",
  "docx-rs",
  "quick-xml 0.42.0",
+ "ring",
  "rust_xlsxwriter",
  "serde",
  "serde_json",
