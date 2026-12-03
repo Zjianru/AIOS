@@ -1556,10 +1556,26 @@ impl RootHost {
         &self,
         request: crate::protocol::PackageUninstallRequest,
     ) -> Result<crate::protocol::PackageUninstallResponse, crate::error::ServiceError> {
-        let removed = crate::installer::Installer::new(self.options.data_dir.clone())
+        let installer = crate::installer::Installer::new(self.options.data_dir.clone());
+        let removed = installer
             .uninstall(&request.id)
             .map_err(crate::error::ServiceError::SettingsInvalid)?;
+        self.emit_package_status(&installer.status(&request.id));
         Ok(crate::protocol::PackageUninstallResponse { removed })
+    }
+
+    /// 包状态推送（协议 68）：下载进度/核对/已装/卸载后都发同一条，页面直接用它更新。
+    pub(crate) fn emit_package_status(&self, status: &crate::installer::PackageStatus) {
+        let event = ServiceEvent {
+            seq: 0,
+            time: 0,
+            event_type: "package/status".to_owned(),
+            data: serde_json::to_value(crate::installer::status_view(status))
+                .unwrap_or_else(|_| serde_json::json!({})),
+            cause: None,
+        };
+        // 没有订阅端是正常情况（页面没开）；不把广播失败当错误。
+        let _delivered = self.events.send(event).unwrap_or(0);
     }
 
     /// 读/再查一次屏幕录制权限；只读，不弹系统框。

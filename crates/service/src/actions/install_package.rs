@@ -118,21 +118,35 @@ impl ActionKind for InstallPackageAction {
     fn act<'a>(
         &'a self,
         details: &'a serde_json::Value,
-        _host: &'a RootHost,
+        host: &'a RootHost,
     ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
-        Box::pin(async move { self.run(details).await })
+        Box::pin(async move {
+            self.run_with_progress(details, &mut |status| host.emit_package_status(status))
+                .await
+        })
     }
 }
 
 impl InstallPackageAction {
+    #[cfg(test)]
     pub(crate) async fn run(&self, details: &serde_json::Value) -> Result<ActionOutcome, String> {
+        self.run_with_progress(details, &mut |_| {}).await
+    }
+
+    pub(crate) async fn run_with_progress(
+        &self,
+        details: &serde_json::Value,
+        on_status: &mut (dyn FnMut(&installer::PackageStatus) + Send),
+    ) -> Result<ActionOutcome, String> {
         let id = details
             .get("id")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| "缺少包 id".to_owned())?;
         let spec = self.spec_for(id).ok_or_else(|| format!("清单外包：{id}"))?;
         let installer = Installer::new(self.data_dir.clone());
-        installer.install_spec(&spec).await?;
+        installer
+            .install_spec_with_progress(&spec, on_status)
+            .await?;
         let status = installer.status(id);
         Ok(ActionOutcome {
             summary: format!(
@@ -146,6 +160,112 @@ impl InstallPackageAction {
                 "note": "下载并核对完成",
                 "progress": 1.0,
             }),
+        })
+    }
+}
+
+/// 卸载预览插件包（或 OCR 包）：和设置页按钮同一条 package_uninstall，只删包目录。
+pub(crate) struct UninstallPackageAction {
+    data_dir: PathBuf,
+}
+
+impl UninstallPackageAction {
+    pub(crate) fn new(data_dir: PathBuf) -> Self {
+        Self { data_dir }
+    }
+}
+
+impl ActionKind for UninstallPackageAction {
+    fn name(&self) -> &str {
+        "uninstall_package"
+    }
+
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let id = raw
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "缺少包 id".to_owned())?;
+        if installer::find(id).is_none() {
+            return Err(format!("清单外包：{id}"));
+        }
+        Ok(json!({ "id": id }))
+    }
+
+    fn describe(
+        &self,
+        details: &serde_json::Value,
+        _env: &ActionEnv<'_>,
+    ) -> Result<Vec<CardFact>, String> {
+        let id = details
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "缺少包 id".to_owned())?;
+        let spec = installer::find(id).ok_or_else(|| format!("清单外包：{id}"))?;
+        let installer = Installer::new(self.data_dir.clone());
+        let status = installer.status(id);
+        if !matches!(status.state, installer::PackageState::Installed { .. }) {
+            return Err("这个包没装".to_owned());
+        }
+        Ok(vec![
+            CardFact {
+                name: "包".to_owned(),
+                value: spec.name.clone(),
+            },
+            CardFact {
+                name: "版本".to_owned(),
+                value: spec.version.clone(),
+            },
+            CardFact {
+                name: "操作".to_owned(),
+                value: "卸载".to_owned(),
+            },
+            CardFact {
+                name: "影响".to_owned(),
+                value: "只删包目录；Office 文件回到「没有保真预览」，Kind 照样能读文字。"
+                    .to_owned(),
+            },
+            CardFact {
+                name: "位置".to_owned(),
+                value: installer.version_root(spec).display().to_string(),
+            },
+        ])
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a serde_json::Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let id = details
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "缺少包 id".to_owned())?;
+            let spec = installer::find(id).ok_or_else(|| format!("清单外包：{id}"))?;
+            let response = host
+                .package_uninstall(crate::protocol::PackageUninstallRequest { id: id.to_owned() })
+                .await
+                .map_err(|error| error.to_string())?;
+            let status = Installer::new(self.data_dir.clone()).status(id);
+            Ok(ActionOutcome {
+                summary: format!(
+                    "{} 已卸载：只删了包目录（{}）；Office 文件回到「没有保真预览」，Kind 照样能读文字。",
+                    spec.name,
+                    if response.removed {
+                        "删掉了"
+                    } else {
+                        "本来就没有"
+                    }
+                ),
+                data: serde_json::json!({
+                    "package": installer::status_view(&status),
+                    "removed": response.removed,
+                }),
+            })
         })
     }
 }
@@ -229,6 +349,7 @@ mod tests {
             source: "mock".to_owned(),
             license: "Apache-2.0".to_owned(),
             total_bytes: body.len() as u64,
+            unpacked_bytes: body.len() as u64,
             files: vec![crate::installer::PackageFile {
                 url: format!("{}/file.bin", server.uri()),
                 sha256: sha,

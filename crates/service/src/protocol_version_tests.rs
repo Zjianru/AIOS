@@ -1,11 +1,47 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_67() {
+fn protocol_version_is_68() {
     assert_eq!(
-        PROTOCOL_VERSION, 67,
-        "协议 67：压缩后上下文（compaction/summary 加 context，只增可选字段；右栏/圆环在压缩完成瞬间变小）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections，assistant/message 的 contextParts 同口径带 used/window）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff（结果卡浮框读快照的逐文件差异），60 是 RewindRequest.taskId（任务对话的恢复连文件一起退），59 是 RewindApplied.files（恢复文件后的照实说明），58 是 MonitorSnapshotResponse.personalRings（个人任务的环），57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        PROTOCOL_VERSION, 68,
+        "协议 68：包状态推送（package/status 事件，data 是 PackageStatusView；PackageStatusView 加 name/source/license/unpackedBytes，只增字段）；67 是压缩后上下文（compaction/summary 加 context，只增可选字段；右栏/圆环在压缩完成瞬间变小）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections，assistant/message 的 contextParts 同口径带 used/window）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff（结果卡浮框读快照的逐文件差异），60 是 RewindRequest.taskId（任务对话的恢复连文件一起退），59 是 RewindApplied.files（恢复文件后的照实说明），58 是 MonitorSnapshotResponse.personalRings（个人任务的环），57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
     );
+}
+
+/// 包状态视图只增字段：旧事件里没有 manifest 字段也能读回，新事件带全。
+#[test]
+fn package_status_view_reads_old_payload_and_serializes_manifest_fields() {
+    let old: PackageStatusView = serde_json::from_value(serde_json::json!({
+        "id": "pp-ocrv6-small",
+        "version": "v1",
+        "state": "not-installed"
+    }))
+    .expect("旧包状态要读回");
+    assert!(old.name.is_empty());
+    assert!(old.source.is_empty());
+    assert!(old.license.is_empty());
+    assert_eq!(old.unpacked_bytes, 0);
+
+    let view = PackageStatusView {
+        id: "office-preview".to_owned(),
+        name: "Office 预览插件包".to_owned(),
+        version: "kit@0.2.4".to_owned(),
+        source: "npm + Google Fonts".to_owned(),
+        license: "MPL-2.0 + OFL-1.1".to_owned(),
+        state: "downloading".to_owned(),
+        done_bytes: 10,
+        total_bytes: 100,
+        unpacked_bytes: 200,
+        installed_at: None,
+        reason: None,
+    };
+    let wire = serde_json::to_value(&view).unwrap();
+    assert_eq!(wire["name"], "Office 预览插件包");
+    assert_eq!(wire["source"], "npm + Google Fonts");
+    assert_eq!(wire["license"], "MPL-2.0 + OFL-1.1");
+    assert_eq!(wire["unpackedBytes"], 200);
+    let back: PackageStatusView = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, view);
 }
 
 /// 旧 ready 只有 used/window/blocks；新 ready 多带压缩点/输出预留/合计和逐项。

@@ -159,6 +159,9 @@ impl ActionRegistry {
         registry.register(Arc::new(install_package::InstallPackageAction::new(
             data_dir.clone(),
         )));
+        registry.register(Arc::new(install_package::UninstallPackageAction::new(
+            data_dir.clone(),
+        )));
         registry.register(Arc::new(task_actions::TaskInterruptAction::new(
             data_dir.clone(),
         )));
