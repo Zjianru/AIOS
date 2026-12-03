@@ -763,7 +763,7 @@ impl FlowTaskFacts {
                 .filter(|report| report.state == tasks::ReportState::Ready)
             {
                 outs.push(FlowRunRowView {
-                    name: "交出".to_owned(),
+                    name: "这份结果".to_owned(),
                     value: report.summary.clone(),
                 });
             }
