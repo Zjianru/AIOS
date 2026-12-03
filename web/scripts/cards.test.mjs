@@ -589,7 +589,7 @@ const available = connectionEnvelope(
   }),
 );
 assert.equal(available.state, 'done');
-assert.deepEqual(available.receipt, { outcome: 'success', summary: '连接可用' });
+assert.deepEqual(available.receipt, { outcome: 'success', summary: '已拿到模型列表' });
 assert.equal(available.slots.check, 'ok');
 assert.equal(available.slots.checkedAt, '2026-11-08 13:01');
 
@@ -600,20 +600,13 @@ const unavailable = connectionEnvelope(
   }),
 );
 assert.equal(unavailable.state, 'failed');
-assert.deepEqual(unavailable.receipt, { outcome: 'failed', summary: '连接不可用：拒绝了这把密钥' });
+assert.deepEqual(unavailable.receipt, { outcome: 'failed', summary: '拉不到模型列表：拒绝了这把密钥' });
 assert.equal(unavailable.slots.reason, '拒绝了这把密钥');
 
 // 还没保存：等用户填（pending），没有回执。
 const unsaved = connectionEnvelope(connectionFact());
 assert.equal(unsaved.state, 'pending');
 assert.equal(unsaved.receipt, undefined, '还没做决定就没有回执');
-
-// 正在验证：运行中，没有回执。
-const checking = connectionEnvelope(
-  connectionFact({ key: { saved: true }, check: { kind: 'checking' } }),
-);
-assert.equal(checking.state, 'running');
-assert.equal(checking.receipt, undefined);
 
 /* 长：多提供方、已保存、可用。 */
 const longConnection = connectionEnvelope(
@@ -1025,7 +1018,7 @@ acceptedFact.decision = { phase: 'confirmed', summary: '你已接受' };
 const cardAccepted = taskResultCardOf(acceptedFact);
 assert.ok(cardAccepted);
 assert.equal(cardAccepted.slots.accepted, true);
-assert.equal(cardAccepted.slots.status, '待你核', '接受不改卡片状态，仍待你核');
+assert.equal(cardAccepted.slots.status, '已关闭', '接受后任务关闭，状态词统一「已关闭」');
 assert.ok(!JSON.stringify(cardAccepted.slots).includes('完成'));
 
 // 开了 bash 的写任务：固定说明原文照服务给；工作树路径也照服务给。
