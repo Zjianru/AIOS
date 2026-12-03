@@ -10,15 +10,12 @@
 
 import { kindSource, taskRunSource, getKindLog, inProgressProjects } from './generate';
 import type { TurnSource } from './generate';
-import { abilities, builtinFlows, flowIndex } from './fixtures/abilities';
-import type { BuiltinFlow } from './fixtures/abilities';
 import { COMPACTION_SUMMARY, DEMO_SCRIPTS, defaultScript } from './fixtures/kindLive';
 import type { LiveDemo, LiveScript } from './fixtures/kindLive';
 import { DISCOVERED_MODELS, modelSettingsFixture } from './fixtures/settings';
 import type { ConnectionView, ModelRow, ModelSettingsView, Protocol } from './keyring';
 import { projectDetail, readDoc, taskDetail } from './selectors';
 import type { ProjectDetail, ReadDoc, TaskDetail } from './selectors';
-import { NEW_FLOW_DRAFTS, PALETTE_PARTS, SEED_FLOWS, TEMPLATE_OPTIONS, makeStressFlow } from './flows';
 import { artifacts, materials, projects, tasks } from './fixtures/workspace';
 import type { ArtifactFixture, MaterialFixture, ProjectFixture, TaskFixture } from './fixtures/workspace';
 import type {
@@ -469,42 +466,6 @@ export async function taskRunTurns(params: {
     sortDirection: 'desc',
     itemsView: 'full',
   });
-}
-
-export async function listAbilities() {
-  return transmit(abilities);
-}
-
-/** 三档内置流程（只读模板；可复制成自己的）。 */
-export async function listBuiltinFlows(): Promise<BuiltinFlow[]> {
-  return transmit(builtinFlows);
-}
-
-export async function listFlowIndex() {
-  return transmit(flowIndex);
-}
-
-/* ───────────────────────── 流程编辑器（界面文案叫「流程」，代码标识 flow） ───────────────────────── */
-
-/**
- * 流程列表。includeStress 只有开发开关打开时才传 true：
- * 压测流程（60 节点）只用来测画布性能，不进正常列表。
- */
-export async function listFlows(options?: { includeStress?: boolean }) {
-  const list = options?.includeStress ? SEED_FLOWS.concat(makeStressFlow()) : SEED_FLOWS;
-  return transmit(list);
-}
-
-export async function listFlowPalette() {
-  return transmit(PALETTE_PARTS);
-}
-
-export async function listFlowTemplates() {
-  return transmit(TEMPLATE_OPTIONS);
-}
-
-export async function listNewFlowDrafts() {
-  return transmit(NEW_FLOW_DRAFTS);
 }
 
 /* 等待一帧：界面里量「画完」的时候用。 */

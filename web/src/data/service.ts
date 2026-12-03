@@ -36,6 +36,12 @@ import type { ProjectUpdateRequest } from './generated/ProjectUpdateRequest';
 import type { ProjectUpdateResponse } from './generated/ProjectUpdateResponse';
 import type { TaskSetProjectResponse } from './generated/TaskSetProjectResponse';
 import type { TeamReadRequest } from './generated/TeamReadRequest';
+import type { FlowActionRequest } from './generated/FlowActionRequest';
+import type { FlowActionResponse } from './generated/FlowActionResponse';
+import type { FlowCheckRequest } from './generated/FlowCheckRequest';
+import type { FlowCheckResponse } from './generated/FlowCheckResponse';
+import type { FlowReadRequest } from './generated/FlowReadRequest';
+import type { FlowReadResponse } from './generated/FlowReadResponse';
 import type { TeamReadResponse } from './generated/TeamReadResponse';
 import type { Response } from './generated/Response';
 import type { RewindResponse } from './generated/RewindResponse';
@@ -858,6 +864,24 @@ export async function projectUpdate(input: ProjectUpdateRequest): Promise<Projec
 }
 
 /** 团队页：名册；带 roleId 读一个角色，带 projectId 只看项目专属。 */
+/** 流程页：列表；带 flowId 读一张流程的当前版、版本链、检查和能做成的事。 */
+export async function flowRead(input: FlowReadRequest = {}): Promise<FlowReadResponse> {
+  return post({
+    method: 'flow-read',
+    ...(input.flowId ? { flowId: input.flowId } : {}),
+  });
+}
+
+/** 流程编辑器：编辑中的图送同一份核算（能做成的事 + 十三条检查 + 一键补结果）。 */
+export async function flowCheck(input: FlowCheckRequest): Promise<FlowCheckResponse> {
+  return post({ method: 'flow-check', ...input });
+}
+
+/** 流程写：新建、保存新版本、归档/恢复、换角色、按建议补上；同一个 requestId 幂等。 */
+export async function flowAction(input: FlowActionRequest): Promise<FlowActionResponse> {
+  return post({ method: 'flow-action', ...input });
+}
+
 export async function teamRead(input: TeamReadRequest = {}): Promise<TeamReadResponse> {
   return post({
     method: 'team-read',

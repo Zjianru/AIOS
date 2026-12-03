@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useState } from 'react';
-import { Activity, Bookmark, Clock3, FolderKanban, Moon, Plus, Settings, Sparkles, Sun, Users } from 'lucide-react';
+import { Activity, Blocks, Bookmark, Clock3, FolderKanban, Moon, Plus, Settings, Sparkles, Sun, Users, Workflow } from 'lucide-react';
 import {
   Sidebar as ShadcnSidebar,
   SidebarContent,
@@ -42,9 +42,11 @@ const MAIN_NAV: NavItem[] = [
   { id: 'work', label: '工作', route: 'work', icon: FolderKanban },
 ];
 
-/** 工作下面、项目之后（原型顺序；能力/资料未接内核，D46 不显示）。 */
+/** 工作下面、项目之后：流程、团队、能力，然后记忆、监控。 */
 const OTHER_NAV: NavItem[] = [
+  { id: 'flow', label: '流程', route: 'flow', icon: Workflow },
   { id: 'team', label: '团队', route: 'team', icon: Users },
+  { id: 'ability', label: '能力', route: 'ability', icon: Blocks },
   { id: 'memory', label: '记忆', route: 'memory', icon: Bookmark },
   { id: 'monitor', label: '监控', route: 'monitor', icon: Activity },
 ];

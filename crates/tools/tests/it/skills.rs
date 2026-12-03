@@ -70,7 +70,14 @@ fn bundled_skills_follow_the_assembled_tools() {
     let names: Vec<&str> = skills.iter().map(|skill| skill.name).collect();
     assert_eq!(
         names,
-        vec!["aios-settings", "aios-guide", "aios-skills", "web"]
+        vec![
+            "aios-settings",
+            "aios-team",
+            "aios-flows",
+            "aios-guide",
+            "aios-skills",
+            "web",
+        ]
     );
     let web = skills.iter().find(|skill| skill.name == "web").unwrap();
     assert!(

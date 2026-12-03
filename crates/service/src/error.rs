@@ -50,6 +50,9 @@ pub enum ServiceError {
     /// 角色库没开、读写失败或入职被拒；文字已是可读原因。
     #[error("{0}")]
     TeamUnavailable(String),
+    /// 流程库没开、读写失败或写入被拒；文字已是可读原因。
+    #[error("{0}")]
+    FlowUnavailable(String),
     /// 恢复/总结被拒（跑着、目标不在最后 checkpoint 之后、不是用户消息、已被藏）。
     #[error("{0}")]
     RewindRejected(String),
@@ -83,11 +86,12 @@ pub enum ServiceErrorCode {
     RewindRejected,
     SkillUnavailable,
     TeamUnavailable,
+    FlowUnavailable,
 }
 
 impl ServiceErrorCode {
     /// 码表全集（覆盖检查用：多一个少一个都要失败）。
-    pub const ALL: [ServiceErrorCode; 23] = [
+    pub const ALL: [ServiceErrorCode; 24] = [
         ServiceErrorCode::AgentInternal,
         ServiceErrorCode::QuestionAnswerRejected,
         ServiceErrorCode::RootUnavailable,
@@ -111,6 +115,7 @@ impl ServiceErrorCode {
         ServiceErrorCode::RewindRejected,
         ServiceErrorCode::SkillUnavailable,
         ServiceErrorCode::TeamUnavailable,
+        ServiceErrorCode::FlowUnavailable,
     ];
 
     /// 线上的码名。
@@ -139,6 +144,7 @@ impl ServiceErrorCode {
             Self::RewindRejected => "rewind/rejected",
             Self::SkillUnavailable => "skill/unavailable",
             Self::TeamUnavailable => "team/unavailable",
+            Self::FlowUnavailable => "flow/unavailable",
         }
     }
 }
@@ -185,6 +191,7 @@ impl ServiceError {
             Self::RewindRejected(_) => ServiceErrorCode::RewindRejected,
             Self::SkillUnavailable(_) => ServiceErrorCode::SkillUnavailable,
             Self::TeamUnavailable(_) => ServiceErrorCode::TeamUnavailable,
+            Self::FlowUnavailable(_) => ServiceErrorCode::FlowUnavailable,
         }
     }
 }

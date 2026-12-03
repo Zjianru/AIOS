@@ -26,6 +26,7 @@ export const SCENES: Record<string, SceneDef> = {
     ],
   },
   ability: { key: 'ability', panes: [{ id: 'main', title: '能力', minWidth: 520 }] },
+  flow: { key: 'flow', panes: [{ id: 'main', title: '流程', minWidth: 520 }] },
   now: { key: 'now', panes: [{ id: 'main', title: '现在', minWidth: 520 }] },
   work: {
     key: 'work',

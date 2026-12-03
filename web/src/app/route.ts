@@ -45,7 +45,7 @@ const SCENE_OF: Record<string, string> = {
   team: 'team',
   role: 'team',
   ability: 'ability',
-  flow: 'ability',
+  flow: 'flow',
   lib: 'lib',
   read: 'read',
   memory: 'memory',
@@ -72,7 +72,7 @@ export function navOf(route: ParsedRoute): string | null {
     case 'role':
       return 'team';
     case 'flow':
-      return 'ability';
+      return 'flow';
     case 'read':
       return 'lib';
     case 'monitor':

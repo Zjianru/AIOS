@@ -256,6 +256,10 @@ impl ServiceHost {
             Call::TeamRead(_) | Call::TeamAction(_) => Err(ServiceError::TeamUnavailable(
                 "团队只能由根宿主提供".to_owned(),
             )),
+            // 流程库也在根宿主的数据目录里。
+            Call::FlowRead(_) | Call::FlowCheck(_) | Call::FlowAction(_) => Err(
+                ServiceError::FlowUnavailable("流程只能由根宿主提供".to_owned()),
+            ),
         }
     }
 

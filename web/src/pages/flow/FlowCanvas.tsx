@@ -34,7 +34,7 @@ import type {
   NodeProps,
   NodeSelectionChange,
 } from '@xyflow/react';
-import { Clock, Map as MapIcon, Maximize2 } from 'lucide-react';
+import { Map as MapIcon, Maximize2 } from 'lucide-react';
 import type {
   Flow,
   FlowEdge,
@@ -42,11 +42,12 @@ import type {
   FlowNode,
   FlowPoint,
   PalettePart,
-} from '@/data/flows';
-import { JOIN_LABEL } from '@/data/flows';
-import { NODE_H, NODE_W, canConnect, canDropOnEdge, distanceToEdge, edgeLines, flowEdgePath, lineColor, primaryColor, projectOnEdge, snapToGrid } from './flowGraph';
+} from './flowTypes';
+import { NODE_H, NODE_W, canConnect, canDropOnEdge, distanceToEdge, edgeLines, flowEdgePath, isBackEdge,
+  TIMEOUT, lineColor, primaryColor, projectOnEdge, snapToGrid } from './flowGraph';
 import type { EdgeLine } from './flowGraph';
-import { FlowGlyph } from './flowGlyphs';
+import { PartCard } from '@/pages/flow/PartCard';
+import { PARTS, faceOfNode } from '@/pages/flow/parts';
 import { cn } from '@/lib/utils';
 
 export interface PaletteDragState {
@@ -68,6 +69,8 @@ export interface FlowCanvasHandle {
 
 interface FlowCanvasProps {
   flow: Flow;
+  /** 头部点了哪件事：只亮它走的路，其余淡下去。 */
+  focusLine: string | null;
   instance: { nodeStates?: Record<string, FlowInstanceState> } | null;
   selectedIds: string[];
   readOnly: boolean;
@@ -100,6 +103,8 @@ interface FlowNodeData extends Record<string, unknown> {
   selected: boolean;
   /** 图例里点了别的线：这条线不在选中的价值流上，淡到 25%。 */
   dimmed: boolean;
+  /** 缩得太小：卡上只留图标和名字。 */
+  compact: boolean;
 }
 
 interface FlowEdgeData extends Record<string, unknown> {
@@ -112,6 +117,28 @@ interface FlowEdgeData extends Record<string, unknown> {
   sy: number;
   tx: number;
   ty: number;
+  /** 某个结果的线（D126）：虚线，线上写结果名。 */
+  outcome?: string;
+  /** 回头线（门「没过」退回）：从卡底出、绕到目标卡底进。 */
+  back?: boolean;
+}
+
+/** 结果线：同一行跨几站时往下弯，免得压在中间的卡上；回头线从两张卡底下绕。 */
+function outcomePath(data: FlowEdgeData): { path: string; mid: FlowPoint } {
+  const { sx, sy, tx, ty } = data;
+  if (data.back) {
+    const x1 = sx - NODE_W / 2;
+    const y1 = sy + NODE_H / 2;
+    const x2 = tx + NODE_W / 2;
+    const y2 = ty + NODE_H / 2;
+    const dip = Math.max(y1, y2) + 56;
+    return { path: `M${x1},${y1} C${x1},${dip} ${x2},${dip} ${x2},${y2}`, mid: { x: (x1 + x2) / 2, y: dip - 14 } };
+  }
+  const flat = Math.abs(ty - sy) < 40;
+  const bow = flat ? Math.min(150, 40 + Math.abs(tx - sx) * 0.14) : 0;
+  const dx = Math.max(40, Math.abs(tx - sx) / 3);
+  const path = `M${sx},${sy} C${sx + dx},${sy + bow} ${tx - dx},${ty + bow} ${tx},${ty}`;
+  return { path, mid: { x: (sx + tx) / 2, y: (sy + ty) / 2 + bow * 0.75 } };
 }
 
 type FlowRFNode = Node<FlowNodeData, 'flow'>;
@@ -126,36 +153,9 @@ const EMPTY_GUIDES: Guides = { vertical: null, horizontal: null };
 
 /* ───────────────────────── 节点 ───────────────────────── */
 
-function initials(name: string): string {
-  if (name === 'Kind') return 'K';
-  return [...name][0] ?? '?';
-}
-
-const STATUS_DOT: Record<FlowInstanceState, string> = {
-  run: 'bg-run',
-  wait: 'bg-wait',
-  done: 'bg-done',
-  todo: 'bg-ink-3/50',
-};
-
-function nodeSubtitle(node: FlowNode): string {
-  if (node.kind === 'start') return node.rhythm || (node.start === 'cron' ? '到点开一轮' : '你说开始');
-  if (node.kind === 'end') return '这一条线结束';
-  if (node.kind === 'join') return node.join ? JOIN_LABEL[node.join] : '怎么汇合？';
-  if (node.kind === 'pool') return '一进一出';
-  if (node.kind === 'gate') {
-    const count = (node.members ?? []).length;
-    return count + ' 人 · ' + (node.rule || '怎么算过？');
-  }
-  if (node.kind === 'stack') return node.fan || '每条一遍';
-  if (node.user) return '每次等你';
-  if ((node.who ?? []).length) return node.who!.join('、');
-  return '还没定谁来做';
-}
-
-// 站名 15px、副标 12px；缩放到站名 ≥12px、副标 ≥11px 为止就不再缩小，
-// 放不下的部分靠横向平移看（需求：不要整图缩到看不清）。
-const MIN_ZOOM = 0.92;
+// 卡和工作页任务图同一种（PartCard）。缩到 50% 以下卡上只留图标、份数和名字。
+const MIN_ZOOM = 0.2;
+const READABLE = 0.5;
 
 function laneOffset(flow: Flow, lineId: string): number {
   if (flow.lines.length <= 1) return 0;
@@ -163,204 +163,37 @@ function laneOffset(flow: Flow, lineId: string): number {
   return (index - (flow.lines.length - 1) / 2) * 6;
 }
 
+const DIFF_TEXT = { add: '新加', del: '去掉', chg: '改了' } as const;
+const DIFF_TONE = { add: 'outline-done text-done', del: 'outline-fail text-fail', chg: 'outline-run text-run' } as const;
 
 function FlowNodeView({ data }: NodeProps<FlowRFNode>) {
-  const { node, lines, status, connectable, selected, dimmed } = data;
+  const { node, lines, status, connectable, selected, dimmed, compact } = data;
   const diff = node.diff;
-  const diffLabel = diff === 'add' ? '新加' : diff === 'del' ? '去掉' : diff === 'chg' ? '改了' : null;
-  const sub = nodeSubtitle(node);
-  const members = node.kind === 'gate' ? (node.members ?? []).slice(0, 3) : [];
-  const hasLoop = Boolean(node.loop);
-  const hasRhythm = Boolean(node.rhythm) && node.kind !== 'start';
-  const showAvatars = members.length > 0;
-  const showLineChips = lines.length > 1 || node.kind === 'start';
-  // 地铁线规则（brief §四.2）：站是中性。跨线站按 6px 线距撑开成胶囊 / 跨线菱形，
-  // 高度最多 28px，不压到站名（站名从 top-[58px] 开始）。
-  const transfer = lines.length > 1;
-  const spanH = Math.min(28, 18 + 6 * (lines.length - 1));
-  const diamondW = Math.round(spanH * 0.7);
-  const capsuleGlyph = transfer && node.kind === 'station';
-  const diamondGlyph = transfer && node.kind === 'gate';
-  const glyphW = capsuleGlyph ? 18 : diamondGlyph ? diamondW : 26;
-  const glyphH = capsuleGlyph || diamondGlyph ? spanH : 26;
-  // 状态点贴在站形右上沿：跨线胶囊/菱形按边角，普通零件按各自形状的外沿。
-  const dotX = capsuleGlyph
-    ? glyphW / 2
-    : diamondGlyph
-      ? glyphW / 4
-      : node.kind === 'station'
-        ? 5.6
-        : node.kind === 'gate'
-          ? 5.1
-          : node.kind === 'pool'
-            ? 7.3
-            : node.kind === 'stack'
-              ? 9.7
-              : node.kind === 'join'
-                ? 4.9
-                : node.start === 'cron'
-                  ? 6.9
-                  : 2;
-  const dotY = capsuleGlyph
-    ? -glyphH / 2
-    : diamondGlyph
-      ? -glyphH / 4
-      : node.kind === 'station'
-        ? -5.6
-        : node.kind === 'gate'
-          ? -5.1
-          : node.kind === 'pool'
-            ? -4.9
-            : node.kind === 'stack'
-              ? -9.7
-              : node.kind === 'join'
-                ? -4.9
-                : -8.9;
-  const textShadow = '0 0 3px var(--content), 0 0 4px var(--content), 0 0 6px var(--content)';
-  const chips = showLineChips
-    ? lines.map((line) => (
-        <span
-          key={line.index}
-          className="inline-grid size-[11px] place-items-center rounded-[3px] brand-type text-[8px] font-bold leading-none text-white"
-          style={{ background: line.color }}
-        >
-          {line.index}
-        </span>
-      ))
-    : null;
-  const avatars = showAvatars
-    ? members.map((member) => (
-        <span
-          key={member}
-          className="grid size-[11px] place-items-center rounded-full bg-raised text-[6px] font-semibold text-ink-2 ring-1 ring-line-2"
-        >
-          {initials(member)}
-        </span>
-      ))
-    : null;
-  const extras = hasLoop ? (
-    <span className="rounded-[3px] border border-line-2 bg-content px-0.5 brand-type text-[8px] leading-[10px] text-ink-3">
-      ≤{node.loop?.max ?? '?'}
-    </span>
-  ) : hasRhythm ? (
-    <Clock className="size-2.5 text-ink-3" aria-hidden="true" />
-  ) : null;
-
   return (
     <div
-      className={cn(
-        'relative h-[88px] w-20 select-none text-center transition-opacity',
-        diff === 'del' && 'opacity-55',
-        dimmed && 'opacity-25',
-      )}
-      title={node.name + ' · ' + (node.kind === 'station' ? (transfer ? '换乘站' : '站') : node.kind === 'stack' ? '逐条展开' : node.kind === 'gate' ? '门' : node.kind === 'pool' ? '池' : node.kind === 'join' ? '汇合' : node.kind === 'start' ? '起点' : '终点')}
+      className={cn('relative select-none transition-opacity', diff === 'del' && 'opacity-55', dimmed && 'opacity-25')}
+      style={{ width: NODE_W, height: NODE_H }}
+      title={node.name + ' · ' + PARTS[node.kind].name + '：' + PARTS[node.kind].one}
+      data-kind="flow-node"
+      data-part={node.kind}
     >
-      {selected ? (
-        <span className="pointer-events-none absolute -inset-[5px] rounded-xl border border-dashed border-ink/55" />
-      ) : null}
+      <PartCard face={faceOfNode(node, status)} compact={compact} write={Boolean(node.ext)} />
+      {selected ? <span className="pointer-events-none absolute -inset-[4px] rounded-[calc(var(--r-card)+4px)] outline outline-2 outline-ink" /> : null}
       {diff ? (
-        <span
-          className={cn(
-            'pointer-events-none absolute -inset-[5px] rounded-xl border',
-            diff === 'add' && 'border-done',
-            diff === 'del' && 'border-fail border-dashed',
-            diff === 'chg' && 'border-run',
-          )}
-        />
+        <>
+          <span className={cn('pointer-events-none absolute -inset-[4px] rounded-[calc(var(--r-card)+4px)] outline outline-2', diff === 'del' && 'outline-dashed', DIFF_TONE[diff])} />
+          <span className={cn('pointer-events-none absolute -top-[22px] left-1 text-1 font-medium', DIFF_TONE[diff])}>{DIFF_TEXT[diff]}</span>
+        </>
       ) : null}
-      {diffLabel ? (
-        <span
-          className={cn(
-            'pointer-events-none absolute -top-[15px] left-1/2 -translate-x-1/2 whitespace-nowrap text-[9px] font-semibold',
-            diff === 'add' && 'text-done',
-            diff === 'del' && 'text-fail',
-            diff === 'chg' && 'text-run',
-          )}
-        >
-          {diffLabel}
+      {lines.length > 1 ? (
+        <span className="pointer-events-none absolute -bottom-[9px] left-3 flex gap-[3px]" title="几件事都经过这一步">
+          {lines.map((line) => (
+            <span key={line.index} className="inline-grid size-[14px] place-items-center rounded-[3px] brand-type text-[9px] font-bold leading-none text-white" style={{ background: line.color }}>
+              {line.index}
+            </span>
+          ))}
         </span>
       ) : null}
-
-      <div className="absolute inset-x-0 top-0.5 z-[2] flex h-3 items-center gap-0.5 px-0.5">
-        {showAvatars ? (
-          <>
-            <span className="flex items-center gap-[2px]">{chips}</span>
-            <span className="ml-auto flex items-center gap-[2px]">
-              {avatars}
-              {extras}
-            </span>
-          </>
-        ) : (
-          <>
-            <span className="flex flex-1 items-center justify-center gap-[2px]">{chips}</span>
-            {extras ? <span className="absolute right-0.5 flex items-center">{extras}</span> : null}
-          </>
-        )}
-      </div>
-
-      <div className="absolute left-1/2 top-1/2 z-[1] -translate-x-1/2 -translate-y-1/2">
-        {transfer && node.kind === 'station' ? (
-          <svg width={18} height={spanH} viewBox={'0 0 18 ' + spanH} className="overflow-visible" aria-hidden="true">
-            <title>换乘站：几条价值流共用这一站</title>
-            <rect
-              x="1"
-              y="1"
-              width={16}
-              height={spanH - 2}
-              rx={6}
-              fill="var(--stn-fill)"
-              stroke="var(--stn-line)"
-              strokeWidth="2"
-            />
-          </svg>
-        ) : transfer && node.kind === 'gate' ? (
-          <svg
-            width={diamondW}
-            height={spanH}
-            viewBox={'0 0 ' + diamondW + ' ' + spanH}
-            className="overflow-visible"
-            aria-hidden="true"
-          >
-            <title>跨线门：几条价值流共用这一道门</title>
-            <path
-              d={
-                'M ' + diamondW / 2 + ' 1 L ' + (diamondW - 1) + ' ' + spanH / 2 + ' L ' + diamondW / 2 + ' ' + (spanH - 1) + ' L 1 ' + spanH / 2 + ' Z'
-              }
-              fill="var(--stn-fill)"
-              stroke="var(--stn-line)"
-              strokeWidth="2"
-              strokeLinejoin="round"
-            />
-          </svg>
-        ) : (
-          <FlowGlyph kind={node.kind} start={node.start} size={26} className="overflow-visible" />
-        )}
-        {status ? (
-          <span
-            className={cn('absolute z-10 size-[7px] rounded-full ring-2 ring-content', STATUS_DOT[status])}
-            style={{ left: glyphW / 2 + dotX - 3.5, top: glyphH / 2 + dotY - 3.5 }}
-            title={status === 'run' ? '进行中' : status === 'wait' ? '等你' : status === 'done' ? '完成' : '还没开始'}
-          />
-        ) : null}
-      </div>
-
-      <div
-        className="absolute left-1/2 top-[58px] w-[104px] -translate-x-1/2 truncate text-[15px] font-semibold leading-[17px] text-ink"
-        style={{ textShadow }}
-      >
-        {node.name}
-      </div>
-      <div
-        className={cn(
-          'absolute left-1/2 top-[75px] w-[104px] -translate-x-1/2 truncate text-[12px] leading-[14px]',
-          node.user && node.kind !== 'start' && node.kind !== 'end' ? 'text-wait' : 'text-ink-3',
-        )}
-        style={{ textShadow }}
-        title={sub}
-      >
-        {sub}
-      </div>
-
       {node.kind !== 'start' ? (
         <Handle
           type="target"
@@ -368,10 +201,7 @@ function FlowNodeView({ data }: NodeProps<FlowRFNode>) {
           id="in"
           isConnectable={connectable}
           title={connectable ? '从这里接进来' : undefined}
-          className={cn(
-            '!size-[7px] !border-2 !border-content !bg-ink-3 hover:!bg-run',
-            !connectable && '!pointer-events-none !opacity-0',
-          )}
+          className={cn('!size-[9px] !border-2 !border-content !bg-ink-3 hover:!bg-run', !connectable && '!pointer-events-none !opacity-0')}
         />
       ) : null}
       {node.kind !== 'end' ? (
@@ -381,10 +211,7 @@ function FlowNodeView({ data }: NodeProps<FlowRFNode>) {
           id="out"
           isConnectable={connectable}
           title={connectable ? '从这里连出去' : undefined}
-          className={cn(
-            '!size-[7px] !border-2 !border-content !bg-ink-3 hover:!bg-run',
-            !connectable && '!pointer-events-none !opacity-0',
-          )}
+          className={cn('!size-[9px] !border-2 !border-content !bg-ink-3 hover:!bg-run', !connectable && '!pointer-events-none !opacity-0')}
         />
       ) : null}
     </div>
@@ -393,34 +220,37 @@ function FlowNodeView({ data }: NodeProps<FlowRFNode>) {
 
 /* ───────────────────────── 边 ───────────────────────── */
 
+// 线和任务图一样：细的曲线箭头，从右沿出、左沿进；颜色是这条价值流的颜色。
 function FlowEdgeView({ id, data }: EdgeProps<FlowRFEdge>) {
   if (!data) return null;
-  const path = flowEdgePath(data.sx, data.sy, data.tx, data.ty);
+  const shaped = data.outcome ? outcomePath(data) : null;
+  const path = shaped ? shaped.path : flowEdgePath(data.sx, data.sy, data.tx, data.ty);
   const diff = data.diff;
-  const width = data.width ?? 3.5;
   const color = diff === 'add' ? 'var(--done)' : diff === 'del' ? 'var(--fail)' : data.color;
+  const { tx, ty } = data;
+  // 回头线从目标卡底进：箭头朝上
+  const ax = data.back ? tx + NODE_W / 2 : tx;
+  const ay = data.back ? ty + NODE_H / 2 : ty;
+  const arrow = data.back ? `M${ax - 4.5},${ay + 7} L${ax},${ay + 1} L${ax + 4.5},${ay + 7}` : `M${ax - 7},${ay - 4.5} L${ax - 1},${ay} L${ax - 7},${ay + 4.5}`;
+  const label = data.outcome ?? '';
+  const labelW = label.length * 11 + 12;
   return (
-    <g>
-      {diff === 'add' ? (
-        <BaseEdge id={id + '-halo'} path={path} style={{ stroke: color, strokeWidth: width * 3, opacity: 0.16 }} />
-      ) : null}
-      <BaseEdge
-        id={id + '-casing'}
-        path={path}
-        style={{ stroke: 'var(--content)', strokeWidth: width + 1, opacity: data.dimmed ? 0.15 : 1 }}
-      />
+    <g opacity={data.dimmed ? 0.25 : 1}>
+      {diff === 'add' ? <BaseEdge id={id + '-halo'} path={path} style={{ stroke: color, strokeWidth: 8, opacity: 0.16 }} /> : null}
       <BaseEdge
         id={id}
         path={path}
-        style={{
-          stroke: color,
-          strokeWidth: width,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          strokeDasharray: diff === 'del' ? '6 5' : undefined,
-          opacity: data.dimmed ? 0.25 : diff === 'del' ? 0.8 : 1,
-        }}
+        style={{ stroke: color, strokeWidth: data.outcome ? 1.5 : data.width, strokeDasharray: diff === 'del' || data.outcome ? '5 4' : undefined }}
       />
+      <path d={arrow} fill="none" stroke={color} strokeWidth={1.75} />
+      {shaped && label ? (
+        <g transform={`translate(${shaped.mid.x - labelW / 2},${shaped.mid.y - 9})`}>
+          <rect width={labelW} height={18} rx={9} fill="var(--raised)" stroke={color} strokeWidth={1} />
+          <text x={labelW / 2} y={12.5} textAnchor="middle" fontSize={11} fill="var(--ink-2)">
+            {label}
+          </text>
+        </g>
+      ) : null}
     </g>
   );
 }
@@ -533,6 +363,7 @@ interface CanvasInnerProps extends FlowCanvasProps {
 function CanvasInner(props: CanvasInnerProps) {
   const {
     flow,
+    focusLine,
     instance,
     selectedIds,
     readOnly,
@@ -551,37 +382,25 @@ function CanvasInner(props: CanvasInnerProps) {
     handleRef,
   } = props;
   const wrapperRef = useRef<HTMLDivElement | null>(null);
-  const { screenToFlowPosition, fitView, getNodes, getViewport, setViewport } = useReactFlow();
+  const { screenToFlowPosition, fitView } = useReactFlow();
   /**
-   * 适配视图。缩到 MIN_ZOOM 还放不下时，fitView 会把内容居中、两头都切掉；
-   * 这里改成贴左显示（起点可见），剩下的靠横向平移看。
+   * 适配视图：整张图缩放到放得下、居中；右上留给按钮，开着小地图时右下留出它的位置，节点不被盖住。
    */
   const fitGraph = useCallback(
-    async (duration = 180) => {
-      await fitView({ padding: 0.08, duration: reduceMotion() ? 0 : duration, maxZoom: 1.2, minZoom: MIN_ZOOM });
-      const viewport = getViewport();
-      if (viewport.zoom > MIN_ZOOM + 0.005) return;
-      const nodes = getNodes();
-      if (!nodes.length) return;
-      let minX = Number.POSITIVE_INFINITY;
-      for (const node of nodes) minX = Math.min(minX, node.position.x);
-      if (!Number.isFinite(minX)) return;
-      setViewport(
-        { x: 24 - minX * viewport.zoom, y: viewport.y, zoom: viewport.zoom },
-        { duration: reduceMotion() ? 0 : duration },
-      );
+    async (duration = 180, floor = MIN_ZOOM) => {
+      await fitView({
+        padding: { top: '52px', right: '24px', bottom: minimap ? '116px' : '24px', left: '24px' },
+        duration: reduceMotion() ? 0 : duration,
+        maxZoom: 1,
+        minZoom: floor,
+      });
     },
-    [fitView, getNodes, getViewport, setViewport],
+    [fitView, minimap],
   );
 
   const { zoom } = useViewport();
   const [guides, setGuides] = useState<Guides>(EMPTY_GUIDES);
-  // 图例只看这一条（brief §四.2：≥4 条线时点图例里的一条，其余淡到 25%）
-  const [activeLine, setActiveLine] = useState<string | null>(null);
-  const activeLineId = flow.lines.length >= 4 ? activeLine : null;
-  useEffect(() => {
-    setActiveLine(null);
-  }, [flow.id]);
+  const activeLineId = focusLine;
   const moveStartedRef = useRef(false);
   const dragOriginRef = useRef<FlowPoint | null>(null);
   const selectionActiveRef = useRef(false);
@@ -618,6 +437,7 @@ function CanvasInner(props: CanvasInnerProps) {
           connectable: !readOnly,
           selected: selectedIds.includes(node.id),
           dimmed: activeLineId ? !node.lines.includes(activeLineId) : false,
+          compact: zoom < READABLE,
         },
         draggable: !readOnly,
         connectable: !readOnly,
@@ -630,12 +450,12 @@ function CanvasInner(props: CanvasInnerProps) {
         style: { width: NODE_W, height: NODE_H },
       };
     });
-  }, [flow, instance, layoutAnimating, lineBadges, readOnly, selectedIds, activeLineId]);
+  }, [flow, instance, layoutAnimating, lineBadges, readOnly, selectedIds, activeLineId, zoom]);
 
   const rfEdges = useMemo<FlowRFEdge[]>(() => {
     const map = new Map(flow.nodes.map((node) => [node.id, node]));
     const out: FlowRFEdge[] = [];
-    const strokeWidth = 4;
+    const strokeWidth = 2;
     for (const edge of flow.edges) {
       const source = map.get(edge.source);
       const target = map.get(edge.target);
@@ -650,12 +470,18 @@ function CanvasInner(props: CanvasInnerProps) {
           type: 'flow',
           data: {
             color: lineColor(flow, lineId),
+            outcome: edge.outcome
+              ? edge.outcome === TIMEOUT
+                ? '超时'
+                : (source?.outcomes?.find((item) => item.id === edge.outcome)?.label ?? '其他')
+              : undefined,
+            back: edge.outcome ? isBackEdge(flow, edge) : undefined,
             diff: edge.diff,
             dimmed: activeLineId ? lineId !== activeLineId : false,
             width: strokeWidth,
-            sx: source ? source.position.x + NODE_W / 2 : 0,
+            sx: source ? source.position.x + NODE_W : 0,
             sy: source ? source.position.y + NODE_H / 2 + offset : 0,
-            tx: target ? target.position.x + NODE_W / 2 : 0,
+            tx: target ? target.position.x - 2 : 0,
             ty: target ? target.position.y + NODE_H / 2 + offset : 0,
           },
           selectable: false,
@@ -706,6 +532,30 @@ function CanvasInner(props: CanvasInnerProps) {
     }, 30);
     return () => window.clearTimeout(timer);
   }, [fitView, fitToken, flow.id]);
+
+  // 画布大小变了（右栏展开、下方面板收放）就重新适配，图不被裁掉
+  const fitRef = useRef(fitGraph);
+  fitRef.current = fitGraph;
+  useEffect(() => {
+    const element = wrapperRef.current;
+    if (!element) return;
+    let timer = 0;
+    let last = '';
+    const observer = new ResizeObserver(([entry]) => {
+      const size = Math.round(entry.contentRect.width) + 'x' + Math.round(entry.contentRect.height);
+      if (size === last) return;
+      const first = !last;
+      last = size;
+      if (first) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void fitRef.current(0), 60);
+    });
+    observer.observe(element);
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(timer);
+    };
+  }, []);
 
   const onNodeDragStart = useCallback(
     (_event: MouseEvent | TouchEvent, node: Node) => {
@@ -878,17 +728,17 @@ function CanvasInner(props: CanvasInnerProps) {
         deleteKeyCode={null}
         connectionMode={ConnectionMode.Strict}
         connectionRadius={26}
-        connectionLineType={ConnectionLineType.SmoothStep}
+        connectionLineType={ConnectionLineType.Bezier}
         connectionLineStyle={{ stroke: 'var(--ink-3)', strokeWidth: 1.6, strokeDasharray: '4 4' }}
         zoomOnDoubleClick={false}
         minZoom={MIN_ZOOM}
         maxZoom={1.8}
         fitView
-        fitViewOptions={{ padding: 0.08, maxZoom: 1.2, minZoom: MIN_ZOOM }}
+        fitViewOptions={{ padding: { top: '52px', right: '24px', bottom: minimap ? '116px' : '24px', left: '24px' }, maxZoom: 1, minZoom: MIN_ZOOM }}
         proOptions={{ hideAttribution: true }}
         className="flow-canvas"
       >
-        <Background color="var(--line-2)" gap={16} size={1} />
+        <Background color="var(--line)" gap={18} size={1} />
         {minimap ? (
           <MiniMap
             pannable
@@ -916,7 +766,7 @@ function CanvasInner(props: CanvasInnerProps) {
           </button>
           <button
             type="button"
-            onClick={() => void fitGraph()}
+            onClick={() => void fitGraph(180, MIN_ZOOM)}
             className="grid size-7 place-items-center rounded-btn border border-line-2 bg-content/90 text-ink-2 backdrop-blur transition-colors hover:text-ink"
             title="适应视图"
             aria-label="适应视图"
@@ -924,38 +774,6 @@ function CanvasInner(props: CanvasInnerProps) {
             <Maximize2 className="size-3.5" />
           </button>
         </Panel>
-        {flow.lines.length >= 4 ? (
-          <Panel position="top-left" className="!m-2">
-            <div className="flex flex-col gap-0.5 rounded-btn border border-line-2 bg-content/85 p-1.5 text-1 backdrop-blur">
-              <span className="px-1 pb-0.5 text-ink-3">价值流 · 点一条只看它</span>
-              {flow.lines.map((line) => (
-                <button
-                  key={line.id}
-                  type="button"
-                  onClick={() => setActiveLine((previous) => (previous === line.id ? null : line.id))}
-                  aria-pressed={activeLine === line.id}
-                  className={cn(
-                    'flex items-center gap-1.5 rounded-badge px-1 py-1 text-left transition-colors',
-                    activeLine === line.id ? 'bg-hover text-ink' : 'text-ink-2 hover:bg-hover',
-                    activeLine && activeLine !== line.id && 'opacity-40',
-                  )}
-                >
-                  <span className="h-[3px] w-3 shrink-0 rounded-full" style={{ background: line.color }} />
-                  <span className="truncate">{line.name}</span>
-                </button>
-              ))}
-              {activeLine ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveLine(null)}
-                  className="mt-0.5 px-1 text-left text-ink-3 underline decoration-dotted"
-                >
-                  显示全部
-                </button>
-              ) : null}
-            </div>
-          </Panel>
-        ) : null}
         <Panel position="bottom-left" className="!m-2">
           <span className="pointer-events-none rounded-btn border border-line bg-content/80 px-2 py-1 text-1 text-ink-3 backdrop-blur">
             拖动空白平移 · Shift 拖动框选 · 滚轮缩放 · 吸附 16

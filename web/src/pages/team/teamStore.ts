@@ -51,3 +51,45 @@ export function mountTeamLive(): () => void {
     }
   });
 }
+
+/** 固定标记：不是团队里的角色 id，照原样显示。 */
+const FIXED_WHO = new Set(['Kind', '你', '程序', 'reviewer']);
+
+export function isFixedWho(id: string): boolean {
+  return FIXED_WHO.has(id);
+}
+
+/** 角色 id → 团队现在的名字；改名后显示新名，删了照 id。 */
+export function useWhoName(): (id: string) => string {
+  const people = useTeamStore((state) => state.people);
+  return (id: string) => {
+    if (FIXED_WHO.has(id)) return id;
+    return people?.find((person) => person.id === id)?.name ?? id;
+  };
+}
+
+/** 步骤候选：Kind、你、程序 + 在职没停用的角色（停用不出）。 */
+export function whoOptions(): { value: string; label: string }[] {
+  const people = useTeamStore.getState().people ?? [];
+  return [
+    { value: 'Kind', label: 'Kind' },
+    { value: '你', label: '你' },
+    { value: '程序', label: '程序' },
+    ...people
+      .filter((person) => person.status === 'active')
+      .map((person) => ({ value: person.id, label: person.name })),
+  ];
+}
+
+/** 页面用：团队一改（入职/改名/停用）跟着重排候选。 */
+export function useWhoOptions(): { value: string; label: string }[] {
+  const people = useTeamStore((state) => state.people);
+  return [
+    { value: 'Kind', label: 'Kind' },
+    { value: '你', label: '你' },
+    { value: '程序', label: '程序' },
+    ...(people ?? [])
+      .filter((person) => person.status === 'active')
+      .map((person) => ({ value: person.id, label: person.name })),
+  ];
+}

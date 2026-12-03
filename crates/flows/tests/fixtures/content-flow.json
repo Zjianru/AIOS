@@ -1,0 +1,975 @@
+{
+  "id": "content-ops",
+  "name": "内容运营",
+  "version": 3,
+  "source": "你自建",
+  "used": 12,
+  "lines": [
+    {
+      "id": "s1",
+      "index": 1,
+      "name": "内容运营",
+      "what": "每天一轮",
+      "color": "#1AA3BA"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "c-start",
+      "kind": "start",
+      "name": "起点",
+      "goal": "攒素材",
+      "goalBy": "kind",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "start": "cron",
+      "rhythm": "每 2 小时",
+      "schedule": {
+        "freq": "hour",
+        "every": 2,
+        "time": "00:00",
+        "tz": "Asia/Shanghai"
+      }
+    },
+    {
+      "id": "c1",
+      "kind": "station",
+      "name": "收集",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 108,
+        "y": 0
+      },
+      "who": [
+        "news"
+      ],
+      "skills": [
+        "web"
+      ],
+      "recv": "来源清单（24 个）",
+      "give": "原始条目若干、打不开的来源",
+      "ins": [
+        {
+          "name": "来源清单",
+          "text": "你关注的 24 个来源（资料里「信息源.md」）"
+        }
+      ],
+      "outs": [
+        {
+          "name": "原始条目",
+          "desc": "每条带标题、原文链接、抓取时间",
+          "list": true
+        },
+        {
+          "name": "打不开的来源",
+          "desc": "哪个来源、为什么打不开",
+          "list": true
+        }
+      ],
+      "outcomes": [
+        {
+          "id": "o-c1-src",
+          "label": "一大半来源打不开",
+          "when": "打不开的来源超过 12 个，多半是网络或登录出了问题",
+          "by": "kind"
+        }
+      ],
+      "dod": [
+        {
+          "text": "每个来源都试过一次",
+          "auto": true
+        },
+        {
+          "text": "每条带原文链接",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "c2",
+      "kind": "station",
+      "name": "清洗排序",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 216,
+        "y": 0
+      },
+      "who": [
+        "news"
+      ],
+      "skills": [
+        "dedupe"
+      ],
+      "recv": "原始条目",
+      "give": "干净条目，放进池里",
+      "ins": [
+        {
+          "name": "原始条目",
+          "ref": {
+            "node": "c1",
+            "out": "原始条目"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "干净条目",
+          "desc": "同一网址只留一条，每条带分数和一句理由",
+          "list": true
+        }
+      ],
+      "outcomes": [
+        {
+          "id": "o-c2-none",
+          "label": "没有新东西",
+          "when": "去重之后一条不剩",
+          "by": "kind"
+        }
+      ],
+      "dod": [
+        {
+          "text": "同一网址只留一条",
+          "auto": true
+        },
+        {
+          "text": "每条有分数和一句理由",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "pool",
+      "kind": "pool",
+      "name": "池",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 324,
+        "y": 0
+      },
+      "note": "上游攒着，下游按自己的节奏来取。清洗排序每 2 小时放进来，选题每天来取一次。",
+      "recv": "清洗排序放进来的干净条目",
+      "give": "选题来取时一次给它",
+      "ins": [
+        {
+          "name": "干净条目",
+          "ref": {
+            "node": "c2",
+            "out": "干净条目"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "攒下的条目",
+          "desc": "上次取走之后放进来的全部",
+          "list": true
+        }
+      ]
+    },
+    {
+      "id": "c-start2",
+      "kind": "start",
+      "name": "每天来取",
+      "goal": "每天一篇，发到三个平台",
+      "goalBy": "kind",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 324,
+        "y": -104
+      },
+      "start": "cron",
+      "rhythm": "每天 10:00",
+      "schedule": {
+        "freq": "day",
+        "time": "10:00",
+        "tz": "Asia/Shanghai"
+      }
+    },
+    {
+      "id": "c3",
+      "kind": "station",
+      "name": "选题",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 432,
+        "y": 0
+      },
+      "who": [
+        "editor"
+      ],
+      "skills": [],
+      "recv": "池里昨天到今天的条目",
+      "give": "选题单 ×1（5 个候选，各附理由）",
+      "ins": [
+        {
+          "name": "候选条目",
+          "ref": {
+            "node": "pool",
+            "out": "攒下的条目"
+          },
+          "by": "kind"
+        },
+        {
+          "name": "最近 7 天的选题",
+          "text": "从交付记录里读",
+          "by": "kind"
+        }
+      ],
+      "outs": [
+        {
+          "name": "选题单",
+          "desc": "5 个候选，各附理由和来源链接",
+          "list": true,
+          "by": "kind"
+        }
+      ],
+      "outcomes": [
+        {
+          "id": "o-c3-thin",
+          "label": "候选不够 5 个",
+          "when": "池里的条目撑不起 5 个和最近 7 天不重复的选题",
+          "by": "kind"
+        }
+      ],
+      "dod": [
+        {
+          "text": "正好 5 个候选",
+          "auto": true
+        },
+        {
+          "text": "每个都有来源链接",
+          "auto": true
+        },
+        {
+          "text": "和最近 7 天不重复",
+          "auto": true
+        },
+        {
+          "text": "口味对不对",
+          "auto": false
+        }
+      ],
+      "lastRun": {
+        "at": "今天 10:00",
+        "took": "4 分钟",
+        "ins": [
+          [
+            "候选条目",
+            "37 条"
+          ],
+          [
+            "最近 7 天的选题",
+            "34 个"
+          ]
+        ],
+        "outs": [
+          [
+            "选题单",
+            "5 个候选"
+          ]
+        ],
+        "went": "做好了",
+        "why": "5 个候选都带来源链接，和最近 7 天不重复。"
+      }
+    },
+    {
+      "id": "c4",
+      "kind": "stack",
+      "name": "二次收集",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 540,
+        "y": 0
+      },
+      "fan": "每个选题写一篇",
+      "over": {
+        "node": "c3",
+        "out": "选题单"
+      },
+      "limit": {
+        "max": 100,
+        "parallel": 10
+      },
+      "onFail": "drop",
+      "who": [
+        "writer"
+      ],
+      "skills": [
+        "web"
+      ],
+      "recv": "一个选题和它的来源",
+      "give": "草稿 ×1、来源清单、未决问题",
+      "ins": [
+        {
+          "name": "这一个选题",
+          "ref": {
+            "node": "c3",
+            "out": "选题单"
+          },
+          "by": "kind"
+        }
+      ],
+      "outs": [
+        {
+          "name": "草稿",
+          "desc": "800 到 1500 字",
+          "by": "kind"
+        },
+        {
+          "name": "来源清单",
+          "desc": "每个事实对应的链接",
+          "by": "kind"
+        },
+        {
+          "name": "未决问题",
+          "desc": "查不实的地方",
+          "by": "kind"
+        }
+      ],
+      "outcomes": [
+        {
+          "id": "o-c4-src",
+          "label": "找不到可靠来源",
+          "when": "关键事实找不到两处独立来源",
+          "by": "kind"
+        }
+      ],
+      "dod": [
+        {
+          "text": "每个事实都有来源",
+          "auto": true
+        },
+        {
+          "text": "800 到 1500 字",
+          "auto": true
+        },
+        {
+          "text": "未决问题列清楚",
+          "auto": false
+        }
+      ],
+      "lastRun": {
+        "at": "今天 10:04",
+        "took": "23 分钟 · 5 份",
+        "ins": [
+          [
+            "这一个选题",
+            "5 条，各开一份"
+          ]
+        ],
+        "outs": [
+          [
+            "草稿",
+            "4 篇（1 份去掉）"
+          ],
+          [
+            "来源清单",
+            "4 份"
+          ]
+        ],
+        "went": "做好了 4 份 · 找不到可靠来源 1 份",
+        "why": "第 3 份「某模型发布」只有一个来源，按「去掉」处理，没拖住其余 4 份。"
+      }
+    },
+    {
+      "id": "c5",
+      "kind": "gate",
+      "name": "评审门",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 648,
+        "y": 0
+      },
+      "members": [
+        "factcheck",
+        "style",
+        "compliance"
+      ],
+      "rule": "全部通过",
+      "fail": "退回写手改；同一篇第 3 次没过，转为等你决定。",
+      "recv": "草稿、来源清单",
+      "give": "过审草稿、三份审读意见",
+      "ins": [
+        {
+          "name": "草稿",
+          "ref": {
+            "node": "c4",
+            "out": "草稿"
+          }
+        },
+        {
+          "name": "来源清单",
+          "ref": {
+            "node": "c4",
+            "out": "来源清单"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "过审草稿",
+          "desc": "三人都过的",
+          "list": true
+        },
+        {
+          "name": "审读意见",
+          "desc": "每人一份，写明位置",
+          "list": true
+        }
+      ],
+      "outcomes": [
+        {
+          "id": "fail",
+          "label": "没过",
+          "when": "按「全部通过」算，有人没过",
+          "max": 3
+        }
+      ],
+      "dod": [
+        {
+          "text": "三人都给出结论",
+          "auto": true
+        },
+        {
+          "text": "事实问题清零",
+          "auto": false
+        }
+      ],
+      "lastRun": {
+        "at": "今天 10:27",
+        "took": "9 分钟",
+        "ins": [
+          [
+            "草稿",
+            "4 篇"
+          ]
+        ],
+        "outs": [
+          [
+            "过审草稿",
+            "3 篇"
+          ],
+          [
+            "审读意见",
+            "12 条"
+          ]
+        ],
+        "went": "过了 3 篇 · 没过 1 篇（第 1 次，退回二次收集）",
+        "why": "风格：第 2 篇标题夸大，「颠覆」一词没有依据。"
+      }
+    },
+    {
+      "id": "c6a",
+      "kind": "station",
+      "name": "小红书",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 756,
+        "y": -104
+      },
+      "who": [
+        "adapter"
+      ],
+      "skills": [],
+      "recv": "过审草稿",
+      "give": "小红书笔记 ×1",
+      "ins": [
+        {
+          "name": "过审草稿",
+          "ref": {
+            "node": "c5",
+            "out": "过审草稿"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "笔记",
+          "desc": "正文 + 配图说明"
+        }
+      ],
+      "dod": [
+        {
+          "text": "字数和图片数合平台要求",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "c6b",
+      "kind": "station",
+      "name": "抖音",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 756,
+        "y": 0
+      },
+      "who": [
+        "adapter"
+      ],
+      "skills": [],
+      "recv": "过审草稿",
+      "give": "口播脚本 ×1、分镜",
+      "ins": [
+        {
+          "name": "过审草稿",
+          "ref": {
+            "node": "c5",
+            "out": "过审草稿"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "口播脚本",
+          "desc": "60 秒内"
+        },
+        {
+          "name": "分镜",
+          "desc": "每镜一句"
+        }
+      ],
+      "dod": [
+        {
+          "text": "时长 60 秒内",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "c6c",
+      "kind": "station",
+      "name": "公众号",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 756,
+        "y": 104
+      },
+      "who": [
+        "adapter"
+      ],
+      "skills": [],
+      "recv": "过审草稿",
+      "give": "排好版的文章 ×1",
+      "ins": [
+        {
+          "name": "过审草稿",
+          "ref": {
+            "node": "c5",
+            "out": "过审草稿"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "文章",
+          "desc": "排好版的"
+        }
+      ],
+      "dod": [
+        {
+          "text": "标题 30 字内",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "c-join",
+      "kind": "join",
+      "name": "汇合",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 864,
+        "y": 0
+      },
+      "join": "all",
+      "recv": "三个平台稿",
+      "give": "一包三平台稿",
+      "outs": [
+        {
+          "name": "各支结果",
+          "desc": "三支各自交出的，按支排",
+          "list": true
+        }
+      ]
+    },
+    {
+      "id": "c7",
+      "kind": "ask",
+      "name": "确认发布",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 972,
+        "y": 0
+      },
+      "who": [
+        "你"
+      ],
+      "give": "你的决定",
+      "ask": {
+        "show": "三个平台的稿子都在下面：{汇合.各支结果}。看一眼再发，发出去收不回。",
+        "fields": [],
+        "days": 3
+      },
+      "outcomes": [
+        {
+          "id": "b-ok",
+          "label": "发",
+          "when": ""
+        },
+        {
+          "id": "b-skip",
+          "label": "这次不发",
+          "when": ""
+        }
+      ],
+      "outs": [
+        {
+          "name": "你的决定",
+          "desc": "点了哪个按钮"
+        }
+      ]
+    },
+    {
+      "id": "c8",
+      "kind": "station",
+      "name": "发布",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 1080,
+        "y": 0
+      },
+      "who": [
+        "程序"
+      ],
+      "ext": true,
+      "skills": [
+        "xhs-pub",
+        "wechat-pub"
+      ],
+      "recv": "一包三平台稿",
+      "give": "三个平台的链接",
+      "ins": [
+        {
+          "name": "三平台稿",
+          "ref": {
+            "node": "c-join",
+            "out": "各支结果"
+          }
+        }
+      ],
+      "outs": [
+        {
+          "name": "链接",
+          "desc": "三个平台各一条",
+          "list": true
+        }
+      ],
+      "dod": [
+        {
+          "text": "三个平台都返回了链接",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "c-end",
+      "kind": "end",
+      "name": "终点",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 1188,
+        "y": 0
+      },
+      "result": [
+        {
+          "name": "发出的链接",
+          "ref": {
+            "node": "c8",
+            "out": "链接"
+          }
+        }
+      ]
+    },
+    {
+      "id": "c-end0",
+      "kind": "end",
+      "name": "终点",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 324,
+        "y": 104
+      },
+      "result": []
+    }
+  ],
+  "edges": [
+    {
+      "id": "ce1",
+      "source": "c-start",
+      "target": "c1",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce2",
+      "source": "c1",
+      "target": "c2",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce3",
+      "source": "c2",
+      "target": "pool",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce3b",
+      "source": "c2",
+      "target": "c-end0",
+      "lineId": "s1",
+      "outcome": "o-c2-none"
+    },
+    {
+      "id": "ce4",
+      "source": "pool",
+      "target": "c3",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce4b",
+      "source": "c-start2",
+      "target": "c3",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce5",
+      "source": "c3",
+      "target": "c4",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce6",
+      "source": "c4",
+      "target": "c5",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce6b",
+      "source": "c5",
+      "target": "c4",
+      "lineId": "s1",
+      "outcome": "fail"
+    },
+    {
+      "id": "ce7",
+      "source": "c5",
+      "target": "c6a",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce8",
+      "source": "c5",
+      "target": "c6b",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce9",
+      "source": "c5",
+      "target": "c6c",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce10",
+      "source": "c6a",
+      "target": "c-join",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce11",
+      "source": "c6b",
+      "target": "c-join",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce12",
+      "source": "c6c",
+      "target": "c-join",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce13",
+      "source": "c-join",
+      "target": "c7",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce13b",
+      "source": "c7",
+      "target": "c8",
+      "lineId": "s1"
+    },
+    {
+      "id": "ce13c",
+      "source": "c7",
+      "target": "c-end",
+      "lineId": "s1",
+      "outcome": "b-skip"
+    },
+    {
+      "id": "ce14",
+      "source": "c8",
+      "target": "c-end",
+      "lineId": "s1"
+    }
+  ],
+  "versions": [
+    {
+      "version": 3,
+      "at": "10-21",
+      "note": "选题改为每天 10:00 从池里取"
+    },
+    {
+      "version": 2,
+      "at": "10-12",
+      "note": "加了评审门，三人全过"
+    },
+    {
+      "version": 1,
+      "at": "10-03",
+      "note": "从做过的 4 次提炼"
+    }
+  ],
+  "instances": [
+    {
+      "id": "i1",
+      "name": "10-27 这一轮",
+      "graphId": "g_content_1027",
+      "version": 3,
+      "state": "run",
+      "stateText": "进行中  在评审门",
+      "project": {
+        "name": "news-intelligence",
+        "code": "N",
+        "color": "#1AA3BA"
+      },
+      "values": {
+        "c-start": {
+          "inflight": 0,
+          "done": 84,
+          "unit": "条素材"
+        },
+        "c-start2": {
+          "inflight": 1,
+          "done": 5,
+          "unit": "篇"
+        }
+      },
+      "nodeStates": {
+        "c-start": "done",
+        "c1": "done",
+        "c2": "done",
+        "pool": "done",
+        "c-start2": "done",
+        "c3": "done",
+        "c4": "done",
+        "c5": "run",
+        "c6a": "todo",
+        "c6b": "todo",
+        "c6c": "todo",
+        "c-join": "todo",
+        "c7": "todo",
+        "c8": "todo",
+        "c-end": "todo",
+        "c-end0": "todo"
+      }
+    },
+    {
+      "id": "i2",
+      "name": "科技号试运营",
+      "version": 3,
+      "state": "wait",
+      "stateText": "等你  发布",
+      "nodeStates": {
+        "c-start": "done",
+        "c1": "done",
+        "c2": "done",
+        "pool": "done",
+        "c-start2": "done",
+        "c3": "done",
+        "c4": "done",
+        "c5": "done",
+        "c6a": "done",
+        "c6b": "done",
+        "c6c": "done",
+        "c-join": "done",
+        "c7": "wait",
+        "c8": "todo",
+        "c-end": "todo"
+      }
+    },
+    {
+      "id": "i3",
+      "name": "10-20 那一轮",
+      "version": 2,
+      "state": "done",
+      "stateText": "已完成",
+      "project": {
+        "name": "news-intelligence",
+        "code": "N",
+        "color": "#1AA3BA"
+      },
+      "nodeStates": {
+        "c-start": "done",
+        "c1": "done",
+        "c2": "done",
+        "pool": "done",
+        "c-start2": "done",
+        "c3": "done",
+        "c4": "done",
+        "c5": "done",
+        "c6a": "done",
+        "c6b": "done",
+        "c6c": "done",
+        "c-join": "done",
+        "c7": "done",
+        "c8": "done",
+        "c-end": "done"
+      }
+    }
+  ]
+}
