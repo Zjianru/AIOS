@@ -509,7 +509,7 @@ function Overview({
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-3 text-ink">{work.title}</span>
                   <span className={HINT}>
-                    {work.projectName ?? '个人'}
+                    {work.projectName ?? work.projectId ?? '个人'}
                     {work.whereText ? ' · ' + work.whereText : ''}
                     {work.gives ? ' · ' + work.gives : ''}
                   </span>
@@ -957,7 +957,9 @@ function History({ role }: { role: TeamRoleView }) {
             <span className="block truncate text-3 text-ink">{work.title}</span>
             <span className={HINT}>{workTime(work.at, { running: work.word === '在做' })}</span>
           </span>
-          <span className="truncate pt-0.5 text-2 text-ink-2">{work.projectName ?? '个人'}</span>
+          <span className="truncate pt-0.5 text-2 text-ink-2">
+            {work.projectName ?? work.projectId ?? '个人'}
+          </span>
           <span className="min-w-0 pt-0.5">
             <span className="block truncate text-2 text-ink-2">{work.gives || '—'}</span>
             {work.why ? <span className="block text-1 leading-5 text-wait">打回：{work.why}</span> : null}

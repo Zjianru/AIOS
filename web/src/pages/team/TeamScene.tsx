@@ -54,8 +54,10 @@ function PersonRow({ person }: { person: TeamPersonView }) {
           <b data-kind="team-name" className="shrink-0 text-3 font-medium text-ink">
             {person.name}
           </b>
-          {person.projectName ? (
-            <span className="truncate text-1 text-ink-3">{person.projectName}</span>
+          {person.projectName || person.projectId ? (
+            <span className="truncate text-1 text-ink-3">
+              {person.projectName || person.projectId}
+            </span>
           ) : null}
         </span>
         <span data-kind="team-summary" className="mt-0.5 block truncate text-2 leading-5 text-ink-2">
