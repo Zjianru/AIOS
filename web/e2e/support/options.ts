@@ -105,6 +105,8 @@ export interface FixtureOptions {
   t1102Dispatch?: boolean;
   /// T110.2：先试岗（草稿派小事 → 跑完出入职/不要了卡）。
   t1102Trial?: boolean;
+  /// T110.3：员工档案六页（profile：派一件再试岗重做；revise：Kind 出改档卡）。
+  t1103?: 'profile' | 'revise';
   /// 单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
   t123SettingsCard?: boolean;
   /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。
