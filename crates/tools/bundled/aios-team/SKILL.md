@@ -33,7 +33,7 @@ The user describes a person in one sentence. Draft the full profile yourself (do
     "how": "<how they work>",
     "selfCheck": "<what they check before handing over>",
     "notDo": "<what they must not do>",
-    "skills": ["<skill id>", "..."],
+    "skills": [],
     "model": null,
     "writeFiles": false,
     "runCommands": false,
@@ -47,10 +47,12 @@ The user describes a person in one sentence. Draft the full profile yourself (do
 Rules for the draft:
 
 - `originalWords` must be a contiguous substring of what the user typed. It becomes version 1's 「为什么」. Never paraphrase it.
+- `responsible`, `how`, `selfCheck`, and `notDo` are the profile's four working fields. Fill all four: what the role owns, how it works, what it checks before handing over, and what it must not do. Do not leave them empty or omit them to make the card smaller.
 - `requestId` must be unique per draft. If the card is re-proposed for the same draft, reuse it; the program applies the write once.
 - `model` `null` means follow Kind. Only fill it when the user picked a connection/model by name.
 - `writeFiles` and `runCommands` default to false. Leave them false unless the user explicitly asked this role to write files or run commands; running commands is a separate large permission the user must accept.
-- `skills` only contains skill ids that exist in the ability library. If the user named a capability but no skill is installed, say so and propose the role without it or ask; do not make up an id.
+- `skills` and `knowledge` are always arrays. Write `[]` when there is nothing to put in them; never write `""`, put a single id in a bare string, or omit either field. `skills` only contains skill ids that exist in the ability library. If the user named a capability but no skill is installed, say so and propose the role without it or ask; do not make up an id.
+- If `propose_action` rejects a details field, fix that field and retry. Do not drop fields that the action needs.
 - `projectId` is a real project id when the user says this person belongs to one project; otherwise `null` (常驻). Do not put a project name in this field.
 - Drafting is not the write. The card's confirm button is the only write; after it, read the role back with `aios_query` topic `team` and id.
 

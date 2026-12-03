@@ -91,11 +91,39 @@ pub(crate) fn onboard(
 }
 
 /// 把 Kind 卡的 details 规范成落库用的同一份；校验失败回给模型看。
+///
+/// 模型有时把空数组写成 `""`；这里只把 skills/knowledge 的空字符串换成 `[]`，
+/// 真数组不动，其他类型仍交给 serde 拒绝，不静默丢字段。
 pub(crate) fn normalize_details(raw: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let request: TeamActionRequest = serde_json::from_value(raw.clone())
-        .map_err(|error| format!("details 不是入职字段：{error}"))?;
+    let mut raw = raw.clone();
+    normalize_array_details(&mut raw)?;
+    let request: TeamActionRequest =
+        serde_json::from_value(raw).map_err(|error| format!("details 不是入职字段：{error}"))?;
     let request = normalize_request(request).map_err(|error| error.to_string())?;
     serde_json::to_value(&request).map_err(|error| format!("details 没法序列化：{error}"))
+}
+
+fn normalize_array_details(raw: &mut serde_json::Value) -> Result<(), String> {
+    let Some(object) = raw.as_object_mut() else {
+        return Ok(());
+    };
+    for field in ["skills", "knowledge"] {
+        let Some(value) = object.get_mut(field) else {
+            continue;
+        };
+        match value {
+            serde_json::Value::Array(_) => {}
+            serde_json::Value::String(text) if text.trim().is_empty() => {
+                *value = serde_json::Value::Array(Vec::new());
+            }
+            _ => {
+                return Err(format!(
+                    "details.{field} 必须是数组；没有就写 []，不要写空字符串或单个值"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 从规范化后的 details 读出来（页面 action-act 和确认卡 act 共用）。
@@ -354,5 +382,73 @@ fn receipt_view(receipt: &team::WriteReceipt) -> TeamReceiptView {
         role_id: receipt.role_id.clone(),
         version: receipt.version,
         created_at: receipt.created_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn raw_details() -> serde_json::Value {
+        json!({
+            "requestId": "req-1",
+            "name": "小禾",
+            "summary": "查竞品定价",
+            "responsible": "负责公开定价的核对",
+            "how": "先找一手页面",
+            "selfCheck": "每个价格带来源",
+            "notDo": "不编造价格",
+            "originalWords": "招一个帮我查竞品定价的人"
+        })
+    }
+
+    #[test]
+    fn empty_string_array_fields_become_empty_arrays() {
+        let mut details = raw_details();
+        details["skills"] = json!("");
+        details["knowledge"] = json!("");
+
+        let normalized = normalize_details(&details).expect("空字符串应当归一成空数组");
+
+        assert_eq!(normalized["skills"], json!([]));
+        assert_eq!(normalized["knowledge"], json!([]));
+        assert_eq!(normalized["responsible"], json!("负责公开定价的核对"));
+    }
+
+    #[test]
+    fn real_arrays_are_kept() {
+        let mut details = raw_details();
+        details["skills"] = json!(["web"]);
+        details["knowledge"] = json!([{ "materialId": "material-1", "mode": "look" }]);
+
+        let normalized = normalize_details(&details).expect("真数组应当原样保留");
+
+        assert_eq!(normalized["skills"], json!(["web"]));
+        assert_eq!(
+            normalized["knowledge"],
+            json!([{ "materialId": "material-1", "mode": "look" }])
+        );
+    }
+
+    #[test]
+    fn non_empty_string_array_fields_are_rejected() {
+        let mut details = raw_details();
+        details["skills"] = json!("web");
+
+        let error = normalize_details(&details).expect_err("单个字符串应当被拒绝");
+
+        assert!(error.contains("skills"), "错误要指出字段：{error}");
+        assert!(error.contains("数组"), "错误要说清要数组：{error}");
+    }
+
+    #[test]
+    fn wrong_typed_array_fields_are_rejected_not_dropped() {
+        let mut details = raw_details();
+        details["knowledge"] = json!(42);
+
+        let error = normalize_details(&details).expect_err("数字应当被拒绝");
+
+        assert!(error.contains("knowledge"), "错误要指出字段：{error}");
     }
 }
