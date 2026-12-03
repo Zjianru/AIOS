@@ -312,8 +312,7 @@ async fn onboarding_card_does_not_show_empty_placeholders() {
         .collect();
     assert!(
         values.iter().all(|value| !value.contains("（空）")),
-        "卡片不写「（空）」：{:?}",
-        values
+        "卡片不写「（空）」：{values:?}"
     );
     assert!(
         described
