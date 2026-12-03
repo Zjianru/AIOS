@@ -3160,10 +3160,13 @@ pub struct SkillFileReadView {
 /// - 69：团队页首次接内核——team-read（名册；带 roleId 读一个角色的当前版/版本链，
 ///   带 projectId 只看项目专属）、team-action（入职写第 1 版；同一请求号幂等）和
 ///   team/changed 事件（只带改了的 roleId）。只增，旧页忽略；69 还含后续角色/流程/能力
-///   命令（同一 69 里只追加，不重复升号）。69 内只增：TeamRoleView 加入职日/履历/手上的事/
+///   命令（同一 69 里只追加，不重复升号）。流程页接内核：flow-read / flow-check / flow-action、
+///   flows/changed（只带 flowId）和 flow_create/flow_save/flow_archive/flow_restore/
+///   flow_replace_role/flow_apply_fixes 六个登记动作；abilities/changed 和 skill/changed 并行发（只增）。
+///   69 内只增：TeamRoleView 加入职日/履历/手上的事/
 ///   计数/用不了的技能（TeamRoleWorkView、TeamRoleStatsView、TeamSkillProblemView），
 ///   TeamRecentView 加交付摘要，TeamExperienceView 加来源任务标题，TeamActionRequest 加
-///   decidedBy（改版是谁定的）和 update/set-status 的新动作。
+///   decidedBy（改版是谁定的）和 update/set-status 的新动作；SkillRowView/SkillReadView 加 heldBy。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
@@ -4318,6 +4321,9 @@ pub struct FlowCheckResponse {
     pub values: Vec<FlowValueView>,
     pub errors: Vec<FlowCheckIssueView>,
     pub infos: Vec<FlowCheckIssueView>,
+    /// 一键补全部之后的图；没有可补的不带。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_graph: Option<FlowGraphView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

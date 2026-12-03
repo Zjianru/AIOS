@@ -7,4 +7,8 @@ export type FlowCheckResponse = {
 /**
  * 重算过线路的图；页面照着画，不自算。
  */
-graph: FlowGraphView, values: Array<FlowValueView>, errors: Array<FlowCheckIssueView>, infos: Array<FlowCheckIssueView>, };
+graph: FlowGraphView, values: Array<FlowValueView>, errors: Array<FlowCheckIssueView>, infos: Array<FlowCheckIssueView>,
+/**
+ * 一键补全部之后的图；没有可补的不带。
+ */
+fixedGraph?: FlowGraphView | null, };

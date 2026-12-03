@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
-import { listBuiltinFlows, listFlowIndex } from '@/data/api';
 import { subscribeRootFrames } from '@/data/liveRoot';
 import { setPendingDraft } from '@/lib/pendingDraft';
 import {
@@ -24,9 +23,7 @@ import type { SkillCopyView } from '@/data/generated/SkillCopyView';
 import type { SkillReadView } from '@/data/generated/SkillReadView';
 import type { SkillUseView } from '@/data/generated/SkillUseView';
 import type { SkillRowView } from '@/data/generated/SkillRowView';
-import type { BuiltinFlow, FlowIndexEntry } from '@/data/fixtures/abilities';
 import { dayLabelOf } from '@/lib/numbers';
-import { FlowEditor } from './FlowEditor';
 import { cn } from '@/lib/utils';
 
 type SkillTab = 'overview' | 'files' | 'versions';
@@ -100,61 +97,8 @@ function SkillRow({ skill }: { skill: SkillRowView }) {
   );
 }
 
-function FlowRow({ flow }: { flow: FlowIndexEntry }) {
-  return (
-    <button
-      type="button"
-      onClick={() => go('flow:' + flow.id)}
-      className="flex w-full items-center gap-3 border-b border-line px-4 py-2.5 text-left transition-colors last:border-b-0 hover:bg-hover"
-    >
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="truncate text-3 text-ink">{flow.name}</span>
-          <span className="shrink-0 rounded-badge border border-line px-1 py-[1px] text-1 text-ink-3">{flow.version}</span>
-          <span className="shrink-0 rounded-badge border border-line px-1 py-[1px] text-1 text-ink-3">{flow.source}</span>
-        </div>
-        <div className="mt-0.5 truncate text-1 text-ink-3">
-          用过 {flow.usedTimes} 次
-          {flow.projectName ? ' · 最近用在 ' + flow.projectName : ''}
-        </div>
-      </div>
-      <span className="flex shrink-0 items-center gap-1 text-2 text-ink-3">
-        打开
-        <ChevronRight className="size-3.5" />
-      </span>
-    </button>
-  );
-}
-
-function BuiltinFlowCard({ flow }: { flow: BuiltinFlow }) {
-  return (
-    <div className="rounded-card border border-line bg-pane/40 p-3">
-      <div className="flex items-center gap-2">
-        <span className="rounded-full bg-hover px-2 py-[1px] text-1 text-ink-2">{flow.tier}</span>
-        <span className="truncate text-3 text-ink">{flow.name}</span>
-      </div>
-      <p className="mt-1 text-1 leading-4 text-ink-3">{flow.description}</p>
-      <div className="mt-1.5 flex flex-wrap items-center gap-1 text-1 text-ink-2">
-        {flow.steps.map((step, index) => (
-          <span key={step} className="flex items-center gap-1">
-            <span>{step}</span>
-            {index < flow.steps.length - 1 ? <span className="text-ink-3">→</span> : null}
-          </span>
-        ))}
-      </div>
-      <div className="mt-2 flex items-center gap-2">
-        <span className="rounded-btn border border-line px-2 py-[2px] text-1 text-ink-3" title="内置流程只读">
-          只读
-        </span>
-      </div>
-    </div>
-  );
-}
-
 function AbilityLibrary() {
   const [skills, setSkills] = useState<SkillRowView[] | null>(null);
-  const [flows, setFlows] = useState<FlowIndexEntry[] | null>(null);
-  const [builtin, setBuiltin] = useState<BuiltinFlow[] | null>(null);
   const [pendingImport, setPendingImport] = useState<SkillImportView | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -169,16 +113,9 @@ function AbilityLibrary() {
   useEffect(() => {
     let alive = true;
     void (async () => {
-      const [skillRows, flowList, builtinList, importResponse] = await Promise.all([
-        skillList(),
-        listFlowIndex(),
-        listBuiltinFlows(),
-        skillImportRead(),
-      ]);
+      const [skillRows, importResponse] = await Promise.all([skillList(), skillImportRead()]);
       if (!alive) return;
       setSkills(skillRows.skills);
-      setFlows(flowList);
-      setBuiltin(builtinList);
       setPendingImport(importResponse.preview ?? null);
     })();
     return () => {
@@ -235,36 +172,6 @@ function AbilityLibrary() {
           </div>
         </section>
 
-        <section className="mt-6" data-builtin-flows="true">
-          <h2 className="flex items-center gap-2 text-3 font-medium text-ink">
-            <ChevronRight className="size-3.5 rotate-90 text-ink-3" />
-            内置流程
-            <span className="brand-type text-2 font-normal text-ink-3">{builtin ? builtin.length : 0}</span>
-            <span className="ml-1 text-1 font-normal text-ink-3">
-              样例流程：直接做完 / 普通 / 有人验 · 只读
-            </span>
-          </h2>
-          <div className="mt-2 grid gap-2 sm:grid-cols-3">
-            {(builtin ?? []).map((flow) => (
-              <BuiltinFlowCard key={flow.id} flow={flow} />
-            ))}
-          </div>
-        </section>
-
-        <section className="mt-4" data-flow-group="true">
-          <h2 className="flex items-center gap-2 text-3 font-medium text-ink">
-            <ChevronRight className="size-3.5 rotate-90 text-ink-3" />
-            流程
-            <span className="brand-type text-2 font-normal text-ink-3">{flows ? flows.length : 0}</span>
-            <span className="ml-1 text-1 font-normal text-ink-3">一类事固定怎么做；点一条打开编辑器</span>
-          </h2>
-          <div className="mt-2 overflow-hidden rounded-card border border-line bg-pane/40">
-            {(flows ?? []).map((flow) => (
-              <FlowRow key={flow.id} flow={flow} />
-            ))}
-            {flows && flows.length === 0 ? <div className="px-4 py-3 text-2 text-ink-3">还没有流程。</div> : null}
-          </div>
-        </section>
       </div>
     </div>
   );
@@ -1156,7 +1063,6 @@ function SkillDetail({ skillId }: { skillId: string }) {
 
 export function AbilityScene() {
   const route = useRouteStore((state) => state.route);
-  if (route.kind === 'flow') return <FlowEditor key={route.id} flowId={route.id} />;
   if (route.kind === 'ability' && route.id) return <SkillDetail skillId={route.id} />;
   return <AbilityLibrary />;
 }

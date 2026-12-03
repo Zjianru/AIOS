@@ -107,6 +107,8 @@ export interface FixtureOptions {
   t1102Trial?: boolean;
   /// T110.3：员工档案六页（profile：派一件再试岗重做；revise：Kind 出改档卡）。
   t1103?: 'profile' | 'revise';
+  /// T110.4：流程页。seed = 预置一张内容运营（v1）；kind = 假模型出 flow_save 改图卡。
+  t1104?: 'seed' | 'kind';
   /// 单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
   t123SettingsCard?: boolean;
   /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。

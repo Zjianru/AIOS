@@ -771,9 +771,8 @@ pub fn checks(graph: &FlowGraph) -> FlowCheck {
 
         if node.kind == FlowNodeKind::Start
             && node.start == Some(FlowStartMode::Cron)
-            && node.schedule.is_some()
+            && let Some(schedule) = node.schedule.as_ref()
         {
-            let schedule = node.schedule.as_ref().expect("schedule");
             let missing_time = if schedule.freq == FlowFreq::Cron {
                 schedule.cron.trim().is_empty()
             } else {
@@ -1062,10 +1061,10 @@ pub fn fix_issue(graph: &FlowGraph, issue: &FlowIssue) -> FlowGraph {
             }
         }
         FlowFix::SetScheduleTz { node } => {
-            if let Some(found) = next.nodes.iter_mut().find(|item| &item.id == node) {
-                if let Some(schedule) = found.schedule.as_mut() {
-                    schedule.tz = "Asia/Shanghai".to_owned();
-                }
+            if let Some(found) = next.nodes.iter_mut().find(|item| &item.id == node)
+                && let Some(schedule) = found.schedule.as_mut()
+            {
+                schedule.tz = "Asia/Shanghai".to_owned();
             }
         }
         FlowFix::SetScheduleDaily { node } => {
@@ -1085,17 +1084,17 @@ pub fn fix_issue(graph: &FlowGraph, issue: &FlowIssue) -> FlowGraph {
             }
         }
         FlowFix::SetOutcomeMax { node, outcome, max } => {
-            if let Some(found) = next.nodes.iter_mut().find(|item| &item.id == node) {
-                if let Some(item) = found.outcomes.iter_mut().find(|item| &item.id == outcome) {
-                    item.max = Some(*max);
-                }
+            if let Some(found) = next.nodes.iter_mut().find(|item| &item.id == node)
+                && let Some(item) = found.outcomes.iter_mut().find(|item| &item.id == outcome)
+            {
+                item.max = Some(*max);
             }
         }
         FlowFix::SetLoopMax { node, max } => {
-            if let Some(found) = next.nodes.iter_mut().find(|item| &item.id == node) {
-                if let Some(loop_) = found.loop_.as_mut() {
-                    loop_.max = Some(*max);
-                }
+            if let Some(found) = next.nodes.iter_mut().find(|item| &item.id == node)
+                && let Some(loop_) = found.loop_.as_mut()
+            {
+                loop_.max = Some(*max);
             }
         }
         FlowFix::SetJoin { node, join } => {
@@ -1364,10 +1363,10 @@ fn insert_node_on_edge(graph: &mut FlowGraph, edge_id: &str, node: FlowNode) -> 
 }
 
 fn ensure_line(graph: &mut FlowGraph, node_id: &str, line_id: &str) {
-    if let Some(node) = graph.nodes.iter_mut().find(|node| node.id == node_id) {
-        if !node.lines.iter().any(|id| id == line_id) {
-            node.lines.push(line_id.to_owned());
-        }
+    if let Some(node) = graph.nodes.iter_mut().find(|node| node.id == node_id)
+        && !node.lines.iter().any(|id| id == line_id)
+    {
+        node.lines.push(line_id.to_owned());
     }
 }
 

@@ -144,6 +144,12 @@ export async function startKernelFixture(
   options: FixtureOptions = {},
 ): Promise<KernelFixture> {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'aios-t007-'));
+  if (options.t1104) {
+    await copyFile(
+      path.join(FIXTURE_DIR, 't1104-flows.sqlite'),
+      path.join(dataDir, 'flows.sqlite'),
+    );
+  }
   if (options.t064Calendar) {
     await seedT064Calendar(dataDir);
   }

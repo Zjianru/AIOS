@@ -67,11 +67,18 @@ pub(crate) fn check(request: FlowCheckRequest) -> Result<FlowCheckResponse, Serv
         .iter()
         .map(|issue| check_issue(&graph, issue))
         .collect::<Result<Vec<_>, _>>()?;
+    let fixed = fix_all(&graph);
+    let fixed_graph = if serde_json::to_value(&fixed).ok() == serde_json::to_value(&graph).ok() {
+        None
+    } else {
+        Some(graph_view(&fixed)?)
+    };
     Ok(FlowCheckResponse {
         graph: graph_view(&derived)?,
         values: values_view(&values)?,
         errors,
         infos,
+        fixed_graph,
     })
 }
 
@@ -96,10 +103,11 @@ pub(crate) fn action(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| ServiceError::FlowUnavailable("新建流程要写名字".to_owned()))?;
-            let graph = match request.graph.as_ref() {
+            let mut graph = match request.graph.as_ref() {
                 Some(view) => graph_from_view(view)?,
                 None => starter_graph(),
             };
+            without_positions(&mut graph);
             let source_kind = match request.source_kind.as_deref() {
                 None | Some("") | Some("user") => FlowSourceKind::User,
                 Some("builtin") => FlowSourceKind::Builtin,
@@ -157,15 +165,19 @@ pub(crate) fn action(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned);
+            let mut graph = graph_from_view(graph)?;
+            without_positions(&mut graph);
             let receipt = save(
                 &store,
                 request_id,
                 flow_id,
                 expected,
-                name,
-                graph_from_view(graph)?,
-                note.clone(),
-                decided_by,
+                FlowUpdate {
+                    name,
+                    graph,
+                    note: note.clone(),
+                    decided_by,
+                },
             )?;
             FlowActionResponse {
                 flow_id: receipt.flow_id.clone(),
@@ -229,10 +241,12 @@ pub(crate) fn action(
                 request_id,
                 flow_id,
                 expected,
-                None,
-                graph,
-                format!("换角色：{from} → {to}"),
-                DecidedBy::User,
+                FlowUpdate {
+                    name: None,
+                    graph,
+                    note: format!("换角色：{from} → {to}"),
+                    decided_by: DecidedBy::User,
+                },
             )?;
             FlowActionResponse {
                 flow_id: receipt.flow_id.clone(),
@@ -264,10 +278,12 @@ pub(crate) fn action(
                 request_id,
                 flow_id,
                 expected,
-                None,
-                graph,
-                "按建议补上".to_owned(),
-                DecidedBy::User,
+                FlowUpdate {
+                    name: None,
+                    graph,
+                    note: "按建议补上".to_owned(),
+                    decided_by: DecidedBy::User,
+                },
             )?;
             FlowActionResponse {
                 flow_id: receipt.flow_id.clone(),
@@ -320,22 +336,14 @@ fn save(
     request_id: &str,
     flow_id: &str,
     expected: u32,
-    name: Option<String>,
-    graph: flows::FlowGraph,
-    note: String,
-    decided_by: DecidedBy,
+    update: FlowUpdate,
 ) -> Result<flows::WriteReceipt, ServiceError> {
     store
         .save(
             request_id,
             flow_id,
             expected,
-            FlowUpdate {
-                name,
-                graph,
-                note,
-                decided_by,
-            },
+            update,
             crate::projects::now_ms(),
         )
         .map_err(flow_error)
@@ -494,6 +502,13 @@ fn graph_view(graph: &flows::FlowGraph) -> Result<FlowGraphView, ServiceError> {
             .map_err(|error| ServiceError::FlowUnavailable(format!("图没法序列化：{error}")))?,
     )
     .map_err(|error| ServiceError::FlowUnavailable(format!("图没法转成协议：{error}")))
+}
+
+/// 位置只在本机：写进版本前去掉。
+fn without_positions(graph: &mut flows::FlowGraph) {
+    for node in &mut graph.nodes {
+        node.position = None;
+    }
 }
 
 fn graph_from_view(view: &FlowGraphView) -> Result<flows::FlowGraph, ServiceError> {

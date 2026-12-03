@@ -112,6 +112,11 @@ export function t057RouteFile(options: FixtureOptions): string | null {
 
 
 /** T110.3：员工档案六页的回放路由（Kind 派活/试岗重做或出改档卡）。 */
+export function t1104RouteFile(options: FixtureOptions): string | null {
+  if (options.t1104 === 'kind') return 't1104-routes-kind.json';
+  return null;
+}
+
 export function t1103RouteFile(options: FixtureOptions): string | null {
   if (options.t1103 === 'revise') return 't1103-routes-revise.json';
   if (options.t1103 === 'profile') return 't1103-routes.json';

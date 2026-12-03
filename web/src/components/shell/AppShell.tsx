@@ -19,6 +19,7 @@ import { markRoutePainted, markRouteStart } from '@/lib/perf';
 
 import { KindScene } from '@/pages/kind/KindScene';
 import { AbilityScene } from '@/pages/ability/AbilityScene';
+import { FlowsScene } from '@/pages/flow/FlowsScene';
 import { NowScene } from '@/pages/now/NowScene';
 import { WorkScene } from '@/pages/work/WorkScene';
 import { ProjectScene } from '@/pages/project/ProjectScene';
@@ -80,7 +81,8 @@ export function AppShell() {
       scene !== 'memory' &&
       scene !== 'monitor' &&
       scene !== 'project' &&
-      scene !== 'team'
+      scene !== 'team' &&
+      scene !== 'flow'
     ) {
       go('now');
     }
@@ -103,6 +105,7 @@ export function AppShell() {
     (paneId: string) => {
       if (scene === 'kind') return <KindScene pane={paneId} />;
       if (scene === 'ability') return <AbilityScene />;
+      if (scene === 'flow') return <FlowsScene />;
       if (scene === 'now') return <NowScene />;
       if (scene === 'work') return <WorkScene pane={paneId} />;
       if (scene === 'project' && route.kind === 'project') return <ProjectScene pane={paneId} />;

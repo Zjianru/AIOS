@@ -490,7 +490,7 @@ fn fix_all_clears_a_small_broken_flow() {
     );
     let fixed = fix_all(&g);
     let left = checks(&fixed).errors;
-    assert!(left.is_empty(), "一键补后还有：{:?}", left);
+    assert!(left.is_empty(), "一键补后还有：{left:?}");
 }
 
 #[test]
