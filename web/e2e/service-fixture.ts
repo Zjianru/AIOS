@@ -90,6 +90,90 @@ function replayText(
   };
 }
 
+/** T110.9：Kind 分享 / 还没连上 / 提炼的回放脚本。 */
+function t1109Script(scenario: NonNullable<FixtureOptions['t1109']>): string {
+  const rows: Record<string, unknown>[] = [];
+  const base = 1795200000000;
+  let seq = 1;
+  const call = (turn: number, step: number, id: string, name: string, args: unknown) => {
+    rows.push(replayToolCall(seq, turn, step, id, name, JSON.stringify(args), base + seq * 10));
+    seq += 1;
+  };
+  const text = (turn: number, step: number, value: string) => {
+    rows.push(replayText(seq, turn, step, value, base + seq * 10));
+    seq += 1;
+  };
+  if (scenario === 'export') {
+    call(1, 1, 'call-t1109-export-skill', 'skill', { name: 'aios-flows' });
+    call(1, 2, 'call-t1109-export-card', 'propose_action', {
+      title: '把内容运营导出给同事',
+      brief: '导出成一个 .aios，存到 ~/Downloads；key、权限、知识不带。点了才写。',
+      options: [
+        {
+          id: 'export',
+          action: 'share_export',
+          label: '导出',
+          details: {
+            requestId: 'req-t1109-export',
+            items: [{ kind: 'flow', id: 'flow-t1106-demo' }],
+          },
+        },
+      ],
+    });
+    text(1, 3, '导出卡在下面：写什么、带什么、不带什么都由程序填；点了才存文件。');
+  } else if (scenario === 'import') {
+    call(1, 1, 'call-t1109-import-skill', 'skill', { name: 'aios-flows' });
+    call(1, 2, 'call-t1109-import-card', 'propose_action', {
+      title: '导入你放进来的 .aios',
+      brief: '先看预览：带了什么、同名怎么办、缺什么；点了才写。',
+      options: [
+        {
+          id: 'import',
+          action: 'share_import',
+          label: '导入（同名另存一份）',
+          details: { requestId: 'req-t1109-import', mode: 'copy' },
+        },
+      ],
+    });
+    text(1, 3, '预览卡在下面；和页面选文件后的预览是同一份。');
+  } else if (scenario === 'missing') {
+    call(1, 1, 'call-t1109-missing-skill', 'skill', { name: 'aios-guide' });
+    text(
+      1,
+      2,
+      '缺角色：入职或换人；缺技能：技能导入；连接或 key：去 设置 › 模型与连接 自己填，我不碰 key。',
+    );
+  } else {
+    call(1, 1, 'call-t1109-distil-skill', 'skill', { name: 'aios-flows' });
+    call(1, 2, 'call-t1109-distil-question', 'ask_user_question', {
+      questions: [
+        {
+          id: 'pick',
+          header: '挑一件',
+          question: '台账里做过不止一次的有这两件，要提炼哪一件？',
+          options: [
+            { label: '收集竞品定价', description: '做过 3 次' },
+            { label: '发布内容', description: '做过 2 次' },
+          ],
+        },
+      ],
+    });
+    call(1, 3, 'call-t1109-distil-card', 'propose_action', {
+      title: '从「收集竞品定价」起草新流程',
+      brief: '按每次一样的部分起草；拿不准的标出来问你。点了才新建草稿。',
+      options: [
+        {
+          id: 'create',
+          action: 'flow_create',
+          label: '新建草稿',
+          details: { requestId: 'req-t1109-distil', name: '从做过的事提炼的流程' },
+        },
+      ],
+    });
+    text(1, 4, '挑好了：按这件做过的步骤起草，卡上是新建草稿。');
+  }
+  return rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10);
+}
 
 /** 用 /connect 换到的 cookie 调 /api（e2e 不再带 query token）。 */
 export async function apiPost(
@@ -712,6 +796,10 @@ export async function startKernelFixture(
       replayFile,
       rows.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) + String.fromCharCode(10),
     );
+  }
+  if (options.t1109) {
+    replayFile = path.join(dataDir, 'replay-t1109-' + options.t1109 + '.jsonl');
+    await writeFile(replayFile, t1109Script(options.t1109));
   }
   const replay = startReplay(options, replayFile);
   const replayUrl = await replay.url;
