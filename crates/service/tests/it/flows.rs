@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use service::{
-    Call, FlowActionRequest, FlowCheckRequest, FlowGraphView, FlowReadRequest, Response, RootHost,
+    ActionActRequest, ActionDescribeRequest, Call, FlowActionRequest, FlowCheckRequest,
+    FlowGraphView, FlowReadRequest, Response, RootHost,
 };
 use tempfile::tempdir;
 
@@ -369,4 +370,65 @@ async fn flow_action_requires_request_id_and_a_name() {
         host.dispatch(Call::FlowAction(no_name)).await.is_err(),
         "没名字要拒绝"
     );
+}
+
+#[tokio::test]
+async fn registered_flow_save_action_writes_the_same_new_version() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut options = crate::common::options(&data);
+    options.actions = std::sync::Arc::new(service::ActionRegistry::settings(data.clone(), None));
+    let host = RootHost::open(options, 1_000).await;
+    let created = host
+        .dispatch(action(json!({
+            "method": "flow-action",
+            "action": "create",
+            "requestId": "req-action-create",
+            "name": "行动型流程"
+        })))
+        .await
+        .unwrap();
+    let Response::FlowAction(created) = created else {
+        panic!("flow-action 没回 FlowAction");
+    };
+    let details = json!({
+        "requestId": "req-action-save",
+        "flowId": created.flow_id,
+        "expectedVersion": 1,
+        "name": "行动型流程",
+        "note": "加了一步收集",
+        "decidedBy": "kind-approved",
+        "graph": two_step_graph()
+    });
+    let described = host
+        .dispatch(Call::ActionDescribe(ActionDescribeRequest {
+            action: "flow_save".to_owned(),
+            details: details.clone(),
+        }))
+        .await
+        .unwrap();
+    let Response::ActionDescribe(described) = described else {
+        panic!("action-describe 没回 ActionDescribe");
+    };
+    assert!(
+        described
+            .facts
+            .iter()
+            .any(|fact| fact.name == "版本" && fact.value.contains("第 1 版 → 第 2 版")),
+        "卡上由程序填版本：{:?}",
+        described.facts
+    );
+
+    let acted = host
+        .dispatch(Call::ActionAct(ActionActRequest {
+            action: "flow_save".to_owned(),
+            details,
+        }))
+        .await
+        .unwrap();
+    let Response::ActionAct(acted) = acted else {
+        panic!("action-act 没回 ActionAct");
+    };
+    assert_eq!(acted.data["version"], 2);
+    assert_eq!(acted.data["receipt"]["requestId"], "req-action-save");
 }

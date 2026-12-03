@@ -1267,6 +1267,39 @@ mod tests {
     }
 
     #[test]
+    fn flow_topic_reads_the_same_store_as_the_flow_page() {
+        let data = tempfile::tempdir().unwrap();
+        let store = flows::FlowStore::open(data.path().join(flows::FLOWS_DB_FILE)).unwrap();
+        let receipt = store
+            .create(
+                "req-flow-query",
+                flows::NewFlow {
+                    name: "核对定价".to_owned(),
+                    source_kind: flows::FlowSourceKind::User,
+                    source: "你建的".to_owned(),
+                    graph: flows::starter_graph(),
+                },
+                1_000,
+            )
+            .unwrap();
+        let tool = QueryTool::new(data.path(), None);
+        let list = tool.flow(None).unwrap();
+        let rows = list["flows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "核对定价");
+        assert_eq!(rows[0]["version"], 1);
+        let one = tool.flow(Some(&receipt.flow_id)).unwrap();
+        assert_eq!(one["flow"]["id"], receipt.flow_id);
+        assert_eq!(one["flow"]["values"].as_array().unwrap().len(), 1);
+        assert!(
+            one["flow"]["checks"]["errors"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn team_topic_reads_the_same_store_as_the_team_page() {
         let data = tempfile::tempdir().unwrap();
         let store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
