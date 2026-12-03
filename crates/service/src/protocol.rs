@@ -1488,13 +1488,23 @@ pub struct ScreenPermissionResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PackageStatusView {
     pub id: String,
+    /// 清单里的展示字段（协议 68 只增；旧页忽略）。
+    #[serde(default)]
+    pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub license: String,
     /// not-installed | downloading | verifying | installed | failed
     pub state: String,
     #[serde(rename = "doneBytes", default)]
     pub done_bytes: u64,
     #[serde(rename = "totalBytes", default)]
     pub total_bytes: u64,
+    /// 装好后占的字节数（tgz 按解开后算）。
+    #[serde(rename = "unpackedBytes", default)]
+    pub unpacked_bytes: u64,
     #[serde(
         rename = "installedAt",
         default,
@@ -3094,10 +3104,13 @@ pub struct SkillFileReadView {
 /// - 67：压缩后上下文——compaction/summary 加 context（used/window/compactAt/maxOutput/
 ///   estimated/blocks/sections，只增可选字段；旧页/旧日志忽略，页面等压缩后第一条
 ///   assistant/message）。
+/// - 68：包状态推送——package/status 事件（seq=0，data 是 PackageStatusView；下载进度、
+///   核对中、已装、失败都推，设置页的预览插件包行直接用它更新）；PackageStatusView 加
+///   name/source/license/unpackedBytes（只增字段，旧页忽略）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 67;
+pub const PROTOCOL_VERSION: u64 = 68;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

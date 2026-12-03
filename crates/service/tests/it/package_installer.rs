@@ -20,7 +20,10 @@ async fn package_status_lists_the_pinned_ocr_package_and_uninstall_rejects_unkno
         .expect("OCR 包在清单里");
     assert_eq!(ocr.state, "not-installed");
     assert!(ocr.version.contains("28fe5895"));
-    assert_eq!(ocr.total_bytes, 0);
+    assert_eq!(ocr.total_bytes, 9_880_512 + 21_159_378 + 74_947);
+    assert_eq!(ocr.unpacked_bytes, ocr.total_bytes);
+    assert!(ocr.name.contains("OCR"));
+    assert_eq!(ocr.license, "Apache-2.0");
     let error = host
         .dispatch(Call::PackageUninstall(service::PackageUninstallRequest {
             id: "evil".to_owned(),
@@ -48,7 +51,7 @@ async fn package_status_maps_downloading_verifying_installed_and_failed() {
                 }
             }
             _ => {
-                let tmp = root.join("tmp");
+                let tmp = installer.package_root(&spec.id).join("tmp");
                 std::fs::create_dir_all(&tmp).unwrap();
                 std::fs::write(tmp.join("status.json"), state.to_string()).unwrap();
             }
@@ -99,4 +102,39 @@ async fn package_status_maps_downloading_verifying_installed_and_failed() {
     let failed = status_of(failed_dir.path()).await;
     assert_eq!(failed.state, "failed");
     assert_eq!(failed.reason.as_deref(), Some("sha256 不符"));
+}
+
+#[tokio::test]
+async fn package_uninstall_pushes_status_with_manifest_fields() {
+    let data = tempfile::tempdir().unwrap();
+    let host: RootHost = crate::common::open(crate::common::options(data.path())).await;
+    let mut events = host.subscribe_events();
+    let response = host
+        .dispatch(Call::PackageUninstall(service::PackageUninstallRequest {
+            id: "office-preview".to_owned(),
+        }))
+        .await
+        .expect("卸载");
+    let service::Response::PackageUninstall(response) = response else {
+        panic!("not PackageUninstall");
+    };
+    assert!(!response.removed, "本来就没装");
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("事件");
+            if event.event_type == "package/status" {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("等 package/status 推送");
+    assert_eq!(event.seq, 0);
+    assert_eq!(event.data["id"], "office-preview");
+    assert_eq!(event.data["state"], "not-installed");
+    assert_eq!(event.data["name"], "Office 预览插件包");
+    assert_eq!(event.data["license"], "MPL-2.0 + OFL-1.1");
+    assert_eq!(event.data["unpackedBytes"], 168_835_719_u64);
+    assert_eq!(event.data["totalBytes"], 75_223_913_u64);
+    host.shutdown().await;
 }

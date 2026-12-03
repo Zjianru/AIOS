@@ -3,8 +3,16 @@
 /**
  * 包状态（没装/下载/核对/已装/失败）；设置页和安装卡读同一份。
  */
-export type PackageStatusView = { id: string, version: string,
+export type PackageStatusView = { id: string,
+/**
+ * 清单里的展示字段（协议 68 只增；旧页忽略）。
+ */
+name: string, version: string, source: string, license: string,
 /**
  * not-installed | downloading | verifying | installed | failed
  */
-state: string, doneBytes: number, totalBytes: number, installedAt?: number | null, reason?: string | null, };
+state: string, doneBytes: number, totalBytes: number,
+/**
+ * 装好后占的字节数（tgz 按解开后算）。
+ */
+unpackedBytes: number, installedAt?: number | null, reason?: string | null, };

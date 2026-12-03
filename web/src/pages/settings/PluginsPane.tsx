@@ -7,14 +7,128 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
+import { go } from '@/app/navigate';
 import { Switch } from '@/components/ui/switch';
-import { pluginList, pluginSet, ServiceHttpError, type PluginView } from '@/data/service';
-import { useSettingsChanged } from '@/data/settingsEvents';
+import { pluginList, pluginSet, ServiceHttpError, packageStatus, packageUninstall, type PluginView } from '@/data/service';
+import type { PackageStatusView } from '@/data/generated/PackageStatusView';
+import { usePackageStatusChanged, useSettingsChanged } from '@/data/settingsEvents';
 
 function reasonOf(error: unknown): string {
   if (error instanceof ServiceHttpError && error.detail) return error.detail;
-  if (error instanceof Error && error.message) return error.message;
+  if (error instanceof Error) return error.message;
   return '连不上内核';
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return '—';
+  if (bytes < 1024) return bytes + ' B';
+  const mib = bytes / 1_048_576;
+  if (mib >= 1) return mib.toFixed(1) + ' MiB';
+  return (bytes / 1024).toFixed(0) + ' KB';
+}
+
+const PACK_ID = 'office-preview';
+
+/** Office 卡下面的预览插件包一行：状态、进度、来源/许可证、让 Kind 装、卸载。 */
+function PackRow({ on }: { on: boolean }) {
+  const [pkg, setPkg] = useState<PackageStatusView | null>(null);
+  const [uninstalling, setUninstalling] = useState(false);
+  const load = useCallback(async () => {
+    try {
+      const response = await packageStatus();
+      setPkg(response.packages.find((item) => item.id === PACK_ID) ?? null);
+    } catch {
+      // 读不到包状态按没装显示，不阻塞设置页。
+      setPkg(null);
+    }
+  }, []);
+  const apply = useCallback((status: PackageStatusView) => {
+    if (status.id === PACK_ID) setPkg(status);
+  }, []);
+  useEffect(() => { void load(); }, [load]);
+  usePackageStatusChanged(apply);
+
+  const phase = pkg?.state ?? 'not-installed';
+  const busy = phase === 'downloading' || phase === 'verifying';
+  const total = pkg?.totalBytes ?? 0;
+  const done = pkg?.doneBytes ?? 0;
+  const downloadText = formatBytes(total);
+  const diskText = formatBytes(pkg?.unpackedBytes ?? 0);
+  const status =
+    phase === 'downloading'
+      ? '正在下载 ' + formatBytes(done) + ' / ' + formatBytes(total)
+      : phase === 'verifying'
+        ? '下载完了，正在核对引擎和字体…'
+        : phase === 'installed'
+          ? '已装' +
+            (pkg?.installedAt ? '（' + new Date(pkg.installedAt * 1000).toLocaleString('zh-CN') + '）' : '') +
+            ' · 核对过 · Office 文件照原样预览，生成的表格出图自检'
+          : phase === 'failed'
+            ? '没装上：' + (pkg?.reason ?? '下载或核对失败') + '。这次没留半包，可以再试'
+            : '没装：Office 文件没有保真预览，写任务生成的表格也不做视觉自检。下载约 ' +
+              downloadText +
+              '，装好占约 ' +
+              diskText +
+              '，点了才下载';
+  const tone = phase === 'installed' ? 'var(--done)' : busy ? 'var(--run)' : phase === 'failed' ? 'var(--fail)' : 'var(--line-2)';
+
+  return (
+    <div className={on ? 'flex items-center gap-3 border-t border-line px-4 py-3' : 'flex items-center gap-3 border-t border-line px-4 py-3 opacity-60'} data-kind="office-pack" data-phase={phase}>
+      <span className="block size-2 shrink-0 rounded-full" style={{ backgroundColor: tone }} />
+      <div className="min-w-0">
+        <div className="text-3 text-ink">
+          预览插件包
+          <span className="ml-2 text-2 text-ink-3">{pkg?.version ?? ''}</span>
+        </div>
+        <div className="mt-0.5 text-1 leading-4 text-ink-3" data-kind="office-pack-status">{status}</div>
+        {phase === 'downloading' ? (
+          <div className="mt-1.5 h-1 w-56 overflow-hidden rounded-full bg-hover">
+            <div className="h-full rounded-full bg-[var(--run)] transition-[width]" style={{ width: Math.round((done / Math.max(1, total)) * 100) + '%' }} />
+          </div>
+        ) : null}
+        <div className="mt-1 text-1 leading-4 text-ink-3" data-kind="office-pack-source">
+          {pkg?.source ? '来源：' + pkg.source + '（' + (pkg.license ?? '') + '）' : '来源和许可证随清单内置'}
+        </div>
+      </div>
+      <div className="ml-auto shrink-0">
+        {phase === 'not-installed' || phase === 'failed' ? (
+          <button
+            type="button"
+            disabled={!on}
+            onClick={() => {
+              go('kind');
+              toast('到和 Kind 的对话里说「装一下 Office 预览插件包」', { description: '它会出安装卡；点了才下载。' });
+            }}
+            className="rounded-btn border border-line-2 px-2.5 py-1 text-2 text-ink-2 transition-colors enabled:hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50"
+            data-kind="office-pack-ask"
+          >
+            让 Kind 装
+          </button>
+        ) : phase === 'installed' ? (
+          <button
+            type="button"
+            disabled={uninstalling}
+            onClick={() => {
+              setUninstalling(true);
+              void packageUninstall({ id: PACK_ID })
+                .then((response) => {
+                  toast(response.removed ? '卸载了：只删了包目录' : '这个包本来就没装', {
+                    description: 'Office 文件回到「没有保真预览」，Kind 照样能读文字',
+                  });
+                  void load();
+                })
+                .catch((error: Error) => toast.error(error.message))
+                .finally(() => setUninstalling(false));
+            }}
+            className="rounded-btn px-2.5 py-1 text-2 text-[var(--fail)] transition-colors hover:bg-[var(--fail-soft)] disabled:opacity-50"
+            data-kind="office-pack-uninstall"
+          >
+            卸载
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
 }
 
 export function PluginsPane() {
@@ -108,6 +222,8 @@ export function PluginsPane() {
               <dd className="break-all font-mono text-1 text-ink-3">{plugin.data_dir}</dd>
             </div>
           </dl>
+
+          {plugin.id === 'office' ? <PackRow on={plugin.enabled} /> : null}
         </div>
       ))}
 

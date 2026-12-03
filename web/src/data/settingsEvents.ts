@@ -5,6 +5,7 @@
 import { useEffect } from 'react';
 
 import { subscribeRootFrames } from '@/data/liveRoot';
+import type { PackageStatusView } from '@/data/generated/PackageStatusView';
 
 /** 设置页共用桥：收到 settings/changed 后广播给已经监听 aios:settings-changed 的页面。 */
 export function useSettingsEvents(): void {
@@ -15,6 +16,17 @@ export function useSettingsEvents(): void {
       window.dispatchEvent(new CustomEvent('aios:settings-changed', { detail: { keys } }));
     });
   }, []);
+}
+
+/** 订阅包状态推送：data 就是 PackageStatusView，页面直接更新，不再轮询。 */
+export function usePackageStatusChanged(onStatus: (status: PackageStatusView) => void): void {
+  useEffect(() => {
+    return subscribeRootFrames((frame) => {
+      if (frame.type !== 'event' || frame.event.type !== 'package/status') return;
+      const status = frame.event.data as PackageStatusView | undefined;
+      if (status && typeof status.id === 'string') onStatus(status);
+    });
+  }, [onStatus]);
 }
 
 export function useSettingsChanged(keys: string[], reload: () => void): void {
