@@ -212,7 +212,7 @@ pub enum Call {
     /// 只读读一个 Office 文件的字节（路径或附件 id；预览用）。
     #[serde(rename = "file_read_bytes")]
     FileReadBytes(FileReadBytesRequest),
-    /// 预览一个 Office 文件：一个读接口返回七种状态（T108.3、D181；不另开读字节命令）。
+    /// 预览一个 Office 文件：一个读接口返回七种状态（D181；不另开读字节命令）。
     #[serde(rename = "office_preview")]
     OfficePreview(OfficePreviewRequest),
 }
@@ -3112,7 +3112,7 @@ pub struct SkillFileReadView {
 ///   assistant/message）。
 /// - 68：包状态推送——package/status 事件（seq=0，data 是 PackageStatusView；下载进度、
 ///   核对中、已装、失败都推，设置页的预览插件包行直接用它更新）；PackageStatusView 加
-///   name/source/license/unpackedBytes（只增字段，旧页忽略）；T108.3 加 office_preview
+///   name/source/license/unpackedBytes（只增字段，旧页忽略）；另加 office_preview
 ///   读命令（七态，不另开读字节命令，版本仍是 68）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发

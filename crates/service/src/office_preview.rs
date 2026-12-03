@@ -1,4 +1,4 @@
-//! Office 预览读接口（D181、T108.3）：一次返回七态，PDF 字节仍走 file_read_bytes。
+//! Office 预览读接口（D181）：一次返回七态，PDF 字节仍走 file_read_bytes。
 //!
 //! 顺序照 spec：插件开关 → 格式 → 大小 → 包检查（坏/密码不依赖包）→ 没装包 →
 //! 转换（缓存/队列在 office crate）。装好的包根一律用 installed_dir(data_dir,

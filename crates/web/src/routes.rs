@@ -1280,7 +1280,7 @@ mod static_file_tests {
             content_type(Path::new("app.JS")),
             "application/octet-stream"
         );
-        // pdf.js worker（T108.3）走 module worker：.mjs 必须是 JS MIME。
+        // pdf.js worker 走 module worker：.mjs 必须是 JS MIME。
         assert_eq!(
             content_type(Path::new("assets/pdf.worker.min-abc.mjs")),
             "text/javascript; charset=utf-8"

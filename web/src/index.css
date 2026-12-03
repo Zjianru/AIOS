@@ -444,7 +444,7 @@
 }
 
 
-/* ── Office 预览（T108.3）：pdf.js 文字层照 pdf_viewer.css 最小一份。
+/* ── Office 预览：pdf.js 文字层照 pdf_viewer.css 最小一份。
    容器 --scale-factor 由页面缩放设置；span 的 left/top/font-size 由 pdf.js 写。 ── */
 .office-text-layer {
   position: absolute;
