@@ -12,7 +12,7 @@ Use this when the user asks to hire someone, create a role, asks who is on the t
 Read the same facts the team page shows with `aios_query` topic `team`:
 
 - no id: the roster — id, name, summary, status, project, current version, skills, what they are doing and what they last delivered;
-- with id: one role's current version and full version chain (who decided each version, why).
+- with id: one role's current version and full version chain (who decided each version, why), plus the six pages' derived facts: joinedAt, active (手上的事), works (履历，结果词/打回原因/交付), stats, skillProblems (which skills cannot be used now and why). These are derived from tasks that carry the role id; do not keep a second copy.
 
 Never invent a role id, a project id, or a skill id. Use ids that appear in the roster, the project list, or the ability page. Address a person by the stable role id, never by name alone: names can repeat and are only for display.
 
@@ -83,9 +83,59 @@ When the user wants to try someone before hiring (「先试岗」「让它先做
 
 The draft never appears in the roster or version chain before onboarding. After onboarding, read the role back with `aios_query` topic `team` and confirm version 1.
 
+## Revise (H03, team_revise)
+
+When the user asks to change an existing role (name, the four working fields, skills, model, permissions, knowledge), propose one card with action `team_revise`. Read the role first and send the **complete** new profile, not only the changed fields:
+
+```json
+{
+  "action": "team_revise",
+  "label": "保存第 N+1 版",
+  "details": {
+    "requestId": "<new uuid for this save; reuse it on retry>",
+    "roleId": "<role id>",
+    "expectedVersion": <the role's currentVersion you read>,
+    "name": "<name>",
+    "color": "<keep unless changing>",
+    "summary": "<one sentence>",
+    "responsible": "<four working fields: keep or change>",
+    "how": "<…>",
+    "selfCheck": "<…>",
+    "notDo": "<…>",
+    "skills": ["<skill id>"],
+    "model": null,
+    "writeFiles": false,
+    "runCommands": false,
+    "knowledge": [],
+    "projectId": null,
+    "changeSummary": "<the actual difference, one sentence>",
+    "changeReason": "<why, from what the user said; never invent>",
+    "decidedBy": "kind-approved"
+  }
+}
+```
+
+- `expectedVersion` is mandatory. If the user changed the file in another page in the meantime, the save is rejected and the page keeps its draft; re-read the role and propose again from the new version. Do not retry the old expectedVersion.
+- `changeSummary` states the difference (e.g. 「加了技能 web-access，打开跑命令」), not the whole profile. `changeReason` is the user's reason; if the user did not give one, ask for one sentence before proposing. Never fill it with a guess.
+- Every save makes a new version and records the difference, the reason and 「Kind 起草，你点头」. The write only happens when the user confirms the card. Running tasks keep the version they started with; new dispatches use the new version.
+- Skills: the ability page and the employee file's equipment page write through this same action. Do not keep a second skill list on the role; read the current version's `skills`.
+- Rules are not part of the role (D145): the role keeps the global and project rules read-only. Do not propose a change to rules here; send the user to 设置 › 规则.
+
+## Enable and disable (H06, team_set_status)
+
+When the user says 「停用」「重新启用」 for a role, propose one card with action `team_set_status`:
+
+```json
+{"action":"team_set_status","label":"停用","details":{"requestId":"<new uuid>","roleId":"<role id>","status":"disabled"}}
+```
+
+- `status` is only `disabled` or `active`. A probation draft is not enabled/disabled here; it is onboarded or discarded.
+- Disabling stops new dispatch, but tasks already running finish. Do not dispatch to a disabled role and do not fall back to the default role.
+- Re-enabling does not revive old tasks; the user has to agree again. Propose the card (or the page button) once and then read the role back.
+
 ## What not to do
 
-- Do not create or edit a role without the confirmation card, and do not call any other tool to write the team store.
+- Do not create, revise, enable or disable a role without the confirmation card, and do not call any other tool to write the team store.
 - Do not accept or dismiss the card for the user.
 - Do not onboard a probation draft without the user choosing 「入职」.
-- Do not edit an existing role's profile in this flow; only onboarding and the probation decision are connected in this version. If the user asks to change an existing role, say that editing the employee file is not connected yet.
+- Do not rewrite `originalWords` or `changeReason` from memory; quote what the user actually said.

@@ -11,7 +11,7 @@ use crate::protocol::{
     TeamActionRequest, TeamActionResponse, TeamChangeView, TeamDecidedBy, TeamExperienceView,
     TeamKnowledgeMode, TeamKnowledgeView, TeamModelView, TeamPersonView, TeamReadRequest,
     TeamReadResponse, TeamReceiptView, TeamRecentView, TeamRoleStatus, TeamRoleView,
-    TeamVersionView,
+    TeamSkillFactView, TeamVersionView,
 };
 use team::{
     DecidedBy, KnowledgeMode, KnowledgeRef, NewRole, Role, RoleModel, RoleProfile, RoleStatus,
@@ -27,6 +27,10 @@ pub(crate) fn read(
 ) -> Result<TeamReadResponse, ServiceError> {
     let store = open_store(data_dir)?;
     let names = project_names(projects)?;
+    let facts = match tasks {
+        Some(tasks) => Some(crate::team_facts::by_role(tasks, &names)?),
+        None => None,
+    };
     let roles = store.list().map_err(team_error)?;
     let selected: Vec<&Role> = match request.project_id.as_deref().map(str::trim) {
         Some(project_id) if !project_id.is_empty() => roles
@@ -41,10 +45,11 @@ pub(crate) fn read(
             .current_version(&role.id)
             .map_err(team_error)?
             .ok_or_else(|| ServiceError::TeamUnavailable(format!("角色 {} 没有当前版", role.id)))?;
-        let (working_task, recent) = match tasks {
-            Some(tasks) => role_facts(tasks, &role.id)?,
-            None => (None, None),
-        };
+        let works = facts.as_ref().and_then(|facts| facts.roles.get(&role.id));
+        let working_task = works
+            .and_then(crate::team_facts::RoleWorks::working_task)
+            .map(str::to_owned);
+        let recent = works.and_then(crate::team_facts::RoleWorks::recent);
         people.push(person_view(role, &version, &names, working_task, recent));
     }
     let role = match request.role_id.as_deref().map(str::trim) {
@@ -55,7 +60,26 @@ pub(crate) fn read(
                 .map_err(team_error)?
                 .ok_or_else(|| ServiceError::TeamUnavailable(format!("角色不存在：{role_id}")))?;
             let versions = store.versions(role_id).map_err(team_error)?;
-            Some(role_view(&found, &versions, &names))
+            let works = facts.as_ref().and_then(|facts| facts.roles.get(role_id));
+            let skills = versions
+                .last()
+                .map(|version| version.profile.skills.as_slice())
+                .unwrap_or_default();
+            let skill_facts = crate::team_facts::skill_facts(
+                data_dir,
+                projects,
+                found.project_id.as_deref(),
+                skills,
+            );
+            let task_titles = facts.as_ref().map(|facts| &facts.titles);
+            Some(role_view(
+                &found,
+                &versions,
+                &names,
+                works,
+                task_titles,
+                skill_facts,
+            ))
         }
     };
     Ok(TeamReadResponse {
@@ -176,7 +200,7 @@ pub(crate) fn discard_draft(
     })
 }
 
-/// 改版：页面/Kind 的编辑入口在 .3；这里先给 .2 的「改档不换版」e2e 和之后的页面共用。
+/// 改版：页面保存卡和 Kind 卡共用同一个入口；正在跑的任务不换版（D26）。
 pub(crate) fn update(
     data_dir: &Path,
     request: TeamActionRequest,
@@ -204,9 +228,24 @@ pub(crate) fn update(
         .filter(|summary| !summary.is_empty())
         .unwrap_or("改档案")
         .to_owned();
-    let profile = request_profile(&request);
-    let name = profile.name.clone();
+    let decided_by = match request.decided_by {
+        None | Some(TeamDecidedBy::User) => team::DecidedBy::User,
+        Some(TeamDecidedBy::KindApproved) => team::DecidedBy::KindApproved,
+        Some(TeamDecidedBy::Onboarding) => {
+            return Err(ServiceError::TeamUnavailable(
+                "改版不能记成「入职」；入职只写第 1 版".to_owned(),
+            ));
+        }
+    };
     let store = open_store(data_dir)?;
+    // 经验的写入口还没接；改档时把当前版的经验原样带过去，不能在改别的字段时悄悄清掉。
+    let current = store
+        .current_version(role_id)
+        .map_err(team_error)?
+        .ok_or_else(|| ServiceError::TeamUnavailable("草稿没有可改的正式版本".to_owned()))?;
+    let mut profile = request_profile(&request);
+    profile.experience = current.profile.experience.clone();
+    let name = profile.name.clone();
     let receipt = store
         .update(
             &request.request_id,
@@ -217,7 +256,7 @@ pub(crate) fn update(
                 change: team::ChangeRecord {
                     summary,
                     reason: reason.to_owned(),
-                    decided_by: team::DecidedBy::User,
+                    decided_by,
                 },
             },
             crate::projects::now_ms(),
@@ -236,7 +275,7 @@ pub(crate) fn update(
     })
 }
 
-/// 停用/启用：.3 的页面入口接上之前，先给「停用待安排」的 e2e 和之后的页面共用。
+/// 停用/启用：页面按钮和 Kind 卡共用；已派的任务照常跑完，不自动换人。
 pub(crate) fn set_status(
     data_dir: &Path,
     request: TeamActionRequest,
@@ -530,76 +569,13 @@ fn person_view(
     }
 }
 
-/// 名册的「在做·任务名」「最近交了什么」从带 role id 的任务推，不另存。
-fn role_facts(
-    store: &tasks::Store,
-    role_id: &str,
-) -> Result<(Option<String>, Option<TeamRecentView>), ServiceError> {
-    let all = store
-        .all_tasks()
-        .map_err(|error| ServiceError::TeamUnavailable(format!("任务库读不出来：{error}")))?;
-    let mut working: Option<(i64, String)> = None;
-    let mut recent: Option<(i64, TeamRecentView)> = None;
-    for task in all.iter().filter(|task| {
-        task.role
-            .as_ref()
-            .is_some_and(|role| role.role_id == role_id)
-    }) {
-        let stage = task.stage(false);
-        if matches!(stage, tasks::Stage::Pending | tasks::Stage::Running)
-            && working
-                .as_ref()
-                .is_none_or(|(created, _)| task.created_at > *created)
-        {
-            working = Some((task.created_at, task.title.clone()));
-        }
-        let Some(report) = task
-            .latest_report()
-            .filter(|report| report.state == tasks::ReportState::Ready)
-        else {
-            continue;
-        };
-        let accepted = task
-            .acceptances
-            .iter()
-            .any(|acceptance| acceptance.report_id == report.id);
-        let mut word = if accepted { "通过" } else { "在等你看" };
-        let mut at = report.at;
-        if let Ok(Some(gate)) = store.guarding_gate(&task.id)
-            && let Some(verdict) = gate
-                .verdicts
-                .iter()
-                .rev()
-                .find(|verdict| verdict.candidate.report_id == report.id)
-            && verdict.conclusion == tasks::GateConclusion::NeedsFix
-        {
-            if accepted {
-                word = "打回后通过";
-            } else if verdict.at >= report.at {
-                word = "打回";
-                at = verdict.at;
-            }
-        }
-        let candidate = TeamRecentView {
-            task_id: task.id.as_str().to_owned(),
-            title: task.title.clone(),
-            word: word.to_owned(),
-            at,
-        };
-        if recent.as_ref().is_none_or(|(current, _)| at > *current) {
-            recent = Some((at, candidate));
-        }
-    }
-    Ok((
-        working.map(|(_, title)| title),
-        recent.map(|(_, view)| view),
-    ))
-}
-
 fn role_view(
     role: &Role,
     versions: &[RoleVersion],
     projects: &BTreeMap<String, String>,
+    works: Option<&crate::team_facts::RoleWorks>,
+    task_titles: Option<&BTreeMap<String, String>>,
+    skill_facts: Vec<TeamSkillFactView>,
 ) -> TeamRoleView {
     TeamRoleView {
         id: role.id.clone(),
@@ -611,11 +587,25 @@ fn role_view(
             .and_then(|id| projects.get(id))
             .cloned(),
         current_version: role.current_version,
-        versions: versions.iter().map(version_view).collect(),
+        versions: versions
+            .iter()
+            .map(|version| version_view(version, task_titles))
+            .collect(),
+        joined_at: versions
+            .first()
+            .map(|version| version.created_at)
+            .unwrap_or(0),
+        works: works.map(|works| works.all.clone()).unwrap_or_default(),
+        active: works.map(|works| works.active.clone()).unwrap_or_default(),
+        stats: works.map(|works| works.stats.clone()).unwrap_or_default(),
+        skill_facts,
     }
 }
 
-fn version_view(version: &RoleVersion) -> TeamVersionView {
+fn version_view(
+    version: &RoleVersion,
+    task_titles: Option<&BTreeMap<String, String>>,
+) -> TeamVersionView {
     TeamVersionView {
         version: version.version,
         schema_version: version.schema_version,
@@ -654,6 +644,9 @@ fn version_view(version: &RoleVersion) -> TeamVersionView {
                 task_id: item.task_id.clone(),
                 task_version: item.task_version,
                 note: item.note.clone(),
+                task_title: task_titles
+                    .and_then(|titles| titles.get(&item.task_id))
+                    .cloned(),
             })
             .collect(),
         change: TeamChangeView {

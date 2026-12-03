@@ -3142,7 +3142,10 @@ pub struct SkillFileReadView {
 /// - 69：团队页首次接内核——team-read（名册；带 roleId 读一个角色的当前版/版本链，
 ///   带 projectId 只看项目专属）、team-action（入职写第 1 版；同一请求号幂等）和
 ///   team/changed 事件（只带改了的 roleId）。只增，旧页忽略；69 还含后续角色/流程/能力
-///   命令（同一 69 里只追加，不重复升号）。
+///   命令（同一 69 里只追加，不重复升号）。69 内只增：TeamRoleView 加入职日/履历/手上的事/
+///   计数/用不了的技能（TeamRoleWorkView、TeamRoleStatsView、TeamSkillProblemView），
+///   TeamRecentView 加交付摘要，TeamExperienceView 加来源任务标题，TeamActionRequest 加
+///   decidedBy（改版是谁定的）和 update/set-status 的新动作。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
@@ -3846,7 +3849,7 @@ pub struct TeamReadRequest {
     pub project_id: Option<String>,
 }
 
-/// 名册的一行。工作列和最近交付在派活接上之前是空着。
+/// 名册的一行：名册只读这一份，工作列和最近交付从带角色 id 的任务推。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamPersonView {
@@ -3888,6 +3891,9 @@ pub struct TeamRecentView {
     pub word: String,
     /// 交付时间（Unix 毫秒）。
     pub at: i64,
+    /// 交了什么（报告摘要）；名册上「交了 …」用。
+    #[serde(default)]
+    pub summary: String,
 }
 
 /// 名册 + 可选的角色详情。角色详情和名册用同一份角色事实。
@@ -3900,7 +3906,7 @@ pub struct TeamReadResponse {
     pub role: Option<TeamRoleView>,
 }
 
-/// 一个角色的身份与版本链。
+/// 一个角色的身份、版本链和档案六页的派生事实（履历/手上的事/计数/技能来源）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamRoleView {
@@ -3912,6 +3918,66 @@ pub struct TeamRoleView {
     pub project_name: Option<String>,
     pub current_version: u32,
     pub versions: Vec<TeamVersionView>,
+    /// 第 1 版的写入时间（入职日）；草稿没有正式版本时为 0。
+    #[serde(default)]
+    pub joined_at: i64,
+    /// 履历：从带这个角色 id 的任务推，新的在前。
+    #[serde(default)]
+    pub works: Vec<TeamRoleWorkView>,
+    /// 手上的事：在做、在等你看的，和履历同一份事实。
+    #[serde(default)]
+    pub active: Vec<TeamRoleWorkView>,
+    #[serde(default)]
+    pub stats: TeamRoleStatsView,
+    /// 当前版的技能：来源（内置/你装的/项目专属）和现在用不了的原因。
+    #[serde(default)]
+    pub skill_facts: Vec<TeamSkillFactView>,
+}
+
+/// 档案履历里的一个任务事实；从带角色 id 的任务推，不另存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRoleWorkView {
+    #[serde(rename = "taskId")]
+    pub task_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    /// 结果词：通过 / 打回后通过 / 打回 / 在等你看 / 在做。
+    pub word: String,
+    /// 在做 = 最近一次开跑的时间；交了的 = 交付或判定的时间。
+    pub at: i64,
+    /// 交了什么；还在做、没有报告时为空。
+    #[serde(default)]
+    pub gives: String,
+    /// 打回时写的原因（用户原话）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// 流程「X」› 某一步；任务来源字段还没接时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub where_text: Option<String>,
+}
+
+/// 档案概况的三个数；和履历同一份派生。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRoleStatsView {
+    pub done: u32,
+    pub delivered: u32,
+    pub bounced: u32,
+}
+
+/// 当前版配的一项技能：来源和用不了的原因；都从能力库的现场读。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSkillFactView {
+    pub skill: String,
+    /// 内置 / 你装的 / 项目专属 / 能力页里没有。
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// 一版角色的完整修订；每版都能读回当时写的全部字段。
@@ -3966,6 +4032,9 @@ pub struct TeamExperienceView {
     pub task_version: u32,
     #[serde(default)]
     pub note: String,
+    /// 来源任务现在的标题；任务不在了为空，照 id 显示。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -3999,12 +4068,13 @@ pub enum TeamKnowledgeMode {
     Carry,
 }
 
-/// 入职：写正式角色和第 1 版。页面按钮和 Kind 卡带同一份 details。
-/// 同一个 requestId 重试只生效一次；requestId 必须由发起方生成，不能为空。
+/// 角色写入：入职写第 1 版；update 改出一版；set-status 停用/启用（另有草稿动作）。
+/// 页面按钮和 Kind 卡带同一份 details；同一个 requestId 重试只生效一次，不能为空。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamActionRequest {
-    /// onboard（默认，新角色入职）/ probation（先试岗）/ onboard-draft / discard-draft。
+    /// onboard（默认，新角色入职）/ probation（先试岗）/ onboard-draft / discard-draft /
+    /// update（改一版）/ set-status（停用/启用）。
     #[serde(default = "default_team_action")]
     pub action: String,
     pub request_id: String,
@@ -4051,6 +4121,9 @@ pub struct TeamActionRequest {
     /// 用户的原话，写进第 1 版的「为什么」；程序核过非空。
     #[serde(default)]
     pub original_words: String,
+    /// 改版是谁定的：页面直接改 = user；Kind 起草、你点头 = kind-approved；缺省 user。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<TeamDecidedBy>,
 }
 
 fn default_team_action() -> String {

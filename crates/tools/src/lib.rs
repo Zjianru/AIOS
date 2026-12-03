@@ -48,8 +48,8 @@ pub use session::{
     WriteIntent,
 };
 pub use skills::{
-    BundledSkill, SKILL_FILE, SkillContent, SkillDiscovery, SkillFrontmatter, SkillInvocation,
-    SkillPlace, SkillSummary, SkillWarning, bundled_skills, bundled_skills_for,
+    BundledSkill, PROJECT_SKILLS, SKILL_FILE, SkillContent, SkillDiscovery, SkillFrontmatter,
+    SkillInvocation, SkillPlace, SkillSummary, SkillWarning, bundled_skills, bundled_skills_for,
     catalog_description, discover_skill_catalog, discover_skill_catalog_in_roots,
     discover_skill_catalog_without_project, discover_skills, invoked_skill_names, is_skill_name,
     load_skill, load_skill_in_roots, load_skill_without_project, load_user_invocable_skill,

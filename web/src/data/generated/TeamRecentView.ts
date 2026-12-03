@@ -11,4 +11,8 @@ word: string,
 /**
  * 交付时间（Unix 毫秒）。
  */
-at: number, };
+at: number,
+/**
+ * 交了什么（报告摘要）；名册上「交了 …」用。
+ */
+summary: string, };
