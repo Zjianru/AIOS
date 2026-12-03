@@ -771,6 +771,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "真包 69.7MB；AIOS_KIT_TGZ 指本地 tgz 手动跑"]
+    fn real_kit_tgz_unpacks_with_exec_bit_and_inner_sha() {
+        let Ok(path) = std::env::var("AIOS_KIT_TGZ") else {
+            return;
+        };
+        fn walk(dir: &Path, count: &mut usize, total: &mut u64) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                if meta.is_dir() {
+                    walk(&entry.path(), count, total);
+                } else {
+                    *count += 1;
+                    *total += meta.len();
+                }
+            }
+        }
+
+        let bytes = std::fs::read(path).expect("读 kit tgz");
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("kit");
+        let expected = vec![PackageInnerFile {
+            target: "bin/dsoffice".to_owned(),
+            sha256: "bb41073dd48e5821ef6007d57104481f3756d36926ca1454dd2bf1f386d90d99".to_owned(),
+        }];
+        unpack_tgz(&bytes, &dest, &expected).expect("解真 kit 包");
+        let bin = dest.join("bin/dsoffice");
+        assert_eq!(
+            std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let mut count = 0_usize;
+        let mut total = 0_u64;
+        walk(&dest, &mut count, &mut total);
+        assert_eq!(count, 812);
+        assert_eq!(total, 161_395_852);
+    }
+
+    #[test]
     fn manifest_is_pinned_and_rejects_unknown_ids() {
         let manifest = manifest();
         assert_eq!(manifest.len(), 1);
