@@ -275,6 +275,22 @@ fn round_trip_brings_used_role_and_skill_and_drops_knowledge_and_permissions() {
         "流程那一步也算：{:?}",
         skill_item.used_by
     );
+    let flow_item = archive
+        .manifest
+        .items
+        .iter()
+        .find(|item| item.kind == ItemKind::Flow)
+        .unwrap();
+    let flow_file: serde_json::Value =
+        serde_json::from_slice(&archive.files[&flow_item.file]).unwrap();
+    assert!(
+        flow_file["graph"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["skills"] == serde_json::json!(["demo"])),
+        "导出的清单能看到步骤配的技能：{flow_file}"
+    );
 
     let previewed = preview(target.path(), &bytes, "内容运营.aios");
     assert!(previewed.rejected.is_none());
