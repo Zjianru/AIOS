@@ -1153,6 +1153,7 @@ mod tests {
                     kind_note: None,
                     project_id: None,
                     cwd_source: None,
+                    flow: None,
                 },
                 tasks::TaskPolicy {
                     write_scope: Some("sub".to_owned()),
@@ -1256,6 +1257,7 @@ two
                     kind_note: None,
                     project_id: None,
                     cwd_source: None,
+                    flow: None,
                 },
                 tasks::TaskPolicy {
                     write_scope: Some(world.to_string_lossy().into_owned()),
@@ -1305,6 +1307,7 @@ two
                     kind_note: None,
                     project_id: None,
                     cwd_source: None,
+                    flow: None,
                 },
                 tasks::TaskPolicy {
                     // 写集就是 cwd：只拍一次根，不重复算两遍。
@@ -1355,6 +1358,7 @@ two
                     kind_note: None,
                     project_id: None,
                     cwd_source: None,
+                    flow: None,
                 },
                 tasks::TaskPolicy {
                     write_scope: Some(root.path().to_string_lossy().into_owned()),
@@ -1422,6 +1426,7 @@ two
                     kind_note: None,
                     project_id: None,
                     cwd_source: None,
+                    flow: None,
                 },
                 tasks::TaskPolicy {
                     write_scope: Some("hello.txt".to_owned()),
@@ -1461,6 +1466,7 @@ two
                     kind_note: None,
                     project_id: None,
                     cwd_source: None,
+                    flow: None,
                 },
                 tasks::TaskPolicy {
                     write_scope: Some(root.path().to_string_lossy().into_owned()),
@@ -1513,6 +1519,7 @@ two
                     kind_note: None,
                     project_id: None,
                     cwd_source: None,
+                    flow: None,
                 },
                 tasks::TaskPolicy {
                     write_scope: Some(data.path().to_string_lossy().into_owned()),

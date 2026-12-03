@@ -22,6 +22,7 @@ fn draft(title: &str) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: vec!["read".to_owned()],
+        flow: None,
     }
 }
 
@@ -122,6 +123,7 @@ async fn cancel_tasks_act_reports_actual_downstream_ids() {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: vec!["read".to_owned()],
+                flow: None,
             },
             policy: tasks::TaskPolicy {
                 write_scope: None,

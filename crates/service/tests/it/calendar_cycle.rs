@@ -41,6 +41,7 @@ fn create_task(data: &std::path::Path) -> tasks::TaskId {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: Vec::new(),
+                flow: None,
             },
             now_ms(),
         )

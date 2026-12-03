@@ -188,6 +188,9 @@ mod event_projection_tests;
 #[path = "failure_cause_code_tests.rs"]
 mod failure_cause_code_tests;
 #[cfg(test)]
+#[path = "flow_surface_tests.rs"]
+mod flow_surface_tests;
+#[cfg(test)]
 #[path = "history_pagination_tests.rs"]
 mod history_pagination_tests;
 #[cfg(test)]

@@ -29,6 +29,7 @@ async fn a_task_frozen_with_the_eight_tool_list_still_launches() {
             effort_wanted: "high".to_owned(),
         },
         tools,
+        flow: None,
     };
     let task = store.create_task(draft, 1_700_000_000_000).unwrap();
     wait_until("升级前任务开跑", || {
@@ -980,6 +981,7 @@ async fn update_task_requirement_act_rejects_a_never_started_task_without_writin
                     effort_wanted: "high".to_owned(),
                 },
                 tools: vec!["read".to_owned()],
+                flow: None,
             },
             1_800_000_000_000,
         )

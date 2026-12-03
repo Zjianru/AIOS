@@ -30,6 +30,7 @@ fn draft(cwd: &std::path::Path, title: &str) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: vec!["read".to_owned()],
+        flow: None,
     }
 }
 

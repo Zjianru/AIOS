@@ -33,6 +33,7 @@ fn draft(conversation: &ConversationId, cwd: &Path, title: &str) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: THIN_TOOLS.map(str::to_owned).to_vec(),
+        flow: None,
     }
 }
 

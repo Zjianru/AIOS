@@ -53,6 +53,48 @@ impl TaskRole {
     }
 }
 
+/// 这张任务从哪个流程的哪一步来（只记 id 和版本，名字在流程库里现读）。
+///
+/// 总任务只有流程 id@版本（实例来源）；子任务另记步骤 id。旧任务行没有这个字段按 None 读。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowSource {
+    pub flow_id: String,
+    /// 建这张图时用的流程版本；实例固定在这一版，换新版由 Kind 停掉旧的、重建。
+    pub version: u32,
+    /// 对应的流程步骤（节点 id）；总任务为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+}
+
+impl FlowSource {
+    /// 「流程 id@版本 › 步骤 id」；总任务只到版本。
+    pub fn label(&self) -> String {
+        match &self.step_id {
+            Some(step) => format!("{}@{} › {}", self.flow_id, self.version, step),
+            None => format!("{}@{}", self.flow_id, self.version),
+        }
+    }
+}
+
+/// 一步做完，Kind 判走了哪种结果、为什么（只存不判）。
+///
+/// 程序不解释 outcome；「其他」、没接线、超了上限由 Kind 停下来问用户。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowStepResult {
+    /// 哪种结果（流程结果 id，或 Kind 写的词）；原样存。
+    pub outcome: String,
+    /// 为什么走这条；原样存。
+    pub reason: String,
+    pub at: i64,
+}
+
+/// 步骤结果「哪种」最多几个字。
+pub const FLOW_RESULT_OUTCOME_MAX_CHARS: usize = 200;
+/// 步骤结果的理由最多几个字。
+pub const FLOW_RESULT_REASON_MAX_CHARS: usize = 1000;
+
 /// 创建任务时冻结的模型选择；之后改默认模型不影响这个任务。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelChoice {
@@ -615,6 +657,12 @@ pub struct Task {
     /// 这个任务的说明（Kind 写）；旧任务行按 None 读。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<ObjectNote>,
+    /// 总任务记实例来源（流程 id@版本），子任务记来自哪一步；旧任务行按 None 读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<FlowSource>,
+    /// 这一步走哪种结果和理由（Kind 写在这个任务上）；旧任务行按 None 读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_result: Option<FlowStepResult>,
 }
 
 /// 一次任务开出来的 git 工作树：第一次 Attempt 前落下，之后沿用，不自动合并/清理（D86）。
@@ -1199,6 +1247,8 @@ pub struct NewTask {
     pub project_id: Option<String>,
     /// 目录来源：user / project / conversation。
     pub cwd_source: Option<String>,
+    /// 从流程的哪一步来（总任务只记流程 id@版本）；普通任务为 None。
+    pub flow: Option<FlowSource>,
 }
 
 impl NewTask {

@@ -208,6 +208,9 @@ pub struct TaskFact {
     /// 谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
+    /// 来自哪个流程的哪一步（只给 id；名字和检查在 flow 主题里读）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<TaskFlowRef>,
     pub version: u32,
     pub attempts: u64,
     pub created_at: i64,
@@ -247,6 +250,17 @@ pub struct TaskFact {
     /// 任务被取消的时间；页面完成列写「取消于」，本周完成排除。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelled_at: Option<i64>,
+}
+
+/// 任务来自哪个流程的哪一步；总任务只到流程 id@版本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFlowRef {
+    #[serde(rename = "flowId")]
+    pub flow_id: String,
+    pub version: u32,
+    #[serde(default, rename = "stepId", skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
 }
 
 /// 任务最近一份报告（页面判断「等你 / 完成」用；正文只放摘要和问题原文）。
@@ -914,6 +928,11 @@ fn snapshot_with(
             project_id: task.project_id.clone(),
             write_scope: crate::result_cards::write_scope_display(task),
             assignee: task.role_label(),
+            flow: task.flow.as_ref().map(|source| TaskFlowRef {
+                flow_id: source.flow_id.clone(),
+                version: source.version,
+                step_id: source.step_id.clone(),
+            }),
             version: task.requirement_version(),
             attempts: task.runs.iter().map(|run| run.attempts.len() as u64).sum(),
             created_at: task.created_at,

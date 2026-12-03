@@ -376,6 +376,8 @@ struct GraphSubtaskArgs {
     /// 这一步派给哪个角色、哪一版（可选）。
     role: Option<String>,
     role_version: Option<u32>,
+    /// 这一步对应流程里的哪个步骤（节点 id）；普通任务图为空。
+    step: Option<String>,
 }
 
 /// T052：task_graph_propose 的参数：总任务 + 至少两个子任务。
@@ -390,6 +392,9 @@ struct TaskGraphArgs {
     capabilities: Vec<String>,
     cwd: Option<String>,
     project: Option<String>,
+    /// 这张图照着哪个流程哪一版建；普通任务图都为空。
+    flow_id: Option<String>,
+    flow_version: Option<u32>,
     subtasks: Vec<GraphSubtaskArgs>,
     constraints: Vec<String>,
     /// Kind 对整张图估的正常花费（美元）和时长（分钟）；程序按 50% 规则给总任务填线。
@@ -675,6 +680,19 @@ impl TaskRuntime {
             .map_err(|error| tools::ToolFailure::plain(error.to_string()))?;
         self.notify_changed(task_id);
         Ok((written.task.note.clone(), written.created))
+    }
+
+    /// Kind 在一步任务上记走哪种结果、为什么；只存不判，写完通知页面重读。
+    pub(crate) fn record_flow_result(
+        &self,
+        task_id: &tasks::TaskId,
+        outcome: &str,
+        reason: &str,
+        request_id: &str,
+    ) -> Result<(tasks::Task, bool), tools::ToolFailure> {
+        self.store
+            .write_flow_result(task_id, outcome, reason, request_id, Self::now())
+            .map_err(|error| tools::ToolFailure::plain(error.to_string()))
     }
 
     /// D182：Kind 给一个项目写说明（对象自己的 note 属性）；写完通知项目页重读。
@@ -1607,6 +1625,17 @@ impl TaskRuntime {
                         version: task.role_version_in_use(),
                         draft: role.snapshot.is_some(),
                     }),
+                flow: task
+                    .flow
+                    .as_ref()
+                    .map(|source| crate::flow_surface::task_flow_view(&self.data_dir, source)),
+                flow_result: task.flow_result.as_ref().map(|result| {
+                    crate::protocol::TaskFlowResultView {
+                        outcome: result.outcome.clone(),
+                        reason: result.reason.clone(),
+                        at: result.at,
+                    }
+                }),
                 model: task.model.model.clone(),
                 sees_images: {
                     let connection = credentials::Keyring::open_read_only(
@@ -2034,6 +2063,7 @@ impl TaskRuntime {
                 effort_wanted: selection.effort_wanted,
             },
             tools: Vec::new(),
+            flow: None,
         };
         let key = format!("appointment-run:{}", run.id);
         let (task, _created) = self
@@ -4238,7 +4268,16 @@ impl TaskRuntime {
         // 写成缺项让任务待安排，不换人。
         let role = match crate::role_assembly::resolve(&self.data_dir, task, attempt) {
             Ok(role) => role,
-            Err(reason) => return Err(vec![missing_item(reason)]),
+            Err(reason) => {
+                // 流程里的这一步写明是哪一轮哪一步，页面/Kind 找得到。
+                let reason = match task.flow.as_ref().filter(|flow| flow.step_id.is_some()) {
+                    Some(source) => {
+                        crate::flow_surface::step_reason(&self.data_dir, source, &reason)
+                    }
+                    None => reason,
+                };
+                return Err(vec![missing_item(reason)]);
+            }
         };
         let role_ref = role
             .as_ref()
@@ -5265,6 +5304,7 @@ impl TaskRuntime {
             authorized: Some(capabilities),
             project_id: project.clone(),
             cwd_source: cwd_source.clone(),
+            flow: None,
         };
         let policy = TaskPolicy {
             write_scope,
@@ -5454,6 +5494,8 @@ impl TaskRuntime {
             capabilities,
             cwd,
             project,
+            flow_id,
+            flow_version,
             subtasks,
             constraints,
             estimate_cost_usd,
@@ -5465,6 +5507,26 @@ impl TaskRuntime {
             .session_id()
             .ok_or_else(|| ToolFailure::plain("没有会话 id，不能建任务图"))?
             .to_owned();
+        // 照流程建图先过服务端检查：流程在、不是草稿/归档、版本是当前版、
+        // 检查全过、角色还在、每一步对得上。程序只记来源，不跑流程也不判分支。
+        if let (Some(flow_id), Some(version)) = (flow_id.as_deref(), flow_version) {
+            let mapped: Vec<(String, Option<String>)> = subtasks
+                .iter()
+                .map(|item| (item.step.clone().unwrap_or_default(), item.role.clone()))
+                .collect();
+            crate::flow_surface::validate_use(&self.data_dir, flow_id, version, &mapped)
+                .map_err(ToolFailure::plain)?;
+        }
+        let flow_source = |step: Option<String>| {
+            flow_id
+                .as_deref()
+                .zip(flow_version)
+                .map(|(id, version)| tasks::FlowSource {
+                    flow_id: id.to_owned(),
+                    version,
+                    step_id: step,
+                })
+        };
         crate::ledger::verify_user_words(&self.data_dir, &conversation, &constraints)
             .map_err(ToolFailure::plain)?;
         let quote_source = self
@@ -5547,6 +5609,7 @@ impl TaskRuntime {
         let mut frozen_subtasks = Vec::with_capacity(count);
         let mut frozen_roles: Vec<Option<tasks::TaskRole>> = Vec::with_capacity(count);
         for (item, expanded_scope) in subtasks.into_iter().zip(expanded_scopes) {
+            let flow_step = item.step.clone();
             let role = item
                 .role
                 .as_deref()
@@ -5584,6 +5647,7 @@ impl TaskRuntime {
                     tools,
                     project_id: project.clone(),
                     cwd_source: cwd_source.clone(),
+                    flow: flow_source(flow_step),
                 },
                 policy: TaskPolicy {
                     write_scope: expanded_scope,
@@ -5610,6 +5674,7 @@ impl TaskRuntime {
                 authorized: Some(capabilities.clone()),
                 project_id: project.clone(),
                 cwd_source: cwd_source.clone(),
+                flow: flow_source(None),
             },
             subtasks: frozen_subtasks,
         };
@@ -6619,6 +6684,7 @@ mod trigger_guard_tests {
                 effort_wanted: "high".to_owned(),
             },
             tools: Vec::new(),
+            flow: None,
         }
     }
 
@@ -6713,6 +6779,7 @@ mod trigger_tool_tests {
                 effort_wanted: "high".to_owned(),
             },
             tools: Vec::new(),
+            flow: None,
         };
         let task = runtime
             .store

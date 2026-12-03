@@ -337,6 +337,7 @@ async fn project_topic_returns_goal_dir_agents_memory_and_active_tasks() {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: vec!["read".to_owned()],
+                flow: None,
             },
             1_700_000_000_001,
         )

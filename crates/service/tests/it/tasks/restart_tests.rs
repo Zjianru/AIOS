@@ -374,6 +374,7 @@ async fn a_restart_report_carries_the_last_report_capped_at_300_characters() {
             effort_wanted: "high".to_owned(),
         },
         tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+        flow: None,
     };
     let task = store.create_task(draft, 1_700_000_000_000).unwrap();
     let attempt = store.begin_attempt(&task.id, 1_700_000_000_001).unwrap();

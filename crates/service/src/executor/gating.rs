@@ -1294,6 +1294,7 @@ mod worktree_gate_tests {
             authorized: None,
             project_id: None,
             cwd_source: None,
+            flow: None,
         }
     }
 

@@ -248,6 +248,24 @@ pub enum TaskError {
     /// D182：写说明的 request id 不能为空。
     #[error("写说明的 request id 不能为空")]
     EmptyNoteRequestId,
+    /// 写步骤结果的 request id 不能为空。
+    #[error("写步骤结果的 request id 不能为空")]
+    EmptyFlowResultRequestId,
+    /// 步骤结果要写走了哪种。
+    #[error("步骤结果要写走了哪种结果")]
+    EmptyFlowResultOutcome,
+    /// 步骤结果要写理由。
+    #[error("步骤结果要写理由")]
+    EmptyFlowResultReason,
+    /// 只有从流程某一步派出来的子任务才能记结果。
+    #[error("这个任务不是流程里的某一步，不能记步骤结果")]
+    NotAFlowStepTask,
+    /// 步骤结果的「哪种」太长。
+    #[error("步骤结果的「哪种」太长：{0} 个字")]
+    FlowResultOutcomeTooLong(usize),
+    /// 步骤结果的理由太长。
+    #[error("步骤结果的理由太长：{0} 个字")]
+    FlowResultReasonTooLong(usize),
 }
 
 /// 写对象说明的结果：写没写（同一个 request id 重复发时 false）和写后的任务。

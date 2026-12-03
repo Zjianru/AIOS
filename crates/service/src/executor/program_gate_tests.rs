@@ -58,6 +58,7 @@ fn draft(title: &str) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: THIN_TOOLS.iter().map(|name| (*name).to_owned()).collect(),
+        flow: None,
     }
 }
 
@@ -661,6 +662,7 @@ async fn gate_check_again_refuses_four_other_states() {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: THIN_TOOLS.iter().map(|name| (*name).to_owned()).collect(),
+                flow: None,
             },
             1_700_000_000_033,
         )

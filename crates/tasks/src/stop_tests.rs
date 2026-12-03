@@ -35,6 +35,7 @@ fn draft() -> NewTask {
             effort_wanted: "default".to_owned(),
         },
         tools: vec!["read".to_owned()],
+        flow: None,
     }
 }
 

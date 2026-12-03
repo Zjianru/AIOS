@@ -40,6 +40,7 @@ async fn task_status_returns_the_full_report_and_attempts() {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+                flow: None,
             },
             1_700_000_000_000,
         )
@@ -592,6 +593,7 @@ async fn a_relay_for_another_kind_conversation_stays_later() {
             effort_wanted: "high".to_owned(),
         },
         tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+        flow: None,
     };
     let task = store.create_task(draft, 1_700_000_000_000).unwrap();
     wait_until("report ready", || {
@@ -980,6 +982,7 @@ async fn task_status_and_task_card_carry_effective_tools_and_recent_actions() {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+                flow: None,
             },
             1_700_000_000_000,
         )
@@ -1108,6 +1111,7 @@ async fn a_failed_delivery_record_write_is_recorded_and_says_the_diff_failed() {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: service::THIN_WRITE_TOOLS.map(str::to_owned).to_vec(),
+                flow: None,
             },
             tasks::TaskPolicy {
                 write_scope: Some("target.py".to_owned()),

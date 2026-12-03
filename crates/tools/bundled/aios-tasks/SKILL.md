@@ -97,6 +97,46 @@ When the user sends a milestone back needing fixes, call `task_continue` once wi
 
 If the user's words go beyond the original requirement (a new scope, another goal, a different outcome), do not call `task_continue` — ask the user to change the requirement first (`task_update`), then continue.
 
+## Applying a saved flow (把流程用到某个项目或某件事)
+
+When the user says to apply a saved flow to a project or matter (「把内容运营用到 X 项目」), build one task graph from it with the existing tools. The program never runs a flow.
+
+1. Load `aios-flows` and read the flow with `aios_query` topic `flow` and the id: current version, steps (who/skills/what they hand over), the thirteen checks and 能做成的事. If `checks.errors` is not empty, do not build: say how many there are and show the messages, and offer to fix the flow (or change it) first.
+2. Read the roster (topic `team`). A step whose role is disabled or gone means that step has no one; the use check blocks it (「那一步没人」). Do not quietly give that step to someone else — offer the flow's one-click role swap (replace the role, save a new version) and wait for the user.
+3. Call `task_graph_propose` once with `flow_id` and `flow_version` (the current version you just read), and on every subtask `step` = that step's node id. One subtask per step that is a piece of work: station, 逐条展开, gate, 等你确认. start/end/pool/join are not tasks. Keep the flow's `who`: pass that role id on the subtask; when the flow says Kind/你/程序 does it, pass no role. Follow the flow's lines with `after` (a step waits for the steps its incoming edges come from). The program records the graph's instance source (flow id@version) and each subtask's step, and rejects an unknown or duplicated step, a role that does not match the step, a version that is not current, a draft or archived flow, and a flow whose checks fail.
+4. Call `propose_action` once with `start_task_graph` and the graph id. The card shows the flow and version, the project, and per step where it came from, who does it, its skills, and what it waits for. Only the user confirms.
+5. After the confirmation the flow page's 在跑 goes up by one and the project page's 用到的流程 shows the flow. Do not store an instance or a count anywhere: running/used/last run and 「在途 · 这周交出」 are derived from the tasks.
+
+A step that the flow marks as 门 or 等你确认 is a check, not a piece of work the ThinAgent writes: make it a read-only milestone (`milestone: true`) when the user is the one who judges it. Do not turn it into a program gate unless the user names the commands.
+
+## 到点开、逐条展开、等你确认、池 (no new machinery)
+
+- 到点开: use the existing calendar appointments. When the flow's start is scheduled, propose the appointment with the existing card and ask the user to confirm the time; when it fires, that is the trigger to build the next round's graph as above. Do not invent a scheduler.
+- 等你确认: express it with a read-only milestone the user judges, or a task that stops and asks; never add a waiting runner.
+- 逐条展开: there is no batch runner. The flow's limit (最多几份、同时几份) is what you carry onto the card. Build one subtask per item, in batches up to the limit, give them the usual `after` links, and stop to ask when there are more items than the limit or a batch fails in a way the flow says to stop at.
+- 池: a handoff between two things the flow can do. Express it with `after` links; you read the finished tasks and choose what the next thing takes. Do not add a pool runner.
+
+## One step done: record which outcome (flow_step_result)
+
+When a step task reports its result, decide which of that step's 结果分几种 it is (or a plain sentence if the step lists none), then call `flow_step_result` with the step task id, `outcome` and `reason`. The program stores it on that task and never judges it. Record it on the task, not in a separate note.
+
+Stop and ask the user, writing nothing yet, when: none of the step's outcomes fits (「其他」), the chosen outcome has no edge leading out (没接线), or a loop/expand limit (最多几次) was reached. Credentials, usage caps, stopping and program-gate exit codes stay the program's decision; never re-judge them.
+
+## A flow step's person is disabled
+
+When a role used by a flow step is disabled or gone, the flow's checks show 「那一步没人」 and the page offers 换一个角色; do not silently replace the person. For a graph that was already built, the step task goes to 待安排 with the reason naming the flow and the step; tell the user and do not restart it yourself. Re-enabling the role does not resume that task; ask the user whether to continue, to change the flow, or to build a new graph.
+
+## The flow changed while a round is running (no migration program)
+
+Versions are fixed per round. When the user changes the flow while a round is running, or asks to upgrade an instance: re-read the flow and the running round's tasks — which step each task is on, what is running, what is waiting — and tell the user plainly what has finished and what has not. Then, after they agree, stop the current round with the usual stop/cancel card, and build a new graph from the new version for the steps that remain. Never edit a task's flow id or step to pretend it is the new version, and do not write a migration program.
+
+## What not to do with flows
+
+- Do not run a flow, execute a step, batch-expand items, or schedule rounds yourself; no scheduler, batch runner or pool runner exists (D176/D177).
+- Do not edit a flow's graph directly; save a new version through the flow card.
+- Do not add a step or a role the flow does not have; if the user wants that change, change the flow first and use the new version.
+- Do not record a result on a graph root or on a task that did not come from a flow step.
+
 ## Program gates (commands decide pass/fail)
 
 When the user names commands that decide whether a step passed ("改完跑 cargo test -q 和 npm test，全绿才算过"), add a program gate to that graph step instead of a user-judged milestone: on the subtask set `program_gate: { "commands": [{ "command": "<verbatim>", "timeout_ms"?: <ms> }] }` and do not set `milestone: true` (they are mutually exclusive). Copy each command verbatim from the user's words: do not rewrite it, add arguments, or guess a package. If the command is ambiguous, or the user did not say the working directory or package, ask before proposing the graph. Add `timeout_ms` only when the user named a duration (default 120 seconds, max 600000).

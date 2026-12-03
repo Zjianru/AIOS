@@ -37,6 +37,7 @@ fn create(store: &Store, title: &str) -> Task {
                     effort_wanted: "default".to_owned(),
                 },
                 tools: vec!["read".to_owned()],
+                flow: None,
             },
             T0,
         )

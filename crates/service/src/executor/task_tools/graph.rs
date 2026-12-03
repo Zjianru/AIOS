@@ -41,8 +41,9 @@ impl TaskGraphProposeTool {
                                 "after": {"type": "array", "items": {"type": "integer"}, "description": "Indexes (0-based) of subtasks in this proposal that must have a result before this step starts."},
                                 "milestone": {"type": "boolean", "description": "True for a read-only check step the user judges: its after has exactly one index (the step it checks), it cannot write, and the user passes it or sends it back for fixes on its result card. Use it when the user says they want to look before continuing. Do not combine with program_gate."},
                                 "program_gate": {"type": "object", "description": "A read-only program gate that runs these commands in order after the checked step reports. Use only when the user names commands that decide pass/fail (all exit codes 0 = pass). Mutually exclusive with milestone.", "properties": {"commands": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"command": {"type": "string", "description": "The command exactly as the user said it, in bash -c syntax; do not rewrite or add arguments."}, "timeout_ms": {"type": "integer", "description": "Only set when the user named a timeout; otherwise omit (default 120 seconds, max 600000)."}}, "required": ["command"]}}}, "required": ["commands"]},
-                                "role": {"type": "string", "description": "Role id from the team facts when the user assigned this step to a specific person. Copy the stable id, not the name; omit for the default role or for program gates."},
-                                "role_version": {"type": "integer", "description": "Only when the user pinned a specific role version; otherwise omit."}
+                                "role": {"type": "string", "description": "Role id from the team facts when the user assigned this step to a specific person. Copy the stable id, not the name; omit for the default role or for program gates. For a flow step it must be the role the flow step names."},
+                                "role_version": {"type": "integer", "description": "Only when the user pinned a specific role version; otherwise omit."},
+                                "step": {"type": "string", "description": "Only for a flow-backed graph: the flow step id (node id) this subtask carries out. One subtask per step; start/end/pool/join steps are not tasks. The program records \"flow id@version › step id\" and rejects unknown, duplicated, or non-task steps."}
                             },
                             "required": ["title", "requirement", "dod"]
                         }
@@ -51,12 +52,28 @@ impl TaskGraphProposeTool {
                 "required": ["title", "quote", "requirement", "dod", "subtasks"]
         });
         parameters["properties"]["capabilities"] = json!({"type": "array", "items": {"type": "string", "enum": ["web"]}, "description": "Capabilities the whole graph is authorized to use, chosen from what the user's request needs: \"web\" when steps must search the web or read pages; omit or [] for local-only work. Every step shares this list."});
+        flow_params(&mut parameters["properties"]);
         red_line_params(&mut parameters["properties"]);
         Self {
             runtime,
             parameters,
         }
     }
+}
+
+/// 照流程建图的两个参数（单独加，避免 json! 展开超过递归上限）。
+pub(crate) fn flow_params(properties: &mut Value) {
+    let Some(object) = properties.as_object_mut() else {
+        return;
+    };
+    object.insert(
+        "flow_id".to_owned(),
+        json!({"type": "string", "description": "Use only when the user says to apply a saved flow to this project or matter (\"把内容运营用到 X 项目\"). The flow id from the flow facts. Read the flow and make sure its checks pass; map each subtask to one flow step with step, keep the step's who and skills, and follow the flow's lines with after. The program records the flow id@version as the graph's instance source and each subtask's step; it never runs the flow or judges branches. Omit for an ordinary task graph."}),
+    );
+    object.insert(
+        "flow_version".to_owned(),
+        json!({"type": "integer", "description": "The current flow version you read and mapped. Required together with flow_id; the whole call is rejected if it is not the current version, or if the flow is a draft, archived, or still has check errors."}),
+    );
 }
 
 /// 两条红线的估算参数（单独加，避免 json! 展开超过递归上限）。
@@ -161,7 +178,7 @@ impl Tool for TaskGraphProposeTool {
     }
 
     fn description(&self) -> &str {
-        "Propose one ordered task graph when the user's request has steps that must run in order. Always pass quote on the root: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Child tasks inherit the root quote. Put Kind's understanding in requirement and any Kind-only addition in kind_note. Creates the graph and returns its id; then call propose_action once with action start_task_graph and that id so the user confirms on the card. A graph may belong to at most one project: pass project only when the whole graph clearly belongs to one project. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. Independent work belongs in task_accept, not here."
+        "Propose one ordered task graph when the user's request has steps that must run in order, or when the user says to apply a saved flow to a project or matter. Always pass quote on the root: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Child tasks inherit the root quote. Put Kind's understanding in requirement and any Kind-only addition in kind_note. Creates the graph and returns its id; then call propose_action once with action start_task_graph and that id so the user confirms on the card. A graph may belong to at most one project: pass project only when the whole graph clearly belongs to one project. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. For a flow-backed graph pass flow_id and flow_version and one step per subtask; the program stores the instance source and each step, it never runs the flow or picks a branch. Independent work belongs in task_accept, not here."
     }
 
     fn parameters(&self) -> &Value {
@@ -271,6 +288,34 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
         Some(Value::String(value)) => Some(value.clone()).filter(|value| !value.trim().is_empty()),
         Some(_) => return Err(ToolFailure::plain("project 必须是字符串")),
     };
+    let flow_id = match args.get("flow_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.clone()).filter(|value| !value.trim().is_empty()),
+        Some(_) => return Err(ToolFailure::plain("flow_id 必须是字符串")),
+    };
+    let flow_version = match args.get("flow_version") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => Some(
+            number
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| ToolFailure::plain("flow_version 必须是正整数"))?,
+        ),
+        Some(_) => return Err(ToolFailure::plain("flow_version 必须是正整数")),
+    };
+    match (&flow_id, flow_version) {
+        (None, Some(_)) => {
+            return Err(ToolFailure::plain(
+                "给 flow_version 时也要给 flow_id（照着哪个流程建）",
+            ));
+        }
+        (Some(_), None) => {
+            return Err(ToolFailure::plain(
+                "照流程建图要给 flow_version：读的是哪一版就写哪一版",
+            ));
+        }
+        _ => {}
+    }
     let raw_subtasks = args
         .get("subtasks")
         .and_then(Value::as_array)
@@ -384,6 +429,36 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
                 "subtasks[{index}] 是只读检查/门，不能派给角色"
             )));
         }
+        let step = match object.get("step") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) => {
+                Some(value.clone()).filter(|value| !value.trim().is_empty())
+            }
+            Some(_) => {
+                return Err(ToolFailure::plain(format!(
+                    "subtasks[{index}].step 必须是流程步骤 id 字符串"
+                )));
+            }
+        };
+        if flow_id.is_none() && step.is_some() {
+            return Err(ToolFailure::plain(format!(
+                "subtasks[{index}] 给了 step，但没给 flow_id：照流程建图才记步骤"
+            )));
+        }
+        if flow_id.is_some() && step.is_none() {
+            return Err(ToolFailure::plain(format!(
+                "subtasks[{index}] 没给 step：照流程建图时每个子任务要写明对应哪一步"
+            )));
+        }
+        if let Some(step) = &step
+            && subtasks
+                .iter()
+                .any(|item: &GraphSubtaskArgs| item.step.as_deref() == Some(step.as_str()))
+        {
+            return Err(ToolFailure::plain(format!(
+                "subtasks[{index}].step 重复了：{step}；一个流程步骤只建一个任务"
+            )));
+        }
         subtasks.push(GraphSubtaskArgs {
             title: subtask_title,
             requirement: subtask_requirement,
@@ -395,6 +470,7 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
             program_gate,
             role,
             role_version,
+            step,
         });
     }
     let capabilities = parse_capabilities(args)?;
@@ -417,6 +493,8 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
         capabilities,
         cwd,
         project,
+        flow_id,
+        flow_version,
         subtasks,
         constraints: parse_constraints(args)?,
         estimate_cost_usd,

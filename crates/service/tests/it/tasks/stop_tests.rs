@@ -2464,6 +2464,7 @@ async fn update_gate_commands_act_stops_a_running_gate_then_reruns_the_new_comma
             .iter()
             .map(|name| (*name).to_owned())
             .collect(),
+        flow: None,
     };
     let root = store
         .create_graph(

@@ -77,6 +77,7 @@ fn runtime_store_task(
                     effort_wanted: "high".to_owned(),
                 },
                 tools,
+                flow: None,
             },
             TaskPolicy {
                 write_scope: writing.then(|| "out.txt".to_owned()),
@@ -307,6 +308,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 program_gate: Vec::new(),
                 role: None,
                 role_version: None,
+                step: None,
             },
             GraphSubtaskArgs {
                 title: "二".to_owned(),
@@ -319,6 +321,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 program_gate: Vec::new(),
                 role: None,
                 role_version: None,
+                step: None,
             },
         ],
         constraints: vec!["别加新依赖".to_owned()],
@@ -326,6 +329,8 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
         estimate_minutes: None,
         cost_limit_cents: None,
         deadline_at: None,
+        flow_id: None,
+        flow_version: None,
     };
     let (root, _) = runtime
         .propose_graph(&context, "graph-ok", graph)

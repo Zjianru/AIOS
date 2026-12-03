@@ -1479,6 +1479,7 @@ async fn task_writes_reach_the_root_ws_changed_channel() {
                     .iter()
                     .map(|name| (*name).to_owned())
                     .collect(),
+                flow: None,
             },
             1_700_000_000_000,
         )

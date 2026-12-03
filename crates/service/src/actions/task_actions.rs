@@ -929,6 +929,7 @@ mod red_line_direct_value_tests {
                     authorized: None,
                     project_id: None,
                     cwd_source: None,
+                    flow: None,
                 },
                 T0,
             )

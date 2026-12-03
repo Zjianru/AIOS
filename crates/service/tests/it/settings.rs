@@ -3352,6 +3352,7 @@ fn line_task(title: &str) -> tasks::NewTask {
         authorized: None,
         project_id: None,
         cwd_source: None,
+        flow: None,
     }
 }
 

@@ -355,6 +355,7 @@ async fn roster_derives_working_and_recent_delivery_from_role_tasks() {
             effort_wanted: "high".to_owned(),
         },
         tools: vec!["read".to_owned()],
+        flow: None,
     };
     let role = TaskRole {
         role_id: created.role_id.clone(),
@@ -447,6 +448,7 @@ fn role_task(cwd: &std::path::Path, title: &str) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: vec!["read".to_owned()],
+        flow: None,
     }
 }
 

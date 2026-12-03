@@ -2,6 +2,8 @@
 import type { LineFact } from "./LineFact";
 import type { ObjectNoteView } from "./ObjectNoteView";
 import type { RequirementVersionView } from "./RequirementVersionView";
+import type { TaskFlowResultView } from "./TaskFlowResultView";
+import type { TaskFlowView } from "./TaskFlowView";
 import type { TaskProgressView } from "./TaskProgressView";
 import type { TaskReadGate } from "./TaskReadGate";
 import type { TaskReadGuardingGate } from "./TaskReadGuardingGate";
@@ -79,6 +81,14 @@ model: string,
  * 派给谁（角色 id、名字、冻结的版本/试岗草稿）；None = 默认角色。
  */
 role?: TaskRoleView | null,
+/**
+ * 这张任务来自哪个流程的哪一步（名字现读流程库）；普通任务/旧任务为空。
+ */
+flow?: TaskFlowView | null,
+/**
+ * 这一步走哪种结果和理由（Kind 写）；还没记为空。
+ */
+flowResult?: TaskFlowResultView | null,
 /**
  * 任务冻结的模型能不能看图（目录 input + 用户覆盖在服务端合成；查不到按看不了）。
  */

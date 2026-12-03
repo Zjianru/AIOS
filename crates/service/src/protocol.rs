@@ -1035,6 +1035,16 @@ pub struct TaskReadHeader {
     /// 派给谁（角色 id、名字、冻结的版本/试岗草稿）；None = 默认角色。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TaskRoleView>,
+    /// 这张任务来自哪个流程的哪一步（名字现读流程库）；普通任务/旧任务为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<TaskFlowView>,
+    /// 这一步走哪种结果和理由（Kind 写）；还没记为空。
+    #[serde(
+        default,
+        rename = "flowResult",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub flow_result: Option<TaskFlowResultView>,
     /// 任务冻结的模型能不能看图（目录 input + 用户覆盖在服务端合成；查不到按看不了）。
     #[serde(default, rename = "seesImages")]
     pub sees_images: bool,
@@ -1157,6 +1167,31 @@ pub struct TaskRoleView {
     /// 这一版是试岗草稿（没有正式版本）。
     #[serde(default, rename = "draft")]
     pub draft: bool,
+}
+
+/// 任务来自哪个流程的哪一步；名字在流程库里现读，不抄进任务。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFlowView {
+    #[serde(rename = "flowId")]
+    pub flow_id: String,
+    pub flow_name: String,
+    pub version: u32,
+    /// 对应的流程步骤 id；总任务为空。
+    #[serde(default, rename = "stepId", skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// 步骤现在的名字；总任务/步骤不在了为空。
+    #[serde(default, rename = "stepName", skip_serializing_if = "Option::is_none")]
+    pub step_name: Option<String>,
+}
+
+/// 一步做完，Kind 记下走哪种结果和理由（只存不判）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFlowResultView {
+    pub outcome: String,
+    pub reason: String,
+    pub at: i64,
 }
 
 /// T058：读一份交付记录；不挂 TaskRead，因为它只在需要时读一次。
@@ -3209,7 +3244,11 @@ pub struct SkillFileReadView {
 ///   decidedBy（改版是谁定的）和 update/set-status 的新动作；SkillRowView/SkillReadView 加 heldBy；
 ///   再加「谁在用」——SkillRowView/SkillReadView 的 usedBy（SkillUsedByView：roles 的
 ///   roleId/roleName、steps 的 flowId/flowName/stepId/stepName，只增字段）和 SkillUseView 的
-///   roleId/roleName（最近用到第二行，只增可选字段）。
+///   roleId/roleName（最近用到第二行，只增可选字段）。用流程：TaskReadHeader.flow（TaskFlowView）
+///   /flowResult（TaskFlowResultView）、TaskFact.flow（TaskFlowRef），FlowListView.running/used/
+///   projectIds、FlowView.instances（FlowInstanceView，含 values 计数）、FlowNodeView.lastRun
+///   （FlowLastRunView）、FlowIssueView/FlowCheckIssueView.action（FlowIssueActionView），
+///   flow_step_result 一个 Kind 工具；全部只增，旧任务按空读。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
@@ -4258,12 +4297,15 @@ pub struct FlowListView {
     /// 图里出现的角色 id；页面照团队现在的名字显示。
     #[serde(default)]
     pub role_ids: Vec<String>,
-    /// 在跑几轮：从带流程来源的任务推（任务图接线后接），现在 0。
+    /// 在跑几轮——从带流程来源、已确认、还没全关的任务图推，不存实例。
     #[serde(default)]
     pub running: u32,
-    /// 用过几次：从带流程来源的任务推（任务图接线后接），现在 0。
+    /// 用过几次——从带流程来源、已经全关（完成或取消）的任务图推。
     #[serde(default)]
     pub used: u64,
+    /// 这些实例落在哪些项目上（项目页右栏筛「用到的流程」用）。
+    #[serde(default, rename = "projectIds")]
+    pub project_ids: Vec<String>,
     /// 重算过线路的图（小线路图用）。
     pub graph: FlowGraphView,
     pub values: Vec<FlowValueView>,
@@ -4291,6 +4333,97 @@ pub struct FlowView {
     pub role_ids: Vec<String>,
     #[serde(default)]
     pub skill_ids: Vec<String>,
+    /// 照这个流程跑过的每一轮（从任务图推；全关的也算，最多最近 20 轮）。
+    #[serde(default)]
+    pub instances: Vec<FlowInstanceView>,
+}
+
+/// 一轮流程实例——总任务图的事实，不另存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowInstanceView {
+    /// 总任务 id（工作页按它打开这一轮）。
+    pub id: String,
+    pub name: String,
+    /// 建图时固定的流程版本。
+    pub version: u32,
+    /// run / wait / done。
+    pub state: String,
+    pub state_text: String,
+    #[serde(default, rename = "projectId", skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(
+        default,
+        rename = "projectName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_name: Option<String>,
+    #[serde(
+        default,
+        rename = "projectColor",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_color: Option<String>,
+    /// 每件事（起点 id）按任务计数：在途几件、这周交出几件。
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, FlowValueCountView>,
+    /// 实例态在图上标的进度：步骤 id → done / wait / run / todo。
+    #[serde(default, rename = "nodeStates")]
+    pub node_states: std::collections::BTreeMap<String, String>,
+}
+
+/// 一件事在一轮里的计数（只是任务条数，不是价值账，D112/D127）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowValueCountView {
+    pub inflight: u32,
+    pub done: u32,
+    pub unit: String,
+}
+
+/// 一步「上次运行」——最近一次实际收到、交出、走了哪条（不会跑的空着）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowLastRunView {
+    /// 最近一次报告 / Attempt 结束的时刻（毫秒）。
+    pub at: i64,
+    /// 那一次 Attempt 用了多久（毫秒）；没有结束时间按 0。
+    #[serde(default, rename = "tookMs")]
+    pub took_ms: u64,
+    /// 收到：上游交给它的东西（一步一行）。
+    #[serde(default)]
+    pub ins: Vec<FlowRunRowView>,
+    /// 交出：最近一份 ready 报告的摘要。
+    #[serde(default)]
+    pub outs: Vec<FlowRunRowView>,
+    /// Kind 记的「走了哪条」；还没记为空。
+    #[serde(default)]
+    pub went: String,
+    /// Kind 写的理由。
+    #[serde(default)]
+    pub why: String,
+    /// 这一轮的那件任务（页面「完整过程在这一轮的任务里看」）。
+    #[serde(default, rename = "taskId", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowRunRowView {
+    pub name: String,
+    pub value: String,
+}
+
+/// 一条检查的修法不是自动补图，而是打开页面上的那个动作（例如换角色）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowIssueActionView {
+    /// 现在只有 replace_role：把图里这个角色换掉并存新版本。
+    pub kind: String,
+    #[serde(rename = "roleId")]
+    pub role_id: String,
+    #[serde(rename = "roleName")]
+    pub role_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -4344,6 +4477,9 @@ pub struct FlowIssueView {
     pub fix_label: String,
     /// error / info。
     pub kind: String,
+    /// 这条检查的修法是页面上的一个动作（换角色），不是自动补图。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<FlowIssueActionView>,
 }
 
 /// 编辑器送一张图来算：能做成的事、十三条检查和每条的一键补结果。
@@ -4380,6 +4516,9 @@ pub struct FlowCheckIssueView {
     /// 按这一条补完之后的图；补不了为空（例如要让 Kind 先补）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed_graph: Option<FlowGraphView>,
+    /// 修法是页面上的动作（换角色）时给这一份。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<FlowIssueActionView>,
 }
 
 /// 流程写入：页面按钮和 Kind 确认卡带同一份 details；同一个 requestId 重试只生效一次。
@@ -4546,6 +4685,9 @@ pub struct FlowNodeView {
     pub result: Vec<FlowInView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto: Option<String>,
+    /// 这一步最近一次实际跑的事实（从任务推）；还没跑过为空。
+    #[serde(default, rename = "lastRun", skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<FlowLastRunView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
