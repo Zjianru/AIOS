@@ -1,6 +1,7 @@
 //! 通用包安装器：内置官方清单、逐文件 sha256、原子落盘、卸载只删包目录。
 
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,31 @@ pub struct PackageFile {
     pub target: String,
     /// 安装卡上按文件展示的版本（短 commit）。
     pub version: String,
+    /// 原样落盘，还是把 tgz 解到 `target` 目录。
+    #[serde(default, skip_serializing_if = "is_plain_kind")]
+    pub kind: PackageFileKind,
+    /// tgz 解开后要逐文件核对的内层文件；target 相对解开目录。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inner: Vec<PackageInnerFile>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PackageFileKind {
+    #[default]
+    Plain,
+    Tgz,
+}
+
+fn is_plain_kind(kind: &PackageFileKind) -> bool {
+    *kind == PackageFileKind::Plain
+}
+
+/// tgz 解开后的一个内层文件；`target` 必须是相对解开目录的普通路径。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageInnerFile {
+    pub target: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,16 +282,27 @@ impl Installer {
                 return Err(reason);
             }
             let target = tmp.join(&file.target);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            if file.kind == PackageFileKind::Tgz {
+                if let Err(reason) = unpack_tgz(&bytes, &target, &file.inner) {
+                    write_status(&tmp, "failed", done, total, Some(&reason));
+                    return Err(reason);
+                }
+            } else {
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                }
+                std::fs::write(&target, bytes)
+                    .map_err(|error| format!("写临时文件失败：{error}"))?;
             }
-            std::fs::write(&target, bytes).map_err(|error| format!("写临时文件失败：{error}"))?;
         }
         // 全部核过才落到最终版本目录；旧版本目录不动，失败时也不动。
         std::fs::create_dir_all(&version_root).map_err(|error| error.to_string())?;
         for file in &spec.files {
             let from = tmp.join(&file.target);
             let to = version_root.join(&file.target);
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
             std::fs::rename(&from, &to).map_err(|error| format!("原子落盘失败：{error}"))?;
         }
         drop(std::fs::remove_dir_all(&tmp));
@@ -309,6 +346,128 @@ fn read_status(path: &Path) -> StatusFile {
         .unwrap_or_default()
 }
 
+const MAX_TGZ_ENTRIES: usize = 100_000;
+const MAX_TGZ_UNPACKED_BYTES: u64 = 1 << 30;
+
+/// 把 tgz 解到 `dest` 目录，只留单根目录里的内容，保留普通文件权限位。
+/// 解完按 `expected` 逐文件核 sha256；失败由调用方当整包失败，不落最终目录。
+fn unpack_tgz(bytes: &[u8], dest: &Path, expected: &[PackageInnerFile]) -> Result<(), String> {
+    if expected.is_empty() {
+        return Err("tgz 清单没有内层 sha256".to_owned());
+    }
+    let decoder = flate2::read::GzDecoder::new(bytes);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("tgz 打不开：{error}"))?;
+    let mut root: Option<PathBuf> = None;
+    let mut count = 0_usize;
+    let mut total = 0_u64;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| format!("读 tgz 项失败：{error}"))?;
+        let archive_type = entry.header().entry_type();
+        if archive_type.is_pax_global_extensions()
+            || archive_type.is_pax_local_extensions()
+            || archive_type.is_gnu_longname()
+            || archive_type.is_gnu_longlink()
+            || archive_type.is_gnu_sparse()
+        {
+            continue;
+        }
+        count += 1;
+        if count > MAX_TGZ_ENTRIES {
+            return Err(format!("tgz 条目数超上限：{MAX_TGZ_ENTRIES}"));
+        }
+        let path = entry
+            .path()
+            .map_err(|error| format!("读 tgz 路径失败：{error}"))?
+            .into_owned();
+        let relative = strip_single_root(&path, &mut root)?;
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let target = dest.join(&relative);
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if kind.is_file() {
+            total = total.saturating_add(entry.header().size().unwrap_or(0));
+            if total > MAX_TGZ_UNPACKED_BYTES {
+                return Err(format!("tgz 解压总量超上限：{MAX_TGZ_UNPACKED_BYTES}"));
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            let mut file = std::fs::File::create(&target).map_err(|error| error.to_string())?;
+            std::io::copy(&mut entry, &mut file).map_err(|error| error.to_string())?;
+            let mode = entry.header().mode().unwrap_or(0o644) & 0o777;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))
+                .map_err(|error| error.to_string())?;
+        } else if kind.is_symlink() {
+            let link = entry
+                .link_name()
+                .map_err(|error| format!("读符号链接失败：{error}"))?
+                .ok_or_else(|| "tgz 的符号链接没有目标".to_owned())?;
+            if link.is_absolute()
+                || link
+                    .components()
+                    .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+            {
+                return Err(format!("tgz 的符号链接指到包外：{}", link.display()));
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            std::os::unix::fs::symlink(link, &target).map_err(|error| error.to_string())?;
+        } else {
+            return Err(format!("tgz 有不支持的项类型：{}", path.display()));
+        }
+    }
+    for inner in expected {
+        if inner.target.is_empty()
+            || Path::new(&inner.target)
+                .components()
+                .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+        {
+            return Err(format!("tgz 内层路径不合法：{}", inner.target));
+        }
+        let path = dest.join(&inner.target);
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("tgz 缺内层文件：{}（{error}）", inner.target))?;
+        let actual = hex(digest(&SHA256, &bytes).as_ref());
+        if actual != inner.sha256 {
+            return Err(format!("tgz 内层 sha256 不符：{}", inner.target));
+        }
+    }
+    Ok(())
+}
+
+/// 只允许一个顶层目录（kit 包是 `package/`），返回去掉顶层后的相对路径。
+fn strip_single_root(path: &Path, root: &mut Option<PathBuf>) -> Result<PathBuf, String> {
+    let mut components = path.components();
+    let Some(Component::Normal(first)) = components.next() else {
+        return Err(format!("tgz 路径不合法：{}", path.display()));
+    };
+    if let Some(root) = root {
+        if root.as_os_str() != first {
+            return Err(format!("tgz 有多个根目录：{}", path.display()));
+        }
+    } else {
+        *root = Some(PathBuf::from(first));
+    }
+    let rest = components.as_path().to_path_buf();
+    if rest.is_absolute()
+        || rest
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        return Err(format!("tgz 路径不在根目录里：{}", path.display()));
+    }
+    Ok(rest)
+}
+
 async fn download(file: &PackageFile) -> Result<Vec<u8>, String> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(300))
@@ -344,11 +503,7 @@ fn hex(bytes: &[u8]) -> String {
 /// 任意已装版本目录（兼容升级/测试预置）；优先清单版本目录。
 fn installed_version_dir(package_root: &Path, spec: &PackageSpec) -> Option<PathBuf> {
     let exact = package_root.join(version_dir(spec));
-    if spec
-        .files
-        .iter()
-        .all(|file| exact.join(&file.target).is_file())
-    {
+    if spec.files.iter().all(|file| file_present(&exact, file)) {
         return Some(exact);
     }
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(package_root)
@@ -358,11 +513,18 @@ fn installed_version_dir(package_root: &Path, spec: &PackageSpec) -> Option<Path
         .filter(|path| path.is_dir() && path.file_name().is_some_and(|name| name != "tmp"))
         .collect();
     dirs.sort();
-    dirs.into_iter().rev().find(|dir| {
-        spec.files
-            .iter()
-            .all(|file| dir.join(&file.target).is_file())
-    })
+    dirs.into_iter()
+        .rev()
+        .find(|dir| spec.files.iter().all(|file| file_present(dir, file)))
+}
+
+/// tgz 的 target 是目录，原样文件是文件；两者都不能只看 `is_file`。
+fn file_present(root: &Path, file: &PackageFile) -> bool {
+    let path = root.join(&file.target);
+    match file.kind {
+        PackageFileKind::Plain => path.is_file(),
+        PackageFileKind::Tgz => path.is_dir(),
+    }
 }
 
 /// 协议用的状态视图；安装卡和设置页读同一份。
@@ -417,6 +579,8 @@ mod tests {
                 size: body.len() as u64,
                 target: "file.bin".to_owned(),
                 version: "v1".to_owned(),
+                kind: PackageFileKind::Plain,
+                inner: Vec::new(),
             }],
         }
     }
@@ -471,6 +635,133 @@ mod tests {
             installer.status_for_spec(&spec).state,
             PackageState::Failed { .. }
         ));
+    }
+
+    fn tgz_bytes(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (path, data, mode) in entries {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(*mode);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("package/{path}"), *data)
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut out = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut encoder =
+                flate2::write::GzEncoder::new(&mut out, flate2::Compression::default());
+            encoder.write_all(&tar_bytes).unwrap();
+            encoder.finish().unwrap();
+        }
+        out
+    }
+
+    fn tgz_spec(
+        server: &MockServer,
+        body: &[u8],
+        sha: &str,
+        inner: Vec<PackageInnerFile>,
+    ) -> PackageSpec {
+        PackageSpec {
+            id: "test-tgz".to_owned(),
+            name: "测试 tgz".to_owned(),
+            version: "v1".to_owned(),
+            purpose: "测试".to_owned(),
+            source: "本地 mock".to_owned(),
+            license: "MPL-2.0".to_owned(),
+            total_bytes: body.len() as u64,
+            files: vec![PackageFile {
+                url: format!("{}/kit.tgz", server.uri()),
+                sha256: sha.to_owned(),
+                size: body.len() as u64,
+                target: "pack/kit".to_owned(),
+                version: "v1".to_owned(),
+                kind: PackageFileKind::Tgz,
+                inner,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn tgz_install_preserves_exec_bit_and_verifies_inner_sha() {
+        let server = MockServer::start().await;
+        let script = b"#!/bin/sh\necho ok\n";
+        let license = b"MPL-2.0";
+        let body = tgz_bytes(&[("bin/dsoffice", script, 0o755), ("LICENSE", license, 0o644)]);
+        let sha = hex(digest(&SHA256, &body).as_ref());
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+        let inner = vec![
+            PackageInnerFile {
+                target: "bin/dsoffice".to_owned(),
+                sha256: hex(digest(&SHA256, script).as_ref()),
+            },
+            PackageInnerFile {
+                target: "LICENSE".to_owned(),
+                sha256: hex(digest(&SHA256, license).as_ref()),
+            },
+        ];
+        let spec = tgz_spec(&server, &body, &sha, inner);
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path().to_path_buf());
+        installer.install_spec(&spec).await.expect("tgz 安装");
+        let root = installer.version_root(&spec);
+        let bin = root.join("pack/kit/bin/dsoffice");
+        assert!(bin.is_file());
+        assert_eq!(
+            std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(matches!(
+            installer.status_for_spec(&spec).state,
+            PackageState::Installed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn tgz_inner_sha_mismatch_leaves_no_final_dir() {
+        let server = MockServer::start().await;
+        let body = tgz_bytes(&[("bin/dsoffice", b"x", 0o755)]);
+        let sha = hex(digest(&SHA256, &body).as_ref());
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+            .mount(&server)
+            .await;
+        let inner = vec![PackageInnerFile {
+            target: "bin/dsoffice".to_owned(),
+            sha256: "00".repeat(32),
+        }];
+        let spec = tgz_spec(&server, &body, &sha, inner);
+        let dir = tempfile::tempdir().unwrap();
+        let installer = Installer::new(dir.path().to_path_buf());
+        let error = installer
+            .install_spec(&spec)
+            .await
+            .expect_err("内层 sha 不符");
+        assert!(error.contains("内层 sha256"), "{error}");
+        assert!(!installer.version_root(&spec).join("pack/kit").exists());
+        assert!(matches!(
+            installer.status_for_spec(&spec).state,
+            PackageState::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn tgz_paths_outside_single_root_are_rejected() {
+        let mut root = None;
+        assert!(strip_single_root(Path::new("package/bin/x"), &mut root).is_ok());
+        assert!(strip_single_root(Path::new("package/../evil"), &mut root).is_err());
+        assert!(strip_single_root(Path::new("/abs"), &mut root).is_err());
+        assert!(strip_single_root(Path::new("other/x"), &mut root).is_err());
     }
 
     #[test]

@@ -235,6 +235,8 @@ mod tests {
                 size: body.len() as u64,
                 target: "file.bin".to_owned(),
                 version: "v-test".to_owned(),
+                kind: crate::installer::PackageFileKind::Plain,
+                inner: Vec::new(),
             }],
         };
         let dir = tempfile::tempdir().unwrap();
