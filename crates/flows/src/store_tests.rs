@@ -407,3 +407,38 @@ fn text_mentions_are_not_mistaken_for_delete() {
     assert!(store.versions("flow-missing").unwrap().is_empty());
     assert!(store.current_version("flow-missing").unwrap().is_none());
 }
+#[test]
+fn delete_removes_flow_and_versions() {
+    let (_dir, store) = store();
+    let receipt = create(&store, "req-delete", "定价流程");
+    store.delete(&receipt.flow_id).expect("删流程");
+    assert!(store.get(&receipt.flow_id).unwrap().is_none());
+    assert!(store.versions(&receipt.flow_id).unwrap().is_empty());
+}
+
+#[test]
+fn revert_to_an_old_version_keeps_both_versions() {
+    let (_dir, store) = store();
+    let receipt = create(&store, "req-revert", "定价流程");
+    store
+        .save(
+            "req-revert-v2",
+            &receipt.flow_id,
+            1,
+            FlowUpdate {
+                name: Some("定价流程 v2".to_owned()),
+                graph: sample_graph("定价流程"),
+                note: "导入的新版本".to_owned(),
+                decided_by: DecidedBy::User,
+            },
+            2_000,
+        )
+        .unwrap();
+    store
+        .revert_to(&receipt.flow_id, 1, 3_000)
+        .expect("退回旧版");
+    let flow = store.get(&receipt.flow_id).unwrap().unwrap();
+    assert_eq!(flow.current_version, 1);
+    assert_eq!(flow.name, "定价流程 v2", "名字是流程头的，不跟着版本退");
+    assert_eq!(store.versions(&receipt.flow_id).unwrap().len(), 2);
+}

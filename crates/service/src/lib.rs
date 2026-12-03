@@ -120,6 +120,7 @@ mod sandbox_ops;
 mod session_host;
 mod session_select;
 mod settings_surface;
+mod share;
 mod skill_import;
 mod skill_merge;
 mod skill_read;
@@ -208,6 +209,9 @@ mod root_lifecycle_tests;
 #[cfg(test)]
 #[path = "settings_path_tests.rs"]
 mod settings_path_tests;
+#[cfg(test)]
+#[path = "share_tests.rs"]
+mod share_tests;
 #[cfg(test)]
 #[path = "web_fetch_tests.rs"]
 mod web_fetch_tests;

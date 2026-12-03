@@ -404,6 +404,65 @@ impl RoleStore {
         })
     }
 
+    /// 删掉一个角色和它的全部版本/草稿；导入批次撤销用。
+    ///
+    /// 任务只记角色 id，角色不在了照 id 显示；流程里的旧 id 也不报错。
+    pub fn delete(&self, role_id: &str) -> Result<(), TeamError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if role_in(&tx, role_id)?.is_none() {
+            return Err(TeamError::NotFound(role_id.to_owned()));
+        }
+        tx.execute(
+            "DELETE FROM role_draft WHERE role_id = ?1",
+            params![role_id],
+        )?;
+        tx.execute(
+            "DELETE FROM role_version WHERE role_id = ?1",
+            params![role_id],
+        )?;
+        tx.execute("DELETE FROM role WHERE id = ?1", params![role_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 把当前版退回指定的旧版；版本正文都留着（作为新版本导入的撤销用）。
+    pub fn revert_to(&self, role_id: &str, version: u32, at: i64) -> Result<(), TeamError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if role_in(&tx, role_id)?.is_none() {
+            return Err(TeamError::NotFound(role_id.to_owned()));
+        }
+        let exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM role_version WHERE role_id = ?1 AND version = ?2",
+                params![role_id, version],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(TeamError::NotFound(format!("{role_id} 第 {version} 版")));
+        }
+        tx.execute(
+            "UPDATE role SET current_version = ?1, updated_at = ?2 WHERE id = ?3",
+            params![version, at, role_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 全部角色，含试岗草稿；导入查同名和撤销时用。
+    pub fn all(&self) -> Result<Vec<Role>, TeamError> {
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT id, status, project_id, current_version, created_at, updated_at
+             FROM role ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([], role_from_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     /// 全部角色（名册用）；按入职时间、id 排。
     pub fn list(&self) -> Result<Vec<Role>, TeamError> {
         let conn = self.lock()?;

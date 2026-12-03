@@ -225,6 +225,16 @@ pub enum Call {
     FlowCheck(FlowCheckRequest),
     /// 流程写：新建、保存新版本、归档/恢复（和 Kind 卡同一个动作）。
     FlowAction(FlowActionRequest),
+    /// 导出流程/角色/技能到一个 .aios，写到 ~/Downloads。
+    ShareExport(ShareExportRequest),
+    /// 导入前先看：带了什么、缺什么、同名的怎么办；不写任何东西。
+    ShareImportPreview(ShareImportPreviewRequest),
+    /// 确认导入；格式版本不对整份拒收，不写。
+    ShareImport(ShareImportRequest),
+    /// 读导入过的批次和来源；页面上的来源标和「删掉这批」用它。
+    ShareRead(ShareReadRequest),
+    /// 按来源删掉一批导入；只撤这批带进来的，用户自己建的不动。
+    ShareDelete(ShareDeleteRequest),
 }
 
 /// 调用的结果（与 Call 一一对应）。
@@ -338,6 +348,11 @@ pub enum Response {
     MonitorTask(MonitorTaskResponse),
     /// T055.2：组接受的结果（通过的一起记，没通过的逐项回原因）。
     TaskAcceptMany(TaskAcceptManyResponse),
+    ShareExport(ShareExportResponse),
+    ShareImportPreview(ShareImportPreviewResponse),
+    ShareImport(ShareImportResponse),
+    ShareRead(ShareReadResponse),
+    ShareDelete(ShareDeleteResponse),
     /// 记忆页读取的完整视图。
     MemoryRead(MemoryReadResponse),
     /// 记忆变更的受理结果（新版本号 + 给页面的一句话）。
@@ -3250,6 +3265,9 @@ pub struct SkillFileReadView {
 ///   （FlowLastRunView）、FlowIssueView/FlowCheckIssueView.action（FlowIssueActionView），
 ///   flow_step_result 一个 Kind 工具；FlowCheckResponse.nextRuns（FlowNextRunsView：
 ///   runs 的 at/text 和算不出来的 problem，按起点 id）；全部只增，旧任务按空读。
+///   69 内再只增导出导入：share-export/share-import-preview/share-import/share-read/
+///   share-delete 五个命令和 share/changed 事件（只带 batchId），Share*View 全是新类型；
+///   TeamPersonView 加 knowledge（角色当前版资料 id，只增字段）；导入记录写 share.sqlite。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
@@ -3968,6 +3986,9 @@ pub struct TeamPersonView {
     pub project_name: Option<String>,
     #[serde(default)]
     pub skills: Vec<String>,
+    /// 当前版角色带的资料 id：导出时写「知识：××（没带）」用，只读。
+    #[serde(default)]
+    pub knowledge: Vec<String>,
     pub current_version: u32,
     /// 手上的事：有在跑/排队中的任务。
     #[serde(default)]
@@ -4852,4 +4873,240 @@ pub struct ExecLinesUpdateRequest {
     pub color: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<bool>,
+}
+
+/* ───────────── 导出导入（.aios，09 篇 8.1，D138/D139） ───────────── */
+
+/// 导出时页面选中的一项；用到的角色/技能由服务补齐。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SharePick {
+    /// flow / role / skill。
+    pub kind: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareExportRequest {
+    /// 同一个请求号重试只写一个文件（文件名里的时间取第一次）。
+    #[serde(default)]
+    pub request_id: String,
+    #[serde(default)]
+    pub items: Vec<SharePick>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareExportResponse {
+    pub path: String,
+    pub file_name: String,
+    pub items: u32,
+    #[serde(default)]
+    pub files: Vec<String>,
+    pub bytes: u64,
+}
+
+/// 导入预览/导入：给文件字节（base64），或者给一个内置模板的 key。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareImportPreviewRequest {
+    #[serde(default)]
+    pub file_name: String,
+    /// 文件字节的 base64；template 有值时不用。
+    #[serde(default)]
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+/// 「要连什么」的一行；have=false 就是「还没连上」。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareNeedView {
+    pub what: String,
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub used_by: String,
+    #[serde(default)]
+    pub have: bool,
+}
+
+/// 同名的一项：本地已有的是哪个、什么版本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareConflictView {
+    pub local_id: String,
+    #[serde(default)]
+    pub version: String,
+}
+
+/// 预览里的一项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SharePreviewItemView {
+    pub id: String,
+    /// flow / role / skill。
+    pub kind: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub knowledge: Vec<String>,
+    #[serde(default)]
+    pub permissions_included: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<ShareConflictView>,
+    #[serde(default)]
+    pub needs: Vec<ShareNeedView>,
+}
+
+/// 格式版本不对：整份拒收，什么都没写。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareRejectView {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found: Option<u32>,
+    pub supported: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareImportPreviewResponse {
+    pub file_name: String,
+    #[serde(default)]
+    pub from_name: String,
+    pub created_at: i64,
+    pub format_version: u32,
+    #[serde(default)]
+    pub items: Vec<SharePreviewItemView>,
+    #[serde(default)]
+    pub needs: Vec<ShareNeedView>,
+    #[serde(default)]
+    pub missing: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<ShareRejectView>,
+    #[serde(default)]
+    pub template: bool,
+}
+
+/// 同名这一项怎么处理：copy = 另存一份，version = 作为新版本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareImportChoice {
+    /// 文件里那一项原来的 id。
+    pub item_id: String,
+    /// copy / version。
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareImportRequest {
+    pub request_id: String,
+    #[serde(default)]
+    pub file_name: String,
+    #[serde(default)]
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub choices: Vec<ShareImportChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareImportedItemView {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub local_id: String,
+    /// created / new-version。
+    pub mode: String,
+    #[serde(default)]
+    pub source_version: String,
+    #[serde(default)]
+    pub needs: Vec<ShareNeedView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareImportResponse {
+    pub batch_id: String,
+    #[serde(default)]
+    pub items: Vec<ShareImportedItemView>,
+    #[serde(default)]
+    pub missing: u32,
+    pub summary: String,
+}
+
+/// 来源标/「删掉这批」读的一行。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareBatchItemView {
+    pub kind: String,
+    pub name: String,
+    pub local_id: String,
+    #[serde(default)]
+    pub source_version: String,
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_version: Option<u32>,
+    #[serde(default)]
+    pub needs: Vec<ShareNeedView>,
+    /// 角色导入先落草稿：预览/结果里给「入职」；入职后这里是 active。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_status: Option<TeamRoleStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareBatchView {
+    pub id: String,
+    pub file: String,
+    #[serde(default)]
+    pub from_name: String,
+    pub created_at: i64,
+    #[serde(default)]
+    pub items: Vec<ShareBatchItemView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareTemplateView {
+    pub key: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareReadRequest {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareReadResponse {
+    #[serde(default)]
+    pub batches: Vec<ShareBatchView>,
+    #[serde(default)]
+    pub templates: Vec<ShareTemplateView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareDeleteRequest {
+    pub request_id: String,
+    pub batch_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareDeleteResponse {
+    pub batch_id: String,
+    #[serde(default)]
+    pub deleted: u32,
+    pub summary: String,
 }

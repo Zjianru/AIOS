@@ -37,6 +37,15 @@ import type { ProjectUpdateResponse } from './generated/ProjectUpdateResponse';
 import type { TaskSetProjectResponse } from './generated/TaskSetProjectResponse';
 import type { TeamReadRequest } from './generated/TeamReadRequest';
 import type { FlowActionRequest } from './generated/FlowActionRequest';
+import type { ShareDeleteRequest } from './generated/ShareDeleteRequest';
+import type { ShareDeleteResponse } from './generated/ShareDeleteResponse';
+import type { ShareExportRequest } from './generated/ShareExportRequest';
+import type { ShareExportResponse } from './generated/ShareExportResponse';
+import type { ShareImportPreviewRequest } from './generated/ShareImportPreviewRequest';
+import type { ShareImportPreviewResponse } from './generated/ShareImportPreviewResponse';
+import type { ShareImportRequest } from './generated/ShareImportRequest';
+import type { ShareImportResponse } from './generated/ShareImportResponse';
+import type { ShareReadResponse } from './generated/ShareReadResponse';
 import type { FlowActionResponse } from './generated/FlowActionResponse';
 import type { FlowCheckRequest } from './generated/FlowCheckRequest';
 import type { FlowCheckResponse } from './generated/FlowCheckResponse';
@@ -888,6 +897,34 @@ export async function teamRead(input: TeamReadRequest = {}): Promise<TeamReadRes
     ...(input.roleId ? { roleId: input.roleId } : {}),
     ...(input.projectId ? { projectId: input.projectId } : {}),
   });
+}
+
+
+/** 导出流程/角色/技能成一个 .aios，写到 ~/Downloads。 */
+export async function shareExport(input: ShareExportRequest): Promise<ShareExportResponse> {
+  return post({ method: 'share-export', ...input });
+}
+
+/** 导入前先看：带了什么、缺什么、同名的怎么办；不写。 */
+export async function shareImportPreview(
+  input: ShareImportPreviewRequest,
+): Promise<ShareImportPreviewResponse> {
+  return post({ method: 'share-import-preview', ...input });
+}
+
+/** 确认导入；格式版本不对整份拒收，不写。 */
+export async function shareImport(input: ShareImportRequest): Promise<ShareImportResponse> {
+  return post({ method: 'share-import', ...input });
+}
+
+/** 读导入过的批次、来源和内置模板。 */
+export async function shareRead(): Promise<ShareReadResponse> {
+  return post({ method: 'share-read' });
+}
+
+/** 按来源删一批；只撤这批带进来的。 */
+export async function shareDelete(input: ShareDeleteRequest): Promise<ShareDeleteResponse> {
+  return post({ method: 'share-delete', ...input });
 }
 
 /** 任务归属；projectId 为空 = 个人。任务图整张一起改由服务端做。 */

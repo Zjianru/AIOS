@@ -5,7 +5,11 @@ import type { TeamRoleStatus } from "./TeamRoleStatus";
 /**
  * 名册的一行：名册只读这一份，工作列和最近交付从带角色 id 的任务推。
  */
-export type TeamPersonView = { id: string, name: string, color: string, summary: string, status: TeamRoleStatus, projectId?: string | null, projectName?: string | null, skills: Array<string>, currentVersion: number,
+export type TeamPersonView = { id: string, name: string, color: string, summary: string, status: TeamRoleStatus, projectId?: string | null, projectName?: string | null, skills: Array<string>,
+/**
+ * 当前版角色带的资料 id：导出时写「知识：××（没带）」用，只读。
+ */
+knowledge: Array<string>, currentVersion: number,
 /**
  * 手上的事：有在跑/排队中的任务。
  */
