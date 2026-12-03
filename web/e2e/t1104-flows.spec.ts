@@ -148,7 +148,7 @@ test('Kind 改图：图上方绿红蓝、接受才存 v2', async ({ page }) => {
     await expect(proposal).toBeVisible({ timeout: 30_000 });
     await expect(proposal).toContainText('+3');
     await expect(proposal).toContainText('−4');
-    await expect(proposal).toContainText('~1');
+    await expect(proposal).toContainText('~2');
     await expect(proposal).toContainText('接受，存为 v2');
     await expect(page.locator('[data-kind="flow-node"]', { hasText: '复核' })).toBeVisible();
     await expect(page.locator('[data-kind="flow-node"]', { hasText: '收集（改）' })).toBeVisible();

@@ -10,6 +10,7 @@ import type {
   FlowDod,
   FlowEdge,
   FlowGraph,
+  FlowIn,
   FlowJoinMode,
   FlowLine,
   FlowNode,
@@ -18,6 +19,8 @@ import type {
   FlowOutcome,
   FlowPoint,
   FlowRef,
+  FlowSchedule,
+  FlowVar,
   PalettePart,
 } from './flowTypes';
 import { JOIN_LABEL } from './flowTypes';
@@ -647,11 +650,104 @@ export function withPositions(nodes: FlowNode[], positions: Record<string, FlowP
 
 /** 改图预览：新加绿、去掉红、改了蓝；位置沿用当前图，新节点放在上游右边。 */
 function sameSemanticNode(left: FlowNode, right: FlowNode): boolean {
-  const strip = (node: FlowNode) => {
-    const { lines: _lines, position: _position, diff: _diff, diffOld: _diffOld, ...rest } = node;
-    return rest;
+  return sameValue(normNode(left), normNode(right));
+}
+
+function normRef(ref?: FlowRef | null): FlowRef | null {
+  return ref ? { node: ref.node, out: ref.out } : null;
+}
+
+function normIn(row: FlowIn) {
+  return { name: row.name, ref: normRef(row.ref), text: row.text ?? null, by: row.by ?? null };
+}
+
+function normOut(row: FlowOut) {
+  return { name: row.name, desc: row.desc ?? '', list: row.list ?? false, by: row.by ?? null };
+}
+
+function normOutcome(row: FlowOutcome) {
+  return {
+    id: row.id,
+    label: row.label,
+    when: row.when ?? '',
+    max: row.max ?? null,
+    by: row.by ?? null,
   };
-  return JSON.stringify(strip(left)) === JSON.stringify(strip(right));
+}
+
+function normSchedule(schedule?: FlowSchedule | null) {
+  if (!schedule) return null;
+  return {
+    freq: schedule.freq,
+    every: schedule.every ?? null,
+    time: schedule.time ?? '',
+    days: schedule.days ?? [],
+    cron: schedule.cron ?? '',
+    tz: schedule.tz ?? '',
+  };
+}
+
+function normVar(row: FlowVar) {
+  return {
+    name: row.name,
+    type: row.type,
+    required: row.required ?? false,
+    by: row.by ?? null,
+    value: row.value ?? null,
+  };
+}
+
+function normNode(node: FlowNode) {
+  return {
+    name: node.name ?? '',
+    who: node.who ?? [],
+    skills: node.skills ?? [],
+    recv: node.recv ?? '',
+    give: node.give ?? '',
+    dod: (node.dod ?? []).map((row) => ({ text: row.text, auto: row.auto ?? false })),
+    fan: node.fan ?? '',
+    limit: node.limit ?? null,
+    rhythm: node.rhythm ?? '',
+    note: node.note ?? '',
+    user: node.user ?? false,
+    ext: node.ext ?? false,
+    loop: node.loop ?? null,
+    members: node.members ?? [],
+    rule: node.rule ?? '',
+    fail: node.fail ?? '',
+    join: node.join ?? null,
+    start: node.start ?? null,
+    ins: (node.ins ?? []).map(normIn),
+    outs: (node.outs ?? []).map(normOut),
+    outcomes: (node.outcomes ?? []).map(normOutcome),
+    ask: node.ask
+      ? { show: node.ask.show ?? '', fields: (node.ask.fields ?? []).map(normOut), days: node.ask.days ?? 3 }
+      : null,
+    over: normRef(node.over),
+    onFail: node.onFail ?? null,
+    goal: node.goal ?? '',
+    goalBy: node.goalBy ?? null,
+    schedule: normSchedule(node.schedule),
+    vars: (node.vars ?? []).map(normVar),
+    result: (node.result ?? []).map(normIn),
+  };
+}
+
+/** JSON 里对象键的顺序不算改动：逐层比，不看键序。 */
+function sameValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    return left.every((item, index) => sameValue(item, right[index]));
+  }
+  if (left && right && typeof left === 'object' && typeof right === 'object') {
+    const a = left as Record<string, unknown>;
+    const b = right as Record<string, unknown>;
+    const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+    for (const key of keys) if (!sameValue(a[key], b[key])) return false;
+    return true;
+  }
+  return false;
 }
 
 export function diffPreview(current: Flow, proposedNodes: FlowNode[], proposedEdges: FlowEdge[]): Flow {
