@@ -135,6 +135,12 @@ export function NewRoleDialog({
     return '';
   }, [newViews]);
 
+  // Kind 先回话没出卡（例如反问）时，不能把按钮永远锁在「起草中」；
+  // 放开重试，让用户可以换一句说法再起草。
+  useEffect(() => {
+    if (waiting && latestAnswer) setWaiting(false);
+  }, [waiting, latestAnswer]);
+
   useEffect(() => {
     if (!draft) return;
     setName(draft.name);
