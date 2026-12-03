@@ -26,6 +26,7 @@ import type { SkillRowView } from '@/data/generated/SkillRowView';
 import { recentUseTimeOf } from '@/lib/numbers';
 import { cn } from '@/lib/utils';
 import { ImportMark, ShareButtons, ShareDialogs, type ShareItem } from '@/components/share/ShareDialogs';
+import { PageKind } from '@/components/kind/PageKind';
 import { mountShareLive } from '@/components/share/shareStore';
 import { GiveRoleDialog } from './GiveRoleDialog';
 
@@ -249,6 +250,7 @@ function AbilityLibrary() {
         </section>
 
       </div>
+      <PageKind page={{ path: 'ability', where: '能力', group: 'ability' }} />
       <ShareDialogs />
     </div>
   );

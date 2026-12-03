@@ -82,6 +82,27 @@ export function PageKind({
   const confirmedRef = useRef('');
   const group = page.group ?? (page.path.includes(':') ? page.path.split(':')[1] : 'model');
 
+  // 列表上的「还没连上」点了以后：打开这一页的 Kind，把缺项事实作为用户话发进去。
+  // 由 ImportMark 发同一个 window 事件；只有 group 对得上的页面 Kind 接。
+  const pageKindSendRef = useRef<(detail: { group?: string; text?: string }) => void>(() => {});
+  pageKindSendRef.current = (detail) => {
+    const value = (detail?.text ?? '').trim();
+    if (!detail || detail.group !== group || !value) return;
+    setOpen(true);
+    void useKindStore.getState().send(value, {
+      source: { path: page.path, title: page.where, group },
+    });
+  };
+  useEffect(() => {
+    const listener = (event: Event) => {
+      pageKindSendRef.current(
+        (event as CustomEvent<{ group?: string; text?: string }>).detail ?? {},
+      );
+    };
+    window.addEventListener('aios:page-kind-send', listener);
+    return () => window.removeEventListener('aios:page-kind-send', listener);
+  }, []);
+
   useEffect(() => {
     if (open) void bootstrap();
   }, [open, bootstrap]);
