@@ -111,6 +111,18 @@ test('导出、预览、同名另存、角色入职、按来源删', async ({ pa
     await expect(onboard).toBeVisible();
     await onboard.click();
     await expect(page.getByText('入职了，第 1 版。')).toBeVisible({ timeout: 20_000 });
+    await page.locator('[data-kind="share-import-dialog"] [data-slot="dialog-close"]').click();
+
+    // 三页都标来源：团队/能力/流程。
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#team');
+    await expect(page.locator('[data-kind="team-row"]')).toHaveCount(2, { timeout: 20_000 });
+    await expect(page.locator('[data-kind="team-row"] [data-kind="import-origin"]')).toHaveCount(1);
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#ability');
+    await expect(page.locator('[data-kind="skill-row"]')).toHaveCount(2, { timeout: 20_000 });
+    await expect(page.locator('[data-kind="skill-row"] [data-kind="import-origin"]')).toHaveCount(1);
+
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#flow');
+    await page.locator('[data-kind="share-import-flow"]').click();
     await page.locator('[data-kind="share-delete-batch"]').first().click();
     await page.locator('[data-kind="share-delete-confirm"]').click();
     await expect(page.getByText('删掉了「内容运营.aios」导进来的 3 项')).toBeVisible({
