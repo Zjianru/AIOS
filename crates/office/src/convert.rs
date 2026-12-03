@@ -767,6 +767,9 @@ fn read_part(
     let mut file = archive
         .by_name(name)
         .map_err(|error| format!("读部件 {name} 失败：{error}"))?;
+    if file.size() > limit {
+        return Err(format!("部件 {name} 超过 {limit} 字节上限"));
+    }
     let mut data = Vec::new();
     file.by_ref()
         .take(limit)
