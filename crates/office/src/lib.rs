@@ -13,6 +13,7 @@ use std::path::Path;
 use calamine::Reader as _;
 use serde::{Deserialize, Serialize};
 
+mod convert;
 mod office_tools;
 pub use office_tools::{OfficeCreateTool, OfficeReadTool};
 
