@@ -168,10 +168,11 @@ test('新建流程五张来源卡、列表第二段、模板走同一预览', as
     await page.locator('[data-kind="flow-new-source-template"]').click();
     await page.locator('[data-kind="flow-new-template-content"]').click();
     await expect(page.locator('[data-kind="share-import-dialog"]')).toBeVisible();
-    await expect(page.locator('[data-kind="share-preview-item"]')).toHaveCount(2, {
+    // 内置模板换成了原型完整图：内容运营带 7 个角色和 3 个技能。
+    await expect(page.locator('[data-kind="share-preview-item"]')).toHaveCount(11, {
       timeout: 20_000,
     });
-    await expect(page.locator('[data-kind="share-import-dialog"]')).toContainText('内容编辑');
+    await expect(page.locator('[data-kind="share-import-dialog"]')).toContainText('资讯员');
     await expect(page.locator('[data-kind="share-import-dialog"]')).toContainText('权限没带，自己开');
     await page.locator('[data-kind="share-import-dialog"] [data-slot="dialog-close"]').click();
 
