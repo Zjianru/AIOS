@@ -17,6 +17,17 @@ fn graph(view: &FlowGraphView) -> serde_json::Value {
     serde_json::to_value(view).expect("图序列化")
 }
 
+fn scheduled_graph(schedule: serde_json::Value) -> serde_json::Value {
+    json!({
+        "lines": [{"id": "s1", "index": 1, "name": "一件事", "what": "", "color": "#1AA3BA"}],
+        "nodes": [
+            {"id": "start", "kind": "start", "name": "起点", "lines": ["s1"], "start": "cron", "goal": "每天攒素材", "schedule": schedule},
+            {"id": "end", "kind": "end", "name": "终点", "lines": ["s1"]}
+        ],
+        "edges": [{"id": "e1", "source": "start", "target": "end", "lineId": "s1"}]
+    })
+}
+
 fn two_step_graph() -> serde_json::Value {
     json!({
         "lines": [{"id": "s1", "index": 1, "name": "一件事", "what": "", "color": "#1AA3BA"}],
@@ -255,6 +266,55 @@ async fn check_reports_thirteen_rules_and_fixes_with_the_returned_graph() {
     );
     assert_eq!(checked.values.len(), 1);
     assert_eq!(checked.values[0].name, "定价流程");
+}
+
+#[tokio::test]
+async fn flow_check_returns_the_next_five_runs_for_a_scheduled_start() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = RootHost::open(crate::common::options(&data), 1_000).await;
+    let graph = scheduled_graph(json!({"freq": "day", "time": "10:00", "tz": "Asia/Shanghai"}));
+    let request: FlowCheckRequest = serde_json::from_value(
+        json!({ "method": "flow-check", "graph": graph, "flowName": "每天攒素材" }),
+    )
+    .unwrap();
+    let checked = host.dispatch(Call::FlowCheck(request)).await.unwrap();
+    let Response::FlowCheck(checked) = checked else {
+        panic!("flow-check 没回 FlowCheck");
+    };
+    let next = checked.next_runs.get("start").expect("起点要给接下来几次");
+    assert_eq!(next.runs.len(), 5);
+    assert_eq!(next.problem, None);
+    assert!(
+        next.runs.windows(2).all(|pair| pair[0].at < pair[1].at),
+        "{next:?}"
+    );
+    for run in &next.runs {
+        assert!(run.text.contains(" 周"), "{}", run.text);
+        assert!(run.text.ends_with("10:00"), "{}", run.text);
+        assert!(run.at > 0);
+    }
+}
+
+#[tokio::test]
+async fn flow_check_reports_a_broken_cron_instead_of_inventing_runs() {
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let host = RootHost::open(crate::common::options(&data), 1_000).await;
+    let graph =
+        scheduled_graph(json!({"freq": "cron", "cron": "61 * * * *", "tz": "Asia/Shanghai"}));
+    let request: FlowCheckRequest = serde_json::from_value(
+        json!({ "method": "flow-check", "graph": graph, "flowName": "每天攒素材" }),
+    )
+    .unwrap();
+    let checked = host.dispatch(Call::FlowCheck(request)).await.unwrap();
+    let Response::FlowCheck(checked) = checked else {
+        panic!("flow-check 没回 FlowCheck");
+    };
+    let next = checked.next_runs.get("start").expect("起点要给接下来几次");
+    assert!(next.runs.is_empty(), "{:?}", next.runs);
+    let problem = next.problem.as_deref().expect("坏 cron 要给原因");
+    assert!(problem.contains("cron"), "{problem}");
 }
 
 #[tokio::test]

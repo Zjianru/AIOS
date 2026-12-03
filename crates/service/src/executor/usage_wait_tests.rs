@@ -75,6 +75,7 @@ fn draft(cwd: PathBuf) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: Vec::new(),
+        flow: None,
     }
 }
 

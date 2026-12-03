@@ -1036,6 +1036,7 @@ mod tests {
                             effort_wanted: "high".to_owned(),
                         },
                         tools: Vec::new(),
+                        flow: None,
                     },
                     now,
                 )
@@ -1168,6 +1169,7 @@ mod tests {
                             effort_wanted: "high".to_owned(),
                         },
                         tools: Vec::new(),
+                        flow: None,
                     },
                     now,
                 )
@@ -2029,6 +2031,7 @@ mod t075_usage_tests {
                         effort_wanted: "high".to_owned(),
                     },
                     tools: Vec::new(),
+                    flow: None,
                 },
                 now,
             )
@@ -2143,6 +2146,7 @@ mod t075_usage_tests {
                         effort_wanted: "high".to_owned(),
                     },
                     tools: Vec::new(),
+                    flow: None,
                 },
                 now,
             )

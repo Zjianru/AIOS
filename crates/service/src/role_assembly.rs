@@ -495,6 +495,7 @@ mod tests {
             kind_note: None,
             project_id: None,
             cwd_source: None,
+            flow: None,
         }
     }
 

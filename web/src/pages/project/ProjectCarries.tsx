@@ -2,8 +2,8 @@
  * 项目页右栏「这个项目带着的」（D144）：规则、wiki、记忆、项目专属的角色、用到的流程。
  *
  * 版式和用词照原型 app-v14@23bd02d ProjectScene.tsx 的 ProjectCarries。
- * 五类里只有规则和记忆有内核事实：从各自的读接口读一次，之后只跟现有推送重读；
- * wiki/角色/流程还没有内核事实，不给数字，写清还没做的原因（D181：不另开一套项目读接口）。
+ * 规则、记忆、角色、流程都有内核事实：从各自现有的读接口读一次，之后只跟现有推送重读，
+ * 不另开一套项目读接口（D181）。wiki 还没有事实，照原型写「还没有」。
  */
 
 import { Activity, BookOpen, Bookmark, ChevronRight, Scale, Users, Workflow } from 'lucide-react';
@@ -108,6 +108,43 @@ export function ProjectCarries({ project }: { project: ProjectView }) {
           ? '你定的 ' + String(memory.mine) + ' 条 · Kind 记的 ' + String(memory.kinds) + ' 条'
           : '聊到这个项目时 Kind 记下的会出现在这里';
 
+  // 两行都从现有读口派生（团队读、流程读），任务/改名/流程变化跟着重读。
+  const roles = facts.roles;
+  const rolesCount =
+    roles.error !== null
+      ? '读不出'
+      : roles.items === null
+        ? '正在取…'
+        : roles.items.length
+          ? roles.items.length + ' 个'
+          : '没有';
+  const rolesNote =
+    roles.error !== null
+      ? '角色没读出来：' + roles.error
+      : roles.items === null
+        ? '正在取角色…'
+        : roles.items.length
+          ? roles.items.map((item) => item.name).join('、')
+          : '常驻的人都能来这个项目做事';
+
+  const flows = facts.flows;
+  const flowsCount =
+    flows.error !== null
+      ? '读不出'
+      : flows.items === null
+        ? '正在取…'
+        : flows.items.length
+          ? flows.items.length + ' 个'
+          : '没有';
+  const flowsNote =
+    flows.error !== null
+      ? '流程没读出来：' + flows.error
+      : flows.items === null
+        ? '正在取流程…'
+        : flows.items.length
+          ? flows.items.map((item) => item.name).join('、')
+          : '把一个流程用到这个项目上，会出现在这里';
+
   return (
     <aside className="lg:sticky lg:top-5" data-kind="project-carries">
       <h2 className="text-2 text-ink-3">这个项目带着的</h2>
@@ -154,16 +191,24 @@ export function ProjectCarries({ project }: { project: ProjectView }) {
         <CarryLine
           icon={Users}
           name="项目专属的角色"
-          count="没有"
-          note="团队页还没做，暂时数不了项目专属的角色"
+          count={rolesCount}
+          note={rolesNote}
+          onClick={() => go('team?p=' + encodeURIComponent(project.id))}
           kind="carry-roles"
+          data={
+            roles.items === null ? undefined : { 'data-project-roles': String(roles.items.length) }
+          }
         />
         <CarryLine
           icon={Workflow}
           name="用到的流程"
-          count="没有"
-          note="流程页还没做，暂时数不了用到的流程"
+          count={flowsCount}
+          note={flowsNote}
+          onClick={() => go('flow?p=' + encodeURIComponent(project.id))}
           kind="carry-flows"
+          data={
+            flows.items === null ? undefined : { 'data-project-flows': String(flows.items.length) }
+          }
         />
       </div>
       <div className="mt-3 flex flex-col items-start gap-0.5">

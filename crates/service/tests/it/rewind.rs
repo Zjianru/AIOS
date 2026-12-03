@@ -680,6 +680,7 @@ async fn task_rewind_without_a_running_host_is_refused_instead_of_touching_kind(
                 kind_note: None,
                 project_id: None,
                 cwd_source: None,
+                flow: None,
             },
             1_700_000_000_000,
         )

@@ -741,6 +741,7 @@ fn seed_ready_task(
                     effort_wanted: "high".to_owned(),
                 },
                 tools: vec!["read".to_owned()],
+                flow: None,
             },
             at,
         )

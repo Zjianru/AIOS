@@ -2,16 +2,20 @@
 //! 以及从图上算出的「能做成的事」和用流程前的十三条检查。
 //!
 //! 唯一存储是数据目录下的 flows.sqlite；schema 版本、事务和期望版本校验都在 store。
-//! 边界：只依赖 rusqlite/serde/uuid；时间由调用方传入。图上的计算是纯函数，不碰库。
+//! 边界：只依赖 rusqlite/serde/uuid/chrono/chrono-tz/croner；时间由调用方传入。图上的计算是纯函数，不碰库。
 
 mod error;
 mod graph;
 mod model;
+mod schedule;
 mod store;
 
 #[cfg(test)]
 #[path = "graph_tests.rs"]
 mod graph_tests;
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod schedule_tests;
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod store_tests;
@@ -27,4 +31,5 @@ pub use model::{
     FlowOnFail, FlowOut, FlowOutcome, FlowRef, FlowSchedule, FlowSourceKind, FlowStartMode,
     FlowUpdate, FlowVar, FlowVersion, NewFlow, WriteReceipt,
 };
+pub use schedule::{NextRun, next_runs};
 pub use store::{FlowStore, SCHEMA_VERSION};

@@ -2,6 +2,7 @@
 import type { FlowAskView } from "./FlowAskView";
 import type { FlowDodView } from "./FlowDodView";
 import type { FlowInView } from "./FlowInView";
+import type { FlowLastRunView } from "./FlowLastRunView";
 import type { FlowLimitView } from "./FlowLimitView";
 import type { FlowLoopView } from "./FlowLoopView";
 import type { FlowOutView } from "./FlowOutView";
@@ -11,4 +12,10 @@ import type { FlowRefView } from "./FlowRefView";
 import type { FlowScheduleView } from "./FlowScheduleView";
 import type { FlowVarView } from "./FlowVarView";
 
-export type FlowNodeView = { id: string, kind: string, name: string, lines: Array<string>, position?: FlowPositionView | null, who?: Array<string>, skills?: Array<string>, recv?: string, give?: string, dod?: Array<FlowDodView>, fan?: string, limit?: FlowLimitView | null, rhythm?: string, note?: string, user: boolean, ext: boolean, loop?: FlowLoopView | null, members?: Array<string>, rule?: string, fail?: string, join?: string | null, start?: string | null, ins?: Array<FlowInView>, outs?: Array<FlowOutView>, outcomes?: Array<FlowOutcomeView>, ask?: FlowAskView | null, over?: FlowRefView | null, onFail?: string | null, goal?: string, goalBy?: string | null, schedule?: FlowScheduleView | null, vars?: Array<FlowVarView>, result?: Array<FlowInView>, auto?: string | null, };
+export type FlowNodeView = { id: string, kind: string, name: string, lines: Array<string>, position?: FlowPositionView | null, who?: Array<string>, skills?: Array<string>, recv?: string, give?: string, dod?: Array<FlowDodView>, fan?: string, limit?: FlowLimitView | null, rhythm?: string, note?: string, user: boolean, ext: boolean, loop?: FlowLoopView | null, members?: Array<string>, rule?: string, fail?: string, join?: string | null, start?: string | null, ins?: Array<FlowInView>, outs?: Array<FlowOutView>, outcomes?: Array<FlowOutcomeView>, ask?: FlowAskView | null, over?: FlowRefView | null, onFail?: string | null, goal?: string, goalBy?: string | null, schedule?: FlowScheduleView | null, vars?: Array<FlowVarView>, result?: Array<FlowInView>, auto?: string | null,
+/**
+ * 这一步最近一次实际跑的事实（从任务推）；还没跑过为空。
+ *
+ * 只在读口下发：页面把图送回来算检查/保存时，这一份是派生物，不收。
+ */
+lastRun?: FlowLastRunView | null, };

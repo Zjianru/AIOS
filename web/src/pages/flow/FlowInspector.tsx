@@ -8,6 +8,7 @@ import type {
   FlowNodeKind,
 } from './flowTypes';
 import { NODE_KIND_LABEL } from './flowTypes';
+import type { FlowNextRunsView } from '@/data/generated/FlowNextRunsView';
 import { cn } from '@/lib/utils';
 import { isShared } from './flowGraph';
 import { FlowStepPanel } from './FlowStepPanel';
@@ -29,6 +30,8 @@ export interface FlowInspectorProps {
   onEditFlow: (fn: (flow: Flow) => void, typing?: boolean) => void;
   onDeleteNode: (id: string) => void;
   onDeleteNodes: (ids: string[]) => void;
+  /** 每个「到点开」起点接下来 5 次（flow-check 在 Rust 里算）；页面只显示。 */
+  nextRuns: Record<string, FlowNextRunsView>;
 }
 
 const labelBase = 'mb-1 mt-3 block text-1 font-semibold text-ink-3';
@@ -330,6 +333,7 @@ export function FlowInspector(props: FlowInspectorProps) {
           onClose={props.onClose}
           onSetNodeKind={props.onSetNodeKind}
           onDeleteNode={props.onDeleteNode}
+          nextRuns={props.nextRuns[node.id]}
           onEdit={(fn, typing) =>
             props.onEditFlow((next) => {
               const target = next.nodes.find((item) => item.id === node.id);

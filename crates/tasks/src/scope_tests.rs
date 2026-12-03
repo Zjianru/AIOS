@@ -46,6 +46,7 @@ fn draft(cwd: &Path) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: vec!["read".to_owned()],
+        flow: None,
     }
 }
 

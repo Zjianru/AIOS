@@ -13,6 +13,9 @@ mod role_tests;
 mod origin_tests;
 
 #[cfg(test)]
+mod flow_tests;
+
+#[cfg(test)]
 #[path = "cancel_tests.rs"]
 mod cancel_tests;
 
@@ -46,7 +49,8 @@ pub use task::{
     AcceptBatch, AcceptOutcome, Acceptance, AppointmentOrigin, AppointmentRole, Arrangement,
     Attempt, AttemptEnd, AttemptMeta, AttemptRole, AttemptStop, AttemptTrigger, CANCELLED_MESSAGE,
     CAPABILITIES, Cancellation, CancellationReason, CancellationSource, Confirmation,
-    ContinueCause, GateCandidate, GateCheck, GateCheckItem, GateCheckKind, GateCheckOutcome,
+    ContinueCause, FLOW_RESULT_OUTCOME_MAX_CHARS, FLOW_RESULT_REASON_MAX_CHARS, FlowSource,
+    FlowStepResult, GateCandidate, GateCheck, GateCheckItem, GateCheckKind, GateCheckOutcome,
     GateCheckVersion, GateChecks, GateCommand, GateConclusion, GateVerdict, Handoff, Input,
     InputAttachment, InputObjectRef, InputQuote, InputSource, LeftoverProcess,
     MAX_LEFTOVER_COMMAND_CHARS, MAX_LEFTOVER_PROCESSES, MAX_OUTSIDE_ITEMS, MAX_OUTSIDE_PATH_CHARS,

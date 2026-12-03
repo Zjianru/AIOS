@@ -211,6 +211,7 @@ fn new_task(title: &str, cwd: &Path) -> NewTask {
         kind_note: None,
         project_id: None,
         cwd_source: None,
+        flow: None,
     }
 }
 

@@ -7,12 +7,13 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Plus } from 'lucide-react';
+import { ChevronRight, Plus, X } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { PageKind } from '@/components/kind/PageKind';
 import { useRouteStore } from '@/app/routeStore';
 import { mountTeamLive, useTeamStore } from '@/pages/team/teamStore';
 import type { FlowListView } from '@/data/generated/FlowListView';
+import { useProjectStore } from '@/pages/project/projectStore';
 import type { Flow, FlowNodeKind, FlowValue } from './flowTypes';
 import { mountFlowsLive, useFlowStore } from './flowStore';
 import { FlowEditor } from './FlowEditor';
@@ -116,7 +117,21 @@ function FlowList() {
   const people = useTeamStore((state) => state.people);
   const [newOpen, setNewOpen] = useState(false);
   const names = useMemo(() => new Map((people ?? []).map((person) => [person.id, person.name])), [people]);
-  const shown = rows ?? [];
+  // 项目页右栏点「用到的流程」带 ?p=<项目 id>，只看用在这个项目上的流程。
+  const filterId = useRouteStore((state) => state.route.query.get('p') ?? '');
+  const projects = useProjectStore((state) => state.projects);
+  const refreshProjects = useProjectStore((state) => state.refresh);
+  useEffect(() => {
+    if (filterId && projects === null) void refreshProjects();
+  }, [filterId, projects, refreshProjects]);
+  const filterName = filterId
+    ? ((projects ?? []).find((project) => project.id === filterId)?.name ?? filterId)
+    : '';
+  const shown = useMemo(
+    () => (rows ?? []).filter((row) => !filterId || row.projectIds.includes(filterId)),
+    [rows, filterId],
+  );
+  const emptyText = filterId ? '还没有流程用在这个项目上。' : '还没有流程。';
 
   return (
     <div className="h-full overflow-y-auto" data-page="flows">
@@ -137,6 +152,22 @@ function FlowList() {
           一类事固定怎么做：几步、谁做哪一步、哪里设门、什么时候开一轮。用到一个项目上，每一步变成台账里的任务，在工作页的看板、任务图、日历里看。
         </p>
         <p className="mt-1 text-2 text-ink-3">自己拖、跟 Kind 说，都进编辑器、存成版本。</p>
+        {filterId ? (
+          <div className="mt-3 flex items-center gap-2" data-kind="flow-filter">
+            <span className="inline-flex items-center gap-1 rounded-badge border border-line bg-hover px-2 py-1 text-1 text-ink-2">
+              只看：项目「{filterName}」
+              <button
+                type="button"
+                data-action="flow-filter-clear"
+                title="看全部"
+                onClick={() => go('flow')}
+                className="rounded-full p-[1px] text-ink-3 transition-colors hover:bg-active hover:text-ink"
+              >
+                <X className="size-3" />
+              </button>
+            </span>
+          </div>
+        ) : null}
         {error ? <p className="mt-4 text-2 text-fail">{error}</p> : null}
         <div className="mt-5 flex flex-col gap-3">
           {shown.map((row) => (
@@ -144,8 +175,12 @@ function FlowList() {
           ))}
           {rows && !shown.length ? (
             <div className="rounded-card border border-line px-4 py-6 text-center" data-kind="flow-empty">
-              <p className="text-3 text-ink-2">还没有流程。</p>
-              <p className="mt-1 text-2 text-ink-3">点「新建流程」从一张空图开始；也可以跟 Kind 说要一类事怎么做。</p>
+              <p className="text-3 text-ink-2">{emptyText}</p>
+              <p className="mt-1 text-2 text-ink-3">
+                {filterId
+                  ? '把这个流程用到这个项目上，它会出现在这里。'
+                  : '点「新建流程」从一张空图开始；也可以跟 Kind 说要一类事怎么做。'}
+              </p>
               <button type="button" className="mt-3 text-2 font-semibold text-run hover:underline" onClick={() => setNewOpen(true)}>
                 新建流程
               </button>

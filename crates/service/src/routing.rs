@@ -389,7 +389,7 @@ impl RootHost {
                 crate::flow_surface::read(&self.options.data_dir, request).map(Response::FlowRead)
             }
             Call::FlowCheck(request) => {
-                crate::flow_surface::check(request).map(Response::FlowCheck)
+                crate::flow_surface::check(&self.options.data_dir, request).map(Response::FlowCheck)
             }
             Call::FlowAction(request) => self.flow_action(request).map(Response::FlowAction),
             Call::MonitorSnapshot(request) => {

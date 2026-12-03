@@ -59,6 +59,12 @@ const CREATE_TABLES: &str = "
         task_id TEXT NOT NULL,
         at INTEGER NOT NULL
     );
+    -- 写步骤结果（哪种/理由）的 request id 去重；旧库打开时补建。
+    CREATE TABLE IF NOT EXISTS flow_result_write (
+        request_id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
     -- 任务 trace：派工/Attempt 的 trace 连接；Task 行的 JSON 形状不动。
     CREATE TABLE IF NOT EXISTS task_trace (
         task_id TEXT PRIMARY KEY,
@@ -1895,6 +1901,76 @@ impl Store {
         })
     }
 
+    /// Kind 在这一步任务上记走哪种结果、为什么；只存不判。
+    ///
+    /// 返回写后的任务和这次是不是新写（同一个 request id 重复发只生效一次）。
+    /// 程序不解释 outcome；「其他」、没接线、超上限由 Kind 停下来问用户。
+    pub fn write_flow_result(
+        &self,
+        id: &TaskId,
+        outcome: &str,
+        reason: &str,
+        request_id: &str,
+        now: i64,
+    ) -> Result<(Task, bool), TaskError> {
+        let outcome = outcome.trim();
+        let reason = reason.trim();
+        let request_id = request_id.trim();
+        if request_id.is_empty() {
+            return Err(TaskError::EmptyFlowResultRequestId);
+        }
+        if outcome.is_empty() {
+            return Err(TaskError::EmptyFlowResultOutcome);
+        }
+        if reason.is_empty() {
+            return Err(TaskError::EmptyFlowResultReason);
+        }
+        let outcome_length = outcome.chars().count();
+        if outcome_length > crate::task::FLOW_RESULT_OUTCOME_MAX_CHARS {
+            return Err(TaskError::FlowResultOutcomeTooLong(outcome_length));
+        }
+        let reason_length = reason.chars().count();
+        if reason_length > crate::task::FLOW_RESULT_REASON_MAX_CHARS {
+            return Err(TaskError::FlowResultReasonTooLong(reason_length));
+        }
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> = transaction
+            .query_row(
+                "SELECT task_id FROM flow_result_write WHERE request_id = ?1",
+                params![request_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(task_id) = existing {
+            let task = load_task_required(&transaction, &TaskId::from(task_id.as_str()))?;
+            transaction.commit()?;
+            return Ok((task, false));
+        }
+        let mut task = load_task_required(&transaction, id)?;
+        if task
+            .flow
+            .as_ref()
+            .and_then(|flow| flow.step_id.as_ref())
+            .is_none()
+        {
+            return Err(TaskError::NotAFlowStepTask);
+        }
+        task.flow_result = Some(crate::task::FlowStepResult {
+            outcome: outcome.to_owned(),
+            reason: reason.to_owned(),
+            at: now,
+        });
+        save_task(Some(self), &transaction, &task)?;
+        transaction.execute(
+            "INSERT INTO flow_result_write (request_id, task_id, at) VALUES (?1, ?2, ?3)",
+            params![request_id, id.as_str(), now],
+        )?;
+        transaction.commit()?;
+        self.task_changed(id);
+        Ok((task, true))
+    }
+
     /// 排一条效果；同一个键还在等的时候合并，保留原来的 seq。
     pub fn enqueue_effect(&self, payload: EffectPayload, now: i64) -> Result<(), TaskError> {
         let conn = self.lock()?;
@@ -3546,6 +3622,8 @@ fn task_row(
         round_end: None,
         red_line: RedLineSettings::default(),
         note: None,
+        flow: draft.flow,
+        flow_result: None,
     })
 }
 

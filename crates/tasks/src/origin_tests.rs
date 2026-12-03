@@ -28,6 +28,7 @@ fn create(store: &Store, cwd: &Path, title: &str) -> TaskId {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: Vec::new(),
+                flow: None,
             },
             1_800_000_000_000,
         )

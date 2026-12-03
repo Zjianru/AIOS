@@ -248,6 +248,7 @@ async fn a_task_cc_stays_later_when_its_kind_conversation_is_not_the_root() {
                     effort_wanted: "high".to_owned(),
                 },
                 tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+                flow: None,
             },
             1_700_000_000_000,
         )
@@ -741,6 +742,7 @@ async fn task_delivery_reads_the_same_record_and_refuses_unknown_tasks() {
                     .iter()
                     .map(|name| (*name).to_owned())
                     .collect(),
+                flow: None,
             },
             1_700_000_000_000,
         )

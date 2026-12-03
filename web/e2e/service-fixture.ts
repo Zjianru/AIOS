@@ -11,6 +11,7 @@ import type { FixtureOptions } from './support/options';
 import { startReplay } from './support/replay';
 import { seedT064Calendar } from './fixtures/t064-seed.mjs';
 import { seedT111ProjectCarries } from './fixtures/t111-seed.mjs';
+import { seedT1106 } from './fixtures/t1106-seed.mjs';
 
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
@@ -155,6 +156,9 @@ export async function startKernelFixture(
   }
   if (options.t111Carries) {
     await seedT111ProjectCarries(dataDir);
+  }
+  if (options.t1106) {
+    await seedT1106(dataDir);
   }
   if (options.skillStore) {
     // 能力页：data-dir/skills 下一个真技能；服务第一次读时登记（不预置 sqlite）。
@@ -1649,7 +1653,9 @@ export async function startT017DodFixture(): Promise<KernelFixture> {
  *
  * 只用 MiniMax（用户定的 D78 环境）；不提供换厂商/换模型的临时开关。
  */
-export async function startD78KernelFixture(): Promise<KernelFixture> {
+export async function startD78KernelFixture(
+  options: { t1106?: boolean } = {},
+): Promise<KernelFixture> {
   const apiKey = process.env.MINIMAX_API_KEY;
   if (!apiKey) throw new Error('缺少 MINIMAX_API_KEY（D78）');
   const provider = 'minimax-cn';
@@ -1662,6 +1668,10 @@ export async function startD78KernelFixture(): Promise<KernelFixture> {
   const dataDir = path.join(root, 'data');
   await mkdir(path.join(homeDir, 'Desktop'), { recursive: true });
   await mkdir(dataDir, { recursive: true });
+  if (options.t1106) {
+    // 真 MiniMax 的「用流程」一条：先放一个项目和一张检查全过的流程。
+    await seedT1106(dataDir);
+  }
   await writeFile(path.join(homeDir, 'README.md'), 'D78-README-OK' + String.fromCharCode(10));
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
   const bin = process.env.AIOS_BIN ?? path.join(repoRoot, 'target/debug/aios-dev');

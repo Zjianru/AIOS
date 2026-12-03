@@ -77,6 +77,7 @@ fn draft(title: &str) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: THIN_TOOLS.iter().map(|name| (*name).to_owned()).collect(),
+        flow: None,
     }
 }
 

@@ -97,9 +97,36 @@ impl StartTaskGraphAction {
                 .as_ref()
                 .map(|role| format!("；谁做：{}", role.label()))
                 .unwrap_or_default();
+            // 照流程建的那几步，卡上写清来自哪一版哪一步和那一步配的技能。
+            let flow = child
+                .flow
+                .as_ref()
+                .map(|source| {
+                    let info = crate::flow_surface::step_info(&self.data_dir, source);
+                    let flow_name = if info.flow_name.is_empty() {
+                        source.flow_id.clone()
+                    } else {
+                        info.flow_name.clone()
+                    };
+                    let step = match (&info.node_name, &source.step_id) {
+                        (Some(name), _) => format!("「{name}」"),
+                        (None, Some(id)) => format!("{id}"),
+                        (None, None) => String::new(),
+                    };
+                    let skills = if info.skills.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；技能：{}", info.skills.join("、"))
+                    };
+                    format!(
+                        "来自流程「{flow_name}」第 {} 版 › {step}{skills}；",
+                        source.version
+                    )
+                })
+                .unwrap_or_default();
             facts.push(CardFact {
                 name: format!("{}. {}", index + 1, child.title),
-                value: format!("等：{waits}；写入范围：{scope}{assignee}"),
+                value: format!("{flow}等：{waits}；写入范围：{scope}{assignee}"),
             });
         }
         Ok(facts)
@@ -129,6 +156,30 @@ impl StartTaskGraphAction {
             return Err("已经变了".to_owned());
         }
         let mut facts = Vec::new();
+        // 这一轮照着哪个流程哪一版建、归哪个项目（两样都可核）。
+        if let Some(source) = &root.flow {
+            let view = crate::flow_surface::task_flow_view(&self.data_dir, source);
+            let name = if view.flow_name.is_empty() {
+                source.flow_id.clone()
+            } else {
+                view.flow_name
+            };
+            facts.push(CardFact {
+                name: "流程".to_owned(),
+                value: format!("「{name}」第 {} 版（这一轮固定在这一版）", source.version),
+            });
+        }
+        if let Some(project_id) = root.project_id.as_deref() {
+            let name = tasks::ProjectStore::open(self.data_dir.join(tasks::PROJECTS_DB_FILE))
+                .ok()
+                .and_then(|store| store.get(project_id).ok().flatten())
+                .map(|project| project.name)
+                .unwrap_or_else(|| project_id.to_owned());
+            facts.push(CardFact {
+                name: "项目".to_owned(),
+                value: name,
+            });
+        }
         // 总任务卡头一行两条线（生效值 = 本任务覆盖 + 当前设置默认）。
         if root.red_line.has_line() {
             let settings = crate::settings::load(&self.data_dir);

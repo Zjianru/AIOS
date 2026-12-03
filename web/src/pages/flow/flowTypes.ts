@@ -104,15 +104,19 @@ export interface FlowVar {
   value?: string;
 }
 
-/** 「上次运行」：这一步最近一次实际收到、交出、走了哪条。 */
+/** 「上次运行」：这一步最近一次实际收到、交出、走了哪条（都从任务推，不存实例）。 */
 export interface FlowLastRun {
-  at: string;
-  took: string;
-  ins: [string, string][];
-  outs: [string, string][];
-  /** 走了哪种结果；model = 模型判的理由。 */
+  /** 最近一次报告 / Attempt 结束的时刻（毫秒）。 */
+  at: number;
+  /** 那一次 Attempt 用了多久（毫秒）。 */
+  tookMs: number;
+  ins: { name: string; value: string }[];
+  outs: { name: string; value: string }[];
+  /** Kind 记的「走了哪条」；还没记为空。 */
   went: string;
-  why?: string;
+  why: string;
+  /** 这一轮的那件任务。 */
+  taskId?: string;
 }
 
 export interface FlowLoop {
@@ -225,7 +229,7 @@ export interface FlowInstance {
   state: 'run' | 'wait' | 'done';
   stateText: string;
   project?: FlowProjectBadge;
-  /** 实例态在图上标的进度。 */
+  /** 实例态在图上标的进度（从这一步的任务推）。 */
   nodeStates?: Record<string, FlowInstanceState>;
   /** 这一轮在台账里的任务图（总任务）；工作页「任务图」按它打开。 */
   graphId?: string;

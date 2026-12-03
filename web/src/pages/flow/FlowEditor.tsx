@@ -34,7 +34,7 @@ import { go } from '@/app/navigate';
 import type { PageKindPage } from '@/components/kind/PageKind';
 import { PageKind } from '@/components/kind/PageKind';
 import { cn } from '@/lib/utils';
-import type { Flow, FlowEdge, FlowNode, FlowPoint, FlowValue, PalettePart } from './flowTypes';
+import type { Flow, FlowEdge, FlowInstance, FlowNode, FlowPoint, FlowValue, PalettePart } from './flowTypes';
 import { PALETTE_PARTS } from './flowTypes';
 import {
   applyFixes,
@@ -120,7 +120,44 @@ function viewToFlow(view: FlowView): Flow {
     .slice()
     .sort((left, right) => right.version - left.version)
     .map((version) => ({ version: version.version, at: dateText(version.createdAt), note: version.note }));
+  graph.instances = viewInstances(view);
   return graph;
+}
+
+/** 照这个流程跑过的每一轮都从任务推；实例上只带项目徽标和计数。 */
+function viewInstances(view: FlowView): FlowInstance[] {
+  return (view.instances ?? []).map((instance) => ({
+    id: instance.id,
+    name: instance.name,
+    version: instance.version,
+    state: instance.state as 'run' | 'wait' | 'done',
+    stateText: instance.stateText,
+    project: instance.projectId
+      ? {
+          name: instance.projectName ?? instance.projectId,
+          code: (instance.projectName ?? instance.projectId).slice(0, 1),
+          color: instance.projectColor ?? 'var(--ink-3)',
+        }
+      : undefined,
+    graphId: instance.id,
+    values: instance.values,
+    nodeStates: instance.nodeStates as Record<string, 'run' | 'wait' | 'done' | 'todo'>,
+  }));
+}
+
+/** 读回节点上的「上次运行」；服务端没有就清掉旧值，不拿上一次的顶。 */
+function lastRunOf(node: FlowView['graph']['nodes'][number]): FlowNode['lastRun'] {
+  const run = node.lastRun;
+  if (!run) return undefined;
+  return {
+    at: run.at,
+    tookMs: run.tookMs,
+    ins: run.ins,
+    outs: run.outs,
+    went: run.went,
+    why: run.why,
+    taskId: run.taskId ?? undefined,
+  };
 }
 
 function applyPositions(flow: Flow, positions: Record<string, FlowPoint>): Flow {
@@ -182,6 +219,8 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
   const [fitToken, setFitToken] = useState(0);
   const [focusValue, setFocusValue] = useState<string | null>(null);
   const [tab, setTab] = useState<'flow' | 'instance'>('flow');
+  const [instances, setInstances] = useState<FlowInstance[]>([]);
+  const [instanceId, setInstanceId] = useState<string | null>(null);
   const [saveOpen, setSaveOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [fixOpen, setFixOpen] = useState(false);
@@ -285,6 +324,21 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
     if (loadError) showNotice(loadError);
   }, [loadError]);
 
+  // 实例和「上次运行」跟着 flow-read 走。任务一变 flow-store 就重读；
+  // 这里只合并这两样，不动本地没保存的图。
+  useEffect(() => {
+    if (!view) return;
+    setInstances(viewInstances(view));
+    setFlow((current) => {
+      if (!current || current.id !== view.id) return current;
+      const runs = new Map(view.graph.nodes.map((node) => [node.id, lastRunOf(node)]));
+      return {
+        ...current,
+        nodes: current.nodes.map((node) => ({ ...node, lastRun: runs.get(node.id) })),
+      };
+    });
+  }, [view]);
+
   const displayCurrent = useMemo(() => (flow ? mergedFlow(flow, checked) : null), [flow, checked]);
   const values = (checked?.values ?? []) as FlowValue[];
   const errors = checked?.errors ?? [];
@@ -293,7 +347,15 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
   const displayFlow = proposal?.preview ?? displayCurrent;
   const focusLine = values.some((value) => value.id === focusValue) ? focusValue : null;
   const dirty = Boolean(flow?.draft) || history.length > 0;
-  const readOnly = Boolean(flow?.archived) || Boolean(proposal);
+  const readOnly = Boolean(flow?.archived) || Boolean(proposal) || tab === 'instance';
+  // 看实例时默认挑一轮在跑的；都在跑完了就看最近一轮。
+  const activeInstance =
+    tab === 'instance'
+      ? (instances.find((item) => item.id === instanceId) ??
+        instances.find((item) => item.state !== 'done') ??
+        instances[0] ??
+        null)
+      : null;
   const selectedNode = selectedIds.length === 1 && flow ? flow.nodes.find((node) => node.id === selectedIds[0]) ?? null : null;
   const roleIds = flow ? rolesOf(flow) : [];
 
@@ -754,7 +816,22 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
             <button type="button" onClick={() => setTab('flow')} aria-pressed={tab === 'flow'} className={cn('h-6 rounded-[4px] px-2.5 text-1', tab === 'flow' ? 'bg-ink font-semibold text-content' : 'text-ink-2')}>
               流程
             </button>
-            <button type="button" disabled aria-pressed={false} title="实例在任务图接线后接；现在 0 个，空状态" className="h-6 cursor-not-allowed rounded-[4px] px-2.5 text-1 text-ink-3">
+            <button
+              type="button"
+              data-kind="flow-tab-instances"
+              onClick={() => {
+                setTab('instance');
+                setInstanceId((current) =>
+                  current ??
+                  instances.find((item) => item.state !== 'done')?.id ??
+                  instances[0]?.id ??
+                  null,
+                );
+              }}
+              aria-pressed={tab === 'instance'}
+              title={instances.length ? '照这个流程跑过的每一轮' : '还没有实例；先用一次流程'}
+              className={cn('h-6 rounded-[4px] px-2.5 text-1', tab === 'instance' ? 'bg-ink font-semibold text-content' : 'text-ink-2')}
+            >
               实例
             </button>
           </div>
@@ -805,7 +882,9 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
                 </button>
               </>
             ) : (
-              <span className="rounded-badge border border-line-2 px-1.5 py-0.5 text-1 text-ink-3">{proposal ? '看提议时只读' : '已归档，只读'}</span>
+              <span className="rounded-badge border border-line-2 px-1.5 py-0.5 text-1 text-ink-3">
+                {proposal ? '看提议时只读' : tab === 'instance' ? '实例态只读' : '已归档，只读'}
+              </span>
             )}
             <PageKind
               page={{
@@ -854,8 +933,62 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
           </div>
         </div>
 
-        <ValueBand flow={displayFlow} values={values} focus={focusLine} instance={null} onFocus={setFocusValue} />
+        <ValueBand flow={displayFlow} values={values} focus={focusLine} instance={activeInstance} onFocus={setFocusValue} />
       </header>
+
+      {tab === 'instance' ? (
+        <section data-kind="flow-instances" className="shrink-0 border-b border-line px-4 pb-2 pt-1.5">
+          <div className="flex min-w-0 items-baseline gap-2 text-1 text-ink-3">
+            <span className="shrink-0 text-2 font-semibold text-ink">照这个流程跑的 {instances.length}</span>
+            <span className="min-w-0 truncate">
+              {instances.length
+                ? '每一轮在台账里是一张任务图，固定在开跑时的版本；要换新版，先读清跑到哪、停掉、重建。'
+                : '还没有。保存后，用它建一轮任务图，这里就会出现。'}
+            </span>
+          </div>
+          {instances.length ? (
+            <div className="mt-1.5 flex gap-2 overflow-x-auto pb-1">
+              {instances.map((instance) => {
+                const live = instance.state !== 'done';
+                const active = activeInstance?.id === instance.id;
+                return (
+                  <div
+                    key={instance.id}
+                    data-kind="flow-instance"
+                    data-instance-id={instance.id}
+                    data-state={instance.state}
+                    className={cn(
+                      'flex min-w-[240px] shrink-0 items-center gap-2 rounded-card border px-2.5 py-1.5',
+                      active ? 'border-line-2 bg-hover/70' : 'border-line bg-pane/30',
+                    )}
+                  >
+                    <button type="button" onClick={() => setInstanceId(instance.id)} aria-pressed={active} className="min-w-0 flex-1 text-left">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className={cn('size-[7px] shrink-0 rounded-full', live ? (instance.state === 'wait' ? 'bg-wait' : 'bg-run') : 'bg-done')} />
+                        <b className="min-w-0 truncate text-2 font-semibold text-ink">{instance.name}</b>
+                      </span>
+                      <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-1 text-ink-3">
+                        <span>{instance.project?.name ?? '个人'}</span>
+                        <span className="brand-type">v{instance.version}</span>
+                        <span>{instance.stateText}</span>
+                        {instance.version < flow.version ? <span className="text-run">有新版 v{flow.version}</span> : null}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => go('taskchat:' + instance.id)}
+                      title="这一轮在台账里的任务"
+                      className="shrink-0 rounded-btn px-1.5 py-0.5 text-1 text-run hover:bg-run/10"
+                    >
+                      任务
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
 
       <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_360px] overflow-hidden">
         <div className="flex min-h-0 flex-col">
@@ -913,7 +1046,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
               ref={canvasRef}
               flow={displayFlow}
               focusLine={focusLine}
-              instance={null}
+              instance={activeInstance}
               selectedIds={proposal ? [] : selectedIds}
               readOnly={readOnly}
               layoutAnimating={layoutAnimating}
@@ -945,6 +1078,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
             infos={infos}
             fixable={!readOnly}
             preview={Boolean(proposal)}
+            instance={tab === 'instance'}
             onSelect={(ref) => {
               if (displayFlow.nodes.some((node) => node.id === ref)) {
                 setSelectedIds([ref]);
@@ -954,6 +1088,12 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
             onFix={applyIssue}
             onFixAll={applyAll}
             onAck={applyIssue}
+            onReplaceRole={(roleId) => {
+              setRoleFrom(roleId);
+              setRoleTo('');
+              setActionError(null);
+              setRoleOpen(true);
+            }}
           />
         </div>
 
@@ -963,7 +1103,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
           preview={Boolean(proposal)}
           readOnly={readOnly}
           archived={Boolean(flow.archived)}
-          instance={null}
+          instance={activeInstance}
           onPatchFlowName={(name) => editFlow((target) => { target.name = name; }, true)}
           onPointToKind={() => go('kind')}
           onClose={() => setSelectedIds([])}
@@ -975,6 +1115,7 @@ export function FlowEditor({ flowId }: { flowId: string }): JSX.Element {
           onEditFlow={(fn, typing) => editFlow(fn, Boolean(typing))}
           onDeleteNode={(id) => deleteNodes([id])}
           onDeleteNodes={deleteNodes}
+          nextRuns={checked?.nextRuns ?? {}}
         />
       </div>
 
@@ -1066,17 +1207,26 @@ function IssuesPanel(props: {
   infos: FlowCheckIssueView[];
   fixable: boolean;
   preview: boolean;
+  /** 实例态只读：检查通过也只说能看，不说能保存/用。 */
+  instance?: boolean;
   onSelect: (ref: string) => void;
   onFix: (issue: FlowCheckIssueView) => void;
   onFixAll: () => void;
   onAck: (issue: FlowCheckIssueView) => void;
+  /** 「那一步没人」的修法是打开换角色，不是自动改图。 */
+  onReplaceRole: (roleId: string) => void;
 }) {
-  const { errors, infos, fixable, preview, onSelect, onFix, onFixAll, onAck } = props;
+  const { errors, infos, fixable, preview, instance, onSelect, onFix, onFixAll, onAck, onReplaceRole } =
+    props;
   if (!errors.length && !infos.length) {
     return (
       <div className="flex h-8 shrink-0 items-center gap-1.5 border-t border-line px-4 text-2 text-ink-2" data-kind="flow-issues">
         <Check className="size-3.5 text-done" />
-        {preview ? '检查都过了；接受后会存为新版本' : '检查都过了，可以保存，也可以用流程'}
+        {preview
+          ? '检查都过了；接受后会存为新版本'
+          : instance
+            ? '检查都过了；实例态只读'
+            : '检查都过了，可以保存，也可以用流程'}
       </div>
     );
   }
@@ -1100,8 +1250,13 @@ function IssuesPanel(props: {
             <button type="button" onClick={() => onSelect(issue.refId)} className="min-w-0 flex-1 truncate text-left text-2 text-ink-2 hover:text-ink" title={issue.message}>
               {issue.message}
             </button>
-            {fixable && issue.fixedGraph ? (
-              <button type="button" onClick={() => onFix(issue)} className="shrink-0 text-1 font-semibold text-run hover:underline">
+            {fixable && (issue.fixedGraph || issue.action) ? (
+              <button
+                type="button"
+                data-kind="flow-issue-fix"
+                onClick={() => (issue.action ? onReplaceRole(issue.action.roleId) : onFix(issue))}
+                className="shrink-0 text-1 font-semibold text-run hover:underline"
+              >
                 {issue.fixLabel}
               </button>
             ) : null}

@@ -53,6 +53,7 @@ fn draft(data: &Path, title: &str) -> NewTask {
             effort_wanted: "high".to_owned(),
         },
         tools: Vec::new(),
+        flow: None,
     }
 }
 

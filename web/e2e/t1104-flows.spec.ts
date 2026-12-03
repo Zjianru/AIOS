@@ -71,6 +71,19 @@ test('流程列表 → 编辑器：检查挡住、一键补、存 v2、归档/�
     await expect(page.locator('[data-flow-editor]')).toContainText('已保存');
     await expect(page.locator('[data-kind="flow-values"]')).toContainText('能做成 2 件事');
 
+    // 起点的「接下来 5 次」由 flow-check 在 Rust 里算：小时和 cron 都给 5 条，页面不自己算。
+    await page.locator('[data-kind="flow-node"]', { hasText: '攒素材' }).first().click();
+    const nextRuns = page.locator('[data-step-panel] [data-kind="next-runs"]');
+    await expect(nextRuns.locator('li')).toHaveCount(5, { timeout: 20_000 });
+    const freq = page
+      .locator('[data-step-panel] select', { has: page.locator('option[value="cron"]') })
+      .first();
+    await freq.selectOption('cron');
+    await page.locator('[data-step-panel] input[placeholder="0 9 * * 1-5"]').fill('0 9 * * 1-5');
+    await expect(nextRuns.locator('li')).toHaveCount(5, { timeout: 20_000 });
+    const nextRunTexts = await nextRuns.locator('li').allTextContents();
+    expect(nextRunTexts.every((text) => /^\d{2}-\d{2} 周[一二三四五六日] \d{2}:\d{2}$/.test(text))).toBe(true);
+
     // 步骤面板：设置 + 上次运行先空状态。
     await page.locator('[data-kind="flow-node"]', { hasText: '收集' }).first().click();
     const panel = page.locator('[data-step-panel]');

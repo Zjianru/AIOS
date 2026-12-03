@@ -123,6 +123,12 @@ export function t1105RouteFile(options: FixtureOptions): string | null {
   return null;
 }
 
+/** T110.6：用流程（Kind 照流程建图出卡，两个步骤任务各报 ready）。 */
+export function t1106RouteFile(options: FixtureOptions): string | null {
+  if (options.t1106 === 'use-flow') return 't1106-routes-use-flow.json';
+  return null;
+}
+
 export function t1103RouteFile(options: FixtureOptions): string | null {
   if (options.t1103 === 'revise') return 't1103-routes-revise.json';
   if (options.t1103 === 'profile') return 't1103-routes.json';

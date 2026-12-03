@@ -328,6 +328,7 @@ pub(crate) fn kind_tool_names(has_tasks: bool) -> Vec<String> {
                 "task_update",
                 "task_graph_propose",
                 "task_continue",
+                "flow_step_result",
                 "gate_check_again",
                 "gate_checks_rewrite",
                 "appointment_cancel",
@@ -449,6 +450,9 @@ pub async fn open_root_session_with(
         extra_tools.push(std::sync::Arc::new(crate::executor::ObjectNoteTool::new(
             std::sync::Arc::clone(runtime),
         )));
+        extra_tools.push(std::sync::Arc::new(
+            crate::executor::FlowStepResultTool::new(std::sync::Arc::clone(runtime)),
+        ));
     }
     let tool_policy = kind_tool_policy(&options);
     // 工具凭证的事实：每步只读检查 Keyring（不建任何文件）；读不出来按没存，

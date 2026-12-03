@@ -10,6 +10,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+croner.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

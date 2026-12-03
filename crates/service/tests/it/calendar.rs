@@ -534,6 +534,7 @@ async fn task_facts_watch_sends_then_unchanged() {
                 effort_wanted: "high".to_owned(),
             },
             tools: vec!["read".to_owned()],
+            flow: None,
         };
         let task = tasks.create_task(draft, now_ms()).unwrap();
         // 本用例只造任务事实，不跑任务：先把自动排的 launch 收掉，免得宿主起来后写 blocked。

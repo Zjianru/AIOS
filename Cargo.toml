@@ -46,6 +46,8 @@ quick-xml = "0.42.0"
 rrule = "=0.14.0"
 chrono = "=0.4.45"
 chrono-tz = "=0.10.4"
+# 流程起点「到点开」的 cron 解析与接下来几次：MIT，5.0.1（2026-11 发布，维护中），chrono 后端。
+croner = "=5.0.1"
 # 运维日志：冷运维日志压 zstd（Codex rollout compression 的 level 3）。
 zstd = "0.14"
 insta = { version = "1.49", features = ["json"] }

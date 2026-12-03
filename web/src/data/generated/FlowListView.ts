@@ -11,13 +11,17 @@ export type FlowListView = { id: string, name: string, version: number, sourceKi
  */
 roleIds: Array<string>,
 /**
- * 在跑几轮：从带流程来源的任务推（任务图接线后接），现在 0。
+ * 在跑几轮——从带流程来源、已确认、还没全关的任务图推，不存实例。
  */
 running: number,
 /**
- * 用过几次：从带流程来源的任务推（任务图接线后接），现在 0。
+ * 用过几次——从带流程来源、已经全关（完成或取消）的任务图推。
  */
 used: number,
+/**
+ * 这些实例落在哪些项目上（项目页右栏筛「用到的流程」用）。
+ */
+projectIds: Array<string>,
 /**
  * 重算过线路的图（小线路图用）。
  */

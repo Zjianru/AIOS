@@ -83,6 +83,7 @@ fn seed_task(data_dir: &Path, cwd: &Path, title: &str) {
                     .iter()
                     .map(|name| (*name).to_owned())
                     .collect(),
+                flow: None,
             },
             tasks::TaskPolicy {
                 write_scope: Some("target.py".to_owned()),

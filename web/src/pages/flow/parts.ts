@@ -204,37 +204,6 @@ export function scheduleText(schedule: FlowSchedule): string {
   }
 }
 
-/** 接下来几次什么时候开（照 Dify 定时触发的「接下来 5 次」）。从 now 往后算，cron 不在原型里解析。 */
-export function nextRuns(schedule: FlowSchedule, now: Date, count = 5): Date[] {
-  if (schedule.freq === 'cron') return [];
-  const [hh, mm] = (schedule.time || '00:00').split(':').map((part) => Number(part) || 0);
-  const out: Date[] = [];
-  const at = new Date(now);
-  at.setSeconds(0, 0);
-  if (schedule.freq === 'hour') {
-    const step = Math.max(1, schedule.every ?? 1);
-    at.setMinutes(mm);
-    at.setHours(Math.floor(at.getHours() / step) * step);
-    while (out.length < count) {
-      if (at > now) out.push(new Date(at));
-      at.setHours(at.getHours() + step);
-    }
-    return out;
-  }
-  at.setHours(hh, mm);
-  for (let i = 0; out.length < count && i < 800; i++) {
-    const ok =
-      schedule.freq === 'day'
-        ? true
-        : schedule.freq === 'week'
-          ? (schedule.days?.length ? schedule.days : [1]).includes(at.getDay())
-          : (schedule.days?.length ? schedule.days : [1]).includes(at.getDate());
-    if (ok && at > now) out.push(new Date(at));
-    at.setDate(at.getDate() + 1);
-  }
-  return out;
-}
-
 /** 流程里写到的角色 id（站和逐条展开的「谁做」、门的「谁审」），按出现先后；你、程序、Kind 不算。 */
 export function rolesOf(flow: Flow): string[] {
   const out: string[] = [];

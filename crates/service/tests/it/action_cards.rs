@@ -1329,6 +1329,7 @@ fn seed_task(store: &tasks::Store, data_dir: &std::path::Path, title: &str) -> t
                     effort_wanted: "high".to_owned(),
                 },
                 tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+                flow: None,
             },
             T0,
         )
@@ -1452,6 +1453,7 @@ fn update_gate_commands_card_shows_before_after_and_version() {
             effort_wanted: "high".to_owned(),
         },
         tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+        flow: None,
     };
     let root = store
         .create_graph(
@@ -1696,6 +1698,7 @@ fn gate_judge_starts_with_the_judgment_object() {
             effort_wanted: "high".to_owned(),
         },
         tools: service::THIN_TOOLS.map(str::to_owned).to_vec(),
+        flow: None,
     };
     let root = store
         .create_graph(
