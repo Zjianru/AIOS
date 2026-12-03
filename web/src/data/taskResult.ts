@@ -222,7 +222,7 @@ export interface TaskResultFact {
     data?: Record<string, unknown>;
     at?: number;
   };
-  /** T110.2：派活卡上的一句「谁做」（来自 task_accept 回执 meta）。 */
+  /** 派活卡上的一句「谁做」（来自 task_accept 回执 meta）。 */
   assignee?: string;
   /** 这张卡最初是 task_accept 派生的派发卡（跨轮/跨页折卡时认它）。 */
   fromDispatch?: boolean;
@@ -233,7 +233,7 @@ export interface TaskResultFact {
 export interface TaskResultSlots {
   /** 打开任务对话要用的任务 id（来自 relay 的 request id 和 JSON，不是模型文字槽）。 */
   taskId: string;
-  /** T110.2：谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色没有。 */
+  /** 谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色没有。 */
   assignee?: string;
   title: LabelSlot;
   /** 固定状态文字（有结果 / 待你核 / 没开跑 / 卡住了 / 失败 / 等报告）。 */

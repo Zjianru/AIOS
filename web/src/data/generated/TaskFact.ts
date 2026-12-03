@@ -20,7 +20,7 @@ projectId?: string | null,
  */
 writeScope?: string | null,
 /**
- * T110.2：谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色为空。
+ * 谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色为空。
  */
 assignee?: string | null, version: number, attempts: number, createdAt: number,
 /**

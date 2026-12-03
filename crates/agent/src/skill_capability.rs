@@ -28,7 +28,7 @@ pub(crate) struct SkillCapability {
     plugin_switches: tools::PluginSwitches,
     /// 每步求值的授权工具名单；None = 不按能力授权收紧。
     authorized_tools: Option<crate::AuthorizedTools>,
-    /// T110.2：这一版角色配的 skill 名字；None = 不按名字收窄。
+    /// 这一版角色配的 skill 名字；None = 不按名字收窄。
     filter: Option<Vec<String>>,
 }
 

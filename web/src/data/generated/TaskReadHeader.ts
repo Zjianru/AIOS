@@ -72,7 +72,7 @@ graphMember: boolean,
  */
 model: string,
 /**
- * T110.2：派给谁（角色 id、名字、冻结的版本/试岗草稿）；None = 默认角色。
+ * 派给谁（角色 id、名字、冻结的版本/试岗草稿）；None = 默认角色。
  */
 role?: TaskRoleView | null,
 /**

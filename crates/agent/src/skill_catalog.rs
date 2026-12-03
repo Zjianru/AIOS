@@ -299,6 +299,7 @@ mod tests {
             .prepare(
                 std::slice::from_ref(&roots),
                 &[],
+                None,
                 &BTreeSet::new(),
                 &tools::PluginSwitches::new(),
             )
@@ -323,6 +324,7 @@ mod tests {
             .prepare(
                 &[roots],
                 &[],
+                None,
                 &BTreeSet::new(),
                 &tools::PluginSwitches::new(),
             )

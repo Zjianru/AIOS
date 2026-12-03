@@ -271,7 +271,10 @@ async fn handle(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) -> std::io::R
         ReplayCall::Stream(records) => {
             let frames = substitute_memory_id(
                 substitute_result_task_id(
-                    substitute_graph_id(encode_sse(&records), body_text.as_ref()),
+                    substitute_role_id(
+                        substitute_graph_id(encode_sse(&records), body_text.as_ref()),
+                        body_text.as_ref(),
+                    ),
                     body_text.as_ref(),
                 ),
                 body_text.as_ref(),
@@ -281,7 +284,10 @@ async fn handle(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) -> std::io::R
         ReplayCall::Cut(records) => {
             let frames = substitute_memory_id(
                 substitute_result_task_id(
-                    substitute_graph_id(encode_sse_cut(&records), body_text.as_ref()),
+                    substitute_role_id(
+                        substitute_graph_id(encode_sse_cut(&records), body_text.as_ref()),
+                        body_text.as_ref(),
+                    ),
                     body_text.as_ref(),
                 ),
                 body_text.as_ref(),
@@ -400,6 +406,42 @@ fn substitute_result_task_id(frames: Vec<String>, request_body: &str) -> Vec<Str
         .into_iter()
         .map(|frame| frame.replace("__RESULT_TASK_ID__", &task_id))
         .collect()
+}
+
+/// 角色 id 只有运行时才知道（页面先试岗时生成）；脚本里用 __ROLE_ID__ 占位，
+/// 回放时从请求体里取第一个 role-<uuid>。
+fn substitute_role_id(frames: Vec<String>, request_body: &str) -> Vec<String> {
+    if !frames.iter().any(|frame| frame.contains("__ROLE_ID__")) {
+        return frames;
+    }
+    let Some(id) = role_id_in(request_body) else {
+        return frames;
+    };
+    frames
+        .into_iter()
+        .map(|frame| frame.replace("__ROLE_ID__", &id))
+        .collect()
+}
+
+fn role_id_in(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(index) = rest.find("role-") {
+        let candidate = &rest[index..];
+        let id: String = candidate
+            .chars()
+            .take_while(|character| character.is_ascii_alphanumeric() || *character == '-')
+            .collect();
+        // role- 加一个 36 位 uuid；太短的是普通文字。
+        if id.len() >= 41
+            && id[5..]
+                .chars()
+                .all(|character| character.is_ascii_hexdigit() || character == '-')
+        {
+            return Some(id);
+        }
+        rest = &candidate[1..];
+    }
+    None
 }
 
 /// 记忆 id 只有运行时才知道（先搜到再改）；脚本里用 __MEMORY_ID__ 占位，

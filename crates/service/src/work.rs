@@ -205,7 +205,7 @@ pub struct TaskFact {
     /// 当前要求版本的写入范围；相对任务 cwd 显示；None = 只读调查任务。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_scope: Option<String>,
-    /// T110.2：谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色为空。
+    /// 谁做（「小禾 第 1 版」/「小禾（试岗草稿）」）；默认角色为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
     pub version: u32,

@@ -14,7 +14,7 @@ use crate::model::{
     RoleUpdate, RoleVersion, WriteReceipt,
 };
 
-/// 角色库 schema 版本；加字段/表时升。2 = T110.2 试岗草稿表。
+/// 角色库 schema 版本；加字段/表时升。2 =  试岗草稿表。
 pub const SCHEMA_VERSION: u64 = 2;
 const SCHEMA_KEY: &str = "schema_version";
 

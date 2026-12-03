@@ -4,6 +4,6 @@ import type { TeamRoleStatus } from "./TeamRoleStatus";
 
 export type TeamActionResponse = { roleId: string, version: number,
 /**
- * T110.2：动作后的角色状态；旧调用方不用。
+ * 动作后的角色状态；旧调用方不用。
  */
 status?: TeamRoleStatus | null, summary: string, receipt: TeamReceiptView, };

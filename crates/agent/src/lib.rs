@@ -205,7 +205,7 @@ pub struct AgentConfig {
     /// 默认空：自带什么由产品装配决定（`Agent::open` 填入 `tools::bundled_skills()`）；
     /// 低层构造不替调用方猜产品资产。
     pub bundled_skills: Vec<tools::BundledSkill>,
-    /// T110.2：只让这次装配看得见/加载得出的 skill 名字（角色配的那一版）。
+    /// 只让这次装配看得见/加载得出的 skill 名字（角色配的那一版）。
     /// None = 不按名字收窄（默认角色/CLI）；Some(空) = 一个都不给。
     pub skill_filter: Option<Vec<String>>,
     /// 宿主现在已存的工具凭证（自带 skill 与工具的条件每步求值一次）。

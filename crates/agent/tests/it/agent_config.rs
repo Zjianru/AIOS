@@ -163,6 +163,7 @@ async fn accepts_valid_non_default_values() {
         skill_roots: vec![PathBuf::from("/tmp/aios-agents/skills")],
         skill_place: None,
         bundled_skills: Vec::new(),
+        skill_filter: None,
         tool_keys: tools::ToolKeySource::none(),
         allow_parallel_in_progress: true,
         no_wait: false,

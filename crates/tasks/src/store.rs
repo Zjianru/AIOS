@@ -441,7 +441,7 @@ impl Store {
         self.create_graph_once_with_roles(graph, constraints, &[], call_id, now)
     }
 
-    /// T110.2：按 call id 幂等建图，并给每个子任务冻结它派的角色（下标对齐 subtasks）。
+    /// 按 call id 幂等建图，并给每个子任务冻结它派的角色（下标对齐 subtasks）。
     pub fn create_graph_once_with_roles(
         &self,
         graph: NewGraph,
@@ -1569,7 +1569,7 @@ impl Store {
         self.create_task_once_with_role(draft, policy, constraints, None, accept_key, now)
     }
 
-    /// T110.2：幂等建任务，并把派给的角色（正式 id@版本或试岗快照）冻结在任务行上。
+    /// 幂等建任务，并把派给的角色（正式 id@版本或试岗快照）冻结在任务行上。
     pub fn create_task_once_with_role(
         &self,
         draft: NewTask,

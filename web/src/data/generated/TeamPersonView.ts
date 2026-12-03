@@ -11,10 +11,10 @@ export type TeamPersonView = { id: string, name: string, color: string, summary:
  */
 working: boolean,
 /**
- * T110.2：在做的那件事（任务名）；空着为 None。
+ * 在做的那件事（任务名）；空着为 None。
  */
 workingTask?: string | null,
 /**
- * T110.2：最近交了什么（结果词照原型：通过/打回后通过/打回/在等你看）。
+ * 最近交了什么（结果词照原型：通过/打回后通过/打回/在等你看）。
  */
 recent?: TeamRecentView | null, };

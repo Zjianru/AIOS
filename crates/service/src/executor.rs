@@ -314,7 +314,7 @@ struct RunningThin {
     retained: bool,
 }
 
-/// T110.2：起跑前解析好的执行装配（角色、工具、模型）；缺项在 prepare 里就拒绝开跑。
+/// 起跑前解析好的执行装配（角色、工具、模型）；缺项在 prepare 里就拒绝开跑。
 pub(crate) struct PreparedAttempt {
     model: model::DeepSeekConfig,
     credentials: Arc<dyn model::CredentialSource>,
@@ -351,7 +351,7 @@ pub(crate) struct TaskAcceptArgs {
     cost_limit_cents: Option<i64>,
     /// 用户直给的硬期限（Unix 毫秒）：原样写，不乘 1.5。
     deadline_at: Option<i64>,
-    /// T110.2：派给哪个角色（稳定 id）；None = 默认角色。
+    /// 派给哪个角色（稳定 id）；None = 默认角色。
     role: Option<String>,
     /// 明确指定的角色版本；None = 用当前版。
     role_version: Option<u32>,
@@ -371,7 +371,7 @@ struct GraphSubtaskArgs {
     milestone: bool,
     /// T057：程序门命令（与 milestone 二选一，milestone 必须 true）。
     program_gate: Vec<GateCommand>,
-    /// T110.2：这一步派给哪个角色、哪一版（可选）。
+    /// 这一步派给哪个角色、哪一版（可选）。
     role: Option<String>,
     role_version: Option<u32>,
 }
@@ -4199,7 +4199,7 @@ impl TaskRuntime {
         // 默认角色的 skill、规则和账本（写「无」）是编进本 crate 的常量：缺了是产品装配
         // 错误，不是任务事实，这里不拿常量自证。下面查的是任务本身和凭证的事实。
         let mut missing = Vec::new();
-        // T110.2：先按任务冻结的角色来源解析这一版；停用/版本没了/草稿丢了就停在这里，
+        // 先按任务冻结的角色来源解析这一版；停用/版本没了/草稿丢了就停在这里，
         // 写成缺项让任务待安排，不换人。
         let role = match crate::role_assembly::resolve(&self.data_dir, task) {
             Ok(role) => role,
@@ -5175,7 +5175,7 @@ impl TaskRuntime {
             .expect("selection 锁被毒化")
             .clone()
             .ok_or_else(|| ToolFailure::plain("还没有可用的模型选择，不能派出任务"))?;
-        // T110.2：派活那一刻把角色和版本冻结在任务行上；停用的角色不接新活。
+        // 派活那一刻把角色和版本冻结在任务行上；停用的角色不接新活。
         let role = role
             .as_deref()
             .map(|role_id| crate::role_assembly::freeze(&self.data_dir, role_id, role_version))

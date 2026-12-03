@@ -72,7 +72,7 @@ pub struct ToolSessionState {
     skill_roots: Mutex<Vec<PathBuf>>,
     /// 程序自带的 skill 来源（AgentConfig::bundled_skills）。
     bundled_skills: Mutex<Vec<crate::skills::BundledSkill>>,
-    /// T110.2：只认这些 skill 名字（角色配的那一版）；None = 不按名字收窄。
+    /// 只认这些 skill 名字（角色配的那一版）；None = 不按名字收窄。
     skill_filter: Mutex<Option<Vec<String>>>,
     /// 现在已存的工具凭证（AgentConfig::tool_keys）；自带 skill 缺凭证时不进目录。
     tool_keys: Mutex<crate::ToolKeySource>,

@@ -31,6 +31,7 @@ fn draft(request_id: &str, name: &str, project_id: Option<String>) -> TeamAction
         project_id,
         role_id: None,
         original_words: "招一个帮我核对资料的人".to_owned(),
+        ..Default::default()
     }
 }
 

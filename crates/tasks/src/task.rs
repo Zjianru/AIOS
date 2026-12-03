@@ -523,7 +523,7 @@ pub struct Task {
     /// 能用的能力 = 这里 ∩ 就绪（D191）；工具和技能目录每一步按它重算。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorized: Option<Vec<String>>,
-    /// T110.2：派给哪个角色、哪一版；旧任务行按 None 读（默认角色执行）。
+    /// 派给哪个角色、哪一版；旧任务行按 None 读（默认角色执行）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TaskRole>,
     /// 当前写入范围（已按 cwd 解析的绝对路径）；None = 只读调查任务（D85）。

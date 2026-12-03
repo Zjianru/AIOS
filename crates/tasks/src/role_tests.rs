@@ -1,4 +1,4 @@
-//! T110.2：任务上的角色来源（id@版本 / 试岗快照）和旧行读回。
+//! 任务上的角色来源（id@版本 / 试岗快照）和旧行读回。
 
 use std::path::PathBuf;
 
@@ -17,8 +17,8 @@ fn draft(title: &str) -> NewTask {
         title: title.to_owned(),
         requirement: "按要求做".to_owned(),
         dod: "做完".to_owned(),
-        cwd: PathBuf::from("/tmp/t110-role-cwd"),
-        conversation: ConversationId::new("kind-t110"),
+        cwd: PathBuf::from("/tmp/role-assembly-cwd"),
+        conversation: ConversationId::new("kind-role-assembly"),
         model: ModelChoice {
             connection: "deepseek".to_owned(),
             model: "deepseek-chat".to_owned(),

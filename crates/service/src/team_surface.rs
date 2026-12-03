@@ -176,6 +176,114 @@ pub(crate) fn discard_draft(
     })
 }
 
+/// 改版：页面/Kind 的编辑入口在 .3；这里先给 .2 的「改档不换版」e2e 和之后的页面共用。
+pub(crate) fn update(
+    data_dir: &Path,
+    request: TeamActionRequest,
+) -> Result<TeamActionResponse, ServiceError> {
+    let request = normalize_request(request)?;
+    let role_id = request
+        .role_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| ServiceError::TeamUnavailable("改版要带 roleId".to_owned()))?;
+    let expected_version = request
+        .expected_version
+        .ok_or_else(|| ServiceError::TeamUnavailable("改版要带期望版本".to_owned()))?;
+    let reason = request
+        .change_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .ok_or_else(|| ServiceError::TeamUnavailable("改版要写为什么".to_owned()))?;
+    let summary = request
+        .change_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or("改档案")
+        .to_owned();
+    let profile = request_profile(&request);
+    let name = profile.name.clone();
+    let store = open_store(data_dir)?;
+    let receipt = store
+        .update(
+            &request.request_id,
+            role_id,
+            expected_version,
+            team::RoleUpdate {
+                profile,
+                change: team::ChangeRecord {
+                    summary,
+                    reason: reason.to_owned(),
+                    decided_by: team::DecidedBy::User,
+                },
+            },
+            crate::projects::now_ms(),
+        )
+        .map_err(team_error)?;
+    let status = store
+        .get(role_id)
+        .map_err(team_error)?
+        .map(|role| status_view(role.status));
+    Ok(TeamActionResponse {
+        role_id: receipt.role_id.clone(),
+        version: receipt.version,
+        status,
+        summary: format!("「{name}」改到第 {} 版。", receipt.version),
+        receipt: receipt_view(&receipt),
+    })
+}
+
+/// 停用/启用：.3 的页面入口接上之前，先给「停用待安排」的 e2e 和之后的页面共用。
+pub(crate) fn set_status(
+    data_dir: &Path,
+    request: TeamActionRequest,
+) -> Result<TeamActionResponse, ServiceError> {
+    let request = normalize_identity_request(request)?;
+    let role_id = request
+        .role_id
+        .as_deref()
+        .ok_or_else(|| ServiceError::TeamUnavailable("停用/启用要带 roleId".to_owned()))?;
+    let status = request
+        .status
+        .ok_or_else(|| ServiceError::TeamUnavailable("停用/启用要带 status".to_owned()))?;
+    let status_model = match status {
+        TeamRoleStatus::Active => team::RoleStatus::Active,
+        TeamRoleStatus::Disabled => team::RoleStatus::Disabled,
+        TeamRoleStatus::Probation => {
+            return Err(ServiceError::TeamUnavailable(
+                "不能把已有角色改回试岗".to_owned(),
+            ));
+        }
+    };
+    let store = open_store(data_dir)?;
+    store
+        .set_status(role_id, status_model, crate::projects::now_ms())
+        .map_err(team_error)?;
+    let role = store
+        .get(role_id)
+        .map_err(team_error)?
+        .ok_or_else(|| ServiceError::TeamUnavailable("角色不存在".to_owned()))?;
+    Ok(TeamActionResponse {
+        role_id: role.id.clone(),
+        version: role.current_version,
+        status: Some(status),
+        summary: match status {
+            TeamRoleStatus::Disabled => "停用了；不接新活。".to_owned(),
+            _ => "启用了；新任务可以再派给它。".to_owned(),
+        },
+        receipt: TeamReceiptView {
+            request_id: request.request_id,
+            action: "set-status".to_owned(),
+            role_id: role.id,
+            version: role.current_version,
+            created_at: crate::projects::now_ms(),
+        },
+    })
+}
+
 fn check_project(
     projects: Option<&tasks::ProjectStore>,
     project_id: Option<&str>,
@@ -262,9 +370,9 @@ fn normalize_request(mut request: TeamActionRequest) -> Result<TeamActionRequest
         ));
     }
     request.original_words = request.original_words.trim().to_owned();
-    if request.original_words.is_empty() {
+    if request.action != "update" && request.original_words.is_empty() {
         return Err(ServiceError::TeamUnavailable(
-            "入职要写用户的原话；不能由 Kind 代写".to_owned(),
+            "入职/试岗要写用户的原话；不能由 Kind 代写".to_owned(),
         ));
     }
     request.project_id = request
@@ -334,36 +442,40 @@ fn normalize_request(mut request: TeamActionRequest) -> Result<TeamActionRequest
 fn new_role(request: &TeamActionRequest) -> NewRole {
     NewRole {
         project_id: request.project_id.clone(),
-        profile: RoleProfile {
-            name: request.name.clone(),
-            color: request.color.clone(),
-            summary: request.summary.clone(),
-            responsible: request.responsible.clone(),
-            how: request.how.clone(),
-            self_check: request.self_check.clone(),
-            not_do: request.not_do.clone(),
-            skills: request.skills.clone(),
-            model: request.model.as_ref().map(|model| RoleModel {
-                connection: model.connection.clone(),
-                model: model.model.clone(),
-                effort: model.effort.clone(),
-            }),
-            write_files: request.write_files,
-            run_commands: request.run_commands,
-            knowledge: request
-                .knowledge
-                .iter()
-                .map(|item| KnowledgeRef {
-                    material_id: item.material_id.clone(),
-                    mode: match item.mode {
-                        TeamKnowledgeMode::Look => KnowledgeMode::Look,
-                        TeamKnowledgeMode::Carry => KnowledgeMode::Carry,
-                    },
-                })
-                .collect(),
-            experience: Vec::new(),
-        },
+        profile: request_profile(request),
         reason: request.original_words.clone(),
+    }
+}
+
+fn request_profile(request: &TeamActionRequest) -> RoleProfile {
+    RoleProfile {
+        name: request.name.clone(),
+        color: request.color.clone(),
+        summary: request.summary.clone(),
+        responsible: request.responsible.clone(),
+        how: request.how.clone(),
+        self_check: request.self_check.clone(),
+        not_do: request.not_do.clone(),
+        skills: request.skills.clone(),
+        model: request.model.as_ref().map(|model| RoleModel {
+            connection: model.connection.clone(),
+            model: model.model.clone(),
+            effort: model.effort.clone(),
+        }),
+        write_files: request.write_files,
+        run_commands: request.run_commands,
+        knowledge: request
+            .knowledge
+            .iter()
+            .map(|item| KnowledgeRef {
+                material_id: item.material_id.clone(),
+                mode: match item.mode {
+                    TeamKnowledgeMode::Look => KnowledgeMode::Look,
+                    TeamKnowledgeMode::Carry => KnowledgeMode::Carry,
+                },
+            })
+            .collect(),
+        experience: Vec::new(),
     }
 }
 
@@ -418,7 +530,7 @@ fn person_view(
     }
 }
 
-/// T110.2：名册的「在做·任务名」「最近交了什么」从带 role id 的任务推，不另存。
+/// 名册的「在做·任务名」「最近交了什么」从带 role id 的任务推，不另存。
 fn role_facts(
     store: &tasks::Store,
     role_id: &str,

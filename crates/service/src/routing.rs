@@ -593,6 +593,8 @@ impl RootHost {
             "probation" => crate::team_surface::probation(data_dir, projects, request)?,
             "onboard-draft" => crate::team_surface::onboard_draft(data_dir, request)?,
             "discard-draft" => crate::team_surface::discard_draft(data_dir, request)?,
+            "update" => crate::team_surface::update(data_dir, request)?,
+            "set-status" => crate::team_surface::set_status(data_dir, request)?,
             other => {
                 return Err(ServiceError::TeamUnavailable(format!(
                     "不认识的角色动作：{other}"

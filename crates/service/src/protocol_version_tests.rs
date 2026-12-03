@@ -4,7 +4,7 @@ use super::*;
 fn protocol_version_is_69() {
     assert_eq!(
         PROTOCOL_VERSION, 69,
-        "协议 69：团队页首次接内核——team-read、team-action、team/changed（只带改了的 roleId）；69 还含后续角色/流程/能力命令（同一 69 里只追加，不重复升号）。T110.2 在 69 内只增字段：TaskReadHeader.role（TaskRoleView）、TaskFact.assignee、TeamPersonView.workingTask/recent（TeamRecentView）、TeamActionRequest.action/roleId、TeamActionResponse.status。68 是包状态推送（package/status 事件，PackageStatusView 只增字段），并加 office_preview 七态读命令；67 是压缩后上下文（compaction/summary 加 context，只增可选字段）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff，60 是 RewindRequest.taskId，59 是 RewindApplied.files，58 是 MonitorSnapshotResponse.personalRings，57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        "协议 69：团队页首次接内核——team-read、team-action、team/changed（只带改了的 roleId）；69 还含后续角色/流程/能力命令（同一 69 里只追加，不重复升号）。 在 69 内只增字段：TaskReadHeader.role（TaskRoleView）、TaskFact.assignee、TeamPersonView.workingTask/recent（TeamRecentView）、TeamActionRequest.action/roleId、TeamActionResponse.status。68 是包状态推送（package/status 事件，PackageStatusView 只增字段），并加 office_preview 七态读命令；67 是压缩后上下文（compaction/summary 加 context，只增可选字段）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff，60 是 RewindRequest.taskId，59 是 RewindApplied.files，58 是 MonitorSnapshotResponse.personalRings，57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
     );
 }
 
@@ -184,6 +184,8 @@ fn team_calls_use_the_specified_wire_methods() {
             skills: vec!["web".to_owned()],
             current_version: 1,
             working: false,
+            working_task: None,
+            recent: None,
         }],
         role: None,
     }))
@@ -196,6 +198,7 @@ fn team_calls_use_the_specified_wire_methods() {
     let response = serde_json::to_value(Response::TeamAction(TeamActionResponse {
         role_id: "role-1".to_owned(),
         version: 1,
+        status: Some(TeamRoleStatus::Active),
         summary: "「小禾」入职了，第 1 版。".to_owned(),
         receipt: TeamReceiptView {
             request_id: "req-1".to_owned(),
