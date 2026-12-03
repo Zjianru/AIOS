@@ -164,6 +164,15 @@ pub fn bundled_skills() -> &'static [BundledSkill] {
             plugin: Some(crate::PluginId::Office),
         },
         BundledSkill {
+            name: "aios-team",
+            raw: include_str!("../bundled/aios-team/SKILL.md"),
+            requires: None,
+            tools: &["aios_query", "propose_action"],
+            read_only: false,
+            unavailable_hint: "",
+            plugin: None,
+        },
+        BundledSkill {
             name: "aios-guide",
             raw: include_str!("../bundled/aios-guide/SKILL.md"),
             requires: None,

@@ -215,6 +215,10 @@ pub enum Call {
     /// 预览一个 Office 文件：一个读接口返回七种状态（D181；不另开读字节命令）。
     #[serde(rename = "office_preview")]
     OfficePreview(OfficePreviewRequest),
+    /// 团队页：读名册/一个角色（同一份角色事实）。
+    TeamRead(TeamReadRequest),
+    /// 团队页：入职，写正式角色和第 1 版（和 Kind 卡同一个 H01 动作）。
+    TeamAction(TeamActionRequest),
 }
 
 /// 调用的结果（与 Call 一一对应）。
@@ -348,6 +352,10 @@ pub enum Response {
     /// Office 预览七态（转好了带页数/缺字体/PDF 位置）。
     #[serde(rename = "office_preview")]
     OfficePreview(OfficePreviewResponse),
+    /// 名册 + 可选角色详情。
+    TeamRead(TeamReadResponse),
+    /// 入职的回执（同一个请求号读回同一份）。
+    TeamAction(TeamActionResponse),
 }
 
 /// 发消息（DSH session-controller 的 prompt）。requestId 是幂等键：同一 id 只进一次。
@@ -3114,10 +3122,14 @@ pub struct SkillFileReadView {
 ///   核对中、已装、失败都推，设置页的预览插件包行直接用它更新）；PackageStatusView 加
 ///   name/source/license/unpackedBytes（只增字段，旧页忽略）；另加 office_preview
 ///   读命令（七态，不另开读字节命令，版本仍是 68）。
+/// - 69：团队页首次接内核——team-read（名册；带 roleId 读一个角色的当前版/版本链，
+///   带 projectId 只看项目专属）、team-action（入职写第 1 版；同一请求号幂等）和
+///   team/changed 事件（只带改了的 roleId）。只增，旧页忽略；69 还含后续角色/流程/能力
+///   命令（同一 69 里只追加，不重复升号）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 68;
+pub const PROTOCOL_VERSION: u64 = 69;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -3805,6 +3817,200 @@ pub struct OfficePreviewResponse {
     /// 打不开/没转成的原因。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// 团队页：读名册；带 roleId 时同时读一个角色的当前版和版本链；带 projectId 时只看该项目专属。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamReadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+/// 名册的一行。工作列和最近交付在派活接上之前是空着。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamPersonView {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub summary: String,
+    pub status: TeamRoleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    pub current_version: u32,
+    /// 手上的事；.1 还没有派活，恒为 false。
+    #[serde(default)]
+    pub working: bool,
+}
+
+/// 名册 + 可选的角色详情。角色详情和名册用同一份角色事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamReadResponse {
+    pub generated_at: i64,
+    pub people: Vec<TeamPersonView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TeamRoleView>,
+}
+
+/// 一个角色的身份与版本链。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRoleView {
+    pub id: String,
+    pub status: TeamRoleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    pub current_version: u32,
+    pub versions: Vec<TeamVersionView>,
+}
+
+/// 一版角色的完整修订；每版都能读回当时写的全部字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamVersionView {
+    pub version: u32,
+    pub schema_version: u32,
+    pub name: String,
+    pub color: String,
+    pub summary: String,
+    pub responsible: String,
+    pub how: String,
+    pub self_check: String,
+    pub not_do: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<TeamModelView>,
+    #[serde(default)]
+    pub write_files: bool,
+    #[serde(default)]
+    pub run_commands: bool,
+    #[serde(default)]
+    pub knowledge: Vec<TeamKnowledgeView>,
+    #[serde(default)]
+    pub experience: Vec<TeamExperienceView>,
+    pub change: TeamChangeView,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamModelView {
+    pub connection: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamKnowledgeView {
+    pub material_id: String,
+    pub mode: TeamKnowledgeMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamExperienceView {
+    pub task_id: String,
+    pub task_version: u32,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamChangeView {
+    pub summary: String,
+    pub reason: String,
+    pub decided_by: TeamDecidedBy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum TeamRoleStatus {
+    Probation,
+    Active,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum TeamDecidedBy {
+    User,
+    KindApproved,
+    Onboarding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum TeamKnowledgeMode {
+    Look,
+    Carry,
+}
+
+/// 入职：写正式角色和第 1 版。页面按钮和 Kind 卡带同一份 details。
+/// 同一个 requestId 重试只生效一次；requestId 必须由发起方生成，不能为空。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamActionRequest {
+    pub request_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub responsible: String,
+    #[serde(default)]
+    pub how: String,
+    #[serde(default)]
+    pub self_check: String,
+    #[serde(default)]
+    pub not_do: String,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<TeamModelView>,
+    #[serde(default)]
+    pub write_files: bool,
+    #[serde(default)]
+    pub run_commands: bool,
+    #[serde(default)]
+    pub knowledge: Vec<TeamKnowledgeView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// 用户的原话，写进第 1 版的「为什么」；程序核过非空。
+    pub original_words: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamActionResponse {
+    pub role_id: String,
+    pub version: u32,
+    pub summary: String,
+    pub receipt: TeamReceiptView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamReceiptView {
+    pub request_id: String,
+    pub action: String,
+    pub role_id: String,
+    pub version: u32,
+    pub created_at: i64,
 }
 
 /// 设置›执行的新任务默认红线阈值/开关；None = 不改。

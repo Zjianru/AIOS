@@ -1,0 +1,454 @@
+//! 团队页和 Kind 读口的唯一角色视图：名册、角色详情、入职写入。
+//!
+//! 角色事实只从 team::RoleStore 读；项目名从项目库读；页面和 Kind 用同一份 read。
+//! 入职只在这里落库，页面按钮（action-act）和 Kind 确认卡走同一个登记动作。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::error::ServiceError;
+use crate::protocol::{
+    TeamActionRequest, TeamActionResponse, TeamChangeView, TeamDecidedBy, TeamExperienceView,
+    TeamKnowledgeMode, TeamKnowledgeView, TeamModelView, TeamPersonView, TeamReadRequest,
+    TeamReadResponse, TeamReceiptView, TeamRoleStatus, TeamRoleView, TeamVersionView,
+};
+use team::{
+    DecidedBy, KnowledgeMode, KnowledgeRef, NewRole, Role, RoleModel, RoleProfile, RoleStatus,
+    RoleVersion,
+};
+
+/// 读名册；带 roleId 时同时读一个角色。项目筛选只看该项目专属。
+pub(crate) fn read(
+    data_dir: &Path,
+    projects: Option<&tasks::ProjectStore>,
+    request: TeamReadRequest,
+) -> Result<TeamReadResponse, ServiceError> {
+    let store = open_store(data_dir)?;
+    let names = project_names(projects)?;
+    let roles = store.list().map_err(team_error)?;
+    let selected: Vec<&Role> = match request.project_id.as_deref().map(str::trim) {
+        Some(project_id) if !project_id.is_empty() => roles
+            .iter()
+            .filter(|role| role.project_id.as_deref() == Some(project_id))
+            .collect(),
+        _ => roles.iter().collect(),
+    };
+    let mut people = Vec::with_capacity(selected.len());
+    for role in selected {
+        let version = store
+            .current_version(&role.id)
+            .map_err(team_error)?
+            .ok_or_else(|| ServiceError::TeamUnavailable(format!("角色 {} 没有当前版", role.id)))?;
+        people.push(person_view(role, &version, &names));
+    }
+    let role = match request.role_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(role_id) => {
+            let found = store
+                .get(role_id)
+                .map_err(team_error)?
+                .ok_or_else(|| ServiceError::TeamUnavailable(format!("角色不存在：{role_id}")))?;
+            let versions = store.versions(role_id).map_err(team_error)?;
+            Some(role_view(&found, &versions, &names))
+        }
+    };
+    Ok(TeamReadResponse {
+        generated_at: crate::projects::now_ms(),
+        people,
+        role,
+    })
+}
+
+/// 入职：规范化、核对项目、落第 1 版。调用方负责发 team/changed。
+pub(crate) fn onboard(
+    data_dir: &Path,
+    projects: Option<&tasks::ProjectStore>,
+    request: TeamActionRequest,
+) -> Result<TeamActionResponse, ServiceError> {
+    let request = normalize_request(request)?;
+    if let Some(project_id) = request.project_id.as_deref() {
+        let found = projects
+            .and_then(|store| store.get(project_id).ok().flatten())
+            .is_some();
+        if !found {
+            return Err(ServiceError::TeamUnavailable(format!(
+                "项目不存在：{project_id}"
+            )));
+        }
+    }
+    let store = open_store(data_dir)?;
+    let name = request.name.clone();
+    let new = new_role(&request);
+    let receipt = store
+        .onboard(&request.request_id, new, crate::projects::now_ms())
+        .map_err(team_error)?;
+    Ok(TeamActionResponse {
+        role_id: receipt.role_id.clone(),
+        version: receipt.version,
+        summary: format!("「{name}」入职了，第 1 版。"),
+        receipt: receipt_view(&receipt),
+    })
+}
+
+/// 把 Kind 卡的 details 规范成落库用的同一份；校验失败回给模型看。
+///
+/// 模型有时把空数组写成 `""`；这里只把 skills/knowledge 的空字符串换成 `[]`，
+/// 真数组不动，其他类型仍交给 serde 拒绝，不静默丢字段。
+pub(crate) fn normalize_details(raw: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut raw = raw.clone();
+    normalize_array_details(&mut raw)?;
+    let request: TeamActionRequest =
+        serde_json::from_value(raw).map_err(|error| format!("details 不是入职字段：{error}"))?;
+    let request = normalize_request(request).map_err(|error| error.to_string())?;
+    serde_json::to_value(&request).map_err(|error| format!("details 没法序列化：{error}"))
+}
+
+fn normalize_array_details(raw: &mut serde_json::Value) -> Result<(), String> {
+    let Some(object) = raw.as_object_mut() else {
+        return Ok(());
+    };
+    for field in ["skills", "knowledge"] {
+        let Some(value) = object.get_mut(field) else {
+            continue;
+        };
+        match value {
+            serde_json::Value::Array(_) => {}
+            serde_json::Value::String(text) if text.trim().is_empty() => {
+                *value = serde_json::Value::Array(Vec::new());
+            }
+            _ => {
+                return Err(format!(
+                    "details.{field} 必须是数组；没有就写 []，不要写空字符串或单个值"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 从规范化后的 details 读出来（页面 action-act 和确认卡 act 共用）。
+pub(crate) fn request_from_details(
+    details: &serde_json::Value,
+) -> Result<TeamActionRequest, String> {
+    serde_json::from_value(details.clone())
+        .map_err(|error| format!("details 不是入职字段：{error}"))
+}
+
+fn normalize_request(mut request: TeamActionRequest) -> Result<TeamActionRequest, ServiceError> {
+    request.request_id = request.request_id.trim().to_owned();
+    if request.request_id.is_empty() {
+        return Err(ServiceError::TeamUnavailable(
+            "入职要带请求号；重试时原样再发，不能为空".to_owned(),
+        ));
+    }
+    request.original_words = request.original_words.trim().to_owned();
+    if request.original_words.is_empty() {
+        return Err(ServiceError::TeamUnavailable(
+            "入职要写用户的原话；不能由 Kind 代写".to_owned(),
+        ));
+    }
+    request.project_id = request
+        .project_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let profile = RoleProfile {
+        name: request.name.clone(),
+        color: request.color.clone(),
+        summary: request.summary.clone(),
+        responsible: request.responsible.clone(),
+        how: request.how.clone(),
+        self_check: request.self_check.clone(),
+        not_do: request.not_do.clone(),
+        skills: request.skills.clone(),
+        model: request.model.as_ref().map(|model| RoleModel {
+            connection: model.connection.clone(),
+            model: model.model.clone(),
+            effort: model.effort.clone(),
+        }),
+        write_files: request.write_files,
+        run_commands: request.run_commands,
+        knowledge: request
+            .knowledge
+            .iter()
+            .map(|item| KnowledgeRef {
+                material_id: item.material_id.clone(),
+                mode: match item.mode {
+                    TeamKnowledgeMode::Look => KnowledgeMode::Look,
+                    TeamKnowledgeMode::Carry => KnowledgeMode::Carry,
+                },
+            })
+            .collect(),
+        experience: Vec::new(),
+    }
+    .normalize()
+    .map_err(team_error)?;
+    request.name = profile.name;
+    request.color = profile.color;
+    request.summary = profile.summary;
+    request.responsible = profile.responsible;
+    request.how = profile.how;
+    request.self_check = profile.self_check;
+    request.not_do = profile.not_do;
+    request.skills = profile.skills;
+    request.model = profile.model.map(|model| TeamModelView {
+        connection: model.connection,
+        model: model.model,
+        effort: model.effort,
+    });
+    request.write_files = profile.write_files;
+    request.run_commands = profile.run_commands;
+    request.knowledge = profile
+        .knowledge
+        .into_iter()
+        .map(|item| TeamKnowledgeView {
+            material_id: item.material_id,
+            mode: match item.mode {
+                KnowledgeMode::Look => TeamKnowledgeMode::Look,
+                KnowledgeMode::Carry => TeamKnowledgeMode::Carry,
+            },
+        })
+        .collect();
+    Ok(request)
+}
+
+fn new_role(request: &TeamActionRequest) -> NewRole {
+    NewRole {
+        project_id: request.project_id.clone(),
+        profile: RoleProfile {
+            name: request.name.clone(),
+            color: request.color.clone(),
+            summary: request.summary.clone(),
+            responsible: request.responsible.clone(),
+            how: request.how.clone(),
+            self_check: request.self_check.clone(),
+            not_do: request.not_do.clone(),
+            skills: request.skills.clone(),
+            model: request.model.as_ref().map(|model| RoleModel {
+                connection: model.connection.clone(),
+                model: model.model.clone(),
+                effort: model.effort.clone(),
+            }),
+            write_files: request.write_files,
+            run_commands: request.run_commands,
+            knowledge: request
+                .knowledge
+                .iter()
+                .map(|item| KnowledgeRef {
+                    material_id: item.material_id.clone(),
+                    mode: match item.mode {
+                        TeamKnowledgeMode::Look => KnowledgeMode::Look,
+                        TeamKnowledgeMode::Carry => KnowledgeMode::Carry,
+                    },
+                })
+                .collect(),
+            experience: Vec::new(),
+        },
+        reason: request.original_words.clone(),
+    }
+}
+
+fn open_store(data_dir: &Path) -> Result<team::RoleStore, ServiceError> {
+    team::RoleStore::open(data_dir.join(team::TEAM_DB_FILE)).map_err(team_error)
+}
+
+fn team_error(error: team::TeamError) -> ServiceError {
+    ServiceError::TeamUnavailable(error.to_string())
+}
+
+fn project_names(
+    projects: Option<&tasks::ProjectStore>,
+) -> Result<BTreeMap<String, String>, ServiceError> {
+    let Some(store) = projects else {
+        return Ok(BTreeMap::new());
+    };
+    let mut names = BTreeMap::new();
+    for project in store
+        .list()
+        .map_err(|error| ServiceError::TeamUnavailable(format!("项目库读不出来：{error}")))?
+    {
+        names.insert(project.id, project.name);
+    }
+    Ok(names)
+}
+
+fn person_view(
+    role: &Role,
+    version: &RoleVersion,
+    projects: &BTreeMap<String, String>,
+) -> TeamPersonView {
+    TeamPersonView {
+        id: role.id.clone(),
+        name: version.profile.name.clone(),
+        color: version.profile.color.clone(),
+        summary: version.profile.summary.clone(),
+        status: status_view(role.status),
+        project_id: role.project_id.clone(),
+        project_name: role
+            .project_id
+            .as_ref()
+            .and_then(|id| projects.get(id))
+            .cloned(),
+        skills: version.profile.skills.clone(),
+        current_version: role.current_version,
+        working: false,
+    }
+}
+
+fn role_view(
+    role: &Role,
+    versions: &[RoleVersion],
+    projects: &BTreeMap<String, String>,
+) -> TeamRoleView {
+    TeamRoleView {
+        id: role.id.clone(),
+        status: status_view(role.status),
+        project_id: role.project_id.clone(),
+        project_name: role
+            .project_id
+            .as_ref()
+            .and_then(|id| projects.get(id))
+            .cloned(),
+        current_version: role.current_version,
+        versions: versions.iter().map(version_view).collect(),
+    }
+}
+
+fn version_view(version: &RoleVersion) -> TeamVersionView {
+    TeamVersionView {
+        version: version.version,
+        schema_version: version.schema_version,
+        name: version.profile.name.clone(),
+        color: version.profile.color.clone(),
+        summary: version.profile.summary.clone(),
+        responsible: version.profile.responsible.clone(),
+        how: version.profile.how.clone(),
+        self_check: version.profile.self_check.clone(),
+        not_do: version.profile.not_do.clone(),
+        skills: version.profile.skills.clone(),
+        model: version.profile.model.as_ref().map(|model| TeamModelView {
+            connection: model.connection.clone(),
+            model: model.model.clone(),
+            effort: model.effort.clone(),
+        }),
+        write_files: version.profile.write_files,
+        run_commands: version.profile.run_commands,
+        knowledge: version
+            .profile
+            .knowledge
+            .iter()
+            .map(|item| TeamKnowledgeView {
+                material_id: item.material_id.clone(),
+                mode: match item.mode {
+                    KnowledgeMode::Look => TeamKnowledgeMode::Look,
+                    KnowledgeMode::Carry => TeamKnowledgeMode::Carry,
+                },
+            })
+            .collect(),
+        experience: version
+            .profile
+            .experience
+            .iter()
+            .map(|item| TeamExperienceView {
+                task_id: item.task_id.clone(),
+                task_version: item.task_version,
+                note: item.note.clone(),
+            })
+            .collect(),
+        change: TeamChangeView {
+            summary: version.change.summary.clone(),
+            reason: version.change.reason.clone(),
+            decided_by: match version.change.decided_by {
+                DecidedBy::User => TeamDecidedBy::User,
+                DecidedBy::KindApproved => TeamDecidedBy::KindApproved,
+                DecidedBy::Onboarding => TeamDecidedBy::Onboarding,
+            },
+        },
+        created_at: version.created_at,
+    }
+}
+
+fn status_view(status: RoleStatus) -> TeamRoleStatus {
+    match status {
+        RoleStatus::Probation => TeamRoleStatus::Probation,
+        RoleStatus::Active => TeamRoleStatus::Active,
+        RoleStatus::Disabled => TeamRoleStatus::Disabled,
+    }
+}
+
+fn receipt_view(receipt: &team::WriteReceipt) -> TeamReceiptView {
+    TeamReceiptView {
+        request_id: receipt.request_id.clone(),
+        action: receipt.action.clone(),
+        role_id: receipt.role_id.clone(),
+        version: receipt.version,
+        created_at: receipt.created_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn raw_details() -> serde_json::Value {
+        json!({
+            "requestId": "req-1",
+            "name": "小禾",
+            "summary": "查竞品定价",
+            "responsible": "负责公开定价的核对",
+            "how": "先找一手页面",
+            "selfCheck": "每个价格带来源",
+            "notDo": "不编造价格",
+            "originalWords": "招一个帮我查竞品定价的人"
+        })
+    }
+
+    #[test]
+    fn empty_string_array_fields_become_empty_arrays() {
+        let mut details = raw_details();
+        details["skills"] = json!("");
+        details["knowledge"] = json!("");
+
+        let normalized = normalize_details(&details).expect("空字符串应当归一成空数组");
+
+        assert_eq!(normalized["skills"], json!([]));
+        assert_eq!(normalized["knowledge"], json!([]));
+        assert_eq!(normalized["responsible"], json!("负责公开定价的核对"));
+    }
+
+    #[test]
+    fn real_arrays_are_kept() {
+        let mut details = raw_details();
+        details["skills"] = json!(["web"]);
+        details["knowledge"] = json!([{ "materialId": "material-1", "mode": "look" }]);
+
+        let normalized = normalize_details(&details).expect("真数组应当原样保留");
+
+        assert_eq!(normalized["skills"], json!(["web"]));
+        assert_eq!(
+            normalized["knowledge"],
+            json!([{ "materialId": "material-1", "mode": "look" }])
+        );
+    }
+
+    #[test]
+    fn non_empty_string_array_fields_are_rejected() {
+        let mut details = raw_details();
+        details["skills"] = json!("web");
+
+        let error = normalize_details(&details).expect_err("单个字符串应当被拒绝");
+
+        assert!(error.contains("skills"), "错误要指出字段：{error}");
+        assert!(error.contains("数组"), "错误要说清要数组：{error}");
+    }
+
+    #[test]
+    fn wrong_typed_array_fields_are_rejected_not_dropped() {
+        let mut details = raw_details();
+        details["knowledge"] = json!(42);
+
+        let error = normalize_details(&details).expect_err("数字应当被拒绝");
+
+        assert!(error.contains("knowledge"), "错误要指出字段：{error}");
+    }
+}

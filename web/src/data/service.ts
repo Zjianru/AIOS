@@ -35,6 +35,8 @@ import type { ProjectListResponse } from './generated/ProjectListResponse';
 import type { ProjectUpdateRequest } from './generated/ProjectUpdateRequest';
 import type { ProjectUpdateResponse } from './generated/ProjectUpdateResponse';
 import type { TaskSetProjectResponse } from './generated/TaskSetProjectResponse';
+import type { TeamReadRequest } from './generated/TeamReadRequest';
+import type { TeamReadResponse } from './generated/TeamReadResponse';
 import type { Response } from './generated/Response';
 import type { RewindResponse } from './generated/RewindResponse';
 import type { DiagnosticsExportResponse } from './generated/DiagnosticsExportResponse';
@@ -853,6 +855,15 @@ export async function projectCreate(input: ProjectCreateRequest): Promise<Projec
 
 export async function projectUpdate(input: ProjectUpdateRequest): Promise<ProjectUpdateResponse> {
   return post({ method: 'project_update', ...input });
+}
+
+/** 团队页：名册；带 roleId 读一个角色，带 projectId 只看项目专属。 */
+export async function teamRead(input: TeamReadRequest = {}): Promise<TeamReadResponse> {
+  return post({
+    method: 'team-read',
+    ...(input.roleId ? { roleId: input.roleId } : {}),
+    ...(input.projectId ? { projectId: input.projectId } : {}),
+  });
 }
 
 /** 任务归属；projectId 为空 = 个人。任务图整张一起改由服务端做。 */

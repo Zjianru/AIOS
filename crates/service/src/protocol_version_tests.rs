@@ -1,10 +1,10 @@
 use super::*;
 
 #[test]
-fn protocol_version_is_68() {
+fn protocol_version_is_69() {
     assert_eq!(
-        PROTOCOL_VERSION, 68,
-        "协议 68：包状态推送（package/status 事件，data 是 PackageStatusView；PackageStatusView 加 name/source/license/unpackedBytes，只增字段），并加 office_preview 七态读命令（不另开读字节命令）；67 是压缩后上下文（compaction/summary 加 context，只增可选字段；右栏/圆环在压缩完成瞬间变小）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections，assistant/message 的 contextParts 同口径带 used/window）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff（结果卡浮框读快照的逐文件差异），60 是 RewindRequest.taskId（任务对话的恢复连文件一起退），59 是 RewindApplied.files（恢复文件后的照实说明），58 是 MonitorSnapshotResponse.personalRings（个人任务的环），57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        PROTOCOL_VERSION, 69,
+        "协议 69：团队页首次接内核——team-read、team-action、team/changed（只带改了的 roleId）；69 还含后续角色/流程/能力命令（同一 69 里只追加，不重复升号）。68 是包状态推送（package/status 事件，PackageStatusView 只增字段），并加 office_preview 七态读命令；67 是压缩后上下文（compaction/summary 加 context，只增可选字段）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff，60 是 RewindRequest.taskId，59 是 RewindApplied.files，58 是 MonitorSnapshotResponse.personalRings，57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
     );
 }
 
@@ -145,4 +145,86 @@ fn project_calls_use_the_specified_wire_methods() {
     }))
     .unwrap();
     assert_eq!(response["method"], "project_list");
+}
+
+/// 团队读/入职的 wire 方法；只增字段，旧的页/服务读不到时不炸。
+#[test]
+fn team_calls_use_the_specified_wire_methods() {
+    let read: Call =
+        serde_json::from_str(r#"{"method":"team-read","roleId":"role-1","projectId":"p1"}"#)
+            .unwrap();
+    let Call::TeamRead(request) = read else {
+        panic!("team-read 没解成 Call::TeamRead");
+    };
+    assert_eq!(request.role_id.as_deref(), Some("role-1"));
+    assert_eq!(request.project_id.as_deref(), Some("p1"));
+
+    let action: Call = serde_json::from_str(
+        r#"{"method":"team-action","requestId":"req-1","name":"小禾","originalWords":"招一个帮我核对资料的人","writeFiles":true}"#,
+    )
+    .unwrap();
+    let Call::TeamAction(request) = action else {
+        panic!("team-action 没解成 Call::TeamAction");
+    };
+    assert_eq!(request.name, "小禾");
+    assert_eq!(request.original_words, "招一个帮我核对资料的人");
+    assert!(request.write_files);
+    assert!(!request.run_commands, "没写的权限默认关");
+
+    let response = serde_json::to_value(Response::TeamRead(TeamReadResponse {
+        generated_at: 10,
+        people: vec![TeamPersonView {
+            id: "role-1".to_owned(),
+            name: "小禾".to_owned(),
+            color: "#6b7cff".to_owned(),
+            summary: "核对资料".to_owned(),
+            status: TeamRoleStatus::Active,
+            project_id: Some("p1".to_owned()),
+            project_name: Some("市场研究".to_owned()),
+            skills: vec!["web".to_owned()],
+            current_version: 1,
+            working: false,
+        }],
+        role: None,
+    }))
+    .unwrap();
+    assert_eq!(response["method"], "team-read");
+    assert_eq!(response["people"][0]["status"], "active");
+    assert_eq!(response["people"][0]["projectName"], "市场研究");
+    assert!(response.get("role").is_none(), "没带 roleId 不写空 role");
+
+    let response = serde_json::to_value(Response::TeamAction(TeamActionResponse {
+        role_id: "role-1".to_owned(),
+        version: 1,
+        summary: "「小禾」入职了，第 1 版。".to_owned(),
+        receipt: TeamReceiptView {
+            request_id: "req-1".to_owned(),
+            action: "onboard".to_owned(),
+            role_id: "role-1".to_owned(),
+            version: 1,
+            created_at: 11,
+        },
+    }))
+    .unwrap();
+    assert_eq!(response["method"], "team-action");
+    assert_eq!(response["receipt"]["requestId"], "req-1");
+    assert_eq!(response["receipt"]["version"], 1);
+}
+
+/// 旧的角色行/旧页没有 working 也读得回来；新字段只增。
+#[test]
+fn team_person_reads_old_rows_without_working() {
+    let person: TeamPersonView = serde_json::from_value(serde_json::json!({
+        "id": "role-1",
+        "name": "小禾",
+        "color": "#6b7cff",
+        "summary": "核对资料",
+        "status": "active",
+        "currentVersion": 1,
+        "skills": []
+    }))
+    .expect("旧行要读回");
+    assert!(!person.working);
+    assert!(person.project_id.is_none());
+    assert!(person.project_name.is_none());
 }

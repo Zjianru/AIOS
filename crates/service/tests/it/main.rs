@@ -34,6 +34,7 @@ mod skill_merge;
 mod status;
 mod task_read;
 mod tasks;
+mod team;
 mod vision_notes;
 mod vision_protocol;
 mod vision_settings;

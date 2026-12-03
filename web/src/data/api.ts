@@ -19,8 +19,8 @@ import type { ConnectionView, ModelRow, ModelSettingsView, Protocol } from './ke
 import { projectDetail, readDoc, taskDetail } from './selectors';
 import type { ProjectDetail, ReadDoc, TaskDetail } from './selectors';
 import { NEW_FLOW_DRAFTS, PALETTE_PARTS, SEED_FLOWS, TEMPLATE_OPTIONS, makeStressFlow } from './flows';
-import { artifacts, materials, projects, roles, tasks } from './fixtures/workspace';
-import type { ArtifactFixture, MaterialFixture, ProjectFixture, RoleFixture, TaskFixture } from './fixtures/workspace';
+import { artifacts, materials, projects, tasks } from './fixtures/workspace';
+import type { ArtifactFixture, MaterialFixture, ProjectFixture, TaskFixture } from './fixtures/workspace';
 import type {
   ItemDelta, SortDirection, ThreadResumeParams, ThreadResumeResponse, ThreadTurnsListParams,
   TurnsListResponse, Turn, TurnItemsView, TurnsPage,
@@ -238,10 +238,6 @@ export async function listProjects(): Promise<Record<string, ProjectFixture>> {
 
 export async function listTasks(): Promise<Record<string, TaskFixture>> {
   return transmit(tasks);
-}
-
-export async function listRoles(): Promise<RoleFixture[]> {
-  return transmit(roles);
 }
 
 export async function listMaterials(): Promise<MaterialFixture[]> {
