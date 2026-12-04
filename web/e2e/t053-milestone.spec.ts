@@ -66,14 +66,8 @@ test('任务图里程碑：B 报回 → C 不跑 → 门卡等你判 → 通过 
     await expect(resultCard(page, '再写结果')).toHaveCount(0);
 
     // 点通过：回执；C 才被放出。
-    const judgedAt = Date.now();
     await gateCard.locator('[data-kind="gate-pass"]').click();
-    // 判定要经 card-act 落库、再由 gate-verdict relay 回 Kind；全量跑里 10s 窗口红过一次
-    //（.8 f1f2 run4），本轮单跑这一步 50ms。留 30s 给负载下的落库/relay 链，不改判定条件。
-    await expect(gateCard.locator('[data-kind="gate-verdict"]')).toContainText('你判了通过', {
-      timeout: 30_000,
-    });
-    console.log('[T136-timing] t053 gate-verdict ' + (Date.now() - judgedAt) + 'ms');
+    await expect(gateCard.locator('[data-kind="gate-verdict"]')).toContainText('你判了通过');
     // 被把关任务卡的状态词：判后从等核查变任务要求已满足。
     await expect(resultCard(page, '先查行数').locator('[data-kind="task-state"]')).toContainText(
       '任务要求已满足',

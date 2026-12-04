@@ -63,13 +63,9 @@ test('页面异常与重连进监控', async ({ page }) => {
         timeout: 15_000,
       })
       .toBeGreaterThan(0);
-    const droppedAt = Date.now();
     await fixture.dropProxy?.();
     // 页面先进入「正在重连」再恢复代理：可观察状态代替固定 500ms sleep。
-    // 断代理后要等 WS 关闭被页面发现才进「正在重连」；全量跑里 15s 窗口红过一次
-    //（.9 attempt1），本轮单跑 3ms。30s 是负载余量，等的是同一个可观察状态，不改产品判定。
-    await expect(page.locator('[data-kind="offline"]')).toBeVisible({ timeout: 30_000 });
-    console.log('[T136-timing] monitor-report offline ' + (Date.now() - droppedAt) + 'ms');
+    await expect(page.locator('[data-kind="offline"]')).toBeVisible({ timeout: 15_000 });
     await fixture.restoreProxy?.();
     await expect
       .poll(

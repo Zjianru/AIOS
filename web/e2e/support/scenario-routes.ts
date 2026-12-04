@@ -163,13 +163,6 @@ export function t055RouteFile(options: FixtureOptions): string | null {
 }
 
 
-/** T041：只给任务卡状态用例的慢 live 回放（4s），不动共享的 t024 live 节奏。 */
-export function t041RouteFile(options: FixtureOptions): string | null {
-  if (!options.t041Live) return null;
-  return 't041-routes-live.json';
-}
-
-
 /** ：调查任务（Kind 受理只读任务，ThinAgent 报 ready）。 */
 export function t054RouteFile(options: FixtureOptions): string | null {
   if (!options.t054) return null;

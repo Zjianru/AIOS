@@ -23,15 +23,13 @@ function taskStateOf(page: import('@playwright/test').Page) {
 
 test('派任务→任务对话点「停下这一轮」→回 Kind：卡状态变等待中（不刷新）', async ({ page }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ taskResult: 'live', t041Live: true });
+  const fixture = await startKernelFixture({ taskResult: 'live' });
   try {
     await page.goto(urlOf(fixture));
     await page.getByPlaceholder('和 Kind 说…').fill(TITLE);
-    const sentAt = Date.now();
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(cardOf(page)).toHaveCount(1, { timeout: 30_000 });
     await expect(taskStateOf(page)).toContainText('进行中', { timeout: 30_000 });
-    console.log('[T136-timing] t041 running ' + (Date.now() - sentAt) + 'ms');
 
     // 进任务对话，点输入框旁的「停下这一轮」（只中断当前轮、不发 relay）。
     await cardOf(page).getByRole('button', { name: '打开任务对话' }).click();
@@ -55,15 +53,13 @@ test('派任务→任务对话点「停下这一轮」→回 Kind：卡状态变
 
 test('立即停：走任务菜单停，Kind 卡状态变已停止', async ({ page }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ taskResult: 'live', t041Live: true });
+  const fixture = await startKernelFixture({ taskResult: 'live' });
   try {
     await page.goto(urlOf(fixture));
     await page.getByPlaceholder('和 Kind 说…').fill(TITLE);
-    const sentAt = Date.now();
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(cardOf(page)).toHaveCount(1, { timeout: 30_000 });
     await expect(taskStateOf(page)).toContainText('进行中', { timeout: 30_000 });
-    console.log('[T136-timing] t041 running ' + (Date.now() - sentAt) + 'ms');
 
     // T051.6：走任务菜单「立即停」（真实用户路径），不再从根日志取 task id 调接口。
     await cardOf(page).getByRole('button', { name: '打开任务对话' }).click();
@@ -93,7 +89,7 @@ test('立即停：走任务菜单停，Kind 卡状态变已停止', async ({ pag
 
 test('汇报后：Kind 卡状态仍是 relay 的结果状态（有结果/待你核）', async ({ page }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ taskResult: 'live', t041Live: true });
+  const fixture = await startKernelFixture({ taskResult: 'live' });
   try {
     await page.goto(urlOf(fixture));
     await page.getByPlaceholder('和 Kind 说…').fill(TITLE);

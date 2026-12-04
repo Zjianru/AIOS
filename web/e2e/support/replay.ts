@@ -13,7 +13,6 @@ import {
   t073RouteFile,
   t078RouteFile,
   t030RouteFile,
-  t041RouteFile,
   t132RouteFile,
   t132OutsideRouteFile,
   officeGenRouteFile,
@@ -66,7 +65,6 @@ export function startReplay(
         t052RouteFile(options) ??
         t053RouteFile(options) ??
         t054RouteFile(options) ??
-        t041RouteFile(options) ??
         taskResultRouteFile(options))
       : routesFile;
   const args: string[] = [];
