@@ -117,6 +117,12 @@ export interface FixtureOptions {
   t123SettingsCard?: boolean;
   /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。
   t123PluginCard?: boolean;
+  /// 单轮回放两张卡：改模型设置（加一档）和测试一个模型；卡事实由服务端出。
+  t135ModelCards?: boolean;
+  /// 够长的普通回放：一轮会顺带发日记/压缩请求，脚本不能被后台请求吃空。
+  t135HighContext?: boolean;
+  /// 测试按钮的厂商 400 原文：多次同样的 400，后台请求先吃掉一份也不影响结果。
+  t135TestBad?: boolean;
  /// ：一张只有一个选项的屏蔽卡，回放只给模型流。
   t014Mask?: boolean;
  /// ：先加载 skill web，再收尾一句回答（联网搜索的目录/工具表用）。

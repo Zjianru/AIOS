@@ -11,18 +11,18 @@
  * 下面的「Keyring」一节：加密钥匙放在哪（用户定，D24、D41）、签发记录（docs 09 篇 7.1）。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Ban, ChevronDown, ChevronRight, CircleAlert, Eye, EyeOff, Loader2, Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   addConnection, discoverModels, getModelSettings, moveKeyFile, relinkKeyFile,
-  removeConnection, resetKeyring, revokeKey, setDisabledModels, updateConnection,
+  removeConnection, resetKeyring, revokeKey, saveConnectionCard, setDisabledModels,
 } from '@/data/keyring';
 import { matchDisabled } from '@/data/disabled';
 import {
-  checkDisabledModels, displayPath, webSearchAuthSet, webSearchCheck, webSearchHostSet,
-  webSearchClose, webSearchKeyDelete, webSearchKeySave, webSearchOpen,
-  webSearchPrioritySet, webSearchRead, webSearchScheduleSet,
+  checkDisabledModels, displayPath, fetchStatus, modelSettingsUpdate, webSearchAuthSet,
+  webSearchCheck, webSearchHostSet, webSearchClose, webSearchKeyDelete, webSearchKeySave,
+  webSearchOpen, webSearchPrioritySet, webSearchRead, webSearchScheduleSet,
   type ConnectionQuotaResponse, type DisabledModelUser,
 } from '@/data/service';
 import { cachedQuota, loadQuota } from '@/data/quota';
@@ -31,8 +31,17 @@ import { formatLocalDateTime } from '@/lib/time';
 import { useSettingsState } from '@/lib/settingsState';
 import { VisionSection } from './VisionSection';
 import { PROTOCOL_LABEL } from '@/data/keyring';
-import type { ConnectionView, ModelRow, ModelSettingsView } from '@/data/keyring';
+import type {
+  ConnectionView, ModelRow, ModelSettingsView, ResolvedModelView,
+} from '@/data/keyring';
+import type { ModelSettingsUpdateResponse } from '@/data/generated/ModelSettingsUpdateResponse';
+import type { ModelSettingFailure } from '@/data/generated/ModelSettingFailure';
 import type { WebSearchReadResponse } from '@/data/generated/WebSearchReadResponse';
+import { ModelSheet, modelSummary, overriddenFields } from './ModelSheet';
+import {
+  buildUpdate, sameValue, snapshotOf,
+  type DraftField, type DraftValues, type Snapshot,
+} from './modelSettingsDraft';
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
@@ -312,7 +321,7 @@ function changedTokens(current: number | undefined, text: string): number | unde
 
 /* ───────────────────────── 模型目录 ───────────────────────── */
 
-function ModelCatalog({ models, onChange, defaults, discover, required, connectionId, masked, onMask }: {
+function ModelCatalog({ models, onChange, defaults, discover, required, connectionId, masked, onMask, resolved, onSettings }: {
   models: ModelRow[];
   onChange: (models: ModelRow[]) => void;
   /** 跟着厂商走时列出来的模型（存下的厂商列表；没存过用内置目录）。 */
@@ -326,6 +335,10 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
   masked?: string[];
   /** 点行上的屏蔽按钮（带简单确认）。 */
   onMask?: (pattern: string) => void;
+  /** 这个连接这一轮的取值；行摘要和设置单只读这一份。 */
+  resolved?: ResolvedModelView[];
+  /** 打开设置单；不带模型 = 第一个。 */
+  onSettings?: (modelId?: string) => void;
 }) {
   const [candidates, setCandidates] = useState<ModelRow[] | null>(null);
   const [priceOpen, setPriceOpen] = useState<number | null>(null);
@@ -333,6 +346,7 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
   const [query, setQuery] = useState('');
   const [asking, setAsking] = useState(false);
   const blockedBy = (id: string) => (connectionId ? matchDisabled(masked ?? [], connectionId, id) : undefined);
+  const resolvedBy = new Map((resolved ?? []).map((entry) => [entry.model, entry]));
 
   const ask = async () => {
     if (!discover) return;
@@ -396,6 +410,11 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
         >
           {asking ? '正在询问…' : '获取可用模型'}
         </Btn>
+        {onSettings && (resolved?.length || models.length || defaults?.length) ? (
+          <Btn kind="plain" data-settings="open-sheet" onClick={() => onSettings()}>
+            每个模型的设置
+          </Btn>
+        ) : null}
       </div>
 
       {candidates ? (
@@ -557,6 +576,28 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
                 </button>
               </div>
             </div>
+            {resolvedBy.get(row.id) ? (
+              <button
+                type="button"
+                className="mt-0.5 flex w-full items-center gap-1.5 rounded-btn px-1.5 py-1 text-left text-1 transition-colors hover:bg-hover"
+                data-settings="row-settings"
+                data-model={row.id}
+                title="打开这个模型的设置"
+                onClick={() => onSettings?.(row.id)}
+              >
+                <span className="truncate text-ink-2">
+                  {resolvedBy.get(row.id)!.resolution.name.value}
+                </span>
+                <span className="truncate text-ink-3">
+                  {modelSummary(resolvedBy.get(row.id)!.resolution)}
+                </span>
+                <ChevronRight className="ml-auto size-3 shrink-0 text-ink-3" />
+              </button>
+            ) : row.id.trim() ? (
+              <div className="mt-0.5 px-1.5 py-1 text-1 leading-4 text-ink-3" data-settings="row-settings-empty">
+                这一轮还没有取值；保存连接后再打开设置。
+              </div>
+            ) : null}
             {priceOpen === index ? (
               <PriceEditor
                 price={row}
@@ -584,7 +625,19 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
                       data-settings="vendor-model"
                       title={row.name ?? row.id}
                     >
-                      <span className={cn(rule && "line-through")}>{row.id}</span>
+                      {onSettings && resolvedBy.has(row.id) ? (
+                        <button
+                          type="button"
+                          className={cn('brand-type hover:text-ink', rule ? 'line-through' : 'text-ink-2')}
+                          title="打开这个模型的设置"
+                          onClick={() => onSettings(row.id)}
+                          data-settings="vendor-model-settings"
+                        >
+                          {row.id}
+                        </button>
+                      ) : (
+                        <span className={cn('brand-type', rule && "line-through")}>{row.id}</span>
+                      )}
                       {onMask && connectionId ? (
                         rule ? (
                           <span
@@ -646,9 +699,29 @@ function Collapsible({ title, children, defaultOpen = false }: { title: string; 
 
 /* ───────────────────────── 已有提供方的编辑卡片 ───────────────────────── */
 
-function ConnectionEditor({ conn, view, onDone, onView, onMask }: {
+const FIELD_LABEL: Record<DraftField, string> = {
+  name: '显示名称',
+  contextWindow: '上下文窗口',
+  maxTokens: '输出上限',
+  priceInput: '输入价',
+  priceOutput: '输出价',
+  priceCacheRead: '缓存读价',
+  priceCacheWrite: '缓存写价',
+  images: '能看图',
+  reasoningKind: '思考类型',
+  efforts: '档位',
+  effortTable: '档位表',
+};
+
+function failuresText(failures: ModelSettingFailure[]): string {
+  return failures.map((failure) => FIELD_LABEL[failure.field as DraftField] ?? failure.field).join('、');
+}
+
+function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: {
   conn: ConnectionView;
   view: ModelSettingsView;
+  /** 当前这段对话用的模型和已用上下文；窗口警告只对这一段对话的模型显示。 */
+  conversation: { connection: string; model: string; used: number } | null;
   onDone: () => void;
   onView: (view: ModelSettingsView) => void;
   /** 行上的屏蔽按钮：打开确认框，确认后立即保存（不经过这张卡片的保存）。 */
@@ -657,6 +730,16 @@ function ConnectionEditor({ conn, view, onDone, onView, onMask }: {
   const [key, setKey] = useState('');
   const [endpoint, setEndpoint] = useState(conn.endpoint);
   const [models, setModels] = useState<ModelRow[]>(conn.models);
+  // 输入框失焦和点保存可能在同一个事件循环里发生；保存读 ref 里的最新行，
+  // 不读上一次渲染的闭包，免得多打一枪价格/窗口。
+  const modelsRef = useRef(models);
+  const updateModels = (next: ModelRow[]) => {
+    modelsRef.current = next;
+    setModels(next);
+  };
+  const [drafts, setDrafts] = useState<Record<string, DraftValues>>({});
+  const [sheet, setSheet] = useState<{ focus?: string; nonce: number } | null>(null);
+  const [saveProblem, setSaveProblem] = useState<string | null>(null);
   const [quota, setQuota] = useState<ConnectionQuotaResponse | null>(() => cachedQuota(conn.id)?.quota ?? null);
   const [quotaAt, setQuotaAt] = useState<number | null>(() => cachedQuota(conn.id)?.at ?? null);
   const [quotaError, setQuotaError] = useState<string | null>(null);
@@ -664,6 +747,90 @@ function ConnectionEditor({ conn, view, onDone, onView, onMask }: {
   const [saving, setSaving] = useState(false);
   const [confirm, setConfirm] = useState<'revoke' | 'remove' | null>(null);
   const catalog = view.catalog.find((item) => item.id === conn.id);
+  // 打开卡片这一刻的读面值：草稿的 expected 和「恢复成…」都从这里取，
+  // 卡片开着时 Kind 改的照旧能被写命令按 expected 判成「已经变了」。
+  const [initial] = useState(() => {
+    const resolved = new Map<string, {
+      entry: ResolvedModelView;
+      snapshot: Snapshot;
+      overridden: Set<DraftField>;
+    }>();
+    for (const entry of view.resolvedModels ?? []) {
+      if (entry.connection !== conn.id) continue;
+      resolved.set(entry.model, {
+        entry,
+        snapshot: snapshotOf(entry.resolution),
+        overridden: overriddenFields(entry.resolution),
+      });
+    }
+    return {
+      ids: conn.models.map((row) => row.id),
+      rows: new Map(conn.models.map((row) => [row.id, row])),
+      resolved,
+    };
+  });
+  const currentResolved = (view.resolvedModels ?? []).filter((entry) => entry.connection === conn.id);
+
+  /** 连接卡上那几列沿用旧表单：保存时把它们和设置单草稿合成同一份逐项修改。 */
+  const gridDraft = (
+    modelId: string,
+    rows: ModelRow[] = models,
+  ): { values: DraftValues; forced: Set<DraftField> } => {
+    const base = initial.rows.get(modelId);
+    const resolvedBase = initial.resolved.get(modelId);
+    const row = rows.find((item) => item.id === modelId);
+    if (!base || !resolvedBase || !row) return { values: {}, forced: new Set() };
+    const overridden = resolvedBase.overridden;
+    const values: DraftValues = {};
+    const forced = new Set<DraftField>();
+    const numberField = (field: DraftField, before: number | undefined, after: number | undefined) => {
+      if (before === after) return;
+      if (after === undefined) {
+        if (overridden.has(field)) values[field] = null;
+        return;
+      }
+      values[field] = after;
+      // 旧表单选了和目录相同的值也存成一次明确覆盖；设置单那边仍按「填回原值不算改」。
+      forced.add(field);
+    };
+    if ((base.name ?? undefined) !== (row.name || undefined)) {
+      if (row.name) {
+        values.name = row.name;
+        forced.add('name');
+      } else if (overridden.has('name')) {
+        values.name = null;
+      }
+    }
+    numberField('contextWindow', base.contextWindow, row.contextWindow);
+    numberField('maxTokens', base.maxTokens, row.maxTokens);
+    numberField('priceInput', base.priceInput, row.priceInput);
+    numberField('priceOutput', base.priceOutput, row.priceOutput);
+    numberField('priceCacheRead', base.priceCacheRead, row.priceCacheRead);
+    numberField('priceCacheWrite', base.priceCacheWrite, row.priceCacheWrite);
+    if (!sameValue(base.input ?? null, row.input ?? null)) {
+      if (row.input === undefined) {
+        if (overridden.has('images')) values.images = null;
+      } else {
+        values.images = row.input.includes('image');
+        forced.add('images');
+      }
+    }
+    return { values, forced };
+  };
+  const effectiveDraft = (modelId: string): DraftValues => {
+    const grid = gridDraft(modelId);
+    return { ...grid.values, ...(drafts[modelId] ?? {}) };
+  };
+  const effectiveForced = (modelId: string): Set<DraftField> => {
+    const forced = new Set(gridDraft(modelId).forced);
+    for (const field of Object.keys(drafts[modelId] ?? {}) as DraftField[]) {
+      forced.delete(field);
+    }
+    return forced;
+  };
+  const effectiveDrafts = Object.fromEntries(
+    Array.from(initial.resolved.keys()).map((modelId) => [modelId, effectiveDraft(modelId)]),
+  );
 
   const askQuota = useCallback(async (force = false) => {
     setAskingQuota(true);
@@ -685,22 +852,117 @@ function ConnectionEditor({ conn, view, onDone, onView, onMask }: {
     void askQuota(false);
   }, [askQuota, conn.key.saved]);
 
+  const pendingModels = Object.entries(effectiveDrafts).filter(([modelId, draft]) => {
+    const base = initial.resolved.get(modelId);
+    if (!base) return false;
+    return Object.keys(
+      buildUpdate(base.snapshot, draft, base.overridden, effectiveForced(modelId)).changes,
+    ).length > 0;
+  });
+
   const save = async () => {
     setSaving(true);
+    setSaveProblem(null);
     try {
       const withKey = Boolean(key.trim());
-      onView(
-        await updateConnection(conn.id, {
-          endpoint,
-          models,
-          key,
+      const currentModels = modelsRef.current;
+      const desired = currentModels
+        .filter((row) => row.id.trim())
+        .map((row) => ({ ...row, id: row.id.trim() }));
+      const idsChanged =
+        desired.map((row) => row.id).join('\u0000') !==
+        initial.ids.map((id) => id.trim()).filter(Boolean).join('\u0000');
+
+      const updates: {
+        modelId: string;
+        changes: Record<string, unknown>;
+        expected: Record<string, unknown>;
+      }[] = [];
+      for (const modelId of initial.resolved.keys()) {
+        const base = initial.resolved.get(modelId);
+        if (!base) continue;
+        const grid = gridDraft(modelId, currentModels);
+        const draft = { ...grid.values, ...(drafts[modelId] ?? {}) };
+        const forced = new Set(grid.forced);
+        for (const field of Object.keys(drafts[modelId] ?? {}) as DraftField[]) {
+          forced.delete(field);
+        }
+        const { changes, expected } = buildUpdate(
+          base.snapshot,
+          draft,
+          base.overridden,
+          forced,
+        );
+        if (Object.keys(changes).length) {
+          updates.push({ modelId, changes, expected });
+        }
+      }
+      const sendModels = () => Promise.all(updates.map((update) =>
+        modelSettingsUpdate({
+          connection: conn.id,
+          model: update.modelId,
+          requestId: crypto.randomUUID(),
+          changes: update.changes,
+          expected: update.expected,
+          by: 'you',
         }),
-      );
+      ));
+
+      let responses: ModelSettingsUpdateResponse[];
+      if (!idsChanged && !withKey) {
+        // 常见路径（只改模型设置）：先发逐项写，再存地址；页面马上被切走也不丢写。
+        const pending = sendModels();
+        onView(await saveConnectionCard({
+          id: conn.id,
+          name: conn.name,
+          endpoint,
+          model: desired[0]?.id || 'deepseek-flash',
+          preset: conn.preset,
+          key,
+        }));
+        responses = await pending;
+      } else {
+        // 模型行 ID/顺序变了或要存 key：先读一次现在的行，保留 Kind 改过的值和作者。
+        const latest = await getModelSettings();
+        const latestConnection = latest.connections.find((item) => item.id === conn.id);
+        const rows = desired.map((row) => {
+          const stored = latestConnection?.models.find((item) => item.id === row.id);
+          // 新行还没有存过：把表单里看得见的字段一起写进去；已有行用刚读到的值，
+          // 不让打开时的旧行盖掉 Kind 后来改的设置。
+          return stored ? { ...stored, id: row.id } : { ...row, id: row.id };
+        });
+        onView(await saveConnectionCard({
+          id: conn.id,
+          name: conn.name,
+          endpoint,
+          model: desired[0]?.id || 'deepseek-flash',
+          preset: conn.preset,
+          key,
+          models: rows,
+        }));
+        responses = await sendModels();
+      }
+
+      onView(await getModelSettings());
+      const conflicts = responses.flatMap((response) => response.conflicts ?? []);
+      const failed = responses.flatMap((response) => response.failed ?? []);
+      if (conflicts.length || failed.length) {
+        const parts: string[] = [];
+        if (conflicts.length) {
+          parts.push('没有存：' + failuresText(conflicts) + '已经变了');
+        }
+        if (failed.length) {
+          parts.push('没有存：' + failuresText(failed) + '：' + failed.map((item) => item.reason).join('；'));
+        }
+        const problem = parts.join('；') + '。其他项照写。';
+        setSaveProblem(problem);
+        toast.error(problem);
+        return;
+      }
       onDone();
-      toast.success(
-        withKey ? `已保存；${conn.name} 的新密钥进了 Keyring` : '已保存',
-      );
+      toast.success(withKey ? `已保存；${conn.name} 的新密钥进了 Keyring` : '已保存');
     } catch (error) {
+      setSaveProblem((error as Error).message);
       toast.error((error as Error).message);
     } finally {
       setSaving(false);
@@ -735,7 +997,7 @@ function ConnectionEditor({ conn, view, onDone, onView, onMask }: {
         </Field>
         <ModelCatalog
           models={models}
-          onChange={setModels}
+          onChange={updateModels}
           // 跟着厂商走时的小标签/选择器用存下的厂商列表；没存过用内置目录。
           defaults={view.listed?.[conn.id]?.models ?? catalog?.defaultModels}
           required={conn.source === 'custom'}
@@ -748,8 +1010,24 @@ function ConnectionEditor({ conn, view, onDone, onView, onMask }: {
           connectionId={conn.id}
           masked={view.disabledModels}
           onMask={onMask}
+          resolved={currentResolved}
+          onSettings={(modelId) => setSheet({ focus: modelId, nonce: Date.now() })}
         />
       </Collapsible>
+      <ModelSheet
+        key={sheet ? 'sheet:' + sheet.nonce : 'closed'}
+        open={sheet !== null}
+        connectionId={conn.id}
+        connectionName={conn.name}
+        hasKey={conn.key.saved}
+        models={Array.from(initial.resolved.values()).map((item) => item.entry)}
+        drafts={effectiveDrafts}
+        onDraft={(modelId, next) => setDrafts((all) => ({ ...all, [modelId]: next }))}
+        onClose={() => setSheet(null)}
+        focus={sheet?.focus ?? null}
+        conversation={conversation}
+        cacheInvalidation={view.cacheInvalidation ?? null}
+      />
       <div className="mt-4 border-t border-line pt-3" data-settings="quota">
         <div className="flex items-center gap-2">
           <span className="text-2 text-ink-2">余额与套餐余量</span>
@@ -805,10 +1083,20 @@ function ConnectionEditor({ conn, view, onDone, onView, onMask }: {
           <div className="mt-2 text-2 text-ink-3">正在查询…</div>
         )}
       </div>
-      <div className="mt-5 flex items-center gap-2">
+      {saveProblem ? (
+        <div className="mt-3 rounded-btn border border-fail/40 bg-fail-soft/40 px-3 py-2 text-2 leading-5 text-[var(--fail)]" data-settings="save-conflict">
+          {saveProblem}
+        </div>
+      ) : null}
+      <div className="mt-5 flex flex-wrap items-center gap-2">
         {conn.key.saved ? <Btn kind="danger" onClick={() => setConfirm('revoke')}>撤销密钥</Btn> : null}
         <Btn kind="quiet" onClick={() => setConfirm('remove')}>删除这个提供商</Btn>
-        <Btn kind="plain" className="ml-auto" onClick={onDone}>取消</Btn>
+        {pendingModels.length ? (
+          <span className="ml-auto text-1 text-ink-3" data-settings="prefs-pending">
+            模型设置改了 {pendingModels.length} 个模型，点保存才生效
+          </span>
+        ) : null}
+        <Btn kind="plain" className={pendingModels.length ? undefined : 'ml-auto'} onClick={onDone}>取消</Btn>
         <Btn kind="primary" disabled={saving} onClick={() => void save()}>{saving ? '正在保存…' : '保存'}</Btn>
       </div>
 
@@ -1535,6 +1823,10 @@ function MaskDialog({ pattern, busy, onCancel, onConfirm }: {
 
 export function ModelSettings() {
   const [view, setView] = useState<ModelSettingsView | null>(null);
+  /** 当前这段对话用的模型和已用上下文（设置单的窗口警告只读这一份）。 */
+  const [conversation, setConversation] = useState<{
+    connection: string; model: string; used: number;
+  } | null>(null);
   /** 展开的是哪张卡片：连接 id、'add'，或者都不展开。一次只展开一张。 */
   const [open, setOpen] = useState<string | null>(null);
   /** 正在确认屏蔽的规则；null = 没有对话框。 */
@@ -1543,8 +1835,17 @@ export function ModelSettings() {
   const refreshMasks = useSettingsState((state) => state.refreshMasks);
 
   const load = useCallback(async () => {
-    const next = await getModelSettings();
+    const [next, status] = await Promise.all([
+      getModelSettings(),
+      fetchStatus().catch(() => null),
+    ]);
     setView(next);
+    const stats = status?.stats;
+    setConversation(
+      stats
+        ? { connection: stats.connection, model: stats.model, used: stats.contextUsed }
+        : null,
+    );
     // 首次运行：一个提供商都没有时，直接展开添加卡片
     if (!next.connections.length) setOpen('add');
   }, []);
@@ -1602,7 +1903,7 @@ export function ModelSettings() {
               {rows.map((conn, index) => {
                 const card = cardOf(conn, broken);
                 return (
-                <div key={conn.id} className={cn(index > 0 && 'border-t border-line')}>
+                <div key={conn.id} className={cn(index > 0 && 'border-t border-line')} data-connection={conn.id}>
                   <div className="flex items-center gap-3 px-4 py-3">
                     {card ? <StatusDot card={card} /> : null}
                     <div className="min-w-0">
@@ -1622,6 +1923,7 @@ export function ModelSettings() {
                       key={conn.id}
                       conn={conn}
                       view={view}
+                      conversation={conversation}
                       onDone={() => setOpen(null)}
                       onView={setView}
                       onMask={(pattern) => setMasking(pattern)}

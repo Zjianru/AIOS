@@ -26,6 +26,8 @@ import type { MemoryActionResponse } from './generated/MemoryActionResponse';
 import type { MemoryReadResponse } from './generated/MemoryReadResponse';
 import type { KeyringView } from './generated/KeyringView';
 import type { ModelSettingsResponse } from './generated/ModelSettingsResponse';
+import type { ModelSettingsUpdateRequest } from './generated/ModelSettingsUpdateRequest';
+import type { ModelSettingsUpdateResponse } from './generated/ModelSettingsUpdateResponse';
 import type { MonitorRange } from './generated/MonitorRange';
 import type { MonitorSnapshotResponse } from './generated/MonitorSnapshotResponse';
 import type { MonitorTaskResponse } from './generated/MonitorTaskResponse';
@@ -485,6 +487,13 @@ export async function fetchEventsPage(options: {
 /** 设置页读取（不含 key 正文）。 */
 export async function fetchModelSettings(): Promise<ModelSettingsResponse> {
   return post({ method: 'model-settings' });
+}
+
+/** 改一个模型的设置：只带草稿里动过的项和打开时的 expected；回执带 conflicts。 */
+export async function modelSettingsUpdate(
+  input: ModelSettingsUpdateRequest,
+): Promise<ModelSettingsUpdateResponse> {
+  return post({ method: 'model-settings-update', ...input });
 }
 
 /** 整表替换屏蔽规则；返回规范化后的整表（去空白/空规则/不分大小写去重，保持顺序）。 */
