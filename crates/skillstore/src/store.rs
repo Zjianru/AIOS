@@ -597,17 +597,23 @@ impl SkillStore {
             created_at: at,
         };
         let snapshot_path = self.copy_snapshot_path(&copy_id, 1);
-        if let Err(error) = tree::snapshot_tree(&content_path, &snapshot_path) {
-            tree::remove_path(&content_path)?;
-            return Err(error);
-        }
+        let snapshot_status = match tree::snapshot_tree(&content_path, &snapshot_path) {
+            Ok(status) => status,
+            Err(error) => {
+                tree::remove_path(&content_path)?;
+                return Err(error);
+            }
+        };
         let mut conn = self.lock();
         let result = insert_copy(&mut conn, &copy, &whole_hash);
         match result {
             Ok(()) => Ok(copy),
             Err(error) => {
                 tree::remove_path(&content_path)?;
-                tree::remove_path(&snapshot_path)?;
+                // 别人先拍好的同一版快照不归这次删。
+                if snapshot_status == tree::SnapshotStatus::Created {
+                    tree::remove_path(&snapshot_path)?;
+                }
                 Err(error)
             }
         }
@@ -667,11 +673,13 @@ impl SkillStore {
         }
         let version = copy.next_version;
         let new_snapshot = self.copy_snapshot_path(copy_id, version);
-        tree::snapshot_tree(&copy.content_path, &new_snapshot)?;
+        let snapshot_status = tree::snapshot_tree(&copy.content_path, &new_snapshot)?;
         let whole_hash = match tree::tree_hash(&copy.content_path) {
             Ok(hash) => hash,
             Err(error) => {
-                tree::remove_path(&new_snapshot)?;
+                if snapshot_status == tree::SnapshotStatus::Created {
+                    tree::remove_path(&new_snapshot)?;
+                }
                 return Err(error);
             }
         };
@@ -684,7 +692,10 @@ impl SkillStore {
                 Ok(change)
             }
             Err(error) => {
-                tree::remove_path(&new_snapshot)?;
+                // 并发的另一次记改动可能先拍好了同一版快照；不能连它一起删。
+                if snapshot_status == tree::SnapshotStatus::Created {
+                    tree::remove_path(&new_snapshot)?;
+                }
                 Err(error)
             }
         }

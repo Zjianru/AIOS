@@ -23,8 +23,8 @@ interface AbilityState {
   load: (skillId?: string | null) => Promise<void>;
 }
 
-// 几个技能读口都会开库并登记本地原件；同时开会在同一个 sqlite 上抢着登记新原件，
-// 落目录时撞「Directory not empty」。同一时刻只跑一次，后来的排下一次。
+// 列表、详情、导入预览共用一次读：读的时候又有人要读，就记下最新要看的技能，
+// 这次读完再合并重读一次。少跑几趟，最后显示的还是最新那份。
 let inFlight = false;
 let queuedId: string | null = null;
 let hasQueued = false;

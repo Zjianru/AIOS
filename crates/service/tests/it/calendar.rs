@@ -367,34 +367,9 @@ async fn global_pause_merges_missed_occurrences_and_sends_once() {
     }))
     .await
     .expect("开闸");
-    let waiting_since = std::time::Instant::now();
     wait_until("合并后只留一次运行", || {
         let runs = store.runs(&due.id).unwrap_or_default();
-        let done = runs.len() == 1 && runs[0].result == calendar::RunResult::Sent;
-        if !done {
-            // 复现负载下的第二条运行：只打测试自己的事实，不改产品。
-            let digest: Vec<String> = runs
-                .iter()
-                .map(|run| {
-                    format!(
-                        "id={} nominal={} created={} result={} merged={} reason={:?}",
-                        run.id,
-                        run.nominal_at,
-                        run.created_at,
-                        run.result.as_str(),
-                        run.merged_count,
-                        run.reason
-                    )
-                })
-                .collect();
-            eprintln!(
-                "等合并运行 {}ms：{} 条 [{}]",
-                waiting_since.elapsed().as_millis(),
-                runs.len(),
-                digest.join(" | ")
-            );
-        }
-        done
+        runs.len() == 1 && runs[0].result == calendar::RunResult::Sent
     })
     .await;
     let runs = store.runs(&due.id).unwrap();

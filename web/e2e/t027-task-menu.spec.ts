@@ -64,7 +64,9 @@ async function openTaskChat(page: Page, fixture: KernelFixture, taskId: string) 
 
 async function openTaskMenu(page: Page, pane: ReturnType<typeof taskPane>) {
   await pane.locator('[data-kind="task-menu"]').click();
-  return page.locator('[role="menu"]');
+  const menu = page.locator('[role="menu"]');
+  await expect(menu).toBeVisible();
+  return menu;
 }
 
 test('在跑任务立即停：页头已停止，Kind 卡已停止，过程还在；停后菜单灰', async ({
@@ -102,7 +104,9 @@ test('在跑任务立即停：页头已停止，Kind 卡已停止，过程还在
     await expect(pane.locator('[data-kind="task-state"]')).toHaveText('已停止', {
       timeout: 20_000,
     });
-    // 停后菜单灰：两项都点不了。
+    // 停后菜单灰：两项都点不了。先等刚才那个菜单收完再点触发器；
+    // 上一个菜单还在退场时点，这次点击可能只是把正在关的菜单关掉，新的没打开。
+    await expect(page.locator('[role="menu"]')).toHaveCount(0);
     const stoppedMenu = await openTaskMenu(page, pane);
     await expect(stoppedMenu.getByRole('menuitem', { name: /立即停/ })).toHaveAttribute(
       'data-disabled',

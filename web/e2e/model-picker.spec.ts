@@ -35,12 +35,8 @@ test('换模型失败：不先改状态，给中文原因', async ({ page, reque
       models: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }],
     });
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
-    // T012.9 的底栏标签是异步 hydration 的（模型名 + 思考档）：先等它出来（菜单项才有显示名）。
     const picker = page.locator('[data-kind="model-picker"]');
-    await page.locator('[data-kind="model-picker"]').click();
-    await expect
-      .poll(async () => (await picker.textContent()) ?? '', { timeout: 30_000 })
-      .toContain('Flash');
+    await picker.click();
     await page.route(/\/api(\?|$)/, async (route, request) => {
       if ((request.postData() ?? '').includes('session-model-select')) {
         await route.fulfill({ status: 500, contentType: 'application/json', body: '{}' });
@@ -48,12 +44,17 @@ test('换模型失败：不先改状态，给中文原因', async ({ page, reque
       }
       await route.continue();
     });
-    // 菜单项是异步 hydration 出来的：等它真的可见再点（并发/慢机器上会晚）。
+    // 菜单行要等设置从服务读回来才有；等行可见当就绪信号，不拿按钮上的模型名当条件——
+    // 按钮的字还会被另一路异步补水改（已知竞态，见 claude-asks-20261204f）。
+    // 点之前让 Playwright 等菜单停稳，不用 force：菜单还在展开动画里时强点会打空，
+    // 请求没发出去，也就没有失败提示可等。
     const item = page.getByRole('menuitem', { name: /DeepSeek-V4-Pro/ });
     await expect(item).toBeVisible({ timeout: 30_000 });
-    await item.click({ force: true });
-    await expect(picker).not.toContainText('V4-Pro');
+    await expect(item).not.toHaveAttribute('data-disabled', '');
+    await item.click();
     await expect(page.getByText('换模型没成：', { exact: false })).toBeVisible({ timeout: 15_000 });
+    // 失败不能先把按钮换成目标模型；按钮字本身可能被异步补水改掉，不在这里断言。
+    await expect(picker).not.toContainText('V4-Pro');
   } finally {
     await fixture.close();
   }
