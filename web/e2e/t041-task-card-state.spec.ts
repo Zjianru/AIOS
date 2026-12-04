@@ -23,7 +23,7 @@ function taskStateOf(page: import('@playwright/test').Page) {
 
 test('派任务→任务对话点「停下这一轮」→回 Kind：卡状态变等待中（不刷新）', async ({ page }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ taskResult: 'live' });
+  const fixture = await startKernelFixture({ taskResult: 'live', t041Live: true });
   try {
     await page.goto(urlOf(fixture));
     await page.getByPlaceholder('和 Kind 说…').fill(TITLE);
@@ -53,7 +53,7 @@ test('派任务→任务对话点「停下这一轮」→回 Kind：卡状态变
 
 test('立即停：走任务菜单停，Kind 卡状态变已停止', async ({ page }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ taskResult: 'live' });
+  const fixture = await startKernelFixture({ taskResult: 'live', t041Live: true });
   try {
     await page.goto(urlOf(fixture));
     await page.getByPlaceholder('和 Kind 说…').fill(TITLE);
@@ -89,7 +89,7 @@ test('立即停：走任务菜单停，Kind 卡状态变已停止', async ({ pag
 
 test('汇报后：Kind 卡状态仍是 relay 的结果状态（有结果/待你核）', async ({ page }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ taskResult: 'live' });
+  const fixture = await startKernelFixture({ taskResult: 'live', t041Live: true });
   try {
     await page.goto(urlOf(fixture));
     await page.getByPlaceholder('和 Kind 说…').fill(TITLE);
