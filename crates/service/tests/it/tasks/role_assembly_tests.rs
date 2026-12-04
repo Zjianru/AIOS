@@ -184,6 +184,12 @@ async fn a_role_task_assembles_the_frozen_version_and_a_new_dispatch_uses_the_ne
         Some("小禾".to_owned())
     );
     assert_eq!(task1.role.as_ref().and_then(|role| role.version), None);
+    // 没写明时按角色那一版冻结；任务头记来源 role（三项）。
+    assert_eq!(task1.model.model, "role-model");
+    let sources = task1.model_sources.as_ref().expect("角色模型也要记来源");
+    assert_eq!(sources.connection, tasks::ModelSource::Role);
+    assert_eq!(sources.model, tasks::ModelSource::Role);
+    assert_eq!(sources.effort, tasks::ModelSource::Role);
 
     runtime.set_pump_paused(false);
     wait_until("第一件任务发出第一次请求", || {

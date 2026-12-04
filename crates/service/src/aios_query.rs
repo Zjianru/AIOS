@@ -1169,6 +1169,7 @@ mod tests {
                     start_at: now,
                 },
                 binding: calendar::Binding::Task("task-cycle".to_owned()),
+                model: None,
                 watch: None,
                 cycle: Some(calendar::CycleSpec {
                     task_id: "task-cycle".to_owned(),

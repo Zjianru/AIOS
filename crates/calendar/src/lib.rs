@@ -16,7 +16,8 @@ pub use error::CalendarError;
 pub use review::{merge_missed, merged_reason_global_pause, merged_reason_missed, review};
 pub use store::{CalendarStore, SCHEMA_VERSION};
 pub use types::{
-    Appointment, AppointmentPatch, AppointmentStatus, AppointmentVersion, Binding, BoundTaskFacts,
-    Clock, CycleSpec, Missed, NewAppointment, NewRun, ProgressSignature, Review, ReviewFacts, Run,
-    RunResult, Schedule, TriggerKind, WatchOutcome, WatchSource, WatchState,
+    Appointment, AppointmentModel, AppointmentPatch, AppointmentStatus, AppointmentVersion,
+    Binding, BoundTaskFacts, Clock, CycleSpec, Missed, NewAppointment, NewRun, ProgressSignature,
+    Review, ReviewFacts, Run, RunResult, Schedule, TriggerKind, WatchOutcome, WatchSource,
+    WatchState,
 };

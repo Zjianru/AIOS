@@ -51,6 +51,13 @@ async fn accept_freezes_the_task_and_the_launch_uses_it() {
     assert_eq!(task.conversation.as_str(), root_id);
     assert_eq!(task.cwd, std::fs::canonicalize(cwd.path()).unwrap());
     assert_eq!(task.model.model, "deepseek-flash");
+    let sources = task
+        .model_sources
+        .as_ref()
+        .expect("派时 Kind 的选择也要记来源");
+    assert_eq!(sources.connection, tasks::ModelSource::Kind);
+    assert_eq!(sources.model, tasks::ModelSource::Kind);
+    assert_eq!(sources.effort, tasks::ModelSource::Kind);
     assert_eq!(task.tools, service::THIN_TOOLS.map(str::to_owned).to_vec());
 
     let events = crate::common::read_root_events(data.path());

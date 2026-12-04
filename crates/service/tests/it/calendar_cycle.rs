@@ -128,6 +128,7 @@ fn cycle_appointment_with_max(
                 start_at: now,
             },
             binding: Binding::Task(task_id.to_owned()),
+            model: None,
             watch: None,
             cycle: Some(CycleSpec {
                 task_id: task_id.to_owned(),
@@ -487,6 +488,7 @@ async fn closed_task_ends_the_cycle_and_resume_only_changes_status() {
                     start_at: now,
                 },
                 binding: Binding::Kind,
+                model: None,
                 watch: None,
                 cycle: None,
                 duration_minutes: None,

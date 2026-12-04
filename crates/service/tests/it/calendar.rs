@@ -32,6 +32,7 @@ fn appointment(
                 start_at,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: None,
@@ -54,6 +55,7 @@ fn watch_appointment(
                 start_at: now_ms() - 5_000,
             },
             binding: Binding::Kind,
+            model: None,
             watch: Some(source),
             cycle: None,
             duration_minutes: None,
@@ -995,6 +997,7 @@ async fn url_watch_sends_baseline_changed_unchanged_and_keeps_state_on_failure()
                 start_at: now,
             },
             binding: Binding::Kind,
+            model: None,
             watch: Some(calendar::WatchSource::Url(
                 "http://93.184.216.34/v1".to_owned(),
             )),

@@ -4,6 +4,7 @@ import type { ObjectNoteView } from "./ObjectNoteView";
 import type { RequirementVersionView } from "./RequirementVersionView";
 import type { TaskFlowResultView } from "./TaskFlowResultView";
 import type { TaskFlowView } from "./TaskFlowView";
+import type { TaskModelChoiceView } from "./TaskModelChoiceView";
 import type { TaskProgressView } from "./TaskProgressView";
 import type { TaskReadGate } from "./TaskReadGate";
 import type { TaskReadGuardingGate } from "./TaskReadGuardingGate";
@@ -77,6 +78,10 @@ graphMember: boolean,
  * 创建任务时冻结的模型（只给显示名，切换模型不影响它）。
  */
 model: string,
+/**
+ * 这一份模型选择的连接/档和三项来源；旧任务没有。
+ */
+modelChoice?: TaskModelChoiceView | null,
 /**
  * 派给谁（角色 id、名字、冻结的版本/试岗草稿）；None = 默认角色。
  */

@@ -129,6 +129,13 @@ fn formal_role(
     }))
 }
 
+/// 派活时冻结下来的角色：任务行上的角色来源，加上这一版带的模型（派工时解析用）。
+pub(crate) struct FrozenRole {
+    pub task_role: tasks::TaskRole,
+    /// 这一版角色选的模型；空着 = 跟着 Kind。
+    pub model: Option<team::RoleModel>,
+}
+
 /// 派活时解析一个角色 id（可选固定版本），写成任务上的角色来源。
 ///
 /// 普通派活不写版本：接手开跑时再解析；只有用户明确点名某一版才把固定选版记下来
@@ -137,7 +144,7 @@ pub(crate) fn freeze(
     data_dir: &Path,
     role_id: &str,
     version: Option<u32>,
-) -> Result<tasks::TaskRole, String> {
+) -> Result<FrozenRole, String> {
     let role_id = role_id.trim();
     if role_id.is_empty() {
         return Err("role 不能为空".to_owned());
@@ -159,15 +166,18 @@ pub(crate) fn freeze(
             .draft(role_id)
             .map_err(|error| format!("试岗草稿读不出来：{error}"))?
             .ok_or_else(|| format!("「{role_id}」的试岗草稿不在了"))?;
-        return Ok(tasks::TaskRole {
-            role_id: role_id.to_owned(),
-            version: None,
-            pinned: false,
-            name: draft.profile.name.clone(),
-            snapshot: Some(
-                serde_json::to_value(&draft.profile)
-                    .map_err(|error| format!("试岗草稿没法冻结：{error}"))?,
-            ),
+        return Ok(FrozenRole {
+            model: draft.profile.model.clone(),
+            task_role: tasks::TaskRole {
+                role_id: role_id.to_owned(),
+                version: None,
+                pinned: false,
+                name: draft.profile.name.clone(),
+                snapshot: Some(
+                    serde_json::to_value(&draft.profile)
+                        .map_err(|error| format!("试岗草稿没法冻结：{error}"))?,
+                ),
+            },
         });
     }
     let versions = store
@@ -178,13 +188,16 @@ pub(crate) fn freeze(
         .iter()
         .find(|candidate| candidate.version == wanted)
         .ok_or_else(|| format!("「{role_id}」第 {wanted} 版不在了"))?;
-    Ok(tasks::TaskRole {
-        role_id: role_id.to_owned(),
-        // 普通派活只记 id；用户点名的那一版才写成固定选版。
-        version,
-        pinned: version.is_some(),
-        name: found.profile.name.clone(),
-        snapshot: None,
+    Ok(FrozenRole {
+        model: found.profile.model.clone(),
+        task_role: tasks::TaskRole {
+            role_id: role_id.to_owned(),
+            // 普通派活只记 id；用户点名的那一版才写成固定选版。
+            version,
+            pinned: version.is_some(),
+            name: found.profile.name.clone(),
+            snapshot: None,
+        },
     })
 }
 

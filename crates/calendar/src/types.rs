@@ -139,6 +139,16 @@ impl RunResult {
     }
 }
 
+/// 这条约定触发任务指定用的模型；空着 = 派的那一刻 Kind 的选择。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppointmentModel {
+    pub connection: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Appointment {
@@ -152,6 +162,9 @@ pub struct Appointment {
     pub raw_text: Option<String>,
     pub schedule: Schedule,
     pub binding: Binding,
+    /// 触发任务指定用的模型；None = 派的那一刻 Kind 的选择。旧库/迁移行按 None 读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<AppointmentModel>,
     pub watch: Option<WatchSource>,
     pub cycle: Option<CycleSpec>,
     pub next_trigger_at: Option<i64>,
@@ -173,6 +186,8 @@ pub struct AppointmentVersion {
     pub condition: String,
     pub schedule: Schedule,
     pub binding: Binding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<AppointmentModel>,
     pub watch: Option<WatchSource>,
     pub cycle: Option<CycleSpec>,
     pub reason: String,
@@ -189,6 +204,8 @@ pub struct NewAppointment {
     pub condition: String,
     pub schedule: Schedule,
     pub binding: Binding,
+    /// 触发任务指定用的模型；None = 派的那一刻 Kind 的选择。
+    pub model: Option<AppointmentModel>,
     pub watch: Option<WatchSource>,
     pub cycle: Option<CycleSpec>,
     /// 用户说过的时长（分钟）；没说就 None。
@@ -202,6 +219,9 @@ pub struct AppointmentPatch {
     pub condition: Option<String>,
     pub schedule: Option<Schedule>,
     pub binding: Option<Binding>,
+    /// Some(None) 表示清掉指定模型、回到「派时 Kind 的选择」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Option<AppointmentModel>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch: Option<Option<WatchSource>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

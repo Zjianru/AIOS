@@ -40,3 +40,33 @@ pub(crate) fn string_arg(args: &serde_json::Map<String, Value>, key: &str) -> Op
         .filter(|value| !value.trim().is_empty())
         .map(str::to_owned)
 }
+
+/// 可选字符串参数：没给/空串 = None；给了别的类型或空串写明给错时拒。
+pub(crate) fn optional_text_arg(
+    args: &serde_json::Map<String, Value>,
+    key: &str,
+    label: &str,
+) -> Result<Option<String>, ToolFailure> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(ToolFailure::plain(format!("{label} 不能为空")));
+            }
+            Ok(Some(value.to_owned()))
+        }
+        Some(_) => Err(ToolFailure::plain(format!("{label} 必须是字符串"))),
+    }
+}
+
+/// 派工时可选写明的连接/模型/档 。
+pub(crate) fn parse_model_spec(
+    args: &serde_json::Map<String, Value>,
+) -> Result<crate::model_choice::ModelSpec, ToolFailure> {
+    Ok(crate::model_choice::ModelSpec {
+        connection: optional_text_arg(args, "connection", "connection")?,
+        model: optional_text_arg(args, "model", "model")?,
+        effort: optional_text_arg(args, "effort", "effort")?,
+    })
+}

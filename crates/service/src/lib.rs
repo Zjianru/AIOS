@@ -106,6 +106,7 @@ pub mod installer;
 pub(crate) mod kind_output;
 mod ledger;
 mod model_access;
+mod model_choice;
 pub mod model_events;
 mod office_preview;
 mod ops_state;

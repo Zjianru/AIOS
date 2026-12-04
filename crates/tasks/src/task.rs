@@ -103,6 +103,37 @@ pub struct ModelChoice {
     pub effort_wanted: String,
 }
 
+/// 这一项模型选择是从哪来的：派工时写明的、角色带的，或派的那一刻 Kind 的选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    /// 派工时参数里写明的（task_accept / task_graph_propose 子任务 / 约定）。
+    Specified,
+    /// 角色那一版带的模型。
+    Role,
+    /// 派的那一刻 Kind 对话的选择。
+    Kind,
+}
+
+impl ModelSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Specified => "specified",
+            Self::Role => "role",
+            Self::Kind => "kind",
+        }
+    }
+}
+
+/// 连接、模型、档三项各自的来源；旧任务行没有这一份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSources {
+    pub connection: ModelSource,
+    pub model: ModelSource,
+    pub effort: ModelSource,
+}
+
 /// T052：任务图里一个子任务等的一个兄弟子任务；开跑那一刻解析出交接。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Need {
@@ -577,6 +608,10 @@ pub struct Task {
     /// 发起任务的 Kind 会话。
     pub conversation: ConversationId,
     pub model: ModelChoice,
+    /// 连接/模型/档各自的来源（写了的/角色/派时 Kind）。
+    /// None = 旧任务行，接手时仍按旧口径（角色模型优先，否则任务冻结值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_sources: Option<ModelSources>,
     /// 允许这个任务用的工具名单。
     pub tools: Vec<String>,
     /// 授权这项任务用的能力（按名字，如 web）；None = 旧任务/未指定，照旧全开。
@@ -1515,6 +1550,19 @@ impl Task {
             .rev()
             .flat_map(|run| run.attempts.iter().rev())
             .next()
+    }
+
+    /// 最近一次真的开过会话的 Attempt：模型晚一步用不了时，最新的
+    /// Attempt 只记了缺项没收尾（会话 id 是从上一条抄来的，不代表开成过）；改好以后
+    /// 续接要用更早那条真开成的会话，不是重新派。
+    pub fn latest_conversation_attempt(&self) -> Option<&Attempt> {
+        self.runs
+            .iter()
+            .rev()
+            .flat_map(|run| run.attempts.iter().rev())
+            .find(|attempt| {
+                attempt.conversation.is_some() && attempt.end != Some(AttemptEnd::NotOpened)
+            })
     }
 
     /// 任务卡「谁做：小禾 第 N 版」用的版本：最近一次接手实际用的那一版。

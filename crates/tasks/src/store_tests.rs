@@ -6,7 +6,8 @@ use rusqlite::Connection;
 
 use super::{SCHEMA_KEY, Store};
 use crate::{
-    ConversationId, EffectKind, EffectPayload, ModelChoice, NewTask, Task, TaskError, TaskId,
+    ConversationId, EffectKind, EffectPayload, ModelChoice, ModelSource, ModelSources, NewTask,
+    Task, TaskError, TaskId,
 };
 
 const T0: i64 = 1_700_000_000_000;
@@ -380,4 +381,78 @@ fn empty_text_clears_the_note_and_empty_request_id_is_rejected() {
         store.write_note(&TaskId::from("missing"), "说明", "req-9", T0 + 1),
         Err(TaskError::TaskNotFound(_))
     ));
+}
+
+#[test]
+fn model_sources_round_trip_and_are_written_only_once() {
+    let (_directory, store) = open_store();
+    let task = store.create_task(draft(), T0).unwrap();
+    assert!(task.model_sources.is_none(), "新任务先没有来源，由派工处写");
+    let sources = ModelSources {
+        connection: ModelSource::Specified,
+        model: ModelSource::Role,
+        effort: ModelSource::Kind,
+    };
+    store
+        .set_model_sources_if_absent(&task.id, &sources)
+        .unwrap();
+    let read = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(read.model_sources, Some(sources.clone()));
+
+    // 同一个受理 key 重试不改已经写下的来源。
+    let other = ModelSources {
+        connection: ModelSource::Kind,
+        model: ModelSource::Kind,
+        effort: ModelSource::Kind,
+    };
+    store.set_model_sources_if_absent(&task.id, &other).unwrap();
+    assert_eq!(
+        store.task(&task.id).unwrap().unwrap().model_sources,
+        Some(sources)
+    );
+
+    // 重开库还在（事实落库）。
+    drop(store);
+    let store = Store::open(_directory.path().join("tasks.sqlite")).unwrap();
+    assert_eq!(
+        store.task(&task.id).unwrap().unwrap().model_sources,
+        Some(ModelSources {
+            connection: ModelSource::Specified,
+            model: ModelSource::Role,
+            effort: ModelSource::Kind,
+        })
+    );
+}
+
+#[test]
+fn an_old_task_row_without_model_sources_reads_as_none() {
+    let (directory, store) = open_store();
+    let task = store.create_task(draft(), T0).unwrap();
+    // 旧行：JSON 里根本没有 modelSources。
+    let value: String = store
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM task WHERE id = ?1",
+            [task.id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&value).unwrap();
+    json.as_object_mut().unwrap().remove("modelSources");
+    store
+        .conn
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE task SET value = ?2 WHERE id = ?1",
+            [task.id.as_str(), &json.to_string()],
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let read = store.task(&task.id).unwrap().unwrap();
+    assert!(read.model_sources.is_none());
+    assert_eq!(read.model.model, "deepseek-chat");
 }

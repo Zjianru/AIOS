@@ -14,7 +14,7 @@ use crate::types::{
 };
 
 /// 日历库 schema 版本；加字段/表时升。
-pub const SCHEMA_VERSION: u64 = 6;
+pub const SCHEMA_VERSION: u64 = 7;
 const SCHEMA_KEY: &str = "schema_version";
 
 const CREATE_TABLES: &str = "
@@ -30,6 +30,9 @@ const CREATE_TABLES: &str = "
         start_at INTEGER NOT NULL,
         binding_kind TEXT NOT NULL,
         binding_ref TEXT NOT NULL,
+        model_connection TEXT,
+        model_model TEXT,
+        model_effort TEXT,
         watch_kind TEXT,
         watch_target TEXT,
         cycle_task_id TEXT,
@@ -51,6 +54,9 @@ const CREATE_TABLES: &str = "
         start_at INTEGER NOT NULL,
         binding_kind TEXT NOT NULL,
         binding_ref TEXT NOT NULL,
+        model_connection TEXT,
+        model_model TEXT,
+        model_effort TEXT,
         watch_kind TEXT,
         watch_target TEXT,
         cycle_task_id TEXT,
@@ -178,6 +184,19 @@ impl CalendarStore {
             if !has_raw_text {
                 conn.execute("ALTER TABLE appointment ADD COLUMN raw_text TEXT", [])?;
             }
+            // v7：约定触发任务可指定模型；旧行留 NULL = 派时 Kind 的选择。
+            for table in ["appointment", "appointment_version"] {
+                for column in ["model_connection", "model_model", "model_effort"] {
+                    let exists = conn
+                        .prepare(&format!("PRAGMA table_info({table})"))?
+                        .query_map([], |row| row.get::<_, String>(1))?
+                        .filter_map(Result::ok)
+                        .any(|name| name == column);
+                    if !exists {
+                        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])?;
+                    }
+                }
+            }
             conn.execute(
                 "UPDATE kv SET value = ?1 WHERE key = ?2",
                 params![SCHEMA_VERSION.to_string(), SCHEMA_KEY],
@@ -209,13 +228,15 @@ impl CalendarStore {
         let transaction = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id: String =
             transaction.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+        let (model_connection, model_model, model_effort) = model_parts(draft.model.as_ref());
         transaction.execute(
             "INSERT INTO appointment (
                 id, status, version, title, condition, rule, timezone, start_at,
-                binding_kind, binding_ref, watch_kind, watch_target, cycle_task_id,
+                binding_kind, binding_ref, model_connection, model_model, model_effort,
+                watch_kind, watch_target, cycle_task_id,
                 cycle_max_rounds, next_trigger_at, source_turn, duration_minutes,
                 raw_text, created_at, updated_at
-            ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16, ?17, ?17)",
+            ) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, NULL, ?18, ?19, ?20, ?20)",
             params![
                 id,
                 AppointmentStatus::Active.as_str(),
@@ -226,6 +247,9 @@ impl CalendarStore {
                 draft.schedule.start_at,
                 binding_kind(&draft.binding),
                 binding_ref(&draft.binding),
+                model_connection,
+                model_model,
+                model_effort,
                 watch_kind(&draft.watch),
                 watch_target(&draft.watch),
                 cycle_task(&draft.cycle),
@@ -247,6 +271,7 @@ impl CalendarStore {
             raw_text: raw_text.clone(),
             schedule: draft.schedule,
             binding: draft.binding,
+            model: draft.model,
             watch: draft.watch,
             cycle: draft.cycle,
             next_trigger_at,
@@ -318,6 +343,9 @@ impl CalendarStore {
         if let Some(binding) = patch.binding {
             appointment.binding = binding;
         }
+        if let Some(model) = patch.model {
+            appointment.model = model;
+        }
         if let Some(watch) = patch.watch {
             appointment.watch = watch;
         }
@@ -331,13 +359,15 @@ impl CalendarStore {
         appointment.next_trigger_at = appointment.schedule.next_after(now)?;
         appointment.version += 1;
         appointment.updated_at = now;
+        let (model_connection, model_model, model_effort) = model_parts(appointment.model.as_ref());
         transaction.execute(
             "UPDATE appointment SET
                 status = ?2, version = ?3, title = ?4, condition = ?5, rule = ?6,
                 timezone = ?7, start_at = ?8, binding_kind = ?9, binding_ref = ?10,
-                watch_kind = ?11, watch_target = ?12, cycle_task_id = ?13,
-                cycle_max_rounds = ?14, next_trigger_at = ?15, updated_at = ?16,
-                duration_minutes = ?17
+                model_connection = ?11, model_model = ?12, model_effort = ?13,
+                watch_kind = ?14, watch_target = ?15, cycle_task_id = ?16,
+                cycle_max_rounds = ?17, next_trigger_at = ?18, updated_at = ?19,
+                duration_minutes = ?20
              WHERE id = ?1",
             params![
                 appointment.id,
@@ -350,6 +380,9 @@ impl CalendarStore {
                 appointment.schedule.start_at,
                 binding_kind(&appointment.binding),
                 binding_ref(&appointment.binding),
+                model_connection,
+                model_model,
+                model_effort,
                 watch_kind(&appointment.watch),
                 watch_target(&appointment.watch),
                 cycle_task(&appointment.cycle),
@@ -368,6 +401,7 @@ impl CalendarStore {
                 condition: appointment.condition.clone(),
                 schedule: appointment.schedule.clone(),
                 binding: appointment.binding.clone(),
+                model: appointment.model.clone(),
                 watch: appointment.watch.clone(),
                 cycle: appointment.cycle.clone(),
                 duration_minutes: appointment.duration_minutes,
@@ -466,6 +500,7 @@ impl CalendarStore {
                 condition: appointment.condition.clone(),
                 schedule: appointment.schedule.clone(),
                 binding: appointment.binding.clone(),
+                model: appointment.model.clone(),
                 watch: appointment.watch.clone(),
                 cycle: appointment.cycle.clone(),
                 duration_minutes: appointment.duration_minutes,
@@ -629,7 +664,8 @@ impl CalendarStore {
             .map_err(|_| CalendarError::InvalidInput("日历库锁坏了".to_owned()))?;
         let mut statement = conn.prepare(
             "SELECT appointment_id, version, title, condition, rule, timezone, start_at,
-                    binding_kind, binding_ref, watch_kind, watch_target, cycle_task_id,
+                    binding_kind, binding_ref, model_connection, model_model, model_effort,
+                    watch_kind, watch_target, cycle_task_id,
                     cycle_max_rounds, duration_minutes, reason, created_at
              FROM appointment_version WHERE appointment_id = ?1 ORDER BY version",
         )?;
@@ -637,10 +673,10 @@ impl CalendarStore {
             .query_map(params![id], |row| {
                 let binding_kind: String = row.get(7)?;
                 let binding_ref: String = row.get(8)?;
-                let watch_kind: Option<String> = row.get(9)?;
-                let watch_target: Option<String> = row.get(10)?;
-                let cycle_task_id: Option<String> = row.get(11)?;
-                let cycle_max_rounds: Option<i64> = row.get(12)?;
+                let watch_kind: Option<String> = row.get(12)?;
+                let watch_target: Option<String> = row.get(13)?;
+                let cycle_task_id: Option<String> = row.get(14)?;
+                let cycle_max_rounds: Option<i64> = row.get(15)?;
                 Ok(AppointmentVersion {
                     appointment_id: row.get(0)?,
                     version: row.get(1)?,
@@ -652,12 +688,13 @@ impl CalendarStore {
                         start_at: row.get(6)?,
                     },
                     binding: parse_binding(&binding_kind, &binding_ref)?,
+                    model: parse_model(row.get(9)?, row.get(10)?, row.get(11)?)?,
                     watch: parse_watch(watch_kind, watch_target)?,
                     cycle: parse_cycle(cycle_task_id, cycle_max_rounds)?,
-                    reason: row.get(14)?,
-                    created_at: row.get(15)?,
+                    reason: row.get(17)?,
+                    created_at: row.get(18)?,
                     duration_minutes: row
-                        .get::<_, Option<i64>>(13)?
+                        .get::<_, Option<i64>>(16)?
                         .and_then(|minutes| u32::try_from(minutes).ok()),
                 })
             })?
@@ -779,6 +816,37 @@ fn binding_ref(binding: &Binding) -> String {
     }
 }
 
+fn model_parts(
+    model: Option<&crate::types::AppointmentModel>,
+) -> (Option<&str>, Option<&str>, Option<&str>) {
+    match model {
+        None => (None, None, None),
+        Some(model) => (
+            Some(model.connection.as_str()),
+            Some(model.model.as_str()),
+            model.effort.as_deref(),
+        ),
+    }
+}
+
+fn parse_model(
+    connection: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> rusqlite::Result<Option<crate::types::AppointmentModel>> {
+    let (Some(connection), Some(model)) = (connection, model) else {
+        return Ok(None);
+    };
+    if connection.trim().is_empty() || model.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(crate::types::AppointmentModel {
+        connection,
+        model,
+        effort: effort.filter(|effort| !effort.trim().is_empty()),
+    }))
+}
+
 fn parse_binding(kind: &str, reference: &str) -> rusqlite::Result<Binding> {
     match kind {
         "kind" => Ok(Binding::Kind),
@@ -866,12 +934,14 @@ fn insert_version(
     reason: &str,
     now: i64,
 ) -> Result<(), CalendarError> {
+    let (model_connection, model_model, model_effort) = model_parts(draft.model.as_ref());
     connection.execute(
         "INSERT INTO appointment_version (
             appointment_id, version, title, condition, rule, timezone, start_at,
-            binding_kind, binding_ref, watch_kind, watch_target, cycle_task_id,
+            binding_kind, binding_ref, model_connection, model_model, model_effort,
+            watch_kind, watch_target, cycle_task_id,
             cycle_max_rounds, duration_minutes, reason, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
         params![
             appointment_id,
             version,
@@ -882,6 +952,9 @@ fn insert_version(
             draft.schedule.start_at,
             binding_kind(&draft.binding),
             binding_ref(&draft.binding),
+            model_connection,
+            model_model,
+            model_effort,
             watch_kind(&draft.watch),
             watch_target(&draft.watch),
             cycle_task(&draft.cycle),
@@ -898,7 +971,8 @@ fn load_appointment(connection: &Connection, id: &str) -> Result<Appointment, Ca
     let appointment = connection
         .query_row(
             "SELECT id, status, version, title, condition, rule, timezone, start_at,
-                    binding_kind, binding_ref, watch_kind, watch_target, cycle_task_id,
+                    binding_kind, binding_ref, model_connection, model_model, model_effort,
+                    watch_kind, watch_target, cycle_task_id,
                     cycle_max_rounds, next_trigger_at, source_turn, duration_minutes,
                     created_at, updated_at, raw_text
              FROM appointment WHERE id = ?1",
@@ -919,18 +993,19 @@ fn load_appointment(connection: &Connection, id: &str) -> Result<Appointment, Ca
                         start_at: row.get(7)?,
                     },
                     binding: parse_binding(&row.get::<_, String>(8)?, &row.get::<_, String>(9)?)?,
-                    watch: parse_watch(row.get(10)?, row.get(11)?)?,
-                    cycle: parse_cycle(row.get(12)?, row.get(13)?)?,
-                    next_trigger_at: row.get(14)?,
+                    model: parse_model(row.get(10)?, row.get(11)?, row.get(12)?)?,
+                    watch: parse_watch(row.get(13)?, row.get(14)?)?,
+                    cycle: parse_cycle(row.get(15)?, row.get(16)?)?,
+                    next_trigger_at: row.get(17)?,
                     source_turn: row
-                        .get::<_, Option<i64>>(15)?
+                        .get::<_, Option<i64>>(18)?
                         .and_then(|turn| u64::try_from(turn).ok()),
                     duration_minutes: row
-                        .get::<_, Option<i64>>(16)?
+                        .get::<_, Option<i64>>(19)?
                         .and_then(|minutes| u32::try_from(minutes).ok()),
-                    created_at: row.get(17)?,
-                    updated_at: row.get(18)?,
-                    raw_text: row.get(19)?,
+                    created_at: row.get(20)?,
+                    updated_at: row.get(21)?,
+                    raw_text: row.get(22)?,
                 })
             },
         )
@@ -1033,6 +1108,7 @@ mod tests {
                 start_at: NOW,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: None,
@@ -1425,5 +1501,74 @@ mod tests {
             )
             .unwrap();
         assert_eq!(updated.duration_minutes, Some(30));
+    }
+
+    #[test]
+    fn appointment_model_roundtrips_and_old_rows_read_as_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("calendar.sqlite");
+        let store = CalendarStore::open_with_clock(&path, Arc::new(|| NOW)).unwrap();
+        let mut model_draft = draft();
+        model_draft.model = Some(crate::types::AppointmentModel {
+            connection: "custom".to_owned(),
+            model: "MiniMax-M4".to_owned(),
+            effort: Some("high".to_owned()),
+        });
+        let appointment = store.create_appointment(model_draft).unwrap();
+        assert_eq!(
+            store.appointment(&appointment.id).unwrap().unwrap().model,
+            Some(crate::types::AppointmentModel {
+                connection: "custom".to_owned(),
+                model: "MiniMax-M4".to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+        assert_eq!(
+            store.versions(&appointment.id).unwrap()[0].model,
+            appointment.model
+        );
+        let cleared = store
+            .update_appointment(
+                &appointment.id,
+                1,
+                AppointmentPatch {
+                    model: Some(None),
+                    ..AppointmentPatch::default()
+                },
+                "user",
+            )
+            .unwrap();
+        assert!(cleared.model.is_none());
+        assert!(store.versions(&appointment.id).unwrap()[1].model.is_none());
+        drop(store);
+
+        // 旧 v6 行没有模型三列：打开时补列，值按 None 读。
+        let store = CalendarStore::open_with_clock(&path, Arc::new(|| NOW)).unwrap();
+        let plain = store.create_appointment(draft()).unwrap();
+        drop(store);
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "ALTER TABLE appointment DROP COLUMN model_connection;
+                 ALTER TABLE appointment DROP COLUMN model_model;
+                 ALTER TABLE appointment DROP COLUMN model_effort;
+                 ALTER TABLE appointment_version DROP COLUMN model_connection;
+                 ALTER TABLE appointment_version DROP COLUMN model_model;
+                 ALTER TABLE appointment_version DROP COLUMN model_effort;
+                 UPDATE kv SET value = '6' WHERE key = 'schema_version';",
+                )
+                .unwrap();
+        }
+        let store = CalendarStore::open_with_clock(&path, Arc::new(|| NOW)).unwrap();
+        assert!(
+            store
+                .appointment(&plain.id)
+                .unwrap()
+                .unwrap()
+                .model
+                .is_none()
+        );
+        assert!(store.versions(&plain.id).unwrap()[0].model.is_none());
     }
 }

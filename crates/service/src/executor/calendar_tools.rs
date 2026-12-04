@@ -12,6 +12,16 @@ impl TaskRuntime {
         raw_text: Option<String>,
     ) -> Result<calendar::Appointment, String> {
         let draft = crate::appointments::new_appointment(details)?;
+        if let Some(model) = draft.model.as_ref() {
+            crate::model_choice::validate(
+                &self.data_dir,
+                self.options.identity.as_deref(),
+                &self.model_settings,
+                &model.connection,
+                &model.model,
+                model.effort.as_deref(),
+            )?;
+        }
         let store = self.calendar()?;
         let appointment = store
             .create_appointment_with_raw(draft, raw_text)
@@ -48,6 +58,20 @@ impl TaskRuntime {
         }
         if let Some(duration) = details.get("durationMinutes") {
             patch.duration_minutes = Some(crate::appointments::parse_duration_value(duration)?);
+        }
+        if details.get("model").is_some() {
+            let model = crate::appointments::parse_model(details.get("model"))?;
+            if let Some(model) = model.as_ref() {
+                crate::model_choice::validate(
+                    &self.data_dir,
+                    self.options.identity.as_deref(),
+                    &self.model_settings,
+                    &model.connection,
+                    &model.model,
+                    model.effort.as_deref(),
+                )?;
+            }
+            patch.model = Some(model);
         }
         if details.get("rule").is_some()
             || details.get("timezone").is_some()

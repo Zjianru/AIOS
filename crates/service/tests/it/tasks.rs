@@ -40,6 +40,7 @@ mod capabilities_tests;
 mod checks_tests;
 mod dialog_tests;
 mod misc_tests;
+mod model_choice_tests;
 mod ops_state_tests;
 mod orphan_tests;
 mod pause_tests;

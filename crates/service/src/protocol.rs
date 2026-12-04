@@ -976,6 +976,19 @@ pub struct TaskUsageView {
     pub busy_ms: i64,
 }
 
+/// 任务这一份模型选择：连接/模型/档，以及三项各自的来源。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskModelChoiceView {
+    pub connection: String,
+    pub model: String,
+    pub effort: String,
+    /// specified / role / kind。
+    pub connection_source: String,
+    pub model_source: String,
+    pub effort_source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReadHeader {
@@ -1053,6 +1066,9 @@ pub struct TaskReadHeader {
     pub graph_member: bool,
     /// 创建任务时冻结的模型（只给显示名，切换模型不影响它）。
     pub model: String,
+    /// 这一份模型选择的连接/档和三项来源；旧任务没有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_choice: Option<TaskModelChoiceView>,
     /// 派给谁（角色 id、名字、冻结的版本/试岗草稿）；None = 默认角色。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<TaskRoleView>,
@@ -3526,6 +3542,10 @@ pub struct SkillFileReadView {
 ///   （该次做梦的模型档和花费，和监控同源）；会话日志新增 background/usage 事件（看图自动
 ///   描述的实际连接/模型/档/用量，会话统计从同一份日志读）；tool/result meta 加 visionUsage
 ///   （看图工具用量）。只增可选字段/新事件，旧页忽略。
+///   70 内再追加任务指定模型和档：TaskReadHeader 加 modelChoice（TaskModelChoiceView：
+///   connection/model/effort 和三项来源 connectionSource/modelSource/effortSource =
+///   specified/role/kind），只在新派的任务上有；task_accept/task_graph_propose 子任务加可选
+///   connection/model/effort 参数（Kind 工具参数，不是线上协议类型）；约定触发任务的指定模型存在日历库里、不新增线上字段；旧任务按空读、照旧跑。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。

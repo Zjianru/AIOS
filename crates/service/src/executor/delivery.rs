@@ -53,9 +53,16 @@ impl TaskRuntime {
                 return;
             }
         };
-        let Some(attempt) = task.latest_attempt() else {
+        let Some(latest) = task.latest_attempt() else {
             self.finish_or_fail(&claim, Ok(()));
             return;
+        };
+        // 最近一条只是「没开成会话」的缺项 Attempt 时，说话接续要回更早的
+        // 原会话；模型改好后照样能续。
+        let attempt = if latest.end == Some(AttemptEnd::NotOpened) {
+            task.latest_conversation_attempt().unwrap_or(latest)
+        } else {
+            latest
         };
         // 最近一次 Attempt 是重启打断的：这次说话就是接续（trigger resume、wake 席位、
         // 先放恢复说明）。别的结束原因照 的说话接续走。

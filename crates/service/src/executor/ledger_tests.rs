@@ -254,6 +254,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 deadline_at: None,
                 role: None,
                 role_version: None,
+                model_spec: Default::default(),
             },
             false,
         )
@@ -283,6 +284,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 deadline_at: None,
                 role: None,
                 role_version: None,
+                model_spec: Default::default(),
             },
             false,
         )
@@ -314,6 +316,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 program_gate: Vec::new(),
                 role: None,
                 role_version: None,
+                model_spec: Default::default(),
                 step: None,
             },
             GraphSubtaskArgs {
@@ -327,6 +330,7 @@ fn accept_and_propose_verify_constraints_against_the_originating_conversation() 
                 program_gate: Vec::new(),
                 role: None,
                 role_version: None,
+                model_spec: Default::default(),
                 step: None,
             },
         ],

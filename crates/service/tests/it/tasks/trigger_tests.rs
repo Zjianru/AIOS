@@ -23,8 +23,38 @@ fn due_appointment(data: &Path, title: &str, cycle: Option<CycleSpec>) -> calend
                 start_at: now - 1_000,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle,
+            duration_minutes: None,
+        })
+        .unwrap();
+    store
+        .set_next_trigger(&appointment.id, Some(now - 1))
+        .unwrap();
+    appointment
+}
+
+fn due_appointment_with_model(
+    data: &Path,
+    title: &str,
+    model: calendar::AppointmentModel,
+) -> calendar::Appointment {
+    let store = calendar::CalendarStore::open(data.join("calendar.sqlite")).unwrap();
+    let now = now_ms();
+    let appointment = store
+        .create_appointment(NewAppointment {
+            title: title.to_owned(),
+            condition: "一分钟后提醒我喝水".to_owned(),
+            schedule: Schedule {
+                rule: "FREQ=DAILY".to_owned(),
+                timezone: "Asia/Shanghai".to_owned(),
+                start_at: now - 1_000,
+            },
+            binding: Binding::Kind,
+            model: Some(model),
+            watch: None,
+            cycle: None,
             duration_minutes: None,
         })
         .unwrap();
@@ -154,6 +184,34 @@ async fn wake_creates_one_trigger_task_closes_on_turn_end_and_stays_off_the_boar
             .unwrap(),
         0
     );
+    fixture.host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_trigger_task_uses_the_model_written_on_the_appointment() {
+    let fixture = Fixture::new().await;
+    due_appointment_with_model(
+        fixture.data(),
+        "指定模型的提醒",
+        calendar::AppointmentModel {
+            connection: "custom".to_owned(),
+            model: "MiniMax-M4".to_owned(),
+            effort: Some("high".to_owned()),
+        },
+    );
+    fixture.router.push_kind(crate::common::text_sse("收到"));
+    fixture.host.nudge_calendar();
+    let tasks = tasks_store(fixture.data());
+    wait("建触发任务", || trigger_tasks(&tasks).len() == 1).await;
+    let mut triggers = trigger_tasks(&tasks);
+    let trigger = triggers.remove(0);
+    assert_eq!(trigger.model.connection, "custom");
+    assert_eq!(trigger.model.model, "MiniMax-M4");
+    assert_eq!(trigger.model.effort_wanted, "high");
+    let sources = trigger.model_sources.expect("触发任务要有模型来源");
+    assert_eq!(sources.connection, tasks::ModelSource::Specified);
+    assert_eq!(sources.model, tasks::ModelSource::Specified);
+    assert_eq!(sources.effort, tasks::ModelSource::Specified);
     fixture.host.shutdown().await;
 }
 
@@ -393,6 +451,7 @@ async fn graph_cancel_makes_the_cycle_review_skip_without_a_trigger_task() {
                 start_at: now - 1_000,
             },
             binding: Binding::Task(root.id.as_str().to_owned()),
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: None,
@@ -585,6 +644,7 @@ async fn calendar_read_returns_range_blocks_plans_colors_and_dense_counts() {
                 start_at: now - 1_000,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: Some(60),
@@ -613,6 +673,7 @@ async fn calendar_read_returns_range_blocks_plans_colors_and_dense_counts() {
                 start_at: now - 7_200_000,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: None,
@@ -704,6 +765,7 @@ async fn ended_appointment_run_blocks_still_show_in_the_range() {
                 start_at: now - 1_000,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: None,
@@ -853,6 +915,7 @@ async fn duration_uses_history_average_and_until_limits_plans() {
                 start_at: now - 86_400_000,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: None,
@@ -917,6 +980,7 @@ async fn duration_uses_history_average_and_until_limits_plans() {
                 start_at: now,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: None,
@@ -968,6 +1032,7 @@ async fn cycle_due_attempt_end_sets_the_block_end() {
                 start_at: now,
             },
             binding: Binding::Task(bound.id.as_str().to_owned()),
+            model: None,
             watch: None,
             cycle: Some(CycleSpec {
                 task_id: bound.id.as_str().to_owned(),

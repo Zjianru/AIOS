@@ -1813,6 +1813,21 @@ impl Store {
         Ok(())
     }
 
+    /// 记下这一份模型选择每项从哪来；已有来源不改（同一个受理 key 重试不换）。
+    pub fn set_model_sources_if_absent(
+        &self,
+        id: &TaskId,
+        sources: &crate::task::ModelSources,
+    ) -> Result<(), TaskError> {
+        let connection = self.lock()?;
+        let mut task = load_task_required(&connection, id)?;
+        if task.model_sources.is_none() {
+            task.model_sources = Some(sources.clone());
+            save_task(Some(self), &connection, &task)?;
+        }
+        Ok(())
+    }
+
     /// T055：全表任务，按创建时间升序（同时间按 id）；看板和「现在」用。
     pub fn all_tasks(&self) -> Result<Vec<Task>, TaskError> {
         let conn = self.lock()?;
@@ -2645,6 +2660,29 @@ impl Store {
         handoffs: Vec<Handoff>,
         now: i64,
     ) -> Result<Option<AttemptId>, TaskError> {
+        self.begin_followup_with_handoffs_inner(id, trigger, handoffs, now, false)
+    }
+
+    /// 最新 Attempt 是「没开成会话」的缺项 Attempt 时，用户改好后接着做
+    /// 仍要在更早的原会话里开新 Attempt；别的拒绝条件照旧。
+    pub fn begin_followup_with_handoffs_after_not_opened(
+        &self,
+        id: &TaskId,
+        trigger: AttemptTrigger,
+        handoffs: Vec<Handoff>,
+        now: i64,
+    ) -> Result<Option<AttemptId>, TaskError> {
+        self.begin_followup_with_handoffs_inner(id, trigger, handoffs, now, true)
+    }
+
+    fn begin_followup_with_handoffs_inner(
+        &self,
+        id: &TaskId,
+        trigger: AttemptTrigger,
+        handoffs: Vec<Handoff>,
+        now: i64,
+        allow_after_not_opened: bool,
+    ) -> Result<Option<AttemptId>, TaskError> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
@@ -2658,7 +2696,9 @@ impl Store {
             transaction.commit()?;
             return Ok(None);
         }
-        let Some(attempt_id) = begin_followup_attempt(&mut task, trigger, handoffs, now) else {
+        let Some(attempt_id) =
+            begin_followup_attempt(&mut task, trigger, handoffs, now, allow_after_not_opened)
+        else {
             transaction.commit()?;
             return Ok(None);
         };
@@ -3520,9 +3560,12 @@ fn begin_followup_attempt(
     trigger: AttemptTrigger,
     handoffs: Vec<Handoff>,
     now: i64,
+    allow_after_not_opened: bool,
 ) -> Option<AttemptId> {
     let latest = task.latest_attempt()?;
-    if latest.ended_at.is_none() || latest.end == Some(AttemptEnd::NotOpened) {
+    if latest.ended_at.is_none()
+        || (latest.end == Some(AttemptEnd::NotOpened) && !allow_after_not_opened)
+    {
         return None;
     }
     let conversation = latest.conversation.clone();
@@ -3594,6 +3637,7 @@ fn task_row(
         cwd: draft.cwd,
         conversation: draft.conversation,
         model: draft.model,
+        model_sources: None,
         tools: draft.tools,
         authorized: draft.authorized,
         role,
