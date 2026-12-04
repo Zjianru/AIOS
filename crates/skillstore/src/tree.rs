@@ -14,6 +14,7 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::digest::{Context, SHA256};
@@ -251,8 +252,21 @@ pub(crate) fn copy_tree(source: &Path, destination: &Path) -> Result<(), SkillSt
     }
 }
 
-/// 存一版快照；目标不能已经存在。
-pub(crate) fn snapshot_tree(source: &Path, destination: &Path) -> Result<(), SkillStoreError> {
+/// 一版快照落盘的结果：这次拍的，还是同一版已经被别的调用先拍好了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotStatus {
+    Created,
+    AlreadyPresent,
+}
+
+/// 存一版快照。
+///
+/// 两次读同时给同一版拍快照时，后到的 rename 会撞上先到的非空目录（Directory not empty）。
+/// 同一版快照的内容相同，目标已经是目录就保留先拍好的那份、删掉自己的临时目录，当成功。
+pub(crate) fn snapshot_tree(
+    source: &Path,
+    destination: &Path,
+) -> Result<SnapshotStatus, SkillStoreError> {
     let parent = destination.parent().ok_or_else(|| {
         SkillStoreError::CorruptData(format!("快照路径没有父目录: {}", destination.display()))
     })?;
@@ -262,9 +276,18 @@ pub(crate) fn snapshot_tree(source: &Path, destination: &Path) -> Result<(), Ski
         return Err(with_cleanup(error, &temporary));
     }
     if let Err(error) = fs::rename(&temporary, destination) {
+        let coexists = destination.is_dir()
+            && matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+            );
+        if coexists {
+            remove_path(&temporary)?;
+            return Ok(SnapshotStatus::AlreadyPresent);
+        }
         return Err(with_cleanup(error.into(), &temporary));
     }
-    Ok(())
+    Ok(SnapshotStatus::Created)
 }
 
 /// 用快照整份替换一个复制版目录。
@@ -474,7 +497,10 @@ fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
+/// 临时路径：时间戳 + 进程内递增序号。并发拍快照时两个线程可能取到同一个时间戳，
+/// 只靠时间戳会让它们选中同一个临时目录，先到的建好、后到的撞 File exists。
 fn unique_sibling(parent: &Path, destination: &Path, label: &str) -> PathBuf {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let name = destination
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -483,16 +509,20 @@ fn unique_sibling(parent: &Path, destination: &Path, label: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     for attempt in 0..1000_u32 {
         let candidate = parent.join(format!(
-            ".{name}.{label}-{}-{nanos}-{attempt}",
+            ".{name}.{label}-{}-{nanos}-{sequence}-{attempt}",
             std::process::id()
         ));
         if fs::symlink_metadata(&candidate).is_err() {
             return candidate;
         }
     }
-    parent.join(format!(".{name}.{label}-{}", std::process::id()))
+    parent.join(format!(
+        ".{name}.{label}-{}-{nanos}-{sequence}",
+        std::process::id()
+    ))
 }
 
 fn with_cleanup(error: SkillStoreError, temporary: &Path) -> SkillStoreError {
@@ -653,31 +683,6 @@ mod tests {
     }
 
     #[test]
-    fn single_file_root_hashes_the_file_name() {
-        let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("only.md");
-        write(&file, b"one");
-        let manifest = tree_manifest(&file).unwrap();
-        assert_eq!(manifest.entries.len(), 1);
-        assert_eq!(manifest.entries[0].path, Path::new("only.md"));
-        assert_eq!(tree_hash(&file).unwrap(), manifest.digest);
-    }
-
-    #[test]
-    fn manifest_bytes_have_a_stable_shape() {
-        let root = tempfile::tempdir().unwrap();
-        write(&root.path().join("SKILL.md"), b"hello\n");
-        let manifest = tree_manifest(root.path()).unwrap();
-        let mut expected = MANIFEST_HEADER.to_vec();
-        expected.push(b'F');
-        put_bytes(&mut expected, b"SKILL.md");
-        expected.push(0);
-        expected.extend_from_slice(&6_u64.to_be_bytes());
-        expected.extend_from_slice(&decode_hex_32(&sha256_hex(b"hello\n")).unwrap());
-        assert_eq!(sha256_hex(&expected), manifest.digest);
-    }
-
-    #[test]
     fn concurrent_snapshots_of_the_same_tree_both_succeed() {
         let source = tempfile::tempdir().unwrap();
         write(&source.path().join("SKILL.md"), b"body");
@@ -710,5 +715,30 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![OsString::from("v1")], "临时目录要清掉");
+    }
+
+    #[test]
+    fn single_file_root_hashes_the_file_name() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("only.md");
+        write(&file, b"one");
+        let manifest = tree_manifest(&file).unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].path, Path::new("only.md"));
+        assert_eq!(tree_hash(&file).unwrap(), manifest.digest);
+    }
+
+    #[test]
+    fn manifest_bytes_have_a_stable_shape() {
+        let root = tempfile::tempdir().unwrap();
+        write(&root.path().join("SKILL.md"), b"hello\n");
+        let manifest = tree_manifest(root.path()).unwrap();
+        let mut expected = MANIFEST_HEADER.to_vec();
+        expected.push(b'F');
+        put_bytes(&mut expected, b"SKILL.md");
+        expected.push(0);
+        expected.extend_from_slice(&6_u64.to_be_bytes());
+        expected.extend_from_slice(&decode_hex_32(&sha256_hex(b"hello\n")).unwrap());
+        assert_eq!(sha256_hex(&expected), manifest.digest);
     }
 }

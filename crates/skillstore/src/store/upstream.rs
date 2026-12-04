@@ -801,7 +801,7 @@ impl SkillStore {
         for (_, version) in superseded {
             tree::remove_path(&self.origin_snapshot_path(&origin.id, version))?;
         }
-        tree::snapshot_tree(content, &to_snapshot)?;
+        let snapshot_status = tree::snapshot_tree(content, &to_snapshot)?;
         let seen_commit = resolved
             .commit
             .clone()
@@ -824,7 +824,10 @@ impl SkillStore {
                 Ok(record)
             }
             Err(error) => {
-                tree::remove_path(&to_snapshot)?;
+                // 并发的另一次上游检查可能先拍好了同一版快照；不能连它一起删。
+                if snapshot_status == tree::SnapshotStatus::Created {
+                    tree::remove_path(&to_snapshot)?;
+                }
                 Err(error)
             }
         }
