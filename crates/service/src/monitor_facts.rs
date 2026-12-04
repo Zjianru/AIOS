@@ -1211,11 +1211,10 @@ mod tests {
         assert!(snapshot.rings.cost_usd.is_none());
     }
 
-    /// 做梦在监控里单列一行/一组，和当天合计/全站环只算一次。
+    /// 做梦在监控里单列一行/一组，落本地今天，和当天合计/全站环只算一次。
     #[test]
     fn dream_usage_is_one_row_one_group_and_not_double_counted() {
         let (data, _cwd, store) = temp_store();
-        let now = Utc::now().timestamp_millis();
         let keyring = credentials::Keyring::open(data.path(), None).expect("keyring");
         keyring
             .save_connection(credentials::NewConnection {
@@ -1244,6 +1243,8 @@ mod tests {
             })
             .expect("保存连接");
         let memory = memory::MemoryStore::open(data.path().join("memory.sqlite")).expect("记忆库");
+        // 和 production 的 dream_run.started_at 同单位：用记忆库自己的时钟（毫秒），不另写数字。
+        let started_at = memory.now();
         let run_id = "dream-cost";
         memory
             .write(
@@ -1251,8 +1252,8 @@ mod tests {
                     run: memory::types::DreamRunInput {
                         id: run_id.to_owned(),
                         model: "deepseek-flash".to_owned(),
-                        started_at: now / 1000,
-                        ended_at: now / 1000,
+                        started_at,
+                        ended_at: started_at,
                         outcome: "done".to_owned(),
                         report_json: serde_json::json!({"effort": "high"}).to_string(),
                         usage_json: serde_json::json!({
@@ -1266,11 +1267,12 @@ mod tests {
                 &memory::types::WriteContext::dream(run_id),
             )
             .expect("写做梦记录");
+        let shanghai: Tz = "Asia/Shanghai".parse().unwrap();
         let snapshot = snapshot(
             &store,
             data.path(),
-            MonitorRange::Month,
-            "UTC",
+            MonitorRange::Today,
+            "Asia/Shanghai",
             &HashMap::new(),
             &[],
             &HashMap::new(),
@@ -1279,6 +1281,14 @@ mod tests {
             &crate::model_settings_cache::ModelSettingsCache::new(),
         )
         .unwrap();
+        // 毫秒按本地日分桶：今天一根柱，做梦不落 +58896 这种假日子。
+        assert_eq!(snapshot.days.len(), 1, "{:?}", snapshot.days);
+        let today = Utc::now()
+            .with_timezone(&shanghai)
+            .date_naive()
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(snapshot.days[0].day, today, "{:?}", snapshot.days[0]);
         let row = snapshot
             .models
             .iter()
@@ -1288,20 +1298,67 @@ mod tests {
         assert_eq!(row.usage_kind.as_deref(), Some("dream"));
         assert_eq!(row.requests, 1);
         assert!((row.cost_usd.unwrap() - 2.0).abs() < 1e-9, "{row:?}");
-        let day = snapshot
-            .days
-            .iter()
-            .find(|day| day.groups.iter().any(|group| group.is_dream))
-            .expect("每日柱里要有做梦一组");
+        let day = &snapshot.days[0];
         let group = day.groups.iter().find(|group| group.is_dream).unwrap();
         assert_eq!(group.label, "做梦");
         assert_eq!(group.usage_kind.as_deref(), Some("dream"));
         assert!((group.cost_usd.unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(row.input_tokens, 1_000_000);
+        assert_eq!(day.input_tokens, 1_000_000);
         assert!((day.cost_usd.unwrap() - 2.0).abs() < 1e-9, "{day:?}");
+        assert_eq!(snapshot.rings.tokens, 1_000_000);
         assert!((snapshot.rings.cost_usd.unwrap() - 2.0).abs() < 1e-9);
         // 只有做梦这一行/一组：行合计=当天合计=环，没有把同一笔再算一遍。
         let row_total: f64 = snapshot.models.iter().filter_map(|row| row.cost_usd).sum();
+        assert!((row_total - day.cost_usd.unwrap()).abs() < 1e-9);
         assert!((row_total - snapshot.rings.cost_usd.unwrap()).abs() < 1e-9);
+    }
+
+    /// 做梦的时间是毫秒；本地 23:59:59.999 和次日 00:00:00.000 各落各的日。
+    #[test]
+    fn dream_day_keeps_local_midnight_boundary() {
+        let shanghai: Tz = "Asia/Shanghai".parse().unwrap();
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let before_midnight = date
+            .and_hms_milli_opt(23, 59, 59, 999)
+            .unwrap()
+            .and_local_timezone(shanghai)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let midnight = (date + Duration::days(1))
+            .and_hms_milli_opt(0, 0, 0, 0)
+            .unwrap()
+            .and_local_timezone(shanghai)
+            .single()
+            .unwrap()
+            .timestamp_millis() as u64;
+        let usage = Usage {
+            input_tokens: Some(1_000),
+            output_tokens: Some(500),
+            ..Default::default()
+        };
+        let mut agg = Agg {
+            connections: Vec::new(),
+            catalog: model::catalog::snapshot(),
+            models: Vec::new(),
+            tools: Vec::new(),
+            commands: Vec::new(),
+            tasks: Vec::new(),
+            anomalies: Vec::new(),
+            days: BTreeMap::new(),
+            project_labels: HashMap::new(),
+        };
+        agg.add_dream_day(shanghai, before_midnight, &usage, Some(1.0));
+        agg.add_dream_day(shanghai, midnight, &usage, Some(2.0));
+        let days: Vec<&MonitorDay> = agg.days.values().collect();
+        assert_eq!(days.len(), 2, "{days:?}");
+        assert_eq!(days[0].day, "2026-12-05");
+        assert_eq!(days[1].day, "2026-12-06");
+        assert_eq!(days[0].input_tokens, 1_000);
+        assert_eq!(days[1].input_tokens, 1_000);
+        assert_eq!(days[0].cost_usd, Some(1.0));
+        assert_eq!(days[1].cost_usd, Some(2.0));
     }
 
     #[test]
