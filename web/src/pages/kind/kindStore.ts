@@ -1123,7 +1123,11 @@ export const useKindStore = create<KindState>()((set, get) => ({
   },
 
   hydrateModel: async (selection) => {
-    const { connectionId, modelId, label } = selection;
+    const { connectionId, modelId } = selection;
+    // 目录补水是异步的，发起后当前模型可能已经被 status 初始化或用户换掉。
+    // 和 refreshStats 的 selectionEpoch 同口径：回来时连接/模型/代次有一个对不上，
+    // 这次补水就整个不写——目录字段宁可晚一次，也不能把新的当前模型盖回发起时的旧值。
+    const epoch = selectionEpoch;
     let models = catalogCache.get(connectionId);
     if (models === undefined) {
       try {
@@ -1133,13 +1137,20 @@ export const useKindStore = create<KindState>()((set, get) => ({
         models = [];
       }
     }
+    const current = get().model;
+    if (
+      selectionEpoch !== epoch ||
+      current.connectionId !== connectionId ||
+      current.modelId !== modelId
+    ) {
+      return;
+    }
     const info = models.find((model) => model.id === modelId);
+    // 对得上才写，而且只补目录字段：连接/模型/档位归当前选择，这里不碰。
     set((state) => ({
       model: {
         ...state.model,
-        connectionId,
-        modelId,
-        label: info?.name ?? label,
+        label: info?.name ?? state.model.label,
         price:
           info?.priceInput != null
             ? {
@@ -1152,8 +1163,6 @@ export const useKindStore = create<KindState>()((set, get) => ({
         contextWindow: info?.contextWindow ?? undefined,
         thinks: info?.thinks,
         efforts: info?.efforts,
-        effort: selection.effort ?? state.model.effort,
-        effortActual: selection.effort ?? state.model.effortActual,
       },
     }));
   },
