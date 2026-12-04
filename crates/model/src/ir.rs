@@ -881,6 +881,11 @@ pub struct Usage {
     pub input_tokens: Option<u64>,
     #[serde(rename = "outputTokens", skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
+    /// 厂商单独报的思考 token；没单列就是 None，不拿输出 token 减回答倒推。
+    /// 两个协议各自的字段：OpenAI 兼容的 `completion_tokens_details.reasoning_tokens`、
+    /// Anthropic Messages 的 `output_tokens_details.thinking_tokens`。
+    #[serde(rename = "reasoningTokens", skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     #[serde(rename = "cacheReadTokens", skip_serializing_if = "Option::is_none")]
     pub cache_read_input_tokens: Option<u64>,
     #[serde(rename = "cacheWriteTokens", skip_serializing_if = "Option::is_none")]
@@ -892,6 +897,7 @@ impl Usage {
     pub fn is_empty(&self) -> bool {
         self.input_tokens.is_none()
             && self.output_tokens.is_none()
+            && self.reasoning_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
             && self.cache_creation_input_tokens.is_none()
     }

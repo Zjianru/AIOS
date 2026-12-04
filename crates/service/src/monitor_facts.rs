@@ -1139,6 +1139,7 @@ mod tests {
                         usage: Some(model::Usage {
                             input_tokens: Some(1_000),
                             output_tokens: Some(100),
+                            reasoning_tokens: None,
                             cache_read_input_tokens: Some(0),
                             cache_creation_input_tokens: Some(0),
                         }),
@@ -1370,6 +1371,7 @@ mod tests {
                             usage: Some(model::Usage {
                                 input_tokens: Some(1_000),
                                 output_tokens: Some(100),
+                                reasoning_tokens: None,
                                 cache_read_input_tokens: Some(0),
                                 cache_creation_input_tokens: Some(0),
                             }),
@@ -1591,6 +1593,7 @@ mod bucket_tests {
                 usage: Some(model::Usage {
                     input_tokens: Some(1_000),
                     output_tokens: Some(10),
+                    reasoning_tokens: None,
                     cache_read_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
                 }),
@@ -1664,6 +1667,7 @@ mod bucket_tests {
                 usage: Some(model::Usage {
                     input_tokens: Some(10),
                     output_tokens: Some(1),
+                    reasoning_tokens: None,
                     cache_read_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
                 }),
@@ -1900,6 +1904,7 @@ mod bucket_tests {
                     usage: Some(model::Usage {
                         input_tokens: Some(100),
                         output_tokens: Some(10),
+                        reasoning_tokens: None,
                         cache_read_input_tokens: Some(0),
                         cache_creation_input_tokens: Some(0),
                     }),
@@ -2026,6 +2031,7 @@ mod daily_tests {
                 usage: Some(Usage {
                     input_tokens: Some(tokens),
                     output_tokens: Some(tokens / 2),
+                    reasoning_tokens: None,
                     cache_read_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
                 }),
@@ -2156,6 +2162,7 @@ mod t075_usage_tests {
         model::Usage {
             input_tokens: Some(input),
             output_tokens: Some(output),
+            reasoning_tokens: None,
             cache_read_input_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
         }
@@ -2695,6 +2702,7 @@ mod t075_price_tests {
                 usage: Some(model::Usage {
                     input_tokens: Some(1_000_000),
                     output_tokens: Some(0),
+                    reasoning_tokens: None,
                     cache_read_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
                 }),
@@ -2880,6 +2888,7 @@ mod t075_price_tests {
                     usage: Some(model::Usage {
                         input_tokens: Some(1_000_000),
                         output_tokens: Some(0),
+                        reasoning_tokens: None,
                         cache_read_input_tokens: Some(0),
                         cache_creation_input_tokens: Some(0),
                     }),

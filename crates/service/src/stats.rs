@@ -455,6 +455,7 @@ mod tests {
         Usage {
             input_tokens: Some(1_000_000),
             output_tokens: Some(500_000),
+            reasoning_tokens: None,
             cache_read_input_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
         }
@@ -800,6 +801,7 @@ mod tests {
         let usage = Usage {
             input_tokens: Some(755),
             output_tokens: Some(354),
+            reasoning_tokens: None,
             cache_read_input_tokens: Some(24_970),
             cache_creation_input_tokens: Some(0),
         };
@@ -826,6 +828,7 @@ mod tests {
         let usage = Usage {
             input_tokens: Some(100),
             output_tokens: Some(100),
+            reasoning_tokens: None,
             cache_read_input_tokens: Some(0),
             cache_creation_input_tokens: Some(5_000),
         };
@@ -894,6 +897,7 @@ mod tests {
         let usage = Usage {
             input_tokens: Some(1000),
             output_tokens: Some(100),
+            reasoning_tokens: None,
             cache_read_input_tokens: Some(200),
             cache_creation_input_tokens: Some(50),
         };
@@ -986,6 +990,7 @@ mod tests {
                 usage: Some(Usage {
                     input_tokens: Some(1_000_000),
                     output_tokens: Some(1_000_000),
+                    reasoning_tokens: None,
                     cache_read_input_tokens: Some(0),
                     cache_creation_input_tokens: Some(0),
                 }),
@@ -1044,6 +1049,7 @@ mod tests {
         let usage = Usage {
             input_tokens: Some(1_000_000),
             output_tokens: Some(1_000_000),
+            reasoning_tokens: None,
             cache_read_input_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
         };
@@ -1113,6 +1119,7 @@ mod tests {
         let million = Usage {
             input_tokens: Some(1_000_000),
             output_tokens: Some(1_000_000),
+            reasoning_tokens: None,
             cache_read_input_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
         };

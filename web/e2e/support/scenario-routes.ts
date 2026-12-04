@@ -58,6 +58,7 @@ export function replaySelection(options: FixtureOptions): ReplaySelection {
   if (options.t135ModelCards) return { file: 't135-model-cards' };
   if (options.t135HighContext) return { file: 't135-high-context' };
   if (options.t135TestBad) return { file: 'text', override: 't135-test-bad' };
+  if (options.t135TestReasoning) return { file: 't135-test-reasoning' };
   if (options.t123PluginCard) return { file: 't123-plugin-card' };
   if (options.t014Mask) return { file: 't014-mask' };
   if (options.t014Web) return { file: 't014-web' };

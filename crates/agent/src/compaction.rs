@@ -1579,6 +1579,7 @@ mod tests {
                     usage: Some(Usage {
                         input_tokens: Some(used),
                         output_tokens: Some(3),
+                        reasoning_tokens: None,
                         cache_read_input_tokens: None,
                         cache_creation_input_tokens: None,
                     }),

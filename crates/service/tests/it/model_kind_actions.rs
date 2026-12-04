@@ -336,10 +336,13 @@ async fn model_test_uses_the_draft_values_and_returns_usage() {
 
     let outcome = action.act(&details, &fixture.host).await.expect("测试");
     assert!(
-        outcome.summary.starts_with("思考 3 token"),
+        outcome
+            .summary
+            .starts_with("输出 3 token，厂商没单独给思考数"),
         "{}",
         outcome.summary
     );
+    assert!(!outcome.summary.contains("思考 3"), "{}", outcome.summary);
     let bodies = sse.request_bodies();
     assert_eq!(bodies.len(), 1, "只发一次");
     let body: Value = serde_json::from_slice(&bodies[0]).expect("请求体");
@@ -841,12 +844,58 @@ async fn model_test_action_is_the_page_and_kind_test_seam() {
         panic!("不是动作回执");
     };
     assert!(
-        response.summary.starts_with("思考 3 token"),
+        response
+            .summary
+            .starts_with("输出 3 token，厂商没单独给思考数"),
         "{}",
         response.summary
     );
     assert_eq!(response.data["state"], "ok");
-    assert_eq!(response.data["thinkingTokens"], 3);
+    assert!(
+        response.data["thinkingTokens"].is_null(),
+        "{}",
+        response.summary
+    );
+    assert_eq!(response.data["outputTokens"], 3);
+    assert_eq!(sse.request_bodies().len(), 1);
+}
+
+/// 厂商在回包里单列了思考数：thinkingTokens 照这个数报，不拿输出 token 顶。
+#[tokio::test]
+async fn model_test_reports_vendor_reasoning_tokens_when_listed() {
+    let sse = crate::scripted_sse::ScriptedSseServer::start(vec![crate::scripted_sse::SseScript {
+        frames: crate::common::text_sse_with_reasoning("好", 4, 7),
+        hold: false,
+    }]);
+    let fixture = setup(
+        "minimax-cn",
+        &sse.base_url(),
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    let response = fixture
+        .host
+        .dispatch(Call::ActionAct(service::ActionActRequest {
+            action: "model_test".to_owned(),
+            details: json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "effort": "low"
+            }),
+        }))
+        .await
+        .expect("页面测试");
+    let Response::ActionAct(response) = response else {
+        panic!("不是动作回执");
+    };
+    assert!(
+        response.summary.starts_with("思考 4 token"),
+        "{}",
+        response.summary
+    );
+    assert_eq!(response.data["state"], "ok");
+    assert_eq!(response.data["thinkingTokens"], 4);
+    assert_eq!(response.data["outputTokens"], 7);
     assert_eq!(sse.request_bodies().len(), 1);
 }
 

@@ -317,6 +317,7 @@ async fn reopened_root_restores_logged_context_usage_and_sections() {
         Usage {
             input_tokens: Some(321),
             output_tokens: Some(5),
+            reasoning_tokens: None,
             cache_read_input_tokens: Some(54),
             cache_creation_input_tokens: Some(7),
         },
@@ -358,6 +359,7 @@ async fn reopened_root_degrades_legacy_context_without_sections() {
         Usage {
             input_tokens: Some(11),
             output_tokens: Some(2),
+            reasoning_tokens: None,
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
         },

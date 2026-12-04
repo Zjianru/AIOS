@@ -282,6 +282,13 @@ fn usage_wire(usage: &Usage) -> Value {
     if let Some(value) = usage.output_tokens {
         map.insert("output_tokens".to_owned(), json!(value));
     }
+    if let Some(value) = usage.reasoning_tokens {
+        // Anthropic Messages 把思考数单列成 output_tokens 的子集。
+        map.insert(
+            "output_tokens_details".to_owned(),
+            json!({"thinking_tokens": value}),
+        );
+    }
     if let Some(value) = usage.cache_read_input_tokens {
         map.insert("cache_read_input_tokens".to_owned(), json!(value));
     }

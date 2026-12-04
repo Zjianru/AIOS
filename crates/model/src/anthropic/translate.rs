@@ -375,6 +375,23 @@ fn update_usage(usage: &mut Usage, raw: Option<&Value>) -> Result<(), ModelError
             *target = Some(tokens);
         }
     }
+    // 思考 token 只在厂商单列时报（Anthropic Messages 的 output_tokens_details.thinking_tokens）；
+    // 它是 output_tokens 的子集，不能拿 output 减回答倒推。
+    if let Some(details) = object.get("output_tokens_details")
+        && !details.is_null()
+    {
+        let details = details
+            .as_object()
+            .ok_or_else(|| malformed("usage.output_tokens_details 不是对象"))?;
+        if let Some(value) = details.get("thinking_tokens")
+            && !value.is_null()
+        {
+            let tokens = value.as_u64().ok_or_else(|| {
+                malformed("usage.output_tokens_details.thinking_tokens 不是非负整数")
+            })?;
+            usage.reasoning_tokens = Some(tokens);
+        }
+    }
     Ok(())
 }
 
@@ -404,6 +421,78 @@ mod tests {
             .push(json!({"type": "message_stop"}))
             .expect_err("没有内容块应报错");
         assert_eq!(error.code, ErrorCode::EmptyResponse);
+    }
+
+    /// 厂商单列 `output_tokens_details.thinking_tokens` 时照数收；它只是 output 的子集。
+    #[test]
+    fn usage_reads_vendor_reasoning_tokens_when_listed() {
+        let mut translator = Translator::new();
+        push(
+            &mut translator,
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "好"}}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "content_block_stop", "index": 0}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7, "output_tokens_details": {"thinking_tokens": 4}}}),
+        );
+        let chunks = push(&mut translator, json!({"type": "message_stop"}));
+        let usage = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::Usage { usage } => Some(usage),
+                _ => None,
+            })
+            .expect("要报 usage");
+        assert_eq!(usage.output_tokens, Some(7));
+        assert_eq!(usage.reasoning_tokens, Some(4));
+    }
+
+    /// 厂商没单列思考数时保持 None，不拿输出 token 倒推。
+    #[test]
+    fn usage_leaves_reasoning_unknown_when_vendor_omits_it() {
+        let mut translator = Translator::new();
+        push(
+            &mut translator,
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "好"}}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "content_block_stop", "index": 0}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}),
+        );
+        let chunks = push(&mut translator, json!({"type": "message_stop"}));
+        let usage = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::Usage { usage } => Some(usage),
+                _ => None,
+            })
+            .expect("要报 usage");
+        assert_eq!(usage.output_tokens, Some(7));
+        assert_eq!(usage.reasoning_tokens, None);
     }
 
     /// K10：整段 usage 缺失时不产生 usage 帧（不伪造 0/空用量）。

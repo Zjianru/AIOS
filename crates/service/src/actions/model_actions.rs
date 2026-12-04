@@ -1083,6 +1083,11 @@ impl ActionKind for ModelTestAction {
                 format!("测试失败：{error}")
             } else if let Some(tokens) = result.thinking_tokens {
                 format!("思考 {tokens} token · {} 毫秒", result.elapsed_ms)
+            } else if let Some(tokens) = result.output_tokens {
+                format!(
+                    "输出 {tokens} token，厂商没单独给思考数 · {} 毫秒",
+                    result.elapsed_ms
+                )
             } else {
                 format!("请求成功 · {} 毫秒（厂商没给用量）", result.elapsed_ms)
             };

@@ -7,6 +7,7 @@ fn missing_usage_fields_are_unknown_not_zero() {
     let partial = Usage {
         input_tokens: Some(10),
         output_tokens: None,
+        reasoning_tokens: None,
         cache_read_input_tokens: None,
         cache_creation_input_tokens: Some(0),
     };
