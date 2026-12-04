@@ -222,8 +222,11 @@ test('Kind 小条：到点/变了/第 N 轮报回、展开 diff、看约定', as
   const fixture = await startKernelFixture({ t064Calendar: true });
   try {
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
+    // 先等 Kind 壳挂上：预置的三条唤醒在根会话日志里，页面要等 status/session 读回才画；
+    // 全量并发时 10s 的 expect 默认窗口不够（.8 f1f2 run1 wake-strip 0 条）。
+    await expect(page.getByPlaceholder('和 Kind 说…')).toBeVisible({ timeout: 30_000 });
     const strips = page.locator('[data-kind="wake-strip"]');
-    await expect(strips).toHaveCount(3);
+    await expect(strips).toHaveCount(3, { timeout: 30_000 });
     await expect(strips.filter({ hasText: '到点' })).toHaveCount(1);
     const changed = strips.filter({ hasText: '变了' }).first();
     await expectedChanged(changed);

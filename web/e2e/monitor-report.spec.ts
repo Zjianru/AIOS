@@ -65,7 +65,9 @@ test('页面异常与重连进监控', async ({ page }) => {
       .toBeGreaterThan(0);
     await fixture.dropProxy?.();
     // 页面先进入「正在重连」再恢复代理：可观察状态代替固定 500ms sleep。
-    await expect(page.locator('[data-kind="offline"]')).toBeVisible({ timeout: 15_000 });
+    // 断代理后要等 WS 关闭被页面发现才进「正在重连」；全量并发时这一步会慢过 15s
+    //（.9 attempt1 里 15s 没出现 offline，单跑绿）。等的是同一个可观察状态，不改产品判定。
+    await expect(page.locator('[data-kind="offline"]')).toBeVisible({ timeout: 30_000 });
     await fixture.restoreProxy?.();
     await expect
       .poll(

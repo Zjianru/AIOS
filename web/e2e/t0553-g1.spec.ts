@@ -63,12 +63,25 @@ test('G1：要求修改放进输入框后卡上写「已带进输入框」，刷
     await expect(chipInBubble).toHaveCount(1, { timeout: 30_000 });
     const bubble = row.locator('[data-kind="user-bubble"]').filter({ hasText: '把要求改成按 url 判重' });
     await expect(bubble).toHaveCount(1);
-    const chipBox = await chipInBubble.boundingBox();
-    const bubbleBox = await bubble.boundingBox();
-    expect(chipBox).not.toBeNull();
-    expect(bubbleBox).not.toBeNull();
-    // 卡块在用户文字上方（DOM 顺序 + 画出来 y 更小）。
-    expect(chipBox?.y ?? 0).toBeLessThan(bubbleBox?.y ?? 0);
+    // 卡块在用户文字上方（DOM 顺序 + 画出来 y 更小）。两次 boundingBox 之间
+    // Virtuoso 会重排/自动跟随到底，分开读会把「旧布局的 chip」和「新布局的 bubble」
+    // 拼在一起（.9 全量里 chip.y=436 > bubble.y=350 就是这么来的）。一次 evaluate
+    // 取同一帧的 rect，并等布局稳定。
+    await expect
+      .poll(
+        async () =>
+          chipInBubble.evaluate((chip) => {
+            const bubble = chip.closest('[data-kind="user-message-row"]')?.querySelector(
+              '[data-kind="user-bubble"]',
+            );
+            if (!bubble) return null;
+            return (
+              chip.getBoundingClientRect().y < bubble.getBoundingClientRect().y
+            );
+          }),
+        { timeout: 10_000 },
+      )
+      .toBe(true);
     const domOrder = await row.evaluate((element, text) => {
       const chip = element.querySelector('[data-kind="result-card-chip"]');
       const bubbles = Array.from(element.querySelectorAll('[data-kind="user-bubble"]'));

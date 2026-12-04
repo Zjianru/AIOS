@@ -1,6 +1,11 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
+// T136：每条都起一套 serve+replay。全量时如果外面还有 cargo build 在抢 CPU，
+// 首屏 bundle 加载会超过默认 60s（T110.8 现场：fill 等 composer 直接吃满 60s）。
+// 只放宽这一个文件里单跑的等待预算，不动 playwright.config 的全局 60s。
+test.describe.configure({ timeout: 120_000 });
+
 let fixture: KernelFixture;
 
 test.beforeEach(async () => {

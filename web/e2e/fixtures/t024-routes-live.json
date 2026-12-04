@@ -7,7 +7,7 @@
     {
       "contains": "\"name\":\"task_report\"",
       "file": "t024-thin-chat.jsonl",
-      "paceMs": 1200
+      "paceMs": 4000
     }
   ]
 }
