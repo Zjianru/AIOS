@@ -17,8 +17,13 @@ import {
   type ConnectionInfo as ServiceConnectionInfo,
   type KeyringView as ServiceKeyringView,
   type ModelRow as ServiceModelRow,
+  type ModelSettingsResponse as ServiceModelSettingsResponse,
   type ToolKeyView as ServiceToolKeyView,
 } from '@/data/service';
+import type { CacheInvalidationView } from '@/data/generated/CacheInvalidationView';
+import type { ModelEffortVariant } from '@/data/generated/ModelEffortVariant';
+import type { ModelResolution } from '@/data/generated/ModelResolution';
+import type { RestoreView } from '@/data/generated/RestoreView';
 /* ───────────── T017.1：设置/首次使用页的视图类型（原 fixtures/settings 的真类型） ───────────── */
 
 export type CheckState =
@@ -48,6 +53,11 @@ export interface ModelRow {
   priceCacheWrite?: number;
   /** 输入模态覆盖（空=跟目录；['text'] 文字；['text','image'] 文字+图片）。 */
   input?: string[];
+  /** 思考类型/档位列表/档位表/作者：保存连接时原样带回，不冲掉模型设置。 */
+  reasoningKind?: string;
+  efforts?: string[];
+  effortTable?: ModelEffortVariant[];
+  overridesBy?: Record<string, string>;
 }
 
 export type Protocol = 'anthropic-messages' | 'openai-chat' | 'openai-responses';
@@ -67,6 +77,8 @@ export interface ConnectionView {
   /** 用户改过的地址；空就是用默认地址。 */
   endpoint: string;
   defaultEndpoint: string;
+  /** 预设 id（deepseek/minimax/minimax-cn/custom）；保存连接时沿用。 */
+  preset?: string;
   /** 模型目录；空表示跟着厂商的列表走（可选 = availableModels）。 */
   models: ModelRow[];
   /** 跟着厂商走时选择器/小标签可选的模型（存下的厂商列表；没存过用内置目录）。 */
@@ -104,6 +116,14 @@ export interface VisionModelRefView {
   model: string;
 }
 
+/** 一个 (连接, 模型) 这一轮的取值，和每项覆盖去掉以后的值（读面同一份）。 */
+export interface ResolvedModelView {
+  connection: string;
+  model: string;
+  resolution: ModelResolution;
+  restore?: RestoreView | null;
+}
+
 export interface ModelSettingsView {
   connections: ConnectionView[];
   /** 看图模型链；空 = 没填。 */
@@ -123,6 +143,10 @@ export interface ModelSettingsView {
   keyFile: { path: string; since: string; problem?: string };
   issuedToday: number;
   issues: IssueRecord[];
+  /** 每个连接每个可选模型这一轮的取值和恢复值；页面只显示，不自己算。 */
+  resolvedModels?: ResolvedModelView[];
+  /** 会断下一轮消息缓存的项和现在受影响的模型（读面事实）。 */
+  cacheInvalidation?: CacheInvalidationView | null;
 }
 
 /** T012.9：接上内核的提供方（D36 的 DeepSeek + T012 的 MiniMax 两家国内/国际站）。 */
@@ -182,6 +206,10 @@ type WireRow = {
   priceCacheRead?: number | null;
   priceCacheWrite?: number | null;
   input?: string[] | null;
+  reasoningKind?: string | null;
+  efforts?: string[] | null;
+  effortTable?: ModelEffortVariant[] | null;
+  overridesBy?: Record<string, string>;
 };
 
 /** 线上可空字段（null）收成页面类型的可选字段（undefined）。 */
@@ -196,6 +224,10 @@ function mapRow(row: WireRow): ModelRow {
     priceCacheRead: row.priceCacheRead ?? undefined,
     priceCacheWrite: row.priceCacheWrite ?? undefined,
     input: row.input ?? undefined,
+    reasoningKind: row.reasoningKind ?? undefined,
+    efforts: row.efforts ?? undefined,
+    effortTable: row.effortTable ?? undefined,
+    overridesBy: row.overridesBy,
   };
 }
 
@@ -216,6 +248,7 @@ function mapConnection(info: ServiceConnectionInfo, listed?: ModelRow[]): Connec
     protocol: 'anthropic-messages',
     endpoint: info.endpoint,
     defaultEndpoint: preset?.defaultEndpoint ?? CATALOG[0]?.defaultEndpoint ?? 'https://api.deepseek.com/anthropic',
+    preset: info.preset,
     models,
     // 跟着厂商走（models 为空）时，可选的是存下的厂商列表；没存过用内置目录。
     availableModels: listed ?? preset?.defaultModels ?? [],
@@ -232,6 +265,8 @@ function mapView(
   disabledUnknown = false,
   visionModels: VisionModelRefView[] = [],
   screenCapture = false,
+  resolvedModels: ResolvedModelView[] = [],
+  cacheInvalidation: CacheInvalidationView | null = null,
 ): ModelSettingsView {
   const mappedListed: Record<string, { fetchedAt: string; models: ModelRow[] }> = {};
   for (const [id, entry] of Object.entries(listed)) {
@@ -259,11 +294,13 @@ function mapView(
       purpose: issue.purpose,
       until: issue.run ?? '',
     })),
+    resolvedModels,
+    cacheInvalidation,
   };
 }
 
-export async function getModelSettings(): Promise<ModelSettingsView> {
-  const response = await fetchModelSettings();
+/** 读面 → 页面类型：始终从同一份 response 映射，避免几个入口各拼一半。 */
+function mapResponse(response: ServiceModelSettingsResponse): ModelSettingsView {
   return mapView(
     response.settings,
     response.disabledModels ?? [],
@@ -272,23 +309,20 @@ export async function getModelSettings(): Promise<ModelSettingsView> {
     response.disabledUnknown ?? false,
     response.visionModels ?? [],
     response.screenCapture ?? false,
+    response.resolvedModels ?? [],
+    response.cacheInvalidation ?? null,
   );
+}
+
+export async function getModelSettings(): Promise<ModelSettingsView> {
+  return mapResponse(await fetchModelSettings());
 }
 
 /** 整表替换屏蔽规则；返回新的设置视图（立即生效）。 */
 export async function setDisabledModels(models: string[]): Promise<ModelSettingsView> {
   await setDisabledModelsOnService(models);
   // 规则表和命中表从同一次读里取：页面的「现在匹配 n 个」按位置对齐，不能分两次拼。
-  const response = await fetchModelSettings();
-  return mapView(
-    response.settings,
-    response.disabledModels ?? [],
-    response.listed ?? {},
-    response.disabledHits ?? [],
-    response.disabledUnknown ?? false,
-    response.visionModels ?? [],
-    response.screenCapture ?? false,
-  );
+  return mapResponse(await fetchModelSettings());
 }
 
 export interface ConnectionDraft {
@@ -313,51 +347,53 @@ export async function addConnection(draft: ConnectionDraft): Promise<ModelSettin
   return getModelSettings();
 }
 
-/** 设置页的编辑：地址/模型行一起保存；填了 key 就连 key 一起 upsert。 */
-export async function updateConnection(
-  connectionId: string,
-  patch: {
-    endpoint: string;
-    models: {
-      id: string;
-      name?: string;
-      contextWindow?: number;
-      maxTokens?: number;
-      priceInput?: number;
-      priceOutput?: number;
-      priceCacheRead?: number;
-      priceCacheWrite?: number;
-      input?: string[];
-    }[];
-    key: string;
-  },
-): Promise<ModelSettingsView> {
-  const model = patch.models[0]?.id || 'deepseek-flash';
+/** 连接卡保存：地址/密钥照旧；模型行只在调用方明确给了整表时才覆盖。 */
+export interface ConnectionCardPatch {
+  id: string;
+  name: string;
+  endpoint: string;
+  model: string;
+  preset?: string;
+  key: string;
+  /** undefined = 模型行没动，不碰；给了表就按行写，同 id 的思考设置由服务沿用。 */
+  models?: ModelRow[];
+}
+
+export async function saveConnectionCard(patch: ConnectionCardPatch): Promise<ModelSettingsView> {
   const endpoint = patch.endpoint.trim() || CATALOG[0]?.defaultEndpoint || '';
-  const rows: ServiceModelRow[] = patch.models
-    .filter((row) => row.id.trim())
-    .map((row) => ({
-      id: row.id.trim(),
-      name: row.name,
-      contextWindow: row.contextWindow,
-      maxTokens: row.maxTokens,
-      priceInput: row.priceInput,
-      priceOutput: row.priceOutput,
-      priceCacheRead: row.priceCacheRead,
-      priceCacheWrite: row.priceCacheWrite,
-      input: row.input,
-    }));
+  const rows: ServiceModelRow[] | undefined = patch.models?.map((row) => ({
+    id: row.id.trim(),
+    name: row.name,
+    contextWindow: row.contextWindow,
+    maxTokens: row.maxTokens,
+    priceInput: row.priceInput,
+    priceOutput: row.priceOutput,
+    priceCacheRead: row.priceCacheRead,
+    priceCacheWrite: row.priceCacheWrite,
+    input: row.input,
+    reasoningKind: row.reasoningKind,
+    efforts: row.efforts,
+    effortTable: row.effortTable,
+    overridesBy: row.overridesBy,
+  }));
   if (patch.key.trim()) {
+    if (!rows) throw new Error('保存密钥时要带模型行');
     await saveConnection({
-      id: connectionId,
-      name: connectionId,
-      model,
+      id: patch.id,
+      name: patch.name,
+      model: patch.model,
       endpoint,
       apiKey: patch.key,
-      models: rows,
+      preset: patch.preset,
+      models: rows.filter((row) => row.id),
     });
   } else {
-    await updateConnectionInfo(connectionId, { endpoint, model, models: rows });
+    await updateConnectionInfo(patch.id, {
+      endpoint,
+      model: patch.model,
+      preset: patch.preset,
+      ...(rows ? { models: rows.filter((row) => row.id) } : {}),
+    });
   }
   return getModelSettings();
 }
