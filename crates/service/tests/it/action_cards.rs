@@ -2451,6 +2451,67 @@ fn settings_update_accepts_vision_chain_and_screen_capture() {
 }
 
 #[test]
+fn settings_update_card_lists_changed_vision_effort_and_limit() {
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path();
+    let mut settings = service::settings::load(data_dir);
+    settings.vision.models = vec![vision::VisionModelRef {
+        connection: "custom".to_owned(),
+        model: "vision-a".to_owned(),
+        effort: Some("high".to_owned()),
+        max_tokens: Some(4096),
+    }];
+    service::settings::save(data_dir, &settings).expect("写设置");
+    let action = settings_action(data_dir, "settings_update");
+    let details = action
+        .details(&json!({
+            "visionModels": [{
+                "connection": "custom",
+                "model": "vision-a",
+                "effort": "low",
+                "maxTokens": 1024
+            }]
+        }))
+        .expect("details");
+    let facts = action
+        .describe(
+            &details,
+            &action_env(data_dir, &data_dir.join("identity.txt")),
+        )
+        .expect("设置卡");
+    let chain = facts
+        .iter()
+        .find(|fact| fact.name == "看图模型")
+        .unwrap_or_else(|| panic!("缺看图模型事实：{facts:?}"));
+    assert!(
+        chain.value.contains("档 high") && chain.value.contains("上限 4096"),
+        "看图链的前值要带档和上限：{chain:?}"
+    );
+    assert!(
+        chain.value.contains("档 low") && chain.value.contains("上限 1024"),
+        "看图链的后值要带档和上限：{chain:?}"
+    );
+    let changed = facts
+        .iter()
+        .find(|fact| fact.name == "看图档和上限")
+        .unwrap_or_else(|| panic!("缺档/上限变化：{facts:?}"));
+    assert!(
+        changed.value.contains("high → low") && changed.value.contains("4096 → 1024"),
+        "确认卡要列出档和上限的变化：{changed:?}"
+    );
+
+    let error = action
+        .details(&json!({
+            "visionModels": [{"connection": "custom", "model": "vision-a", "effort": 3}]
+        }))
+        .expect_err("坏 effort 要拒");
+    assert!(
+        error.contains("effort") && error.contains("maxTokens"),
+        "报错要写这两项：{error}"
+    );
+}
+
+#[test]
 fn connection_actions_describe_before_after_without_a_key() {
     let directory = tempfile::tempdir().unwrap();
     let data_dir = directory.path().to_path_buf();

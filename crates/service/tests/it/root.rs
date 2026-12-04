@@ -6,6 +6,7 @@
 //! source.rpcId（types.ts:397/589、commands.ts:540-556 hasPromptRequest）。
 
 use agent::{AgentConfig, Delivery};
+use credentials::{Keyring, ModelRow, NewConnection};
 use service::{
     DeliveryMode, RootError, RootSessionOptions, RootStatus, SendRequest, ServiceHost,
     open_root_session,
@@ -64,6 +65,9 @@ fn root_options(
         skill_roots: vec![data_dir.join("skills-home")],
         ..AgentConfig::default()
     };
+    // 直开根会话没有 Keyring 连接可绑：测试只要目录缺省，显式给解析器，
+    // 不靠「没选择就猜 deepseek」的退路。
+    options.config.model_resolver = Some(crate::common::directory_only_resolver());
     options
 }
 
@@ -384,4 +388,122 @@ async fn durable_rpc_id_is_idempotent_across_restart() {
     second.agent.idle().await;
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
     assert_eq!(turn_count(data_dir.path(), &id), 2);
+}
+
+/// 直开根会话没有会话选择，也没有工厂：明确报错，不静默拿 deepseek 去读设置。
+#[tokio::test]
+async fn a_direct_root_without_a_model_choice_does_not_guess_a_connection() {
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut options = crate::common::options(data.path());
+    options.cwd = cwd.path().to_path_buf();
+    options.model_factory = None;
+    let error = match open_root_session(options).await {
+        Ok(_) => panic!("没有选择要明确报错"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("选择") && message.contains("model_factory"),
+        "报错要说清没有选择也没有工厂：{message}"
+    );
+}
+
+/// 直开根会话的退路用工厂返回的连接建解析器，不用写死的 deepseek。
+#[tokio::test]
+async fn a_direct_root_binds_the_connection_returned_by_the_model_factory() {
+    let server = MockServer::start().await;
+    mount(&server, 1).await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let identity = data.path().join("identity.txt");
+    Keyring::open(data.path(), Some(&identity))
+        .expect("keyring")
+        .save_connection(NewConnection {
+            id: "factory-conn".to_owned(),
+            name: "factory-conn".to_owned(),
+            model: "MiniMax-M2.7".to_owned(),
+            endpoint: server.uri(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("custom".to_owned()),
+            models: Some(vec![ModelRow {
+                id: "MiniMax-M2.7".to_owned(),
+                name: None,
+                context_window: None,
+                max_tokens: Some(2222),
+                price_input: None,
+                price_output: None,
+                price_cache_read: None,
+                price_cache_write: None,
+                input: None,
+                reasoning_kind: None,
+                efforts: None,
+                effort_table: None,
+                overrides_by: Default::default(),
+            }]),
+            auth_header: None,
+        })
+        .expect("保存连接");
+
+    let mut options = crate::common::options(data.path());
+    options.cwd = cwd.path().to_path_buf();
+    options.identity = Some(identity);
+    options.model.base_url = server.uri();
+    options.model.model = "MiniMax-M2.7".to_owned();
+    options.model.max_tokens = 32_000;
+    options.config = AgentConfig {
+        instruction_roots: vec![data.path().join("agents-home")],
+        skill_roots: vec![data.path().join("skills-home")],
+        ..AgentConfig::default()
+    };
+    let base_url = server.uri();
+    let data_dir = data.path().to_path_buf();
+    let factory: service::ModelFactory = std::sync::Arc::new(move |_selection| {
+        Ok((
+            "factory-conn".to_owned(),
+            model::DeepSeekConfig {
+                provider: "custom".to_owned(),
+                base_url: base_url.clone(),
+                model: "MiniMax-M2.7".to_owned(),
+                max_tokens: 32_000,
+                context_window: model::DEFAULT_CONTEXT_WINDOW,
+                effort: model::Effort::new("medium"),
+                tool_update: None,
+                supports_images: false,
+            },
+            Some(std::sync::Arc::new(crate::common::TestCredential::new(
+                &data_dir,
+                "factory-conn",
+            ))
+                as std::sync::Arc<dyn model::CredentialSource>),
+        ))
+    });
+    options.model_factory = Some(factory);
+
+    let root = open_root_session(options).await.expect("根会话");
+    let host = ServiceHost::new(root.agent.clone());
+    host.send(SendRequest {
+        request_id: "factory-fallback".to_owned(),
+        content: "你好".to_owned(),
+        delivery: DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: Vec::new(),
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    })
+    .await
+    .expect("发送");
+    root.agent.idle().await;
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("请求体");
+    assert_eq!(
+        body["max_tokens"], 2222,
+        "解析读的是工厂返回的连接，不是写死的 deepseek"
+    );
 }

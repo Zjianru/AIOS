@@ -259,3 +259,102 @@ async fn g1_filling_the_chain_appends_one_static_notice() {
     assert_eq!(notices.len(), 1, "只在空→有补一次静态通知");
     host.shutdown().await;
 }
+
+async fn save_chain(
+    host: &RootHost,
+    rows: Vec<VisionModelRefView>,
+) -> service::SettingsUpdateResponse {
+    match host
+        .dispatch(Call::SettingsUpdate(SettingsUpdateRequest {
+            vision_models: Some(rows),
+            ..Default::default()
+        }))
+        .await
+        .expect("写看图链")
+    {
+        service::Response::SettingsUpdate(response) => response,
+        other => panic!("不是设置回执：{other:?}"),
+    }
+}
+
+fn chain_row(connection: &str, model: &str) -> VisionModelRefView {
+    VisionModelRefView {
+        connection: connection.to_owned(),
+        model: model.to_owned(),
+        ..Default::default()
+    }
+}
+
+/// 请求没带 effort/maxTokens：按 (connection, model) 保留旧行的值，不当缺省冲掉。
+#[tokio::test]
+async fn omitting_effort_and_max_tokens_keeps_the_stored_vision_values() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{\"data\":[]}"))
+        .mount(&server)
+        .await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open(data.path(), cwd.path(), &server).await;
+    add_vision_connection(&host, "v1", "vision-a", &server.uri()).await;
+
+    let mut first = chain_row("v1", "vision-a");
+    first.effort = Some("high".to_owned());
+    first.max_tokens = Some(4096);
+    save_chain(&host, vec![first]).await;
+
+    // 页面/Kind 只带连接和模型，这两项是「没带」。
+    let response = save_chain(&host, vec![chain_row("v1", "vision-a")]).await;
+    let row = &response.vision_models[0];
+    assert_eq!(row.effort.as_deref(), Some("high"), "档保留旧值");
+    assert_eq!(
+        row.effort_source,
+        Some(model::resolve::Source::User),
+        "保留的档仍算你改的"
+    );
+    assert_eq!(row.max_tokens, Some(4096), "输出上限保留旧值");
+    assert_eq!(
+        row.max_tokens_source,
+        Some(model::resolve::Source::User),
+        "保留的上限仍算你改的"
+    );
+    let stored = service::settings::load(data.path());
+    assert_eq!(stored.vision.models[0].effort.as_deref(), Some("high"));
+    assert_eq!(stored.vision.models[0].max_tokens, Some(4096));
+
+    host.shutdown().await;
+}
+
+/// 显式写 low/1024：这才是恢复缺省，存储里两项都清掉，来源回到 default。
+#[tokio::test]
+async fn explicitly_writing_the_vision_defaults_restores_them() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{\"data\":[]}"))
+        .mount(&server)
+        .await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open(data.path(), cwd.path(), &server).await;
+    add_vision_connection(&host, "v1", "vision-a", &server.uri()).await;
+
+    let mut first = chain_row("v1", "vision-a");
+    first.effort = Some("high".to_owned());
+    first.max_tokens = Some(4096);
+    save_chain(&host, vec![first]).await;
+
+    let mut restored = chain_row("v1", "vision-a");
+    restored.effort = Some("low".to_owned());
+    restored.max_tokens = Some(1024);
+    let response = save_chain(&host, vec![restored]).await;
+    let row = &response.vision_models[0];
+    assert_eq!(row.effort.as_deref(), Some("low"));
+    assert_eq!(row.effort_source, Some(model::resolve::Source::Default));
+    assert_eq!(row.max_tokens, Some(1024));
+    assert_eq!(row.max_tokens_source, Some(model::resolve::Source::Default));
+    let stored = service::settings::load(data.path());
+    assert!(stored.vision.models[0].effort.is_none(), "存成没改");
+    assert!(stored.vision.models[0].max_tokens.is_none(), "存成没改");
+
+    host.shutdown().await;
+}

@@ -82,6 +82,19 @@ pub fn test_credential(data_dir: &Path) -> Arc<dyn model::CredentialSource> {
     Arc::new(TestCredential::new(data_dir, "deepseek"))
 }
 
+/// 直开根会话的测试用解析器：只读目录缺省，不假装连着某条真实连接。
+pub fn directory_only_resolver() -> model::resolve::ModelResolver {
+    Arc::new(|model_id: &str| {
+        model::resolve::resolve(
+            &model::catalog::snapshot(),
+            "deepseek",
+            model_id,
+            &model::resolve::ModelOverrides::default(),
+        )
+        .resolution
+    })
+}
+
 /// 根会话的默认测试配置；调用方按需覆盖字段。
 pub fn options(data_dir: &Path) -> RootSessionOptions {
     RootSessionOptions {
