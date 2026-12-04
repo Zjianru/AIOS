@@ -30,6 +30,8 @@ export function Toolbar({ route }: ToolbarProps) {
             <button
               type="button"
               onClick={() => goBack()}
+              // 读屏名字带上「回到」，别和侧栏同名按钮撞成一个名字（视觉上仍是「← 名字」）。
+              aria-label={'回到「' + back.label + '」'}
               title={'回到「' + back.label + '」（⌘[）'}
               data-kind="nav-back"
               className="flex h-7 max-w-[240px] shrink-0 items-center gap-1 rounded-btn pl-1 pr-2 text-ink-2 transition-colors hover:bg-hover hover:text-ink"
