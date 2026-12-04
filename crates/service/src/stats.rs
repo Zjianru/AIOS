@@ -348,7 +348,7 @@ mod tests {
         }
     }
 
-    fn catalog() -> CatalogSnapshot {
+    fn catalog() -> std::sync::Arc<CatalogSnapshot> {
         model::catalog::snapshot()
     }
 
@@ -990,7 +990,12 @@ pub fn usage_cost_fn(
                 .iter()
                 .find(|connection| connection.id == connection_id)?;
             let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
-            let price = effective_price(connection, &catalog, model)?;
+            let Some(price) = effective_price(connection, &catalog, model) else {
+                // 模型没有价格：目录和上一次拉取都超过 6 小时时，后台补拉一次（Missing）。
+                // 这一次仍按未知价记，不拿 0 顶。
+                model::catalog::missing(&data_dir, std::time::SystemTime::now());
+                return None;
+            };
             let usage: Usage = serde_json::from_value(usage.clone()).ok()?;
             usage_cost_usd(&usage, &price)
         },

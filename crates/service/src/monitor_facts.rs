@@ -21,7 +21,7 @@ use crate::{ServiceError, stats};
 
 struct Agg {
     connections: Vec<ConnectionInfo>,
-    catalog: model::catalog::CatalogSnapshot,
+    catalog: std::sync::Arc<model::catalog::CatalogSnapshot>,
     models: Vec<MonitorUsageRow>,
     tools: Vec<MonitorUsageRow>,
     commands: Vec<MonitorUsageRow>,

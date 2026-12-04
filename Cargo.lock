@@ -2741,6 +2741,7 @@ dependencies = [
 name = "model"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "reqwest",
  "serde",
  "serde_json",

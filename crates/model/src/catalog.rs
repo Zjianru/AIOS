@@ -1,13 +1,17 @@
-//! T012.3/T012.5：models.dev 目录（推理档规则、拉取、24h 缓存、内置快照、获取可用模型合并）。
+//! models.dev 目录：顶层厂商格式、原始字节缓存、内置 gzip、定时拉取和获取可用模型合并。
 //!
-//! 规则照 Magpie catalog.go：toggle 加 none 只给 DeepSeek；同 family 借档；budget-only 无档。
-//! T012.5 增加：models.dev 拉取/缓存/快照，目录字段（窗口/输出/价格/thinks/efforts），
-//! 以及和 GET /v1/models 的结果合并（厂商列表字段优先，用户填的不动由 service 覆盖）。
+//! 规则照 Magpie catalog.go：顶层直接是「厂商 id → 厂商」，没有 `providers` 那一层；
+//! toggle 加 none 只给 DeepSeek；同 family 借档；budget-only 无档。
+//! 缓存存拉下来的原始字节，写临时文件再改名；读的时候缓存 → 内置 gzip → 上一份。
+//! 拉取的节奏照 Magpie fresh.go：每小时看一次，超过 24 小时重拉；失败 2 分钟起翻倍，
+//! 最长一小时；单飞；模型没有价格时在后台补拉（Missing）。
 
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -15,31 +19,64 @@ use ts_rs::TS;
 
 use crate::ToolUpdate;
 
-/// models.dev 的快照地址（T012.5 启动拉取）。
+/// models.dev 的目录地址。
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
-/// 缓存多久算过期（照 Magpie fresh.go）。
+/// 缓存多久算过期（照 Magpie fresh.go 的 staleAfter）。
 pub const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// 看一次目录的间隔（freshEvery）。
+pub const FRESH_EVERY: Duration = Duration::from_secs(60 * 60);
+/// 一次拉取最多等多久（fetchBound）。
+pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// 一次拉取的正文上限（64MB）。
+pub const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+/// 拉取失败后第一次多久重试（retryFirst）。
+pub const RETRY_FIRST: Duration = Duration::from_secs(2 * 60);
+/// 目录和上一次拉取都超过这个时间，缺价格的调用才在后台补拉（missingAfter）。
+pub const MISSING_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
+/// 内置 gzip 在 models.dev 被拉下来的时间（Magpie bundled.go 的 bundledAt，
+/// 2026-12-02 07:46 UTC）。首次写缓存时把它记成 mtime，过期规则照常去拉新的。
+const BUNDLED_AT_SECS: u64 = 1_796_197_560;
+/// 内置目录：models.dev 原始 api.json 的 gzip（来源和更新命令见 catalog/README.md）。
+const BUNDLED_GZ: &[u8] = include_bytes!("catalog/models.dev.json.gz");
 
-/// 内置快照：只带 DeepSeek / MiniMax / MiniMax 国内站三家。
-pub fn snapshot_json() -> &'static str {
-    include_str!("catalog/snapshot.json")
+/// 解析一份目录。顶层必须是「厂商 id → 厂商」；旧格式（外面还包一层 `providers`）、
+/// 空对象、没有模型的对象都算 unexpected payload。
+pub fn parse_snapshot(raw: &[u8]) -> Result<CatalogSnapshot, String> {
+    let mut providers: BTreeMap<String, CatalogProvider> =
+        serde_json::from_slice(raw).map_err(|error| error.to_string())?;
+    if providers.is_empty() {
+        return Err("empty".to_owned());
+    }
+    if providers.contains_key("providers") {
+        return Err("old providers wrapper".to_owned());
+    }
+    let mut model_count = 0usize;
+    for (provider_id, provider) in &mut providers {
+        if provider.id.is_empty() {
+            provider.id = provider_id.clone();
+        }
+        model_count += provider.models.len();
+    }
+    if model_count == 0 {
+        return Err("no models".to_owned());
+    }
+    Ok(CatalogSnapshot { providers })
 }
 
 pub fn deserialize_snapshot(raw: &str) -> CatalogSnapshot {
-    parse_snapshot(raw)
-}
-
-fn parse_snapshot(raw: &str) -> CatalogSnapshot {
-    serde_json::from_str(raw).expect("内置 models.dev 快照必须是合法 JSON")
+    parse_snapshot(raw.as_bytes()).expect("内置 models.dev 目录必须是合法 JSON")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct CatalogSnapshot {
     pub providers: BTreeMap<String, CatalogProvider>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogProvider {
+    /// 真实目录里厂商对象带 id；读的时候按顶层键补齐。
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub models: BTreeMap<String, CatalogModel>,
@@ -47,6 +84,7 @@ pub struct CatalogProvider {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatalogModel {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: String,
@@ -104,7 +142,7 @@ pub struct Cost {
     pub cache_write: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReasoningOption {
     Toggle,
@@ -113,10 +151,12 @@ pub enum ReasoningOption {
     },
     #[serde(rename = "budget_tokens")]
     BudgetTokens {
+        // 真实目录里出现过 -1（nvidia/nemotron-3-ultra-550b-a55b 的 min），
+        // 不能收成 u32；这两个值现在只用来判断「是不是只有预算的模型」。
         #[serde(default)]
-        min: Option<u32>,
+        min: Option<i64>,
         #[serde(default)]
-        max: Option<u32>,
+        max: Option<i64>,
     },
 }
 
@@ -576,7 +616,7 @@ pub fn remove_live(data_dir: &Path, connection_id: &str) -> Result<(), String> {
     }
 }
 
-/// 目录来源（缓存/快照/网络）。
+/// 目录来源（缓存/内置/网络）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogSource {
     Network,
@@ -584,23 +624,113 @@ pub enum CatalogSource {
     Snapshot,
 }
 
-/// 缓存文件：<数据目录>/catalog/models-dev.json。
+impl CatalogSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Cache => "cache",
+            Self::Snapshot => "snapshot",
+        }
+    }
+}
+
+/// 这次目录变化是启动读盘、后台刷新，还是缺价格触发的补拉。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogOperation {
+    Startup,
+    Refresh,
+    Missing,
+}
+
+impl CatalogOperation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Refresh => "refresh",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// 一条运维日志事实：目录从哪来、有没有换、失败原因是什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogEvent {
+    pub operation: CatalogOperation,
+    pub source: CatalogSource,
+    /// 这次拉取和缓存里的字节不同，目录换了。
+    pub changed: bool,
+    /// 失败原因；成功为 None。
+    pub error: Option<String>,
+}
+
+/// 运维日志出口。目录模块不认识 monitor，由 cli 装上（同 agent 的 warning hook）。
+pub type CatalogLogSink = Arc<dyn Fn(CatalogEvent) + Send + Sync>;
+
+static LOG_SINK: RwLock<Option<CatalogLogSink>> = RwLock::new(None);
+
+pub fn set_log_sink(sink: Option<CatalogLogSink>) {
+    if let Ok(mut guard) = LOG_SINK.write() {
+        *guard = sink;
+    }
+}
+
+fn emit(event: CatalogEvent) {
+    let sink = LOG_SINK.read().ok().and_then(|guard| guard.clone());
+    if let Some(sink) = sink {
+        sink(event);
+    }
+}
+
+/// 缓存文件：<数据目录>/catalog/models-dev.json，内容是拉下来的原始字节。
 pub fn cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join("catalog").join("models-dev.json")
 }
 
-pub fn read_cache(data_dir: &Path) -> Option<CatalogSnapshot> {
-    let text = std::fs::read_to_string(cache_path(data_dir)).ok()?;
-    serde_json::from_str(&text).ok()
+pub fn read_cache_bytes(data_dir: &Path) -> Option<Vec<u8>> {
+    std::fs::read(cache_path(data_dir)).ok()
 }
 
-pub fn write_cache(data_dir: &Path, snapshot: &CatalogSnapshot) -> Result<(), String> {
-    let path = cache_path(data_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+/// 把缓存字节解析成目录；读不出来、旧格式、空对象都算没有。
+pub fn read_cache(data_dir: &Path) -> Option<CatalogSnapshot> {
+    let bytes = read_cache_bytes(data_dir)?;
+    parse_snapshot(&bytes).ok()
+}
+
+fn read_cached_catalog(data_dir: &Path) -> Option<Arc<CatalogSnapshot>> {
+    read_cache(data_dir).map(Arc::new)
+}
+
+/// 内置 gzip 解开的原始 api.json；解不开是打包错误。
+pub fn bundled_json() -> &'static [u8] {
+    static JSON: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+    match JSON.get_or_init(|| {
+        let mut decoder = flate2::read::GzDecoder::new(BUNDLED_GZ);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|error| format!("内置 models.dev 目录解压失败：{error}"))?;
+        if out.is_empty() {
+            return Err("内置 models.dev 目录解压为空".to_owned());
+        }
+        Ok(out)
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => panic!("{error}"),
     }
-    let json = serde_json::to_string(snapshot).map_err(|error| error.to_string())?;
-    std::fs::write(path, json).map_err(|error| error.to_string())
+}
+
+fn bundled_at() -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(BUNDLED_AT_SECS)
+}
+
+/// 内置目录只在读不到缓存时兜底；解析一次，全局共享。
+pub fn snapshot() -> Arc<CatalogSnapshot> {
+    static SNAPSHOT: OnceLock<Arc<CatalogSnapshot>> = OnceLock::new();
+    SNAPSHOT
+        .get_or_init(|| {
+            Arc::new(parse_snapshot(bundled_json()).expect("内置 models.dev 目录必须是合法 JSON"))
+        })
+        .clone()
 }
 
 pub fn is_fresh(modified: SystemTime, now: SystemTime) -> bool {
@@ -611,55 +741,244 @@ pub fn is_fresh(modified: SystemTime, now: SystemTime) -> bool {
     }
 }
 
-fn cache_is_fresh(data_dir: &Path, now: SystemTime) -> bool {
+fn cache_is_stale(data_dir: &Path, now: SystemTime) -> bool {
     std::fs::metadata(cache_path(data_dir))
         .and_then(|metadata| metadata.modified())
-        .map(|modified| is_fresh(modified, now))
-        .unwrap_or(false)
+        .map(|modified| !is_fresh(modified, now))
+        .unwrap_or(true)
 }
 
-/// 拉 models.dev（用统一的出站 client；测试注入 URL）。
-pub async fn fetch(url: &str) -> Result<CatalogSnapshot, String> {
+/// 写文件只通过它旁边的临时文件再改名：读者永远看不到写了一半的缓存，
+/// 写失败时旧文件原样留着。mtime 用来记这份内容的拉取时间。
+fn write_atomic(
+    path: &Path,
+    mtime: Option<SystemTime>,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("缓存路径没有目录：{}", path.display()))?;
+    std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| format!("缓存文件名不合法：{}", path.display()))?;
+    let temp = parent.join(format!(
+        ".{name}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        write(&mut file)?;
+        if let Some(mtime) = mtime {
+            file.set_times(std::fs::FileTimes::new().set_modified(mtime))?;
+        }
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if written.is_err() {
+        std::fs::remove_file(&temp).ok();
+    }
+    written.map_err(|error| error.to_string())
+}
+
+fn write_cache(data_dir: &Path, bytes: &[u8], mtime: SystemTime) -> Result<(), String> {
+    write_atomic(&cache_path(data_dir), Some(mtime), |file| {
+        file.write_all(bytes)
+    })
+}
+
+fn touch_cache(data_dir: &Path, mtime: SystemTime) -> Result<(), String> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(cache_path(data_dir))
+        .map_err(|error| error.to_string())?;
+    file.set_times(std::fs::FileTimes::new().set_modified(mtime))
+        .map_err(|error| error.to_string())
+}
+
+/// 首次运行：把内置 gzip 的原始字节写进缓存，mtime 记它的拉取时间。
+/// 缓存比内置新（比如已经拉过网络）就不动它。
+fn seed_bundled(data_dir: &Path) -> Result<bool, String> {
+    let wanted = match std::fs::metadata(cache_path(data_dir)) {
+        Ok(metadata) => metadata
+            .modified()
+            .map(|modified| modified < bundled_at())
+            .unwrap_or(true),
+        Err(_) => true,
+    };
+    if !wanted {
+        return Ok(false);
+    }
+    write_cache(data_dir, bundled_json(), bundled_at())?;
+    Ok(true)
+}
+
+async fn fetch_bytes_with(url: &str, timeout: Duration, max_body: u64) -> Result<Vec<u8>, String> {
     let client = crate::http::client().map_err(|error| error.message)?;
-    let response = client
+    let mut response = client
         .get(url)
-        .timeout(Duration::from_secs(5))
+        .timeout(timeout)
         .send()
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("models.dev 请求失败：{error}"))?;
     if !response.status().is_success() {
         return Err(format!("models.dev 返回 {}", response.status()));
     }
-    let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    if let Some(length) = response.content_length()
+        && length > max_body
+    {
+        return Err(format!("models.dev 正文超过 {max_body} 字节"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("models.dev 读取正文失败：{error}"))?
+    {
+        if body.len() as u64 + chunk.len() as u64 > max_body {
+            return Err(format!("models.dev 正文超过 {max_body} 字节"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if body.is_empty() {
+        return Err("models.dev: unexpected payload".to_owned());
+    }
+    Ok(body)
 }
 
-/// 缓存新鲜用缓存；否则拉网络；拉不到按缓存、再按内置快照。
+/// 拉一份目录原始字节；生产用 30 秒超时和 64MB 正文上限。
+pub async fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    fetch_bytes_with(url, FETCH_TIMEOUT, MAX_BODY_BYTES).await
+}
+
+/// 一次刷新的结果。attempted=false 表示另一个拉取正在进行，这次让给它。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshOutcome {
+    pub source: CatalogSource,
+    pub changed: bool,
+    pub attempted: bool,
+    pub error: Option<String>,
+}
+
+/// 同一时间只拉一次。
+static FETCH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static LAST_FETCH_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|age| age.as_secs())
+        .unwrap_or(0)
+}
+
+fn last_fetch_secs() -> u64 {
+    LAST_FETCH_SECS.load(Ordering::SeqCst)
+}
+
+/// 拉到了也先解析；解析不了就不写缓存、不换目录，报 unexpected payload。
+/// 字节和缓存一样时只更新 mtime，不重新解析、不换目录。
+fn store_fetched(
+    data_dir: &Path,
+    bytes: &[u8],
+    now: SystemTime,
+) -> Result<(Option<Arc<CatalogSnapshot>>, bool), String> {
+    if read_cache_bytes(data_dir).as_deref() == Some(bytes) {
+        touch_cache(data_dir, now)?;
+        return Ok((None, false));
+    }
+    let parsed = parse_snapshot(bytes)
+        .map_err(|reason| format!("models.dev: unexpected payload（{reason}）"))?;
+    write_cache(data_dir, bytes, now)?;
+    Ok((Some(Arc::new(parsed)), true))
+}
+
+async fn refresh_with(
+    data_dir: &Path,
+    url: &str,
+    now: SystemTime,
+    operation: CatalogOperation,
+) -> RefreshOutcome {
+    let Ok(_gate) = FETCH_GATE.try_lock() else {
+        return RefreshOutcome {
+            source: current_source(),
+            changed: false,
+            attempted: false,
+            error: None,
+        };
+    };
+    LAST_FETCH_SECS.store(unix_secs(now), Ordering::SeqCst);
+    match fetch(url).await {
+        Ok(bytes) => match store_fetched(data_dir, &bytes, now) {
+            Ok((snapshot, changed)) => {
+                if changed {
+                    if let Some(snapshot) = snapshot {
+                        set_global_with_source(snapshot, CatalogSource::Network);
+                    }
+                } else if global().is_none()
+                    && let Some(cached) = read_cached_catalog(data_dir)
+                {
+                    set_global_with_source(cached, CatalogSource::Cache);
+                }
+                let event = CatalogEvent {
+                    operation,
+                    source: CatalogSource::Network,
+                    changed,
+                    error: None,
+                };
+                emit(event);
+                RefreshOutcome {
+                    source: CatalogSource::Network,
+                    changed,
+                    attempted: true,
+                    error: None,
+                }
+            }
+            Err(error) => refresh_failed(operation, error),
+        },
+        Err(error) => refresh_failed(operation, error),
+    }
+}
+
+fn refresh_failed(operation: CatalogOperation, error: String) -> RefreshOutcome {
+    let source = current_source();
+    emit(CatalogEvent {
+        operation,
+        source,
+        changed: false,
+        error: Some(error.clone()),
+    });
+    RefreshOutcome {
+        source,
+        changed: false,
+        attempted: true,
+        error: Some(error),
+    }
+}
+
+/// 缓存新鲜用缓存；否则拉网络；拉不到按缓存、再按内置。
 pub async fn load_with(
     data_dir: &Path,
     url: &str,
     now: SystemTime,
 ) -> (CatalogSnapshot, CatalogSource) {
-    let cached = read_cache(data_dir);
-    if cache_is_fresh(data_dir, now)
-        && let Some(cached) = &cached
+    if !cache_is_stale(data_dir, now)
+        && let Some(cached) = read_cache(data_dir)
     {
-        return (cached.clone(), CatalogSource::Cache);
+        return (cached, CatalogSource::Cache);
     }
-    match fetch(url).await {
-        Ok(snapshot) => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "缓存写失败不挡住本次目录使用，下次会重新拉网络"
-            )]
-            let _ = write_cache(data_dir, &snapshot);
-            (snapshot, CatalogSource::Network)
-        }
-        Err(_) => match cached {
-            Some(snapshot) => (snapshot, CatalogSource::Cache),
-            None => (snapshot(), CatalogSource::Snapshot),
-        },
+    let outcome = refresh_with(data_dir, url, now, CatalogOperation::Refresh).await;
+    if outcome.error.is_none()
+        && outcome.source == CatalogSource::Network
+        && let Some(current) = global()
+    {
+        return ((*current).clone(), CatalogSource::Network);
     }
+    if let Some(cached) = read_cache(data_dir) {
+        return (cached, CatalogSource::Cache);
+    }
+    ((*snapshot()).clone(), CatalogSource::Snapshot)
 }
 
 /// 生产入口：当前时间 + models.dev 正式地址。
@@ -667,73 +986,199 @@ pub async fn load(data_dir: &Path, now: SystemTime) -> (CatalogSnapshot, Catalog
     load_with(data_dir, MODELS_DEV_URL, now).await
 }
 
-/// 内置快照（解析一次）。
-pub fn snapshot() -> CatalogSnapshot {
-    static SNAPSHOT: OnceLock<CatalogSnapshot> = OnceLock::new();
-    SNAPSHOT
-        .get_or_init(|| parse_snapshot(snapshot_json()))
-        .clone()
+/// 进程内的当前目录（适配器和获取可用模型都读它）。
+static GLOBAL: OnceLock<RwLock<Option<Arc<CatalogSnapshot>>>> = OnceLock::new();
+static LAST_SOURCE: RwLock<Option<CatalogSource>> = RwLock::new(None);
+
+fn current_source() -> CatalogSource {
+    LAST_SOURCE
+        .read()
+        .ok()
+        .and_then(|source| *source)
+        .unwrap_or(CatalogSource::Snapshot)
 }
 
-/// 进程内的当前目录（适配器和获取可用模型都读它）。
-static GLOBAL: OnceLock<RwLock<CatalogSnapshot>> = OnceLock::new();
-
-pub fn set_global(snapshot: CatalogSnapshot) {
-    if let Some(lock) = GLOBAL.get() {
-        if let Ok(mut guard) = lock.write() {
-            *guard = snapshot;
-        }
-    } else {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "并发初始化只保留第一份目录，后到的设置忽略"
-        )]
-        let _ = GLOBAL.set(RwLock::new(snapshot));
+fn set_global_with_source(snapshot: Arc<CatalogSnapshot>, source: CatalogSource) {
+    let lock = GLOBAL.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(snapshot);
+    }
+    if let Ok(mut last) = LAST_SOURCE.write() {
+        *last = Some(source);
     }
 }
 
-pub fn global() -> Option<CatalogSnapshot> {
-    GLOBAL
-        .get()
-        .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
+pub fn set_global(snapshot: Arc<CatalogSnapshot>) {
+    let source = current_source();
+    set_global_with_source(snapshot, source);
 }
 
-/// 模型自己声明的单次输出上限（目录 `limit.output`）；目录没有这个模型时 None。
+pub fn global() -> Option<Arc<CatalogSnapshot>> {
+    GLOBAL
+        .get()
+        .and_then(|lock| lock.read().ok().and_then(|guard| guard.clone()))
+}
+
+/// 模型自己声明的单次输出上限（目录 limit.output）；目录没有这个模型时 None。
 ///
 /// T014.9：装配时的输出上限是全局默认（256k）。换到上限更小的模型（比如 MiniMax-M2.7）
-/// 以后照旧发，会被厂商按 400 拒绝（`max tokens > 196608`）；适配器组装请求时按这里再收一次。
+/// 以后照旧发，会被厂商按 400 拒绝（max tokens > 196608）；适配器组装请求时按这里再收一次。
 pub fn output_limit(provider_id: &str, model_id: &str) -> Option<u32> {
     let catalog = global().unwrap_or_else(snapshot);
     let output = catalog.model(provider_id, model_id)?.limit.output?;
     u32::try_from(output).ok()
 }
 
-/// 启动时先用缓存/快照（不等网络），返回来源；随后由后台 refresh 换新。
+/// 启动时先读缓存/内置（不等网络），返回来源；随后由 keep_fresh 换新。
+///
+/// 缓存来自刚写进去的内置副本时来源记 Snapshot，不是 Cache：内容不是拉下来的。
 pub fn bootstrap_global(data_dir: &Path) -> CatalogSource {
-    match read_cache(data_dir) {
-        Some(cached) => {
-            set_global(cached);
-            CatalogSource::Cache
+    let mut seed_error = None;
+    let seeded = match seed_bundled(data_dir) {
+        Ok(seeded) => seeded,
+        Err(error) => {
+            seed_error = Some(error);
+            false
         }
-        None => {
-            set_global(snapshot());
-            CatalogSource::Snapshot
-        }
+    };
+    let (snapshot, source) = if let Some(cached) = read_cached_catalog(data_dir) {
+        (cached, CatalogSource::Cache)
+    } else if let Some(bundled) = bundled_snapshot() {
+        (bundled, CatalogSource::Snapshot)
+    } else {
+        (global().unwrap_or_else(snapshot), current_source())
+    };
+    let source = if seeded {
+        CatalogSource::Snapshot
+    } else {
+        source
+    };
+    set_global_with_source(snapshot, source);
+    emit(CatalogEvent {
+        operation: CatalogOperation::Startup,
+        source,
+        changed: false,
+        error: seed_error,
+    });
+    source
+}
+
+fn bundled_snapshot() -> Option<Arc<CatalogSnapshot>> {
+    parse_snapshot(bundled_json()).ok().map(Arc::new)
+}
+
+/// 后台刷新一次（单飞）。失败时上一份目录留着。
+pub async fn refresh_global(data_dir: &Path, now: SystemTime) -> RefreshOutcome {
+    refresh_with(data_dir, MODELS_DEV_URL, now, CatalogOperation::Refresh).await
+}
+
+/// 拉取失败后的下一次等待：2 分钟起翻倍，最长一小时（Magpie nextRetry）。
+pub fn next_retry(previous: Duration) -> Duration {
+    if previous.is_zero() {
+        RETRY_FIRST
+    } else {
+        (previous * 2).min(FRESH_EVERY)
     }
 }
 
-/// 后台刷新：拉网络/缓存/快照并更新 GLOBAL。
-pub async fn refresh_global(data_dir: &Path, now: SystemTime) -> CatalogSource {
-    let (snapshot, source) = load(data_dir, now).await;
-    set_global(snapshot);
-    source
+/// 服务进程的后台守卫：目录过期就拉，失败按退避重试；进程活着就一直跑。
+///
+/// 第一次启动时内置 gzip 的 mtime 是它的拉取时间，通常已经过期，所以会马上拉网络。
+pub async fn keep_fresh(data_dir: PathBuf) {
+    let mut retry = Duration::ZERO;
+    loop {
+        let now = SystemTime::now();
+        if cache_is_stale(&data_dir, now) {
+            let outcome = refresh_global(&data_dir, now).await;
+            if outcome.attempted {
+                retry = if outcome.error.is_some() {
+                    next_retry(retry)
+                } else {
+                    Duration::ZERO
+                };
+            }
+        }
+        let wait = if retry.is_zero() {
+            FRESH_EVERY
+        } else {
+            retry.min(FRESH_EVERY)
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+/// 缺价格时在后台补拉（Missing）：目录和上一次拉取都超过 6 小时，才补一次。
+///
+/// 只在 serve 的用量计价路径调用；一次性 CLI 命令不会因为算价去拉网络。
+pub fn missing(data_dir: &Path, now: SystemTime) {
+    missing_with(data_dir, MODELS_DEV_URL.to_owned(), now);
+}
+
+fn missing_wanted(data_dir: &Path, now: SystemTime) -> bool {
+    let catalog_old = match std::fs::metadata(cache_path(data_dir)).and_then(|m| m.modified()) {
+        Ok(modified) => now
+            .duration_since(modified)
+            .map(|age| age > MISSING_AFTER)
+            .unwrap_or(false),
+        Err(_) => true,
+    };
+    let fetched = last_fetch_secs();
+    let fetch_old =
+        fetched == 0 || unix_secs(now).saturating_sub(fetched) > MISSING_AFTER.as_secs();
+    catalog_old && fetch_old
+}
+
+fn missing_with(data_dir: &Path, url: String, now: SystemTime) {
+    if !missing_wanted(data_dir, now) {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let data_dir = data_dir.to_path_buf();
+    handle.spawn(async move {
+        refresh_with(&data_dir, &url, now, CatalogOperation::Missing).await;
+    });
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
-    const SNAPSHOT: &str = include_str!("../tests/test_data/models.dev-mini.json");
+    const SAMPLE: &[u8] = include_bytes!("../tests/test_data/models.dev-20261204.json");
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "aios-catalog-{name}-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn sample() -> CatalogSnapshot {
+        parse_snapshot(SAMPLE).expect("真实样本")
+    }
 
     fn lookup<'a>(
         snapshot: &'a CatalogSnapshot,
@@ -743,25 +1188,21 @@ mod tests {
         let provider = snapshot
             .providers
             .get(provider_id)
-            .expect("provider 在快照里");
-        let model = provider.models.get(model_id).expect("model 在快照里");
+            .expect("provider 在目录里");
+        let model = provider.models.get(model_id).expect("model 在目录里");
         (provider, model)
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let unique = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "aios-catalog-{name}-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
+    fn capture_events() -> Arc<Mutex<Vec<CatalogEvent>>> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let target = events.clone();
+        set_log_sink(Some(Arc::new(move |event| {
+            target.lock().expect("events").push(event);
+        })));
+        events
     }
 
-    /// 只给合并测试用的小目录：provider id 固定为 `test`，模型只有 id/价格/窗口。
+    /// 只给合并测试用的小目录：顶层直接是厂商。
     fn catalog_with(models: &[(&str, f64)]) -> CatalogSnapshot {
         let entries: Vec<String> = models
             .iter()
@@ -771,15 +1212,39 @@ mod tests {
                 )
             })
             .collect();
-        deserialize_snapshot(&format!(
-            r#"{{"providers":{{"test":{{"id":"test","models":{{{}}}}}}}}}"#,
-            entries.join(",")
-        ))
+        parse_snapshot(
+            format!(
+                r#"{{"test":{{"id":"test","models":{{{}}}}}}}"#,
+                entries.join(",")
+            )
+            .as_bytes(),
+        )
+        .expect("小目录")
+    }
+
+    /// 真实 models.dev 样本里 MiniMax 国内站的 M4：会思考，low/medium/high/xhigh/max 五档。
+    #[test]
+    fn real_sample_keeps_minimax_m4_five_efforts() {
+        let snapshot = sample();
+        let (provider, model) = lookup(&snapshot, "minimax-cn", "MiniMax-M4");
+        assert!(model.reasoning, "M4 会思考");
+        assert_eq!(
+            levels(provider, model),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        let info = snapshot
+            .model_for("minimax-cn", "MiniMax-M4")
+            .expect("M4 的展示字段");
+        assert!(info.thinks);
+        assert_eq!(info.efforts.len(), 5);
+        assert!(info.context_window.is_some());
+        assert!(info.max_tokens.is_some());
+        assert!(info.price_input.is_some());
     }
 
     #[test]
     fn toggle_adds_none_only_for_deepseek() {
-        let snapshot = serde_json::from_str(SNAPSHOT).expect("snapshot");
+        let snapshot = sample();
         let (provider, model) = lookup(&snapshot, "deepseek", "deepseek-flash");
         assert_eq!(
             efforts(model, &provider.id),
@@ -791,7 +1256,7 @@ mod tests {
 
     #[test]
     fn borrowing_levels_from_the_same_family() {
-        let snapshot = deserialize_snapshot(SNAPSHOT);
+        let snapshot = sample();
         let (provider, model) = lookup(&snapshot, "xai", "grok-4.20-0309-reasoning");
         assert_eq!(
             levels(provider, model),
@@ -801,8 +1266,8 @@ mod tests {
 
     #[test]
     fn budget_only_and_no_kin_models_have_no_levels() {
-        let snapshot = deserialize_snapshot(SNAPSHOT);
-        let (provider, model) = lookup(&snapshot, "commandcode", "claude-haiku-4-5-20251001");
+        let snapshot = sample();
+        let (provider, model) = lookup(&snapshot, "modelis", "qwen/qwen3.7-plus");
         assert_eq!(levels(provider, model), Vec::<String>::new());
         let (provider, model) = lookup(&snapshot, "minimax-cn", "MiniMax-M3");
         assert_eq!(levels(provider, model), Vec::<String>::new());
@@ -810,12 +1275,455 @@ mod tests {
 
     #[test]
     fn calls_ones_own_efforts_levels() {
-        let snapshot = deserialize_snapshot(SNAPSHOT);
+        let snapshot = sample();
         let (provider, model) = lookup(&snapshot, "minimax-cn", "MiniMax-M3.1-Flash");
         assert_eq!(
             levels(provider, model),
             vec!["low", "medium", "high", "xhigh", "max"]
         );
+    }
+
+    /// 旧格式最外层包着 providers，顶层厂商解析会把 providers 当成一个厂商；
+    /// 这种缓存必须跳过，不能当成「只有一家没有模型的目录」。
+    #[test]
+    fn old_providers_wrapper_is_not_a_catalog() {
+        let err = parse_snapshot(br#"{"providers":{"deepseek":{"id":"deepseek","models":{}}}}"#)
+            .expect_err("旧格式不能解析成目录");
+        assert!(err.contains("old providers wrapper"), "{err}");
+        assert!(parse_snapshot(b"{}").is_err(), "空对象不是目录");
+        assert!(parse_snapshot(b"[]").is_err(), "数组不是目录");
+    }
+
+    /// 内置 gzip 解出来的就是 models.dev 原始 api.json：顶层 300 多家厂商。
+    #[test]
+    fn built_in_gzip_parses_the_real_catalog() {
+        let snapshot = snapshot();
+        assert!(
+            snapshot.providers.len() > 300,
+            "{}",
+            snapshot.providers.len()
+        );
+        let (provider, model) = lookup(&snapshot, "minimax-cn", "MiniMax-M3.1-Flash");
+        assert_eq!(
+            levels(provider, model),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert!(bundled_json().len() > 1_000_000);
+    }
+
+    /// 首次运行：内置 gzip 原始字节写进缓存，mtime 记它的拉取时间；来源是内置。
+    #[test]
+    fn bootstrap_seeds_bundled_with_its_fetch_time() {
+        let dir = TempDir::new("seed");
+        let events = capture_events();
+        let source = bootstrap_global(dir.path());
+        assert_eq!(source, CatalogSource::Snapshot);
+        assert_eq!(
+            read_cache_bytes(dir.path()).as_deref(),
+            Some(bundled_json()),
+            "缓存就是内置 gzip 的原始字节"
+        );
+        let modified = std::fs::metadata(cache_path(dir.path()))
+            .and_then(|metadata| metadata.modified())
+            .expect("缓存 mtime");
+        let age = modified.duration_since(bundled_at()).unwrap_or_default();
+        assert!(age < Duration::from_secs(2), "mtime 应是内置副本的拉取时间");
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].operation, CatalogOperation::Startup);
+        assert_eq!(events[0].source, CatalogSource::Snapshot);
+        assert!(events[0].error.is_none());
+
+        // 第二次启动：缓存已经在那儿，来源是 cache。
+        set_log_sink(None);
+        assert_eq!(bootstrap_global(dir.path()), CatalogSource::Cache);
+    }
+
+    /// 坏缓存和旧格式缓存都跳过，改读内置；缓存文件本身不动。
+    #[test]
+    fn bootstrap_skips_broken_and_old_format_cache() {
+        for (name, bytes) in [
+            ("empty", b"".as_slice()),
+            ("garbage", b"not json".as_slice()),
+            (
+                "old",
+                br#"{"providers":{"deepseek":{"id":"deepseek","models":{}}}}"#.as_slice(),
+            ),
+        ] {
+            let dir = TempDir::new(name);
+            let path = cache_path(dir.path());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let source = bootstrap_global(dir.path());
+            assert_eq!(source, CatalogSource::Snapshot, "{name}");
+            let global = global().expect("有目录");
+            assert!(
+                !global.models_for("minimax-cn").is_empty(),
+                "{name} 应读内置"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name} 不重写坏缓存");
+        }
+    }
+
+    #[tokio::test]
+    async fn network_writes_server_bytes_then_cache_hits() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(SAMPLE.to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let dir = TempDir::new("raw");
+        let now = SystemTime::now();
+
+        let (network, source) = load_with(dir.path(), &url, now).await;
+        assert_eq!(source, CatalogSource::Network);
+        assert_eq!(
+            std::fs::read(cache_path(dir.path())).unwrap(),
+            SAMPLE,
+            "缓存存服务端原始字节"
+        );
+        assert!(network.model("minimax-cn", "MiniMax-M4").is_some());
+
+        let (cached, source) = load_with(dir.path(), "http://127.0.0.1:1/nope", now).await;
+        assert_eq!(source, CatalogSource::Cache);
+        assert!(cached.model("minimax-cn", "MiniMax-M4").is_some());
+    }
+
+    /// 失败时上一份留着，日志里写来源和原因。
+    #[tokio::test]
+    async fn failure_keeps_previous_and_logs_reason() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = TempDir::new("failure");
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(48 * 60 * 60);
+        write_cache(dir.path(), SAMPLE, old).expect("旧缓存");
+        assert_eq!(bootstrap_global(dir.path()), CatalogSource::Cache);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let events = capture_events();
+        let outcome = refresh_with(dir.path(), &url, now, CatalogOperation::Refresh).await;
+        assert_eq!(outcome.source, CatalogSource::Cache);
+        assert!(!outcome.changed);
+        let error = outcome.error.expect("有失败原因");
+        assert!(error.contains("503"), "{error}");
+        assert_eq!(
+            std::fs::read(cache_path(dir.path())).unwrap(),
+            SAMPLE,
+            "失败不动缓存"
+        );
+        assert_eq!(
+            global()
+                .expect("目录还在")
+                .model("minimax-cn", "MiniMax-M4")
+                .map(|model| model.id.as_str()),
+            Some("MiniMax-M4")
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].source, CatalogSource::Cache);
+        assert!(events[0].error.as_deref().unwrap().contains("503"));
+    }
+
+    /// 空对象/空正文是 unexpected payload：不写缓存，上一份留着。
+    #[tokio::test]
+    async fn empty_payload_is_unexpected_and_keeps_previous() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = TempDir::new("empty-body");
+        let now = SystemTime::now();
+        write_cache(dir.path(), SAMPLE, now - Duration::from_secs(48 * 60 * 60)).unwrap();
+        assert_eq!(bootstrap_global(dir.path()), CatalogSource::Cache);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"{}".to_vec()))
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let events = capture_events();
+        let outcome = refresh_with(dir.path(), &url, now, CatalogOperation::Refresh).await;
+        assert!(!outcome.changed);
+        let error = outcome.error.expect("有原因");
+        assert!(error.contains("unexpected payload"), "{error}");
+        assert_eq!(std::fs::read(cache_path(dir.path())).unwrap(), SAMPLE);
+        let events = events.lock().unwrap();
+        assert!(
+            events[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("unexpected payload")
+        );
+    }
+
+    /// 内容没变：只更新 mtime，不换目录对象。
+    #[tokio::test]
+    async fn unchanged_payload_only_touches_mtime() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = TempDir::new("unchanged");
+        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+        write_cache(dir.path(), SAMPLE, old).unwrap();
+        assert_eq!(bootstrap_global(dir.path()), CatalogSource::Cache);
+        let before = Arc::as_ptr(&global().unwrap());
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(SAMPLE.to_vec()))
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let now = SystemTime::now();
+        let events = capture_events();
+        let outcome = refresh_with(dir.path(), &url, now, CatalogOperation::Refresh).await;
+        assert!(!outcome.changed);
+        assert!(outcome.error.is_none());
+        assert_eq!(
+            Arc::as_ptr(&global().unwrap()),
+            before,
+            "内容没变不换解析好的目录"
+        );
+        let modified = std::fs::metadata(cache_path(dir.path()))
+            .and_then(|metadata| metadata.modified())
+            .unwrap();
+        assert!(
+            modified.duration_since(now).unwrap_or_default() < Duration::from_secs(2),
+            "只更新时间"
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events[0].source, CatalogSource::Network);
+        assert!(!events[0].changed);
+    }
+
+    /// 同一时间只拉一次；并发的第二次让给第一次。
+    #[tokio::test]
+    async fn single_flight_makes_one_request() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(SAMPLE.to_vec())
+                    .set_delay(Duration::from_millis(150)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let dir = TempDir::new("single-flight");
+        let now = SystemTime::now();
+        let (first, second) = tokio::join!(
+            refresh_with(dir.path(), &url, now, CatalogOperation::Refresh),
+            refresh_with(dir.path(), &url, now, CatalogOperation::Refresh),
+        );
+        assert_eq!(
+            [first.attempted, second.attempted]
+                .into_iter()
+                .filter(|attempted| *attempted)
+                .count(),
+            1,
+            "只有一次真的拉"
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_aborts_the_request() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(SAMPLE.to_vec())
+                    .set_delay(Duration::from_millis(500)),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let error = fetch_bytes_with(&url, Duration::from_millis(50), MAX_BODY_BYTES)
+            .await
+            .expect_err("应超时");
+        assert!(error.contains("请求失败"), "{error}");
+        assert_eq!(FETCH_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn body_over_the_limit_is_rejected() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 2048]))
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let error = fetch_bytes_with(&url, Duration::from_secs(5), 1024)
+            .await
+            .expect_err("正文超限");
+        assert!(error.contains("正文超过"), "{error}");
+        assert_eq!(MAX_BODY_BYTES, 64 * 1024 * 1024);
+    }
+
+    /// 写一半失败：目标文件还是上一份，临时文件清掉。
+    #[test]
+    fn interrupted_cache_write_keeps_the_previous_file() {
+        let dir = TempDir::new("atomic");
+        let path = cache_path(dir.path());
+        write_cache(dir.path(), b"old-bytes", UNIX_EPOCH).unwrap();
+        let failed = write_atomic(&path, None, |file| {
+            file.write_all(b"{\"half\":")?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(
+            read_cache_bytes(dir.path()).as_deref(),
+            Some(b"old-bytes".as_slice())
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".models-dev.json-"))
+            .collect();
+        assert!(leftovers.is_empty(), "临时文件要清掉：{leftovers:?}");
+    }
+
+    /// 旁边写了一半的临时文件不会被当成缓存读。
+    #[test]
+    fn half_written_temp_file_is_not_read() {
+        let dir = TempDir::new("temp-read");
+        write_cache(dir.path(), SAMPLE, SystemTime::now()).unwrap();
+        let temp = cache_path(dir.path())
+            .parent()
+            .unwrap()
+            .join(".models-dev.json-999-0");
+        std::fs::write(temp, b"{\"half\":").unwrap();
+        let cached = read_cache(dir.path()).expect("读的是完整那份");
+        assert!(cached.model("minimax-cn", "MiniMax-M4").is_some());
+    }
+
+    #[test]
+    fn freshness_is_24_hours_and_checks_every_hour() {
+        let now = SystemTime::now();
+        assert!(is_fresh(now - Duration::from_secs(23 * 60 * 60), now));
+        assert!(!is_fresh(now - Duration::from_secs(25 * 60 * 60), now));
+        assert!(
+            is_fresh(now + Duration::from_secs(60), now),
+            "未来 mtime 当刚写过"
+        );
+        assert_eq!(FRESH_EVERY, Duration::from_secs(60 * 60));
+    }
+
+    #[test]
+    fn retry_backoff_doubles_to_one_hour() {
+        let mut wait = next_retry(Duration::ZERO);
+        assert_eq!(wait, RETRY_FIRST);
+        let mut seen = vec![wait];
+        for _ in 0..10 {
+            wait = next_retry(wait);
+            seen.push(wait);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                Duration::from_secs(120),
+                Duration::from_secs(240),
+                Duration::from_secs(480),
+                Duration::from_secs(960),
+                Duration::from_secs(1920),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+                Duration::from_secs(3600),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_wanted_needs_both_old_catalog_and_old_fetch() {
+        let dir = TempDir::new("missing-wanted");
+        let now = SystemTime::now();
+        assert!(missing_wanted(dir.path(), now), "没有缓存时可以补拉");
+
+        write_cache(dir.path(), SAMPLE, now - Duration::from_secs(7 * 60 * 60)).unwrap();
+        LAST_FETCH_SECS.store(unix_secs(now), Ordering::SeqCst);
+        assert!(!missing_wanted(dir.path(), now), "6 小时内拉过就不补拉");
+        LAST_FETCH_SECS.store(
+            unix_secs(now - Duration::from_secs(7 * 60 * 60)),
+            Ordering::SeqCst,
+        );
+        assert!(
+            missing_wanted(dir.path(), now),
+            "目录和上一次拉取都超 6 小时"
+        );
+
+        write_cache(dir.path(), SAMPLE, now).unwrap();
+        assert!(!missing_wanted(dir.path(), now), "目录新鲜就不补拉");
+    }
+
+    /// Missing 真的会在后台拉一次，日志写 Missing。
+    #[tokio::test]
+    async fn missing_fetches_in_background() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(SAMPLE.to_vec()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = TempDir::new("missing-fetch");
+        let now = SystemTime::now();
+        write_cache(dir.path(), SAMPLE, now - Duration::from_secs(7 * 60 * 60)).unwrap();
+        assert_eq!(bootstrap_global(dir.path()), CatalogSource::Cache);
+        LAST_FETCH_SECS.store(0, Ordering::SeqCst);
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let tx_for_sink = tx.clone();
+        set_log_sink(Some(Arc::new(move |event| {
+            if event.operation == CatalogOperation::Missing
+                && let Some(tx) = tx_for_sink.lock().unwrap().take()
+            {
+                tx.send(event).ok();
+            }
+        })));
+        missing_with(dir.path(), format!("{}/api.json", server.uri()), now);
+        let event = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .expect("两秒内补拉")
+            .expect("事件");
+        assert_eq!(event.source, CatalogSource::Network);
+        assert!(event.error.is_none());
     }
 
     /// 列表跟厂商 live 顺序走：厂商怎么排就怎么显示，不按版本/目录重排；
@@ -843,84 +1751,6 @@ mod tests {
         );
         assert_eq!(merged[1].price_input, Some(0.2), "目录字段照常合并");
         assert_eq!(merged[0].price_input, None, "目录没有的模型没有标价");
-    }
-
-    #[test]
-    fn built_in_snapshot_has_the_three_vendors_and_fields() {
-        let snapshot = snapshot();
-        let models = snapshot.models_for("deepseek");
-        let flash = models
-            .iter()
-            .find(|model| model.id == "deepseek-flash")
-            .expect("deepseek-flash");
-        assert!(flash.thinks);
-        assert_eq!(flash.efforts, vec!["none", "low", "high", "max"]);
-        assert!(flash.context_window.is_some());
-        assert!(flash.max_tokens.is_some());
-        assert!(flash.price_input.is_some());
-        assert!(!snapshot.models_for("minimax-cn").is_empty());
-        assert_eq!(
-            provider_id_for_endpoint("https://api.minimaxi.com/anthropic"),
-            "minimax-cn"
-        );
-        assert_eq!(
-            provider_id_for_endpoint("https://api.deepseek.com/anthropic"),
-            "deepseek"
-        );
-        assert_eq!(
-            provider_id_for_endpoint("https://relay.example.com"),
-            "custom"
-        );
-    }
-
-    #[tokio::test]
-    async fn load_prefers_network_then_cache_then_snapshot() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/catalog.json"))
-            .respond_with(ResponseTemplate::new(200).set_body_string(snapshot_json()))
-            .mount(&server)
-            .await;
-        let url = format!("{}/catalog.json", server.uri());
-        let data_dir = temp_dir("load");
-        let now = SystemTime::now();
-
-        let (network, source) = load_with(&data_dir, &url, now).await;
-        assert_eq!(source, CatalogSource::Network);
-        assert!(cache_path(&data_dir).exists());
-        assert_eq!(
-            network.models_for("deepseek").len(),
-            snapshot().models_for("deepseek").len()
-        );
-
-        // 缓存新鲜：不再拉网络（即使 URL 不可用也走缓存）。
-        let (cached, source) = load_with(&data_dir, "http://127.0.0.1:1/nope", now).await;
-        assert_eq!(source, CatalogSource::Cache);
-        assert_eq!(
-            cached.models_for("minimax-cn"),
-            network.models_for("minimax-cn")
-        );
-
-        // 缓存过期 + 网络失败：仍用缓存。
-        let future = now + Duration::from_secs(48 * 60 * 60);
-        let (stale, source) = load_with(&data_dir, "http://127.0.0.1:1/nope", future).await;
-        assert_eq!(source, CatalogSource::Cache);
-        assert_eq!(stale.models_for("deepseek"), network.models_for("deepseek"));
-
-        // 没有缓存 + 网络失败：内置快照，字段与快照一致。
-        let empty_dir = temp_dir("snapshot");
-        let (fallback, source) = load_with(&empty_dir, "http://127.0.0.1:1/nope", now).await;
-        assert_eq!(source, CatalogSource::Snapshot);
-        assert_eq!(
-            fallback.models_for("minimax"),
-            snapshot().models_for("minimax")
-        );
-
-        std::fs::remove_dir_all(data_dir).ok();
-        std::fs::remove_dir_all(empty_dir).ok();
     }
 
     #[test]
@@ -1010,8 +1840,8 @@ mod tests {
         );
     }
 
-    /// 获取模型时读厂商返回的 `api_capabilities.anthropic_messages.tool_update`：只认
-    /// addition-only；读到的能力落进模型信息（驼峰 `toolUpdate`）。
+    /// 获取模型时读厂商返回的 api_capabilities.anthropic_messages.tool_update：只认
+    /// addition-only；读到的能力落进模型信息（驼峰 toolUpdate）。
     #[test]
     fn vendor_tool_update_is_read_from_the_model_listing() {
         let listing: Value = serde_json::from_str(
@@ -1074,7 +1904,6 @@ mod tests {
 
     #[test]
     fn models_url_asks_the_chat_base_for_anthropic_endpoints() {
-        // 审计 T012.5 fix-now 1：预设三家都以 …/anthropic 结尾，列表在 Chat base 的 /v1/models。
         assert_eq!(
             models_url("https://api.deepseek.com/anthropic"),
             "https://api.deepseek.com/v1/models"
@@ -1087,7 +1916,6 @@ mod tests {
             models_url("https://api.minimax.io/anthropic"),
             "https://api.minimax.io/v1/models"
         );
-        // 已经指向 Chat base 的自定义地址：原样拼 /v1/models。
         assert_eq!(
             models_url("https://relay.example.com"),
             "https://relay.example.com/v1/models"
@@ -1096,7 +1924,7 @@ mod tests {
 
     #[test]
     fn empty_live_list_is_not_written_and_keeps_the_previous_file() {
-        let dir = temp_dir("live-empty");
+        let dir = TempDir::new("live-empty");
         let saved = live_models_info(&[LiveModel {
             id: "m1".to_owned(),
             display_name: None,
@@ -1104,9 +1932,9 @@ mod tests {
             max_tokens: None,
             tool_update: None,
         }]);
-        save_live(&dir, "conn", 7, saved).expect("存列表");
-        save_live(&dir, "conn", 8, Vec::new()).expect("空表不写");
-        let live = read_live(&dir, "conn").expect("上一次的文件还在");
+        save_live(dir.path(), "conn", 7, saved).expect("存列表");
+        save_live(dir.path(), "conn", 8, Vec::new()).expect("空表不写");
+        let live = read_live(dir.path(), "conn").expect("上一次的文件还在");
         assert_eq!(live.fetched_at, 7, "空表不动上一次的时间");
         assert_eq!(
             live.models
@@ -1115,18 +1943,16 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["m1"]
         );
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn unreadable_live_file_reads_as_missing() {
-        let dir = temp_dir("live-broken");
-        assert!(read_live(&dir, "conn").is_none(), "没存过是 None");
-        std::fs::create_dir_all(live_dir(&dir)).expect("列表目录");
-        std::fs::write(live_path(&dir, "conn"), "").expect("空文件");
-        assert!(read_live(&dir, "conn").is_none(), "空文件读不出来");
-        std::fs::write(live_path(&dir, "conn"), "{\"fetchedAt\":").expect("坏 JSON");
-        assert!(read_live(&dir, "conn").is_none(), "坏 JSON 读不出来");
-        std::fs::remove_dir_all(dir).ok();
+        let dir = TempDir::new("live-broken");
+        assert!(read_live(dir.path(), "conn").is_none(), "没存过是 None");
+        std::fs::create_dir_all(live_dir(dir.path())).expect("列表目录");
+        std::fs::write(live_path(dir.path(), "conn"), "").expect("空文件");
+        assert!(read_live(dir.path(), "conn").is_none(), "空文件读不出来");
+        std::fs::write(live_path(dir.path(), "conn"), "{\"fetchedAt\":").expect("坏 JSON");
+        assert!(read_live(dir.path(), "conn").is_none(), "坏 JSON 读不出来");
     }
 }
