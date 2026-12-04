@@ -346,7 +346,10 @@ async fn global_pause_merges_missed_occurrences_and_sends_once() {
     service::settings::save(data, &settings).unwrap();
     let store = calendar::CalendarStore::open(data.join("calendar.sqlite")).unwrap();
     let now = now_ms();
-    let due = appointment(&store, "暂停合并", now - 5_000, "FREQ=SECONDLY");
+    // 规则要有终点：没有 COUNT 的 SECONDLY 在合并发出后还会每秒再排一次，
+    // 负载下第二次运行会和「只留一次」的等待条件抢，60 秒都等不到。
+    // 起点放到 5 秒前，五次都在开闸前到点，合并后没有下一次。
+    let due = appointment(&store, "暂停合并", now - 5_000, "FREQ=SECONDLY;COUNT=5");
     store.set_next_trigger(&due.id, Some(now - 5_000)).unwrap();
 
     let host = crate::common::open(crate::common::options(data)).await;
@@ -364,9 +367,34 @@ async fn global_pause_merges_missed_occurrences_and_sends_once() {
     }))
     .await
     .expect("开闸");
+    let waiting_since = std::time::Instant::now();
     wait_until("合并后只留一次运行", || {
         let runs = store.runs(&due.id).unwrap_or_default();
-        runs.len() == 1 && runs[0].result == calendar::RunResult::Sent
+        let done = runs.len() == 1 && runs[0].result == calendar::RunResult::Sent;
+        if !done {
+            // 复现负载下的第二条运行：只打测试自己的事实，不改产品。
+            let digest: Vec<String> = runs
+                .iter()
+                .map(|run| {
+                    format!(
+                        "id={} nominal={} created={} result={} merged={} reason={:?}",
+                        run.id,
+                        run.nominal_at,
+                        run.created_at,
+                        run.result.as_str(),
+                        run.merged_count,
+                        run.reason
+                    )
+                })
+                .collect();
+            eprintln!(
+                "等合并运行 {}ms：{} 条 [{}]",
+                waiting_since.elapsed().as_millis(),
+                runs.len(),
+                digest.join(" | ")
+            );
+        }
+        done
     })
     .await;
     let runs = store.runs(&due.id).unwrap();

@@ -115,6 +115,9 @@ test('↑ 找回：两次清空后进先出、草稿按会话 id 存；有附件
   await input(page).press('ArrowUp');
   await expect(input(page)).toHaveValue('第二条');
   await input(page).fill('');
+  // 受控 textarea 的 fill 事件与 React 状态提交不是同步的：不等空值落地就按 ↑，
+  // keydown 可能读到上一次召回的值，草稿栈索引不前进（.9 全量里就是这样拿到「第二条」）。
+  await expect(input(page)).toHaveValue('');
   await input(page).press('ArrowUp');
   await expect(input(page)).toHaveValue('第一条');
 

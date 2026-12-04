@@ -550,6 +550,13 @@ test('去看定位（F3 真不同轮）：滚到最新结果卡那一轮，不�
       .evaluate((element) => element.closest('[data-turn]')?.getAttribute('data-turn'));
     expect(oldTurn).toBeTruthy();
 
+    // 结果卡在 relay 落到会话里时这一轮可能还没收尾：此时发送会进排队，下一轮的
+    // 回放游标对不上（.9 全量里「收到第 1 条」60s 没出现）。先等 Kind 空闲再发。
+    await expect(page.locator('[data-kind="composer-input"]')).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByRole('button', { name: '停止', exact: true })).toHaveCount(0, {
+      timeout: 60_000,
+    });
+
     // 中间聊两轮：旧卡和新卡落在不同轮，但都还在 Kind 首屏（旧顺序会先找到旧卡那一轮）。
     for (let index = 1; index <= 2; index += 1) {
       await sendKind(page, '记一下第 ' + String(index) + ' 条');
@@ -559,6 +566,9 @@ test('去看定位（F3 真不同轮）：滚到最新结果卡那一轮，不�
           .filter({ hasText: '收到第 ' + String(index) + ' 条' })
           .last(),
       ).toBeVisible({ timeout: 60_000 });
+      await expect(page.getByRole('button', { name: '停止', exact: true })).toHaveCount(0, {
+        timeout: 60_000,
+      });
     }
     // 再让同一任务交第二份结果：两次 relay 落在不同轮。
     const db = new DatabaseSync(path.join(fixture.dataDir, 'tasks.sqlite'), { readOnly: true });
