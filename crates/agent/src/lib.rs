@@ -159,6 +159,9 @@ pub type PreCompactionHook =
 pub type CompactionModelFactory =
     std::sync::Arc<dyn Fn() -> Result<Option<model::DeepSeek>, String> + Send + Sync>;
 
+/// 压缩请求实际发出去之前报一次（模型、档）：服务用它写用途=compaction 的运维日志。
+pub type CompactionRequestObserver = std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 /// 每步求值的授权工具名单；`None` = 这个会话不按能力授权收紧。
 pub type AuthorizedTools = Arc<dyn Fn() -> Option<BTreeSet<String>> + Send + Sync>;
 
@@ -272,6 +275,8 @@ pub struct AgentConfig {
     pub compaction_fixed_block: Option<CompactionFixedBlockSource>,
     /// 压缩请求用的模型；None = 跟这段对话（默认）。服务装后台设置时注入。
     pub compaction_model: Option<CompactionModelFactory>,
+    /// 压缩请求发出去前报实际模型/档；None = 不报。
+    pub compaction_request_observer: Option<CompactionRequestObserver>,
     /// 压缩前记一笔；None = 不记。只给 Kind 根会话配。
     pub pre_compaction: Option<PreCompactionHook>,
     /// 压缩前记一笔的说明文字；与摘要请求同一前缀。
@@ -297,6 +302,10 @@ impl std::fmt::Debug for AgentConfig {
             .field("authorized_tools", &self.authorized_tools.is_some())
             .field("memory_context", &self.memory_context.is_some())
             .field("compaction_model", &self.compaction_model.is_some())
+            .field(
+                "compaction_request_observer",
+                &self.compaction_request_observer.is_some(),
+            )
             .field("pre_compaction", &self.pre_compaction.is_some())
             .field(
                 "pre_compaction_instruction",
@@ -355,6 +364,7 @@ impl Default for AgentConfig {
             compaction_profile: CompactionProfile::Thin,
             compaction_fixed_block: None,
             compaction_model: None,
+            compaction_request_observer: None,
             pre_compaction: None,
             pre_compaction_instruction: None,
         }

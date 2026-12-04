@@ -100,6 +100,13 @@ fn hit_view(hit: &SearchHit) -> MemoryHitView {
 
 fn dream_view(memory: &MemoryRuntime, dream: Option<&Arc<DreamRuntime>>) -> MemoryDreamView {
     let store = memory.store();
+    // 做梦的花费和监控页读同一份：run.usage_json + 同一条连接解析 + 同一个价格函数。
+    let keyring = credentials::Keyring::open_read_only(memory.data_dir.clone(), None).ok();
+    let connections = keyring
+        .as_ref()
+        .map(|keyring| keyring.view().connections)
+        .unwrap_or_default();
+    let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
     let mut runs = Vec::new();
     for run in store.dream_runs(5).unwrap_or_default() {
         let changes = store.dream_changes(&run.id).unwrap_or_default();
@@ -107,6 +114,19 @@ fn dream_view(memory: &MemoryRuntime, dream: Option<&Arc<DreamRuntime>>) -> Memo
             .iter()
             .map(|change| dream_change_view(store, change))
             .collect();
+        let usage = serde_json::from_str::<model::Usage>(&run.usage_json).ok();
+        let cost_usd =
+            crate::stats::dream_usage_cost_in(&run.usage_json, &connections, &catalog, &run.model);
+        let effort = serde_json::from_str::<serde_json::Value>(&run.report_json)
+            .ok()
+            .and_then(|report| {
+                report
+                    .get("effort")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+        let unpriced = cost_usd.is_none() && usage.is_some_and(|usage| !usage.is_empty());
         runs.push(MemoryDreamRunView {
             id: run.id,
             started_at: run.started_at,
@@ -114,6 +134,9 @@ fn dream_view(memory: &MemoryRuntime, dream: Option<&Arc<DreamRuntime>>) -> Memo
             outcome: run.outcome,
             error: run.error,
             model: run.model,
+            effort,
+            cost_usd,
+            unpriced,
             report_json: run.report_json,
             changes: views,
         });

@@ -180,17 +180,77 @@ fn stream_frame_time(record: &model::AssistantStreamRecord) -> Option<u64> {
     }
 }
 
-/// 把做梦的 usage_json 计入「后台」消耗（只给消耗合计/环用）。
-pub fn dream_usage_cost(
+/// 做梦记录的实际花费：记录里没有触发会话，按 usage_json + 记录里的模型找连接，
+/// 找不到带这个模型的连接就按第一条（和旧监控口径相同），价格仍按生效价现算。
+/// 记忆页和监控页都调这一个，保证同一条记录算出同一个数。
+pub fn dream_usage_cost_in(
     usage_json: &str,
-    connection: Option<&ConnectionInfo>,
+    connections: &[ConnectionInfo],
     catalog: &CatalogSnapshot,
     model: &str,
 ) -> Option<f64> {
     let usage: Usage = serde_json::from_str(usage_json).ok()?;
-    let connection = connection?;
+    if usage.is_empty() {
+        return None;
+    }
+    let connection = connections
+        .iter()
+        .find(|connection| {
+            connection
+                .models
+                .as_ref()
+                .is_some_and(|rows| rows.iter().any(|row| row.id == model))
+        })
+        .or_else(|| connections.first())?;
     let price = effective_price(connection, catalog, model)?;
     usage_cost_usd(&usage, &price)
+}
+
+/// 工具结果里 visionUsage 的一项：实际连接/模型/用量。
+pub(crate) fn vision_usage_entries(meta: &Value) -> Vec<(String, String, Usage)> {
+    let Some(entries) = meta.get("visionUsage").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let connection = entry.get("connection")?.as_str()?.to_owned();
+            let model = entry.get("model")?.as_str()?.to_owned();
+            let usage: Usage = serde_json::from_value(entry.get("usage")?.clone()).ok()?;
+            (!usage.is_empty()).then_some((connection, model, usage))
+        })
+        .collect()
+}
+
+/// 把一条后台用量加进会话合计：token 照加；价格按这一条自己的连接/模型算，
+/// 没价格只标 unpriced，不写 0。
+fn add_usage_to_stats(
+    stats: &mut SessionStats,
+    cost: &mut f64,
+    priced: &mut u64,
+    connections: &[ConnectionInfo],
+    catalog: &CatalogSnapshot,
+    connection_id: &str,
+    model: &str,
+    usage: &Usage,
+) {
+    stats.input_tokens += usage.input_tokens.unwrap_or(0);
+    stats.output_tokens += usage.output_tokens.unwrap_or(0);
+    stats.cache_read_tokens += usage.cache_read_input_tokens.unwrap_or(0);
+    stats.cache_write_tokens += usage.cache_creation_input_tokens.unwrap_or(0);
+    let connection = connections
+        .iter()
+        .find(|connection| connection.id == connection_id);
+    match connection.and_then(|connection| effective_price(connection, catalog, model)) {
+        Some(price) => match usage_cost_usd(usage, &price) {
+            Some(round_cost) => {
+                *cost += round_cost;
+                *priced += 1;
+            }
+            None => stats.unpriced = true,
+        },
+        None => stats.unpriced = true,
+    }
 }
 
 /// 从日志现算会话合计。价格按当前连接 + 目录；每轮的模型取 assistant/message 的
@@ -234,25 +294,33 @@ pub fn session_stats(
                 ..
             } => {
                 let Some(usage) = usage else { continue };
-                stats.input_tokens += usage.input_tokens.unwrap_or(0);
-                stats.output_tokens += usage.output_tokens.unwrap_or(0);
-                stats.cache_read_tokens += usage.cache_read_input_tokens.unwrap_or(0);
-                stats.cache_write_tokens += usage.cache_creation_input_tokens.unwrap_or(0);
-                let connection = connections
-                    .iter()
-                    .find(|connection| connection.id == round_connection);
-                match connection
-                    .and_then(|connection| effective_price(connection, catalog, compaction_model))
-                {
-                    Some(price) => match usage_cost_usd(usage, &price) {
-                        Some(round_cost) => {
-                            cost += round_cost;
-                            priced += 1;
-                        }
-                        None => stats.unpriced = true,
-                    },
-                    None => stats.unpriced = true,
-                }
+                add_usage_to_stats(
+                    &mut stats,
+                    &mut cost,
+                    &mut priced,
+                    connections,
+                    catalog,
+                    &round_connection,
+                    compaction_model,
+                    usage,
+                );
+            }
+            EventKind::BackgroundUsage {
+                connection,
+                model,
+                usage,
+                ..
+            } => {
+                add_usage_to_stats(
+                    &mut stats,
+                    &mut cost,
+                    &mut priced,
+                    connections,
+                    catalog,
+                    connection,
+                    model,
+                    usage,
+                );
             }
             EventKind::SessionModel {
                 connection, model, ..
@@ -262,6 +330,18 @@ pub fn session_stats(
             EventKind::ToolResult {
                 meta: Some(meta), ..
             } => {
+                for (connection, model, usage) in vision_usage_entries(meta) {
+                    add_usage_to_stats(
+                        &mut stats,
+                        &mut cost,
+                        &mut priced,
+                        connections,
+                        catalog,
+                        &connection,
+                        &model,
+                        &usage,
+                    );
+                }
                 let Some(usage) = meta.get("webSearchUsage") else {
                     continue;
                 };
@@ -905,23 +985,134 @@ mod tests {
         assert!((stats.cost_usd.unwrap() - 4.0).abs() < 1e-9, "{stats:?}");
     }
 
+    fn vision_connection(price: Option<f64>) -> ConnectionInfo {
+        let mut connection = connection(price);
+        connection.id = "vision".to_owned();
+        connection.model = "vision-model".to_owned();
+        let row = &mut connection.models.as_mut().expect("显式模型行")[0];
+        row.id = "vision-model".to_owned();
+        connection
+    }
+
+    /// 压缩和看图都算进触发它的会话；各自按实际连接/模型定价。
+    #[test]
+    fn compaction_and_vision_usage_count_into_session_stats() {
+        let million = Usage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(1_000_000),
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: Some(0),
+        };
+        let events = vec![
+            session::Event::new(
+                1,
+                1_000,
+                session::EventKind::CompactionSummary {
+                    compaction_id: "c-1".to_owned(),
+                    source_command_id: None,
+                    summary: Vec::new(),
+                    raw_output: Vec::new(),
+                    llm_stream_call: false,
+                    shadowed_range: session::ShadowedRange { start: 0, end: 1 },
+                    shadowed_seqs: Vec::new(),
+                    shadowed_token_count: 0,
+                    provider: "deepseek".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    max_tokens: None,
+                    usage: Some(million.clone()),
+                    context: None,
+                },
+            ),
+            session::Event::new(
+                2,
+                2_000,
+                session::EventKind::BackgroundUsage {
+                    purpose: "vision".to_owned(),
+                    connection: "vision".to_owned(),
+                    model: "vision-model".to_owned(),
+                    effort: Some("low".to_owned()),
+                    usage: Usage {
+                        input_tokens: Some(1_000_000),
+                        ..Usage::default()
+                    },
+                },
+            ),
+            session::Event::new(
+                3,
+                3_000,
+                session::EventKind::ToolResult {
+                    turn: 1,
+                    step: 1,
+                    message: model::Message::tool_result("call-v", "ok", false),
+                    error: None,
+                    meta: Some(json!({
+                        "visionUsage": [{
+                            "connection": "vision",
+                            "model": "vision-model",
+                            "effort": "low",
+                            "usage": {"outputTokens": 1_000_000}
+                        }]
+                    })),
+                },
+            ),
+        ];
+        let stats = session_stats(
+            &events,
+            &[connection(Some(2.0)), vision_connection(Some(2.0))],
+            &catalog(),
+            &selection(),
+            0,
+            0,
+        );
+        assert_eq!(stats.input_tokens, 2_000_000, "压缩+自动看图");
+        assert_eq!(stats.output_tokens, 2_000_000, "压缩+工具看图");
+        assert!(!stats.unpriced, "{stats:?}");
+        assert!((stats.cost_usd.unwrap() - 8.0).abs() < 1e-9, "{stats:?}");
+    }
+
+    /// 缺价只标 unknown，不把这一轮写 0；已知部分仍作下限。
+    #[test]
+    fn vision_without_a_price_is_unpriced_not_zero() {
+        let events = vec![session::Event::new(
+            1,
+            1_000,
+            session::EventKind::BackgroundUsage {
+                purpose: "vision".to_owned(),
+                connection: "vision".to_owned(),
+                model: "vision-model".to_owned(),
+                effort: Some("low".to_owned()),
+                usage: Usage {
+                    input_tokens: Some(1_000_000),
+                    output_tokens: Some(0),
+                    ..Usage::default()
+                },
+            },
+        )];
+        let stats = session_stats(
+            &events,
+            &[vision_connection(None)],
+            &catalog(),
+            &selection(),
+            0,
+            0,
+        );
+        assert_eq!(stats.cost_usd, None, "缺价不按 0 算");
+        assert!(stats.unpriced, "缺价要标 unknown");
+        assert_eq!(stats.input_tokens, 1_000_000, "用量照记");
+    }
+
     #[test]
     fn dream_usage_cost_is_background_only() {
-        let cost = dream_usage_cost(
+        let connections = [connection(Some(2.0))];
+        let cost = dream_usage_cost_in(
             r#"{"inputTokens":1000000,"outputTokens":0}"#,
-            Some(&connection(Some(2.0))),
+            &connections,
             &catalog(),
             "deepseek-flash",
         );
         assert!((cost.unwrap() - 2.0).abs() < 1e-9);
         assert!(
-            dream_usage_cost(
-                "{bad",
-                Some(&connection(Some(2.0))),
-                &catalog(),
-                "deepseek-flash"
-            )
-            .is_none(),
+            dream_usage_cost_in("{bad", &connections, &catalog(), "deepseek-flash").is_none(),
             "坏 usage 不当 0"
         );
     }

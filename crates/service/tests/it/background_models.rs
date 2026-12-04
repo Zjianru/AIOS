@@ -8,10 +8,11 @@ use credentials::{Keyring, ModelRow, NewConnection};
 use memory::types::DreamSettingsPatch;
 use model::{DEFAULT_CONTEXT_WINDOW, DeepSeekConfig, Effort};
 use service::{
-    BackgroundChoiceInput, BackgroundModelsUpdateRequest, BackgroundModelsView, Call,
-    ConnectionDeleteRequest, DeliveryMode, ModelFactory, ModelSettingsRequest,
-    ModelSettingsUpdateRequest, RootHost, RootSessionOptions, SendRequest,
-    SessionModelSelectRequest, SettingsUpdateRequest, VisionModelRefView,
+    AttachmentPutRequest, BackgroundChoiceInput, BackgroundModelsUpdateRequest,
+    BackgroundModelsView, Call, ConnectionDeleteRequest, DeliveryMode, ModelFactory,
+    ModelSettingsRequest, ModelSettingsUpdateRequest, MonitorRange, MonitorSnapshotRequest,
+    RootHost, RootSessionOptions, SendAttachment, SendRequest, SessionModelSelectRequest,
+    SettingsUpdateRequest, StatusRequest, VisionModelRefView,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -830,4 +831,452 @@ async fn vision_links_use_their_own_effort_and_output_limit() {
     assert!(body.get("thinking").is_none(), "不思考的模型不发档：{body}");
     assert!(body.get("output_config").is_none(), "{body}");
     host.shutdown().await;
+}
+
+/// 看图自动描述的花费算进触发它的会话；会话统计和监控读同一份日志。
+/// 缺价时只标未知，不写 0——主模型没有连接价，看图这一段有用户价，正好分开看。
+#[tokio::test]
+async fn a_vision_description_counts_in_the_triggering_session_and_monitor() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("红色按钮在右上角")),
+            sse(&crate::common::text_sse("看到了")),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let monitor = monitor::Monitor::open(dir.path()).expect("ops");
+    let ops_path = monitor.path();
+    let mut options = crate::common::options(dir.path());
+    options.model.base_url = server.uri();
+    let host = crate::common::open(options).await;
+    host.dispatch(Call::ConnectionSave(service::ConnectionSaveRequest {
+        id: "vision".to_owned(),
+        name: "Vision".to_owned(),
+        model: "vision-model".to_owned(),
+        endpoint: server.uri(),
+        api_key: "test-key".to_owned(),
+        preset: Some("custom".to_owned()),
+        models: Some(vec![ModelRow {
+            input: Some(vec!["text".to_owned(), "image".to_owned()]),
+            price_input: Some(2.0),
+            ..vision_row("vision-model", None)
+        }]),
+        auth_header: None,
+    }))
+    .await
+    .expect("保存看图连接");
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "vision".to_owned(),
+            model: "vision-model".to_owned(),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let put = host
+        .dispatch(Call::AttachmentPut(AttachmentPutRequest {
+            name: "shot.png".to_owned(),
+            data: "cG5nLWJ5dGVz".to_owned(),
+        }))
+        .await
+        .expect("put");
+    let id = serde_json::to_value(&put).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.dispatch(Call::Send(SendRequest {
+        request_id: "vision-cost".to_owned(),
+        content: "看一下".to_owned(),
+        delivery: DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: vec![SendAttachment {
+            id: id.clone(),
+            name: "shot.png".to_owned(),
+            bytes: 9,
+            mime: Some("image/png".to_owned()),
+            sent_as: None,
+        }],
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    }))
+    .await
+    .expect("发图");
+    let events = crate::common::wait_turns(&host, dir.path(), 1).await;
+    let background = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::BackgroundUsage {
+                purpose,
+                connection,
+                model,
+                effort,
+                usage,
+                ..
+            } if purpose == "vision" => Some((
+                connection.clone(),
+                model.clone(),
+                effort.clone(),
+                usage.clone(),
+            )),
+            _ => None,
+        })
+        .expect("看图自动描述要记一条后台用量");
+    assert_eq!(background.0, "vision");
+    assert_eq!(background.1, "vision-model");
+    assert_eq!(background.2.as_deref(), Some("low"));
+    let expected = (50.0 * 2.0 + 3.0 * 2.0) / 1e6;
+
+    let status = host
+        .dispatch(Call::Status(StatusRequest {}))
+        .await
+        .expect("状态");
+    let service::Response::Status(status) = status else {
+        panic!("不是状态");
+    };
+    let stats = status.stats.expect("根会话统计");
+    // 看图这一段按 vision 连接的用户价；主模型没有 Keyring 连接价，只标 unknown。
+    assert_eq!(stats.input_tokens, 100, "看图 + 主模型各 50");
+    assert_eq!(stats.output_tokens, 6);
+    assert!(
+        (stats.cost_usd.unwrap_or_default() - expected).abs() < 1e-12,
+        "会话统计要含看图这一段：{stats:?}"
+    );
+    assert!(
+        stats.unpriced,
+        "主模型没有连接价，合计标 unknown：{stats:?}"
+    );
+
+    let snapshot = host
+        .dispatch(Call::MonitorSnapshot(MonitorSnapshotRequest {
+            range: MonitorRange::Month,
+            timezone: "UTC".to_owned(),
+        }))
+        .await
+        .expect("监控");
+    let service::Response::MonitorSnapshot(snapshot) = snapshot else {
+        panic!("不是监控");
+    };
+    let row = snapshot
+        .models
+        .iter()
+        .find(|row| row.key == "vision-model")
+        .expect("看图模型一行");
+    assert!(!row.is_dream);
+    assert_eq!(row.requests, 1);
+    assert!((row.cost_usd.unwrap() - expected).abs() < 1e-12, "{row:?}");
+    assert!(
+        snapshot
+            .days
+            .iter()
+            .filter_map(|day| day.groups.iter().find(|group| group.label == "Kind 对话"))
+            .any(|group| (group.cost_usd.unwrap_or_default() - expected).abs() < 1e-12),
+        "每日 Kind 组要含看图这一段：{:?}",
+        snapshot.days
+    );
+    host.shutdown().await;
+    monitor.shutdown();
+    let log = std::fs::read_to_string(&ops_path).expect("运维日志");
+    let line = log
+        .lines()
+        .find(|line| line.contains("aios.background.vision"))
+        .expect("vision 运维日志");
+    for needle in ["vision-model", "\"low\"", "aios.background.purpose"] {
+        assert!(line.contains(needle), "{needle} 不在：{line}");
+    }
+}
+
+/// 做梦挂在每次记录上；记忆页那次的花费和监控「做梦」一行/一组同源同数，
+/// 当天合计/全站环只算一次。
+#[tokio::test]
+async fn a_dream_run_carries_its_cost_and_the_monitor_dream_row_matches_it() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("好")),
+            sse(&crate::common::text_sse("整理完了")),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let monitor = monitor::Monitor::open(dir.path()).expect("ops");
+    let ops_path = monitor.path();
+    save_connection(
+        dir.path(),
+        "dream-conn",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![ModelRow {
+            price_input: Some(2.0),
+            ..row("MiniMax-M2.7")
+        }],
+    );
+    seed_dream(dir.path(), true, 1);
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    set_background(
+        &host,
+        None,
+        Some(choice("model", "dream-conn", "MiniMax-M2.7", "high")),
+    )
+    .await;
+    send(&host, "dream-cost-user", "今天先这样").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    let run = wait_runs(dir.path(), 1)
+        .await
+        .into_iter()
+        .find(|run| run.outcome != "running")
+        .expect("一次做梦");
+    assert_eq!(run.outcome, "done", "{}", run.error);
+    assert_eq!(run.model, "MiniMax-M2.7");
+    let report: serde_json::Value = serde_json::from_str(&run.report_json).expect("报告");
+    assert_eq!(report["effort"], "high", "记录要有实际档：{report}");
+    let usage: model::Usage = serde_json::from_str(&run.usage_json).expect("用量");
+    let expected =
+        (usage.input_tokens.unwrap_or(0) + usage.output_tokens.unwrap_or(0)) as f64 * 2.0 / 1e6;
+    assert!(expected > 0.0, "做梦请求要有用量：{usage:?}");
+
+    let memory = host
+        .dispatch(Call::MemoryRead(service::MemoryReadRequest::default()))
+        .await
+        .expect("记忆页");
+    let service::Response::MemoryRead(memory) = memory else {
+        panic!("不是记忆页");
+    };
+    let view = memory
+        .dream
+        .runs
+        .iter()
+        .find(|view| view.id == run.id)
+        .expect("记忆页这次做梦");
+    assert_eq!(view.model, "MiniMax-M2.7");
+    assert_eq!(view.effort, "high");
+    assert!(
+        (view.cost_usd.unwrap_or_default() - expected).abs() < 1e-12,
+        "记录花费：{view:?}"
+    );
+    assert!(!view.unpriced);
+
+    let snapshot = host
+        .dispatch(Call::MonitorSnapshot(MonitorSnapshotRequest {
+            range: MonitorRange::Month,
+            timezone: "UTC".to_owned(),
+        }))
+        .await
+        .expect("监控");
+    let service::Response::MonitorSnapshot(snapshot) = snapshot else {
+        panic!("不是监控");
+    };
+    let row = snapshot
+        .models
+        .iter()
+        .find(|row| row.is_dream)
+        .expect("模型排行里的做梦行");
+    assert_eq!(row.key, "MiniMax-M2.7");
+    assert_eq!(row.usage_kind.as_deref(), Some("dream"));
+    assert!((row.cost_usd.unwrap_or_default() - expected).abs() < 1e-12);
+    let dream_day = snapshot
+        .days
+        .iter()
+        .find(|day| day.groups.iter().any(|group| group.is_dream))
+        .expect("每日柱里的做梦组");
+    let group = dream_day
+        .groups
+        .iter()
+        .find(|group| group.is_dream)
+        .unwrap();
+    assert_eq!(group.label, "做梦");
+    assert!((group.cost_usd.unwrap_or_default() - expected).abs() < 1e-12);
+    assert!((dream_day.cost_usd.unwrap_or_default() - expected).abs() < 1e-12);
+    assert!((snapshot.rings.cost_usd.unwrap_or_default() - expected).abs() < 1e-12);
+    let dream_rows: f64 = snapshot
+        .models
+        .iter()
+        .filter(|row| row.is_dream)
+        .filter_map(|row| row.cost_usd)
+        .sum();
+    assert!(
+        (dream_rows - expected).abs() < 1e-12,
+        "做梦只算一次，行合计和记录相同"
+    );
+    host.shutdown().await;
+    monitor.shutdown();
+    let log = std::fs::read_to_string(&ops_path).expect("运维日志");
+    let line = log
+        .lines()
+        .find(|line| line.contains("aios.background.dream"))
+        .expect("dream 运维日志");
+    for needle in ["MiniMax-M2.7", "\"high\"", "aios.background.purpose"] {
+        assert!(line.contains(needle), "{needle} 不在：{line}");
+    }
+}
+
+/// 看图没有价格时只标 unknown，不把这一段写成 0；会话和监控同一口径。
+#[tokio::test]
+async fn a_vision_without_a_price_stays_unknown_not_zero() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("一张图")),
+            sse(&crate::common::text_sse("看到了")),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = crate::common::options(dir.path());
+    options.model.base_url = server.uri();
+    let host = crate::common::open(options).await;
+    host.dispatch(Call::ConnectionSave(service::ConnectionSaveRequest {
+        id: "vision".to_owned(),
+        name: "Vision".to_owned(),
+        model: "vision-model".to_owned(),
+        endpoint: server.uri(),
+        api_key: "test-key".to_owned(),
+        preset: Some("custom".to_owned()),
+        models: Some(vec![vision_row("vision-model", None)]),
+        auth_header: None,
+    }))
+    .await
+    .expect("保存看图连接");
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "vision".to_owned(),
+            model: "vision-model".to_owned(),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let put = host
+        .dispatch(Call::AttachmentPut(AttachmentPutRequest {
+            name: "shot.png".to_owned(),
+            data: "cG5nLWJ5dGVz".to_owned(),
+        }))
+        .await
+        .expect("put");
+    let id = serde_json::to_value(&put).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.dispatch(Call::Send(SendRequest {
+        request_id: "vision-no-price".to_owned(),
+        content: "看一下".to_owned(),
+        delivery: DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: vec![SendAttachment {
+            id,
+            name: "shot.png".to_owned(),
+            bytes: 9,
+            mime: Some("image/png".to_owned()),
+            sent_as: None,
+        }],
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    }))
+    .await
+    .expect("发图");
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    let status = host
+        .dispatch(Call::Status(StatusRequest {}))
+        .await
+        .expect("状态");
+    let service::Response::Status(status) = status else {
+        panic!("不是状态");
+    };
+    let stats = status.stats.expect("根会话统计");
+    assert_eq!(stats.cost_usd, None, "缺价不写 0");
+    assert!(stats.unpriced, "缺价要标 unknown：{stats:?}");
+    let snapshot = host
+        .dispatch(Call::MonitorSnapshot(MonitorSnapshotRequest {
+            range: MonitorRange::Month,
+            timezone: "UTC".to_owned(),
+        }))
+        .await
+        .expect("监控");
+    let service::Response::MonitorSnapshot(snapshot) = snapshot else {
+        panic!("不是监控");
+    };
+    let row = snapshot
+        .models
+        .iter()
+        .find(|row| row.key == "vision-model")
+        .expect("看图模型一行");
+    assert_eq!(row.cost_usd, None, "监控也标 unknown，不补 0");
+    assert!(row.unpriced);
+    host.shutdown().await;
+}
+
+/// 压缩的运维日志写用途和实际模型/档（跟着对话时也要有）。
+#[tokio::test]
+async fn compaction_ops_log_has_purpose_and_the_actual_model_and_effort() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("第一轮")),
+            sse(&crate::common::text_sse("日记：先给结论")),
+            sse(&crate::common::text_sse("压缩摘要")),
+            sse(&crate::common::text_sse("第二轮")),
+        ]))
+        .expect(4)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let monitor = monitor::Monitor::open(dir.path()).expect("ops");
+    let ops_path = monitor.path();
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![row("MiniMax-M3.1-Flash")],
+    );
+    let mut options = options(dir.path(), &server.uri());
+    options.config.compaction_retain_ratio = 0.05;
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    send(
+        &host,
+        "early",
+        &format!("EARLY-BIG {}", "x".repeat(200_000)),
+    )
+    .await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    shrink_window(&host).await;
+    send(&host, "after", "AFTER-SHRINK").await;
+    crate::common::wait_turns(&host, dir.path(), 2).await;
+    host.shutdown().await;
+    monitor.shutdown();
+    let log = std::fs::read_to_string(&ops_path).expect("运维日志");
+    let line = log
+        .lines()
+        .find(|line| line.contains("aios.background.compaction"))
+        .expect("compaction 运维日志");
+    for needle in [
+        "MiniMax-M3.1-Flash",
+        "\"medium\"",
+        "aios.background.purpose",
+    ] {
+        assert!(line.contains(needle), "{needle} 不在：{line}");
+    }
 }

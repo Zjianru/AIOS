@@ -4,4 +4,16 @@ import type { MemoryDreamChangeView } from "./MemoryDreamChangeView";
 /**
  * 一次做梦的记录（页面明细）。
  */
-export type MemoryDreamRunView = { id: string, startedAt: number, endedAt: number, outcome: string, error: string, model: string, reportJson: string, changes: Array<MemoryDreamChangeView>, };
+export type MemoryDreamRunView = { id: string, startedAt: number, endedAt: number, outcome: string, error: string, model: string,
+/**
+ * 这次做梦实际用的档；旧记录没有就空。
+ */
+effort: string,
+/**
+ * 这次做梦的实际花费；没有用量或没有价格时 None，不补 0。
+ */
+costUsd?: number | null,
+/**
+ * 有用量但没价格（页面标未知）。
+ */
+unpriced: boolean, reportJson: string, changes: Array<MemoryDreamChangeView>, };

@@ -63,6 +63,7 @@ pub(crate) struct Inner {
     policy_prompt: Option<String>,
     /// 压缩请求用的模型来源；None = 跟这段对话。
     compaction_model: Option<crate::CompactionModelFactory>,
+    compaction_request_observer: Option<crate::CompactionRequestObserver>,
     /// 压缩前记一笔的钩子；只给 Kind 根会话配。
     pre_compaction: Option<crate::PreCompactionHook>,
     pre_compaction_instruction: Option<String>,
@@ -324,6 +325,12 @@ impl LoopAccess for Inner {
         }
     }
 
+    fn compaction_request_started(&self, model: &str, effort: &str) {
+        if let Some(observer) = self.compaction_request_observer.as_ref() {
+            observer(model, effort);
+        }
+    }
+
     fn pre_compaction(&self) -> Option<&crate::PreCompactionHook> {
         self.pre_compaction.as_ref()
     }
@@ -521,6 +528,7 @@ impl Inner {
             authorized_tools: config.authorized_tools.clone(),
             policy_prompt,
             compaction_model: config.compaction_model.clone(),
+            compaction_request_observer: config.compaction_request_observer.clone(),
             pre_compaction: config.pre_compaction.clone(),
             pre_compaction_instruction: config.pre_compaction_instruction.clone(),
             background_only: std::sync::atomic::AtomicBool::new(false),

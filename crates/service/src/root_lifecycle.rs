@@ -183,6 +183,28 @@ impl RootHost {
             options.identity.clone(),
             Arc::clone(&model_settings),
         ));
+        // 压缩请求的运维日志：用途 compaction + 实际模型/档（指定的和跟对话的都报）。
+        options.config.compaction_request_observer = Some(Arc::new(|model, effort| {
+            let _ = monitor::emit_ops(
+                "aios.background.compaction",
+                monitor::Severity::Info,
+                vec![
+                    (
+                        "aios.background.purpose".to_owned(),
+                        serde_json::json!("compaction"),
+                    ),
+                    ("aios.model.model".to_owned(), serde_json::json!(model)),
+                    (
+                        "gen_ai.request.reasoning_effort".to_owned(),
+                        serde_json::json!(effort),
+                    ),
+                ],
+                serde_json::json!({
+                    "cause": "一次压缩",
+                    "result": "用途 compaction；模型和档按这次实际发送"
+                }),
+            );
+        }));
         let window = if options.model_factory.is_some() {
             explicit_context_window(&options.model)
                 .or_else(|| {
@@ -1535,7 +1557,7 @@ impl RootHost {
                 .as_ref()
                 .is_some_and(|host| host.agent().supports_images())
         };
-        let notes = if main_supports {
+        let prepared = if main_supports {
             None
         } else {
             self.vision_runtime
@@ -1544,7 +1566,30 @@ impl RootHost {
         };
         let guard = self.inner.lock().await;
         if let Some(host) = guard.as_ref() {
-            host.agent().set_image_notes(notes);
+            // 看图自动描述算进触发它的会话：实际用量写一条后台事实，会话统计/任务卡
+            // 和监控都从这份日志读（D220）。
+            if let Some(prepared) = &prepared {
+                for usage in &prepared.usages {
+                    let Some(amount) = usage.usage.clone() else {
+                        continue;
+                    };
+                    if let Err(error) = host
+                        .agent()
+                        .append_event(session::EventKind::BackgroundUsage {
+                            purpose: "vision".to_owned(),
+                            connection: usage.connection.clone(),
+                            model: usage.model.clone(),
+                            effort: Some(usage.effort.clone()),
+                            usage: amount,
+                        })
+                        .await
+                    {
+                        eprintln!("看图用量没写进会话：{error}");
+                    }
+                }
+            }
+            host.agent()
+                .set_image_notes(prepared.map(|prepared| prepared.notes));
         }
     }
 }

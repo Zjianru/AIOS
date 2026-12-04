@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use tools::{Tool, ToolCall, ToolContext, ToolSessionState};
 
-use crate::vision_runtime::{DescribeFailure, DescribeImage, Describer, VisionRuntime};
+use crate::vision_runtime::{
+    DescribeFailure, DescribeImage, DescribeOutcome, Describer, VisionRuntime,
+};
 use crate::vision_tools::{ScreenPermissionProbe, ScreenPermissionState, VisionTools};
 
 const FIXTURE: &str = "夹具描述：水果表第一页，表头是「名字/数量」，下面一行「苹果/3」。";
@@ -28,10 +30,10 @@ struct PngDescriber {
 impl Describer for PngDescriber {
     fn describe<'a>(
         &'a self,
-        _row: &'a vision::VisionModelRef,
+        row: &'a vision::VisionModelRef,
         image: &'a DescribeImage,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<DescribeOutcome, DescribeFailure>> + Send + 'a>,
     > {
         Box::pin(async move {
             assert!(
@@ -47,7 +49,12 @@ impl Describer for PngDescriber {
                 .lock()
                 .expect("夹具 describer 锁被毒化")
                 .push((image.attachment_id.clone(), image.bytes.clone()));
-            Ok(FIXTURE.to_owned())
+            Ok(DescribeOutcome::from_text(
+                FIXTURE.to_owned(),
+                row.connection.clone(),
+                row.model.clone(),
+                row.effort_or_default(),
+            ))
         })
     }
 }

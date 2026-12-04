@@ -1162,3 +1162,172 @@ async fn update_requirement_without_constraints_keeps_the_previous_version() {
     let updated = store.task(&task.id).unwrap().unwrap();
     assert_eq!(updated.current_constraints(), ["改一下"]);
 }
+
+/// 任务会话里真跑一次压缩（手动压缩入口），任务卡和诊断的花费都含这一次，
+/// 和同一份会话日志现算的统计一致。
+#[tokio::test]
+async fn a_task_card_includes_a_compaction_from_its_own_session() {
+    let fixture = Fixture::new().await;
+    let keyring = credentials::Keyring::open(fixture.data(), None).expect("keyring");
+    keyring
+        .save_connection(credentials::NewConnection {
+            id: "deepseek".to_owned(),
+            name: "DeepSeek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            endpoint: "https://api.deepseek.com/anthropic".to_owned(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("deepseek".to_owned()),
+            models: Some(vec![credentials::ModelRow {
+                id: "deepseek-flash".to_owned(),
+                name: None,
+                context_window: None,
+                max_tokens: None,
+                price_input: Some(2.0),
+                price_output: None,
+                price_cache_read: None,
+                price_cache_write: None,
+                input: None,
+                reasoning_kind: None,
+                efforts: None,
+                effort_table: None,
+                overrides_by: Default::default(),
+            }]),
+            auth_header: None,
+        })
+        .expect("保存连接");
+    let task = first_report_fixture(&fixture, 1).await;
+    let store = tasks_store(fixture.data());
+    let task_row = store.task(&task.id).unwrap().unwrap();
+    let attempt = task_row.latest_attempt().cloned().expect("attempt");
+    let session_id =
+        session::SessionId::parse(attempt.conversation.as_ref().expect("会话 id").as_str())
+            .expect("会话 id");
+    // 等任务会话的写者放开；放开后开一个续接 Agent 跑手动压缩。
+    let cache = std::sync::Arc::new(service::model_settings_cache::ModelSettingsCache::new());
+    let resolver = cache.resolver(fixture.data(), None, "deepseek");
+    let mut agent = None;
+    for _ in 0..50 {
+        match agent::Agent::open(agent::AgentOpenOptions {
+            data_dir: fixture.data().to_path_buf(),
+            cwd: task_row.cwd.clone(),
+            resume: Some(session_id.clone()),
+            model: model::DeepSeekConfig {
+                provider: "deepseek".to_owned(),
+                base_url: fixture._server.uri(),
+                model: "deepseek-flash".to_owned(),
+                max_tokens: 2_048,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                effort: model::Effort::new("high"),
+                tool_update: None,
+                supports_images: false,
+            },
+            config: agent::AgentConfig {
+                instruction_roots: vec![fixture.data().join("agents-home")],
+                skill_roots: vec![fixture.data().join("skills-home")],
+                model_resolver: Some(resolver.clone()),
+                ..agent::AgentConfig::default()
+            },
+            credentials: Some(crate::common::test_credential(fixture.data())),
+            append_hook_factory: None,
+            extra_tools: Vec::new(),
+            tool_policy: agent::ToolPolicy::default(),
+            policy_prompt: None,
+        })
+        .await
+        {
+            Ok(opened) => {
+                agent = Some(opened);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    let agent = agent.expect("任务会话写者放开后能续接");
+    // 手动压缩不经过 begin_turn；先醒一轮让模型解析落到这个实例上。
+    fixture
+        .router
+        .push_kind(crate::common::text_sse("会话继续"));
+    agent
+        .send(
+            model::UserMessage::text("压缩前先醒一轮"),
+            agent::Delivery::FollowUp,
+        )
+        .await
+        .expect("续接 Agent 发一条");
+    agent.idle().await;
+    fixture
+        .router
+        .push_kind(crate::common::text_sse("压缩摘要"));
+    // 摘要请求若被假模型路由判成 ThinAgent，也有脚本可吃。
+    fixture
+        .router
+        .push_thin(crate::common::text_sse("压缩摘要"));
+    let _compacted = agent
+        .compact(None)
+        .await
+        .expect("手动压缩")
+        .expect("任务会话里应有可压缩历史");
+    agent.close_session_writer();
+    drop(agent);
+
+    let events = session::SessionStore::open_read_only(fixture.data(), &session_id)
+        .expect("任务会话")
+        .events()
+        .to_vec();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.kind, session::EventKind::CompactionSummary { .. })),
+        "任务会话里要有一条 compaction/summary"
+    );
+    let keyring = credentials::Keyring::open_read_only(fixture.data(), None).expect("keyring");
+    let connections = keyring.view().connections;
+    let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+    let selection = session::ModelSelection {
+        connection: task_row.model.connection.clone(),
+        model: task_row.model.model.clone(),
+        effort_wanted: task_row.model.effort_wanted.clone(),
+    };
+    let stats = service::stats::session_stats(&events, &connections, &catalog, &selection, 0, 0);
+    assert!(stats.cost_usd.unwrap_or_default() > 0.0, "压缩也要有价");
+    let response = fixture
+        .host
+        .dispatch(Call::MonitorSnapshot(service::MonitorSnapshotRequest {
+            range: service::MonitorRange::Month,
+            timezone: "UTC".to_owned(),
+        }))
+        .await
+        .expect("监控");
+    let Response::MonitorSnapshot(snapshot) = response else {
+        panic!("不是监控");
+    };
+    let summary = snapshot
+        .tasks
+        .iter()
+        .find(|summary| summary.task_id == task.id.as_str())
+        .expect("任务卡");
+    assert!(
+        (summary.cost_usd.unwrap_or_default() - stats.cost_usd.unwrap()).abs() < 1e-12,
+        "任务卡花费要和会话统计一致：{summary:?} vs {stats:?}"
+    );
+    let response = fixture
+        .host
+        .dispatch(Call::MonitorTask(service::MonitorTaskRequest {
+            task_id: task.id.as_str().to_owned(),
+            attempt_id: Some(attempt.id.0),
+        }))
+        .await
+        .expect("诊断");
+    let Response::MonitorTask(diagnosis) = response else {
+        panic!("不是诊断");
+    };
+    let attempt_view = diagnosis
+        .attempts
+        .iter()
+        .find(|view| view.attempt_id == attempt.id.0)
+        .expect("诊断里的 attempt");
+    assert!(
+        (attempt_view.cost_usd.unwrap_or_default() - stats.cost_usd.unwrap()).abs() < 1e-12,
+        "诊断花费要和会话统计一致：{attempt_view:?} vs {stats:?}"
+    );
+}
