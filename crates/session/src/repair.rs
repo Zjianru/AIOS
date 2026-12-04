@@ -121,6 +121,7 @@ pub fn interrupted_turn_closers(events: &[Event]) -> Option<TurnClosers> {
             | EventKind::CompactionStart { .. }
             | EventKind::CompactionSummary { .. }
             | EventKind::CompactionEnd { .. }
+            | EventKind::BackgroundUsage { .. }
             | EventKind::InboxSpliced { .. }
             | EventKind::ConversationRewound { .. } => {}
         }

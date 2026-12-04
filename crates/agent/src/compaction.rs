@@ -216,6 +216,8 @@ struct SummaryOutcome {
     raw_output: Vec<ContentBlock>,
     summary: Vec<ContentBlock>,
     usage: Option<Usage>,
+    provider: String,
+    model: String,
 }
 
 /// 请求前的自动压缩：越过阈值（force=false）或溢出恢复（force=true）。
@@ -432,9 +434,6 @@ async fn compact_transaction(
         std::process::id(),
         COMPACTION_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let provider = host.model().provider().to_owned();
-    let model = host.model().config().model.clone();
-
     #[expect(
         clippy::let_underscore_must_use,
         reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
@@ -491,6 +490,9 @@ async fn compact_transaction(
                 ));
             }
         };
+    // 摘要事件记实际发请求的 provider/model：指定了别的压缩模型时不能记成对话模型。
+    let provider = summary.provider.clone();
+    let model = summary.model.clone();
     let raw_output = summary.raw_output.clone();
     let summary_blocks = summary.summary.clone();
     let usage = summary.usage.clone();
@@ -1024,6 +1026,8 @@ async fn summarize(
     // 摘要请求跟这段对话当前的模型/档（同一前缀、共用缓存）；设置指定了别的就用它。
     let specified = compaction_model(host)?;
     let summary_model = specified.as_ref().unwrap_or(host.model());
+    let (_, actual_effort) = summary_model.effort_state();
+    host.compaction_request_started(&summary_model.current_model(), &actual_effort);
     let mut stream = summary_model
         .stream_with_max_tokens(&input, &tool_request, &cancel, Some(max_tokens))
         .await?;
@@ -1066,6 +1070,8 @@ async fn summarize(
         raw_output: vec![block.clone()],
         summary: vec![block],
         usage,
+        provider: summary_model.provider().to_owned(),
+        model: summary_model.current_model(),
     })
 }
 

@@ -52,6 +52,48 @@ pub struct DescribeImage {
     pub prompt: Option<String>,
 }
 
+/// 一次看图请求的结果：文字、实际用的连接/模型/档，以及厂商报的用量。
+#[derive(Debug, Clone)]
+pub struct DescribeOutcome {
+    pub text: String,
+    pub connection: String,
+    pub model: String,
+    pub effort: String,
+    #[allow(dead_code)]
+    pub usage: Option<model::Usage>,
+}
+
+impl DescribeOutcome {
+    pub(crate) fn from_text(
+        text: String,
+        connection: impl Into<String>,
+        model: impl Into<String>,
+        effort: impl Into<String>,
+    ) -> Self {
+        Self {
+            text,
+            connection: connection.into(),
+            model: model.into(),
+            effort: effort.into(),
+            usage: None,
+        }
+    }
+}
+
+/// 发消息前准备旁注的结果：旁注本身 + 这次真的调了看图模型的用量。
+pub struct VisionPrepare {
+    pub notes: BTreeMap<String, String>,
+    pub usages: Vec<DescribeOutcome>,
+}
+
+impl std::ops::Deref for VisionPrepare {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.notes
+    }
+}
+
 /// 一条看图后端的抽象；生产走 Keyring + model crate，测试可注入假实现。
 pub trait Describer: Send + Sync {
     fn describe<'a>(
@@ -59,7 +101,7 @@ pub trait Describer: Send + Sync {
         row: &'a vision::VisionModelRef,
         image: &'a DescribeImage,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<DescribeOutcome, DescribeFailure>> + Send + 'a>,
     >;
 }
 
@@ -105,10 +147,10 @@ struct TestDescriber;
 impl Describer for TestDescriber {
     fn describe<'a>(
         &'a self,
-        _row: &'a vision::VisionModelRef,
+        row: &'a vision::VisionModelRef,
         _image: &'a DescribeImage,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<DescribeOutcome, DescribeFailure>> + Send + 'a>,
     > {
         Box::pin(async move {
             let outcome = {
@@ -120,7 +162,12 @@ impl Describer for TestDescriber {
                 }
             };
             match outcome {
-                TestVisionOutcome::Normal(text) => Ok(text),
+                TestVisionOutcome::Normal(text) => Ok(DescribeOutcome::from_text(
+                    text,
+                    row.connection.clone(),
+                    row.model.clone(),
+                    row.effort_or_default(),
+                )),
                 TestVisionOutcome::RateLimited(retry_after_ms) => {
                     Err(DescribeFailure::RateLimited { retry_after_ms })
                 }
@@ -209,15 +256,18 @@ impl VisionRuntime {
         image: &DescribeImage,
     ) -> Result<u64, DescribeFailure> {
         let started = std::time::Instant::now();
-        let text = self.describer.describe(row, image).await?;
-        if text.trim().is_empty() {
+        let outcome = self.describer.describe(row, image).await?;
+        if outcome.text.trim().is_empty() {
             return Err(DescribeFailure::Other("看图模型没有返回文字".to_owned()));
         }
         Ok(started.elapsed().as_millis() as u64)
     }
 
     /// 显式看图：按设置链试一次，不写会话旁注（工具调用用）。
-    pub async fn describe_now(&self, image: &DescribeImage) -> Result<String, DescribeFailure> {
+    pub async fn describe_now(
+        &self,
+        image: &DescribeImage,
+    ) -> Result<DescribeOutcome, DescribeFailure> {
         let settings = crate::settings::load(&self.data_dir).vision;
         if settings.models.is_empty() {
             return Err(DescribeFailure::Other("没有填看图模型".to_owned()));
@@ -229,7 +279,11 @@ impl VisionRuntime {
                 continue;
             }
             match self.describer.describe(row, image).await {
-                Ok(text) if !text.trim().is_empty() => return Ok(text.trim().to_owned()),
+                Ok(outcome) if !outcome.text.trim().is_empty() => {
+                    let mut outcome = outcome;
+                    outcome.text = outcome.text.trim().to_owned();
+                    return Ok(outcome);
+                }
                 Ok(_) => last = DescribeFailure::Other("看图模型没有返回文字".to_owned()),
                 Err(failure) => {
                     self.cool(row, &failure);
@@ -248,7 +302,7 @@ impl VisionRuntime {
         session_id: &str,
         message: &UserMessage,
         main_supports_images: bool,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Option<VisionPrepare> {
         if main_supports_images {
             return None;
         }
@@ -264,6 +318,7 @@ impl VisionRuntime {
             }
         }
         let mut wrote_any = false;
+        let mut usages = Vec::new();
         if !missing.is_empty() {
             for id in &missing {
                 let Some(image) = self.load_image(id, message) else {
@@ -297,8 +352,8 @@ impl VisionRuntime {
                         continue;
                     }
                     match self.describer.describe(row, &image).await {
-                        Ok(text) if !text.trim().is_empty() => {
-                            described = Some((row.clone(), text.trim().to_owned()));
+                        Ok(outcome) if !outcome.text.trim().is_empty() => {
+                            described = Some(outcome);
                             break;
                         }
                         Ok(_) => {}
@@ -308,15 +363,19 @@ impl VisionRuntime {
                     }
                 }
                 match described {
-                    Some((row, description)) => {
+                    Some(outcome) => {
+                        let description = outcome.text.trim().to_owned();
                         let global = GlobalNotes::new(&self.data_dir);
                         drop(global.write_if_absent(&GlobalNote {
                             attachment_id: id.clone(),
                             description: description.clone(),
-                            model: format!("{}/{}", row.connection, row.model),
+                            model: format!("{}/{}", outcome.connection, outcome.model),
                             confidence_milli: None,
                             created_at: Self::now_ms(),
                         }));
+                        if outcome.usage.is_some() {
+                            usages.push(outcome);
+                        }
                         let text = vision::described_now_text(&image.name, &description);
                         wrote_any |= notes
                             .write_text(id, NoteKind::Described, text)
@@ -337,7 +396,7 @@ impl VisionRuntime {
         for (id, note) in notes.notes() {
             map.insert(id.clone(), note.text.clone());
         }
-        Some(map)
+        Some(VisionPrepare { notes: map, usages })
     }
 
     fn load_image(&self, attachment_id: &str, message: &UserMessage) -> Option<DescribeImage> {
@@ -381,7 +440,7 @@ impl Describer for KeyringDescriber {
         row: &'a vision::VisionModelRef,
         image: &'a DescribeImage,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<DescribeOutcome, DescribeFailure>> + Send + 'a>,
     > {
         Box::pin(async move {
             // 每一条按自己的档和输出上限发；缺省 low / 1024。设置每次描述前重读。
@@ -402,6 +461,30 @@ impl Describer for KeyringDescriber {
             // 链上只放能看图的模型（写入时校验过）：这一条就是要把图发出去，
             // 不按目录里可能还没收录的输入模态把图悄悄换成「看不了」的文字。
             resolved.config.supports_images = true;
+            // 运维日志写用途和实际用的连接/模型/档（D220）；每一次后端尝试一条。
+            let _ = monitor::emit_ops(
+                "aios.background.vision",
+                monitor::Severity::Info,
+                vec![
+                    (
+                        "aios.background.purpose".to_owned(),
+                        serde_json::json!("vision"),
+                    ),
+                    (
+                        "aios.model.connection".to_owned(),
+                        serde_json::json!(resolved.connection.clone()),
+                    ),
+                    (
+                        "aios.model.model".to_owned(),
+                        serde_json::json!(resolved.model.clone()),
+                    ),
+                    (
+                        "gen_ai.request.reasoning_effort".to_owned(),
+                        serde_json::json!(resolved.effort.clone()),
+                    ),
+                ],
+                serde_json::json!({"cause": "一次看图", "result": "用途 vision；模型和档按看图链这一条"}),
+            );
             let client = resolved.client().map_err(DescribeFailure::Other)?;
             let image_block = ContentBlock::Image {
                 attachment_id: image.attachment_id.clone(),
@@ -430,9 +513,15 @@ impl Describer for KeyringDescriber {
                 .await
                 .map_err(classify_model_error)?;
             let mut text = String::new();
+            let mut usage: Option<model::Usage> = None;
             while let Some(chunk) = stream.next().await {
                 match chunk {
                     Ok(StreamChunk::TextDelta { text: delta, .. }) => text.push_str(&delta),
+                    Ok(StreamChunk::Usage { usage: reported }) => {
+                        if !reported.is_empty() {
+                            usage = Some(reported);
+                        }
+                    }
                     Ok(_) => {}
                     Err(error) => return Err(classify_model_error(error)),
                 }
@@ -440,7 +529,13 @@ impl Describer for KeyringDescriber {
             if text.trim().is_empty() {
                 return Err(DescribeFailure::Other("看图模型没有返回文字".to_owned()));
             }
-            Ok(text)
+            Ok(DescribeOutcome {
+                text,
+                connection: resolved.connection.clone(),
+                model: resolved.model.clone(),
+                effort: resolved.effort.clone(),
+                usage,
+            })
         })
     }
 }
@@ -479,10 +574,10 @@ pub struct FixedDescriber {
 impl Describer for FixedDescriber {
     fn describe<'a>(
         &'a self,
-        _row: &'a vision::VisionModelRef,
+        row: &'a vision::VisionModelRef,
         _image: &'a DescribeImage,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+        Box<dyn std::future::Future<Output = Result<DescribeOutcome, DescribeFailure>> + Send + 'a>,
     > {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let result = self
@@ -490,7 +585,16 @@ impl Describer for FixedDescriber {
             .lock()
             .expect("fixed describer 锁被毒化")
             .clone();
-        Box::pin(async move { result })
+        Box::pin(async move {
+            result.map(|text| {
+                DescribeOutcome::from_text(
+                    text,
+                    row.connection.clone(),
+                    row.model.clone(),
+                    row.effort_or_default(),
+                )
+            })
+        })
     }
 }
 
@@ -748,10 +852,14 @@ mod tests {
     impl Describer for QueueDescriber {
         fn describe<'a>(
             &'a self,
-            _row: &'a vision::VisionModelRef,
+            row: &'a vision::VisionModelRef,
             _image: &'a DescribeImage,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+            Box<
+                dyn std::future::Future<Output = Result<DescribeOutcome, DescribeFailure>>
+                    + Send
+                    + 'a,
+            >,
         > {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let result = self
@@ -760,7 +868,16 @@ mod tests {
                 .expect("queue describer 锁被毒化")
                 .pop_front()
                 .unwrap_or(Err(DescribeFailure::Other("测试".to_owned())));
-            Box::pin(async move { result })
+            Box::pin(async move {
+                result.map(|text| {
+                    DescribeOutcome::from_text(
+                        text,
+                        row.connection.clone(),
+                        row.model.clone(),
+                        row.effort_or_default(),
+                    )
+                })
+            })
         }
     }
 

@@ -11,7 +11,7 @@ use crate::vision_runtime::DescribeImage;
 use serde_json::{Value, json};
 use tools::{Tool, ToolCall, ToolContext, ToolFailure, ToolFuture, ToolResult};
 
-use crate::vision_runtime::{DescribeFailure, VisionRuntime};
+use crate::vision_runtime::{DescribeFailure, DescribeOutcome, VisionRuntime};
 
 pub const SCREEN_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -254,6 +254,26 @@ impl VisionTools {
         json!({ "images": images, "imageAttachments": images, "attachments": cards })
     }
 
+    /// 工具结果里带这次看图请求的实际连接/模型/档和厂商报的用量；会话统计和监控
+    /// 从同一份 tool/result meta 读，不另记一份。
+    fn attach_vision_usage(meta: &mut Value, outcomes: &[DescribeOutcome]) {
+        let entries: Vec<Value> = outcomes
+            .iter()
+            .filter_map(|outcome| {
+                let usage = outcome.usage.as_ref()?;
+                Some(json!({
+                    "connection": outcome.connection,
+                    "model": outcome.model,
+                    "effort": outcome.effort,
+                    "usage": usage,
+                }))
+            })
+            .collect();
+        if !entries.is_empty() {
+            meta["visionUsage"] = Value::Array(entries);
+        }
+    }
+
     fn arg_string(args: &Value, key: &str) -> Result<String, ToolFailure> {
         args.get(key)
             .and_then(Value::as_str)
@@ -384,16 +404,14 @@ impl VisionTools {
             bytes,
             prompt: None,
         };
-        let text = self
+        let outcome = self
             .runtime
             .describe_now(&image)
             .await
             .map_err(Self::describe_failure)?;
-        Ok(ToolResult::success_with_meta(
-            &call.id,
-            text,
-            json!({ "attachmentId": id, "imageAttachments": [id] }),
-        ))
+        let mut meta = json!({ "attachmentId": id, "imageAttachments": [id] });
+        Self::attach_vision_usage(&mut meta, &[outcome.clone()]);
+        Ok(ToolResult::success_with_meta(&call.id, outcome.text, meta))
     }
 }
 
@@ -1223,10 +1241,15 @@ mod tests {
     impl crate::vision_runtime::Describer for QueueDescriber {
         fn describe<'a>(
             &'a self,
-            _row: &'a vision::VisionModelRef,
+            row: &'a vision::VisionModelRef,
             image: &'a crate::vision_runtime::DescribeImage,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::vision_runtime::DescribeOutcome, DescribeFailure>,
+                    > + Send
+                    + 'a,
+            >,
         > {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(prompt) = &image.prompt {
@@ -1243,7 +1266,15 @@ mod tests {
                     results.remove(0)
                 }
             };
-            Box::pin(async move { result })
+            Box::pin(async move {
+                result.map(|text| crate::vision_runtime::DescribeOutcome {
+                    text,
+                    connection: row.connection.clone(),
+                    model: row.model.clone(),
+                    effort: row.effort_or_default().to_owned(),
+                    usage: None,
+                })
+            })
         }
     }
 

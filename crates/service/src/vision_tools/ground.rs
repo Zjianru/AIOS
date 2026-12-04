@@ -21,6 +21,7 @@ impl VisionTools {
         let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
         let (width, height) = image.dimensions();
         // bbox 是调用方已经知道位置时的本机标注路径；没说位置就必须有看图链。
+        let mut outcomes = Vec::new();
         let bbox = if args.get("bbox").is_some() {
             Self::bbox_normalized(args)?
         } else {
@@ -36,20 +37,22 @@ impl VisionTools {
                 bytes: bytes.clone(),
                 prompt: Some(prompt),
             };
-            let text = self
+            let outcome = self
                 .runtime
                 .describe_now(&ask)
                 .await
                 .map_err(Self::describe_failure)?;
-            parse_bbox(&text).ok_or_else(|| {
+            let parsed = parse_bbox(&outcome.text).ok_or_else(|| {
                 ToolFailure::coded(
                     "VISION_GROUND_INVALID",
                     format!(
                         "看图模型没有给出可用方框。原始输出：{}",
-                        truncate_chars(&text, 500)
+                        truncate_chars(&outcome.text, 500)
                     ),
                 )
-            })?
+            })?;
+            outcomes.push(outcome);
+            parsed
         };
         let x = bbox[0] * i64::from(width) / 1000;
         let y = bbox[1] * i64::from(height) / 1000;
@@ -64,6 +67,7 @@ impl VisionTools {
         let meta = Self::image_meta(&[&annotated, &crop]);
         let mut meta = meta;
         meta["bbox"] = json!([x, y, w, h]);
+        Self::attach_vision_usage(&mut meta, &outcomes);
         if let Ok(mut last) = self.last_images.lock() {
             *last = vec![annotated.id.clone(), crop.id.clone()];
         }
@@ -111,22 +115,27 @@ impl VisionTools {
             bytes,
             prompt: Some(prompt),
         };
-        let mut raw = self
+        let mut outcomes = Vec::new();
+        let first = self
             .runtime
             .describe_now(&ask(prompt.clone(), bytes.clone()))
             .await
             .map_err(Self::describe_failure)?;
+        outcomes.push(first);
+        let mut raw = outcomes[0].text.clone();
         let mut elements =
             extract_json(&raw).and_then(|parsed| normalize_detect(&parsed, width, height));
         if elements.is_none() {
             let retry_prompt = format!(
                 "{prompt}\nYour previous answer was invalid or did not satisfy the exact elements/label/box schema. Respond with ONLY the complete JSON object, no prose, no fences."
             );
-            raw = self
+            let retry = self
                 .runtime
                 .describe_now(&ask(retry_prompt, bytes))
                 .await
                 .map_err(Self::describe_failure)?;
+            raw = retry.text.clone();
+            outcomes.push(retry);
             elements =
                 extract_json(&raw).and_then(|parsed| normalize_detect(&parsed, width, height));
         }
@@ -191,6 +200,7 @@ impl VisionTools {
             meta["attachments"] = images["attachments"].clone();
             meta["annotatedAttachmentId"] = json!(saved.id);
         }
+        Self::attach_vision_usage(&mut meta, &outcomes);
         Ok(ToolResult::success_with_meta(&call.id, text, meta))
     }
 }

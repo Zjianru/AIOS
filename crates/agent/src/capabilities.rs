@@ -140,6 +140,8 @@ pub(crate) trait LoopAccess: Send + Sync {
     fn compaction_model(&self) -> Result<Option<DeepSeek>, String> {
         Ok(None)
     }
+    /// 压缩请求发出去前报实际模型/档；默认不报（服务装配时覆盖）。
+    fn compaction_request_started(&self, _model: &str, _effort: &str) {}
     /// 压缩前记一笔的钩子；默认没有。
     fn pre_compaction(&self) -> Option<&crate::PreCompactionHook> {
         None
@@ -620,6 +622,7 @@ pub(crate) fn event_context(kind: &EventKind) -> Option<(u64, u64)> {
         | EventKind::JobRegistered { .. }
         | EventKind::JobSettled { .. }
         | EventKind::CompactionSummary { .. }
+        | EventKind::BackgroundUsage { .. }
         | EventKind::CompactionPrune { .. }
         | EventKind::SessionModel { .. }
         | EventKind::MemoryCard { .. }

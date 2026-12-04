@@ -167,30 +167,32 @@ pub(crate) fn snapshot(
             if run.started_at.saturating_mul(1000) < start {
                 continue;
             }
-            let connection = agg
-                .connections
-                .iter()
-                .find(|connection| {
-                    connection
-                        .models
-                        .as_ref()
-                        .is_some_and(|rows| rows.iter().any(|row| row.id == run.model))
-                })
-                .or_else(|| agg.connections.first());
-            let cost =
-                stats::dream_usage_cost(&run.usage_json, connection, &agg.catalog, &run.model);
-            if let Ok(usage) = serde_json::from_str::<Usage>(&run.usage_json) {
-                rings.tokens = rings
-                    .tokens
-                    .saturating_add(usage.input_tokens.unwrap_or(0))
-                    .saturating_add(usage.output_tokens.unwrap_or(0));
+            // 没有用量的 failed/running 行不装成 0：监控不出一行，记忆页仍显示这条记录。
+            let Ok(usage) = serde_json::from_str::<Usage>(&run.usage_json) else {
+                continue;
+            };
+            if usage.is_empty() {
+                continue;
             }
+            let cost = stats::dream_usage_cost_in(
+                &run.usage_json,
+                &agg.connections,
+                &agg.catalog,
+                &run.model,
+            );
+            rings.tokens = rings
+                .tokens
+                .saturating_add(usage.input_tokens.unwrap_or(0))
+                .saturating_add(usage.output_tokens.unwrap_or(0));
             match (rings.cost_usd, cost) {
                 (Some(left), Some(right)) => rings.cost_usd = Some(left + right),
                 (None, Some(right)) => rings.cost_usd = Some(right),
                 _ => {}
             }
-            rings.unpriced |= cost.is_none();
+            rings.unpriced |= cost.is_none() && has_usage(&usage);
+            // 用量页单列「做梦」：模型排行一行、每日组一组；不和任务/Kind 的行混。
+            agg.add_usage(&run.model, &usage, cost, &CostGroup::Personal, true);
+            agg.add_dream_day(tz, run.started_at.saturating_mul(1000) as u64, &usage, cost);
         }
     }
     // 按项目的环同理算「在忙」。
@@ -467,8 +469,38 @@ impl Agg {
                         _ => selection.model.clone(),
                     };
                     let cost = self.price(&round_connection, &model_name, usage);
-                    self.add_usage(&model_name, usage, cost, group);
+                    self.add_usage(&model_name, usage, cost, group, false);
                     self.add_day_usage(tz, event.time, usage, cost, group);
+                }
+                EventKind::CompactionSummary {
+                    model: compaction_model,
+                    usage: Some(usage),
+                    ..
+                } => {
+                    let cost = self.price(&round_connection, compaction_model, usage);
+                    self.add_usage(compaction_model, usage, cost, group, false);
+                    self.add_day_usage(tz, event.time, usage, cost, group);
+                }
+                EventKind::BackgroundUsage {
+                    connection,
+                    model,
+                    usage,
+                    ..
+                } => {
+                    let cost = self.price(connection, model, usage);
+                    self.add_usage(model, usage, cost, group, false);
+                    self.add_day_usage(tz, event.time, usage, cost, group);
+                }
+                EventKind::ToolResult {
+                    meta: Some(meta), ..
+                } => {
+                    // 看图工具的结果 meta 带这次请求的实际连接/模型/用量；和自动看图一样
+                    // 算进触发它的会话/任务。
+                    for (connection, model, usage) in stats::vision_usage_entries(meta) {
+                        let cost = self.price(&connection, &model, &usage);
+                        self.add_usage(&model, &usage, cost, group, false);
+                        self.add_day_usage(tz, event.time, &usage, cost, group);
+                    }
                 }
                 EventKind::ToolCall { name, .. } => {
                     add_tool(
@@ -552,6 +584,45 @@ impl Agg {
         day.groups.push(MonitorDayGroup {
             project_id: project,
             label,
+            is_dream: false,
+            usage_kind: None,
+            cost_usd: cost,
+            unpriced: u64::from(cost.is_none() && has_usage(usage)),
+        });
+    }
+
+    /// 做梦按每次记录的天落一根柱：单列一组「做梦」，同时计入当天合计一次。
+    fn add_dream_day(&mut self, tz: Tz, time: u64, usage: &Usage, cost: Option<f64>) {
+        let day = self.day_entry(tz, time);
+        day.requests += 1;
+        day.input_tokens += usage.input_tokens.unwrap_or(0);
+        day.output_tokens += usage.output_tokens.unwrap_or(0);
+        match (day.cost_usd, cost) {
+            (Some(left), Some(right)) => day.cost_usd = Some(left + right),
+            (None, Some(right)) => day.cost_usd = Some(right),
+            _ => {}
+        }
+        if cost.is_none() && has_usage(usage) {
+            day.unpriced += 1;
+        }
+        if let Some(item) = day
+            .groups
+            .iter_mut()
+            .find(|item| item.project_id.is_none() && item.is_dream)
+        {
+            item.unpriced += u64::from(cost.is_none() && has_usage(usage));
+            match (item.cost_usd, cost) {
+                (Some(left), Some(right)) => item.cost_usd = Some(left + right),
+                (None, Some(right)) => item.cost_usd = Some(right),
+                _ => {}
+            }
+            return;
+        }
+        day.groups.push(MonitorDayGroup {
+            project_id: None,
+            label: "做梦".to_owned(),
+            is_dream: true,
+            usage_kind: Some("dream".to_owned()),
             cost_usd: cost,
             unpriced: u64::from(cost.is_none() && has_usage(usage)),
         });
@@ -581,14 +652,22 @@ impl Agg {
         })
     }
 
-    fn add_usage(&mut self, key: &str, usage: &Usage, cost: Option<f64>, group: &CostGroup) {
+    fn add_usage(
+        &mut self,
+        key: &str,
+        usage: &Usage,
+        cost: Option<f64>,
+        group: &CostGroup,
+        is_dream: bool,
+    ) {
         let project_id = group.project_id().map(str::to_owned);
         let is_kind = matches!(group, CostGroup::Kind);
-        if let Some(row) = self
-            .models
-            .iter_mut()
-            .find(|row| row.key == key && row.project_id == project_id && row.is_kind == is_kind)
-        {
+        if let Some(row) = self.models.iter_mut().find(|row| {
+            row.key == key
+                && row.project_id == project_id
+                && row.is_kind == is_kind
+                && row.is_dream == is_dream
+        }) {
             row.requests += 1;
             row.input_tokens += usage.input_tokens.unwrap_or(0);
             row.output_tokens += usage.output_tokens.unwrap_or(0);
@@ -607,6 +686,8 @@ impl Agg {
             label: key.to_owned(),
             project_id,
             is_kind,
+            is_dream,
+            usage_kind: is_dream.then(|| "dream".to_owned()),
             requests: 1,
             input_tokens: usage.input_tokens.unwrap_or(0),
             output_tokens: usage.output_tokens.unwrap_or(0),
@@ -642,6 +723,8 @@ fn add_tool(
         label: key.to_owned(),
         project_id,
         is_kind,
+        is_dream: false,
+        usage_kind: None,
         requests: 1,
         input_tokens: 0,
         output_tokens: 0,
@@ -677,6 +760,8 @@ fn add_command(
         label: key.to_owned(),
         project_id,
         is_kind,
+        is_dream: false,
+        usage_kind: None,
         requests: 1,
         input_tokens: 0,
         output_tokens: 0,
@@ -734,8 +819,8 @@ pub(crate) fn task(
                 .as_ref()
                 .map(|conversation| conversation.as_str().to_owned()),
             requests,
-            input_tokens: sum_usage(&events, |usage| usage.input_tokens),
-            output_tokens: sum_usage(&events, |usage| usage.output_tokens),
+            input_tokens: attempt_stats.input_tokens,
+            output_tokens: attempt_stats.output_tokens,
             cost_usd: attempt_stats.cost_usd,
             unpriced: attempt_stats.unpriced,
         });
@@ -876,18 +961,6 @@ fn human_duration(ms: u64) -> String {
         let seconds = (ms % 60_000) / 1_000;
         format!("{minutes}分{seconds:02}秒")
     }
-}
-
-fn sum_usage(events: &[session::Event], pick: impl Fn(&Usage) -> Option<u64>) -> u64 {
-    events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::AssistantMessage {
-                usage: Some(usage), ..
-            } => pick(usage),
-            _ => None,
-        })
-        .sum()
 }
 
 fn has_usage(usage: &Usage) -> bool {
@@ -1132,6 +1205,99 @@ mod tests {
         assert!(snapshot.models.is_empty());
         assert_eq!(snapshot.running.seats, 3);
         assert!(snapshot.rings.cost_usd.is_none());
+    }
+
+    /// 做梦在监控里单列一行/一组，和当天合计/全站环只算一次。
+    #[test]
+    fn dream_usage_is_one_row_one_group_and_not_double_counted() {
+        let (data, _cwd, store) = temp_store();
+        let now = Utc::now().timestamp_millis();
+        let keyring = credentials::Keyring::open(data.path(), None).expect("keyring");
+        keyring
+            .save_connection(credentials::NewConnection {
+                id: "dream-conn".to_owned(),
+                name: "Dream".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                endpoint: "https://api.deepseek.com/anthropic".to_owned(),
+                api_key: "sk-test".to_owned(),
+                preset: Some("deepseek".to_owned()),
+                models: Some(vec![credentials::ModelRow {
+                    id: "deepseek-flash".to_owned(),
+                    name: None,
+                    context_window: None,
+                    max_tokens: None,
+                    price_input: Some(2.0),
+                    price_output: None,
+                    price_cache_read: None,
+                    price_cache_write: None,
+                    input: None,
+                    reasoning_kind: None,
+                    efforts: None,
+                    effort_table: None,
+                    overrides_by: Default::default(),
+                }]),
+                auth_header: None,
+            })
+            .expect("保存连接");
+        let memory = memory::MemoryStore::open(data.path().join("memory.sqlite")).expect("记忆库");
+        let run_id = "dream-cost";
+        memory
+            .write(
+                memory::types::WriteOp::DreamApply {
+                    run: memory::types::DreamRunInput {
+                        id: run_id.to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        started_at: now / 1000,
+                        ended_at: now / 1000,
+                        outcome: "done".to_owned(),
+                        report_json: serde_json::json!({"effort": "high"}).to_string(),
+                        usage_json: serde_json::json!({
+                            "inputTokens": 1_000_000u64,
+                            "outputTokens": 0u64,
+                        })
+                        .to_string(),
+                    },
+                    changes: Vec::new(),
+                },
+                &memory::types::WriteContext::dream(run_id),
+            )
+            .expect("写做梦记录");
+        let snapshot = snapshot(
+            &store,
+            data.path(),
+            MonitorRange::Month,
+            "UTC",
+            &HashMap::new(),
+            &[],
+            &HashMap::new(),
+            3,
+            &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
+        )
+        .unwrap();
+        let row = snapshot
+            .models
+            .iter()
+            .find(|row| row.is_dream)
+            .expect("模型排行里要有做梦一行");
+        assert_eq!(row.key, "deepseek-flash");
+        assert_eq!(row.usage_kind.as_deref(), Some("dream"));
+        assert_eq!(row.requests, 1);
+        assert!((row.cost_usd.unwrap() - 2.0).abs() < 1e-9, "{row:?}");
+        let day = snapshot
+            .days
+            .iter()
+            .find(|day| day.groups.iter().any(|group| group.is_dream))
+            .expect("每日柱里要有做梦一组");
+        let group = day.groups.iter().find(|group| group.is_dream).unwrap();
+        assert_eq!(group.label, "做梦");
+        assert_eq!(group.usage_kind.as_deref(), Some("dream"));
+        assert!((group.cost_usd.unwrap() - 2.0).abs() < 1e-9);
+        assert!((day.cost_usd.unwrap() - 2.0).abs() < 1e-9, "{day:?}");
+        assert!((snapshot.rings.cost_usd.unwrap() - 2.0).abs() < 1e-9);
+        // 只有做梦这一行/一组：行合计=当天合计=环，没有把同一笔再算一遍。
+        let row_total: f64 = snapshot.models.iter().filter_map(|row| row.cost_usd).sum();
+        assert!((row_total - snapshot.rings.cost_usd.unwrap()).abs() < 1e-9);
     }
 
     #[test]
@@ -2619,5 +2785,71 @@ mod t075_price_tests {
         );
         assert_eq!(agg.models[0].cost_usd, None);
         assert!(rings.unpriced);
+    }
+
+    /// 看图工具（vision_describe）的用量在 tool/result meta 里；监控也要把它算进
+    /// 触发的会话/任务，缺价只标 unpriced。
+    #[test]
+    fn vision_tool_meta_counts_in_the_monitor_rows_and_day() {
+        let mut agg = Agg {
+            connections: Vec::new(),
+            catalog: model::catalog::snapshot(),
+            models: Vec::new(),
+            tools: Vec::new(),
+            commands: Vec::new(),
+            tasks: Vec::new(),
+            anomalies: Vec::new(),
+            days: BTreeMap::new(),
+            project_labels: HashMap::new(),
+        };
+        let event = session::Event::new(
+            1,
+            1_000,
+            EventKind::ToolResult {
+                turn: 1,
+                step: 1,
+                message: model::Message::tool_result("call-vision", "ok", false),
+                error: None,
+                meta: Some(serde_json::json!({
+                    "visionUsage": [{
+                        "connection": "vision",
+                        "model": "vision-model",
+                        "effort": "low",
+                        "usage": {"inputTokens": 50, "outputTokens": 3}
+                    }]
+                })),
+            },
+        );
+        let selection = session::ModelSelection {
+            connection: "deepseek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            effort_wanted: "high".to_owned(),
+        };
+        agg.add_events(
+            &[event],
+            Some("task-1"),
+            &CostGroup::Personal,
+            &selection,
+            chrono_tz::UTC,
+            &mut MonitorRings::default(),
+        );
+        let row = agg
+            .models
+            .iter()
+            .find(|row| row.key == "vision-model")
+            .expect("看图模型要有一行");
+        assert_eq!(row.requests, 1);
+        assert_eq!(row.input_tokens, 50);
+        assert_eq!(row.output_tokens, 3);
+        assert!(row.cost_usd.is_none(), "没有连接价，不写 0");
+        assert!(row.unpriced);
+        let day = agg.days.values().next().expect("当天");
+        let group = day
+            .groups
+            .iter()
+            .find(|group| group.label == "个人")
+            .expect("个人组");
+        assert_eq!(group.unpriced, 1);
+        assert!(group.cost_usd.is_none());
     }
 }

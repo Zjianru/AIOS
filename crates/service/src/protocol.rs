@@ -2724,7 +2724,7 @@ pub struct MemoryDreamChangeView {
 }
 
 /// 一次做梦的记录（页面明细）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct MemoryDreamRunView {
     pub id: String,
     #[serde(rename = "startedAt")]
@@ -2734,13 +2734,22 @@ pub struct MemoryDreamRunView {
     pub outcome: String,
     pub error: String,
     pub model: String,
+    /// 这次做梦实际用的档；旧记录没有就空。
+    #[serde(default)]
+    pub effort: String,
+    /// 这次做梦的实际花费；没有用量或没有价格时 None，不补 0。
+    #[serde(rename = "costUsd", default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// 有用量但没价格（页面标未知）。
+    #[serde(default)]
+    pub unpriced: bool,
     #[serde(rename = "reportJson")]
     pub report_json: String,
     pub changes: Vec<MemoryDreamChangeView>,
 }
 
 /// 记忆页的做梦一节。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct MemoryDreamView {
     pub enabled: bool,
     pub permit: bool,
@@ -2756,7 +2765,7 @@ pub struct MemoryDreamView {
 }
 
 /// 记忆页读取的完整响应。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct MemoryReadResponse {
     pub version: u64,
     #[serde(rename = "aboutYou")]
@@ -3512,6 +3521,11 @@ pub struct SkillFileReadView {
 ///   background-models-update 写命令（只带要改的 compaction/dream，回同一份读面）；
 ///   看图每条的 VisionModelRefView 加 effort/maxTokens 和来源 effortSource/maxTokensSource。
 ///   只增可选字段，旧页忽略。
+///   70 内再追加后台花费与用量：MonitorUsageRow/MonitorDayGroup 加 isDream/
+///   usageKind（做梦在模型排行/每日组单列）；MemoryDreamRunView 加 effort/costUsd/unpriced
+///   （该次做梦的模型档和花费，和监控同源）；会话日志新增 background/usage 事件（看图自动
+///   描述的实际连接/模型/档/用量，会话统计从同一份日志读）；tool/result meta 加 visionUsage
+///   （看图工具用量）。只增可选字段/新事件，旧页忽略。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
@@ -3840,6 +3854,12 @@ pub struct MonitorUsageRow {
     /// 这一行是 Kind 对话（项目筛选要把它排除）。只增字段。
     #[serde(rename = "isKind", default)]
     pub is_kind: bool,
+    /// 这一行是做梦用量（模型排行里单独一行；旧行 false）。
+    #[serde(rename = "isDream", default)]
+    pub is_dream: bool,
+    /// 用量类。做梦行是 dream；旧行/普通行不写。
+    #[serde(rename = "usageKind", default, skip_serializing_if = "Option::is_none")]
+    pub usage_kind: Option<String>,
     pub requests: u64,
     #[serde(rename = "inputTokens")]
     pub input_tokens: u64,
@@ -3963,6 +3983,12 @@ pub struct MonitorDayGroup {
     #[serde(rename = "projectId", default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     pub label: String,
+    /// 这一组是做梦（每日柱/环单独一色）；旧组 false。
+    #[serde(rename = "isDream", default)]
+    pub is_dream: bool,
+    /// 用量类。做梦组是 dream；旧组/普通组不写。
+    #[serde(rename = "usageKind", default, skip_serializing_if = "Option::is_none")]
+    pub usage_kind: Option<String>,
     #[serde(rename = "costUsd", default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
     pub unpriced: u64,

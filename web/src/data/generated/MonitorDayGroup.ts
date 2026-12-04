@@ -4,4 +4,12 @@ export type MonitorDayGroup = {
 /**
  * 项目 id；个人和 Kind 对话为空，用 label 区分。
  */
-projectId?: string | null, label: string, costUsd?: number | null, unpriced: number, };
+projectId?: string | null, label: string,
+/**
+ * 这一组是做梦（每日柱/环单独一色）；旧组 false。
+ */
+isDream: boolean,
+/**
+ * 用量类。做梦组是 dream；旧组/普通组不写。
+ */
+usageKind?: string | null, costUsd?: number | null, unpriced: number, };

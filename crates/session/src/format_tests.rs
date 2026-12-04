@@ -643,6 +643,17 @@ fn all_event_kinds() -> Vec<EventKind> {
             turn: Some(1),
             error: None,
         },
+        EventKind::BackgroundUsage {
+            purpose: "vision".to_owned(),
+            connection: "vision".to_owned(),
+            model: "vision-model".to_owned(),
+            effort: Some("low".to_owned()),
+            usage: Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(2),
+                ..Usage::default()
+            },
+        },
         EventKind::LlmRetry {
             retry_id: RetryId::from("retry-1"),
             turn: 1,
@@ -741,6 +752,7 @@ fn every_variant_is_named(kind: &EventKind) {
         | EventKind::CompactionStart { .. }
         | EventKind::CompactionSummary { .. }
         | EventKind::CompactionEnd { .. }
+        | EventKind::BackgroundUsage { .. }
         | EventKind::SessionModel { .. }
         | EventKind::CardDecision { .. }
         | EventKind::ConversationRewound { .. }
@@ -757,7 +769,7 @@ fn event_kind_serde_tag_matches_type_name() {
     for kind in &kinds {
         every_variant_is_named(kind);
     }
-    assert_eq!(kinds.len(), 28, "all_event_kinds 要覆盖全部变体");
+    assert_eq!(kinds.len(), 29, "all_event_kinds 要覆盖全部变体");
     for kind in kinds {
         let value = serde_json::to_value(&kind).expect("事件序列化");
         assert_eq!(
@@ -1293,7 +1305,7 @@ fn conversation_rewound_roundtrips_and_is_the_only_range_source() {
     let wire = serde_json::to_value(rewound).unwrap();
     assert_eq!(wire["type"], "conversation/rewound");
     assert_eq!(wire["surfaceOp"]["op"], "replace");
-    assert_eq!(crate::FORMAT_VERSION, 21);
+    assert_eq!(crate::FORMAT_VERSION, 22);
 }
 
 /// 旧日志的上下文只有八块总数；新日志多带逐项和预算字段，两边都能读回。

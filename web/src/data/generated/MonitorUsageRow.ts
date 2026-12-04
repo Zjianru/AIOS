@@ -11,7 +11,15 @@ projectId?: string | null,
 /**
  * 这一行是 Kind 对话（项目筛选要把它排除）。只增字段。
  */
-isKind: boolean, requests: number, inputTokens: number, outputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, costUsd?: number | null, unpriced: boolean,
+isKind: boolean,
+/**
+ * 这一行是做梦用量（模型排行里单独一行；旧行 false）。
+ */
+isDream: boolean,
+/**
+ * 用量类。做梦行是 dream；旧行/普通行不写。
+ */
+usageKind?: string | null, requests: number, inputTokens: number, outputTokens: number, cacheReadTokens: number, cacheWriteTokens: number, costUsd?: number | null, unpriced: boolean,
 /**
  * 工具行「最近一次」：最后一次工具调用的 unix 毫秒；只有工具行有，没采到就不写。
  */

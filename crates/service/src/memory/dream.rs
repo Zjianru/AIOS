@@ -491,29 +491,6 @@ impl DreamRuntime {
         let settings = store.dream_settings().map_err(|error| error.to_string())?;
         // 每次跑都重读后台设置和 Kind 现在的选择，不缓存上一次的选择。
         let choice = self.choice();
-        monitor::emit_ops(
-            "aios.background.dream",
-            monitor::Severity::Info,
-            vec![
-                (
-                    "aios.background.purpose".to_owned(),
-                    serde_json::json!("dream"),
-                ),
-                (
-                    "aios.model.connection".to_owned(),
-                    serde_json::json!(choice.connection.clone().unwrap_or_default()),
-                ),
-                (
-                    "aios.model.model".to_owned(),
-                    serde_json::json!(choice.model.clone()),
-                ),
-                (
-                    "gen_ai.request.reasoning_effort".to_owned(),
-                    serde_json::json!(choice.effort.clone().unwrap_or_default()),
-                ),
-            ],
-            json!({"cause": "一次做梦", "result": "用途 dream；模型和档照后台设置"}),
-        );
         let root_events = self.root_events();
         let max_seq = self.root_events().last().map_or(0, |event| event.seq);
         let now = store.now();
@@ -551,7 +528,7 @@ impl DreamRuntime {
             .await;
         let ended = store.now();
         match result {
-            Ok((session_id, usage_json)) => {
+            Ok((session_id, usage_json, effort)) => {
                 let changes = store
                     .dream_changes(&run_id)
                     .map_err(|error| error.to_string())?;
@@ -563,7 +540,7 @@ impl DreamRuntime {
                     "max_seq": max_seq,
                     "purpose": "dream",
                     "model": choice.model.clone(),
-                    "effort": choice.effort.clone(),
+                    "effort": effort,
                 })
                 .to_string();
                 store
@@ -678,15 +655,16 @@ impl DreamRuntime {
         root_events: &[session::Event],
         settings: &memory::types::DreamSettings,
         choice: &DreamChoice,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, String, String), String> {
         // 指定了连接/模型就按指定的构造；任何一步用不了都返回原因（失败卡写它），不换回 Kind。
-        let (model_config, credentials, agent_config) = match choice.mode {
+        let (model_config, credentials, agent_config, actual_connection) = match choice.mode {
             crate::settings::BackgroundMode::Follow => {
                 let (model_config, credentials, _) = self.resolve_model()?;
                 (
                     model_config,
                     credentials,
                     self.dream_agent_config(choice.connection.as_deref()),
+                    choice.connection.clone().unwrap_or_default(),
                 )
             }
             crate::settings::BackgroundMode::Model => {
@@ -700,12 +678,43 @@ impl DreamRuntime {
                     None,
                 )?;
                 let config = self.dream_agent_config(Some(&resolved.connection));
-                (resolved.config, Some(resolved.credentials), config)
+                (
+                    resolved.config,
+                    Some(resolved.credentials),
+                    config,
+                    resolved.connection,
+                )
             }
         };
         let Some(credentials) = credentials else {
             return Err("没有可用的凭证".to_owned());
         };
+        // 运维日志写用途和实际会用的连接/模型/档（D220）：解析后才知道缺省档，所以放在这里。
+        let actual_model = model_config.model.clone();
+        let actual_effort = model_config.effort.as_str().to_owned();
+        monitor::emit_ops(
+            "aios.background.dream",
+            monitor::Severity::Info,
+            vec![
+                (
+                    "aios.background.purpose".to_owned(),
+                    serde_json::json!("dream"),
+                ),
+                (
+                    "aios.model.connection".to_owned(),
+                    serde_json::json!(actual_connection),
+                ),
+                (
+                    "aios.model.model".to_owned(),
+                    serde_json::json!(actual_model),
+                ),
+                (
+                    "gen_ai.request.reasoning_effort".to_owned(),
+                    serde_json::json!(actual_effort),
+                ),
+            ],
+            json!({"cause": "一次做梦", "result": "用途 dream；模型和档按这次实际解析"}),
+        );
         let invalid_exhausted = Arc::new(AtomicBool::new(false));
         let extra_tools = self.dream_tools(run_id, settings, Arc::clone(&invalid_exhausted));
         let agent = agent::Agent::open(agent::AgentOpenOptions {
@@ -755,7 +764,7 @@ impl DreamRuntime {
         if invalid_exhausted.load(Ordering::SeqCst) {
             return Err("做梦改动连续 3 次没过校验，保留上一版".to_owned());
         }
-        Ok((session_id, usage_json))
+        Ok((session_id, usage_json, actual_effort))
     }
 
     fn dream_tools(
@@ -835,6 +844,8 @@ fn message_text(message: &model::Message) -> String {
 fn sum_usage(events: &[session::Event]) -> String {
     let mut input = 0u64;
     let mut output = 0u64;
+    let mut cache_read = 0u64;
+    let mut cache_write = 0u64;
     for event in events {
         if let session::EventKind::AssistantMessage {
             usage: Some(usage), ..
@@ -842,9 +853,18 @@ fn sum_usage(events: &[session::Event]) -> String {
         {
             input = input.saturating_add(usage.input_tokens.unwrap_or(0));
             output = output.saturating_add(usage.output_tokens.unwrap_or(0));
+            cache_read = cache_read.saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
+            cache_write =
+                cache_write.saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
         }
     }
-    json!({"inputTokens": input, "outputTokens": output}).to_string()
+    json!({
+        "inputTokens": input,
+        "outputTokens": output,
+        "cacheReadTokens": cache_read,
+        "cacheWriteTokens": cache_write,
+    })
+    .to_string()
 }
 
 fn turn_failure(events: &[session::Event]) -> Option<String> {

@@ -55,10 +55,13 @@ use crate::SessionId;
 /// 旧日志原样读，旧版本读不了带新字段的日志，按 spec 升版本）。
 /// v20：新增 conversation/rewound 会话事件（外壳 surfaceOp replace 圈恢复区间）与
 /// File 块的 mime 可选字段；旧日志原样读，旧版本读不了新事件，按 spec 升版本、旧版本仍拒绝。
-pub const FORMAT_VERSION: u64 = 21;
+/// v21：conversation/rewound 进日志。
+/// v22：新增 background/usage（看图自动描述的实际连接/模型/档/用量，D220）；
+/// 旧日志原样读，旧版本读不了新事件，按 spec 升版本、旧版本仍拒绝（不迁移）。
+pub const FORMAT_VERSION: u64 = 22;
 
-/// 读取器最早能读的版本。14–20 版日志原样读、续写时 header 留原版本；
-/// 13 及以下、21 及以上拒绝（文件一字不改）。
+/// 读取器最早能读的版本。14–22 版日志原样读、续写时 header 留原版本；
+/// 13 及以下、23 及以上拒绝（文件一字不改）。
 pub const MIN_READ_VERSION: u64 = 14;
 
 /// JSONL 第一行的会话 header。
@@ -620,6 +623,20 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<ContextParts>,
     },
+    /// 一次后台调用（D220）：看图自动描述这类没有自己会话的请求，
+    /// 把实际用量记在触发它的会话里，会话统计/任务卡从同一份日志读。
+    /// 压缩有自己的 compaction/summary；做梦没有触发会话，记在 dream_run。
+    #[serde(rename = "background/usage")]
+    BackgroundUsage {
+        /// 用途：vision（压缩/做梦各有自己的记录）。
+        purpose: String,
+        /// 实际请求用的连接 id。
+        connection: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        usage: Usage,
+    },
     /// 一次压缩结束；error 为 Some 表示失败（日志仍只追加；DSH compaction/end）。
     #[serde(rename = "compaction/end")]
     CompactionEnd {
@@ -782,6 +799,7 @@ impl EventKind {
             Self::CompactionStart { .. } => "compaction/start",
             Self::CompactionSummary { .. } => "compaction/summary",
             Self::CompactionEnd { .. } => "compaction/end",
+            Self::BackgroundUsage { .. } => "background/usage",
             Self::JobRegistered { .. } => "job/registered",
             Self::JobSettled { .. } => "job/settled",
             Self::SessionModel { .. } => "session/model",
