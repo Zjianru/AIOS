@@ -1453,6 +1453,17 @@ mod tests {
     }
 
     #[test]
+    fn dream_without_a_choice_uses_the_connection_the_factory_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let factory: ModelFactory = Arc::new(|_selection| {
+            Ok(("custom".to_owned(), model::DeepSeekConfig::default(), None))
+        });
+        let runtime = runtime_for(dir.path(), None, Some(factory));
+        let (connection, _, _, _) = runtime.resolve_model().expect("工厂返回连接");
+        assert_eq!(connection, "custom");
+    }
+
+    #[test]
     fn dream_without_a_factory_uses_the_durable_selection_connection() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = runtime_for(
