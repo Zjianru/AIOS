@@ -88,6 +88,7 @@ mod release_legacy_env_tests {
 pub mod aios_query;
 pub(crate) mod appointments;
 mod backend_chain;
+mod background_models;
 pub(crate) mod calendar_trigger;
 mod cards;
 mod compact_card;
@@ -104,6 +105,7 @@ mod input;
 pub mod installer;
 pub(crate) mod kind_output;
 mod ledger;
+mod model_access;
 pub mod model_events;
 mod office_preview;
 mod ops_state;

@@ -148,6 +148,7 @@ async fn accepts_valid_non_default_values() {
         absolute_paths_only: false,
         compaction_profile: agent::CompactionProfile::Thin,
         compaction_fixed_block: None,
+        compaction_model: None,
         plugin_switches: None,
         model_resolver: None,
         max_parallel_tool_calls: 2,

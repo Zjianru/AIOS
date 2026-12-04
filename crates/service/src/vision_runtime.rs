@@ -369,36 +369,24 @@ impl Describer for KeyringDescriber {
         Box<dyn std::future::Future<Output = Result<String, DescribeFailure>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let keyring = Arc::new(
-                credentials::Keyring::open(&self.data_dir, self.identity.as_deref())
-                    .map_err(|error| DescribeFailure::Other(error.to_string()))?,
-            );
-            let view = keyring.view();
-            let connection = view
-                .connections
-                .into_iter()
-                .find(|connection| connection.id == row.connection)
-                .ok_or_else(|| DescribeFailure::Other("连接不存在".to_owned()))?;
-            let source = Arc::new(ServiceCredentialSource {
-                keyring,
-                connection: row.connection.clone(),
-                data_dir: self.data_dir.clone(),
-            });
-            let config = model::DeepSeekConfig {
-                provider: model::catalog::provider_id_for_connection(
-                    &connection.preset,
-                    &connection.endpoint,
-                ),
-                base_url: connection.endpoint.clone(),
-                model: row.model.clone(),
-                max_tokens: 1024,
-                context_window: 128_000,
-                effort: model::Effort::new("low"),
-                tool_update: None,
-                supports_images: true,
-            };
-            let client = model::DeepSeek::with_credentials(config, source)
-                .map_err(|error| DescribeFailure::Other(error.to_string()))?;
+            // 每一条按自己的档和输出上限发；缺省 low / 1024。设置每次描述前重读。
+            let max_tokens = row.max_tokens_or_default();
+            let max_tokens = u32::try_from(max_tokens)
+                .map_err(|_| DescribeFailure::Other("看图的输出上限太大".to_owned()))?;
+            let mut resolved = crate::model_access::resolve_background_model(
+                &self.data_dir,
+                self.identity.as_deref(),
+                &crate::model_settings_cache::ModelSettingsCache::new(),
+                &row.connection,
+                &row.model,
+                Some(row.effort_or_default()),
+                Some(max_tokens),
+            )
+            .map_err(DescribeFailure::Other)?;
+            // 链上只放能看图的模型（写入时校验过）：这一条就是要把图发出去，
+            // 不按目录里可能还没收录的输入模态把图悄悄换成「看不了」的文字。
+            resolved.config.supports_images = true;
+            let client = resolved.client().map_err(DescribeFailure::Other)?;
             let image_block = ContentBlock::Image {
                 attachment_id: image.attachment_id.clone(),
                 name: image.name.clone(),
@@ -417,7 +405,12 @@ impl Describer for KeyringDescriber {
                 Arc::new(tokio::sync::Notify::new()),
             );
             let mut stream = client
-                .stream(&[message], &model::ToolRequest::default(), &cancel)
+                .stream_with_max_tokens(
+                    &[message],
+                    &model::ToolRequest::default(),
+                    &cancel,
+                    Some(max_tokens),
+                )
                 .await
                 .map_err(classify_model_error)?;
             let mut text = String::new();
@@ -456,46 +449,6 @@ fn classify_model_error(error: model::ModelError) -> DescribeFailure {
             }
         }
         _ => DescribeFailure::Other(error.message),
-    }
-}
-
-struct ServiceCredentialSource {
-    keyring: Arc<credentials::Keyring>,
-    connection: String,
-    data_dir: PathBuf,
-}
-
-impl model::CredentialSource for ServiceCredentialSource {
-    fn admit(&self, model: &str) -> Result<(), model::ModelError> {
-        crate::disabled::admit(&self.data_dir, &self.connection, model)
-    }
-
-    fn issue(
-        &self,
-        purpose: &str,
-        context: &model::CredentialContext,
-    ) -> Result<String, model::ModelError> {
-        let issued = self
-            .keyring
-            .issue(
-                &self.connection,
-                purpose,
-                context.run.as_deref(),
-                context.turn,
-            )
-            .map_err(|error| {
-                model::ModelError::new(model::ErrorCode::MissingCredential, error.to_string())
-            })?;
-        Ok(issued.into_secret())
-    }
-
-    fn auth_header(&self) -> Option<String> {
-        self.keyring
-            .view()
-            .connections
-            .into_iter()
-            .find(|connection| connection.id == self.connection)
-            .and_then(|connection| connection.auth_header)
     }
 }
 
@@ -557,6 +510,7 @@ mod tests {
             vec![vision::VisionModelRef {
                 connection: "main".to_owned(),
                 model: "vision-model".to_owned(),
+                ..Default::default()
             }],
         );
         let id = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
@@ -623,6 +577,7 @@ mod tests {
             vec![vision::VisionModelRef {
                 connection: "main".to_owned(),
                 model: "vision-model".to_owned(),
+                ..Default::default()
             }],
         );
         let describer = fixed(Ok("一张收据截图".to_owned()));
@@ -692,6 +647,7 @@ mod tests {
         settings.vision.models.push(vision::VisionModelRef {
             connection: "main".to_owned(),
             model: "vision-model".to_owned(),
+            ..Default::default()
         });
         crate::settings::save(dir.path(), &settings).unwrap();
         let describer = fixed(Ok("一张红色按钮的截图".to_owned()));
@@ -742,6 +698,7 @@ mod tests {
         settings.vision.models.push(vision::VisionModelRef {
             connection: "main".to_owned(),
             model: "vision-model".to_owned(),
+            ..Default::default()
         });
         crate::settings::save(dir.path(), &settings).unwrap();
         let runtime = VisionRuntime::with_describer(
@@ -833,6 +790,7 @@ mod tests {
             vec![vision::VisionModelRef {
                 connection: "a".to_owned(),
                 model: "m1".to_owned(),
+                ..Default::default()
             }],
         );
         let describer = queue(vec![Err(DescribeFailure::RateLimited {
@@ -848,6 +806,7 @@ mod tests {
         let row = vision::VisionModelRef {
             connection: "a".to_owned(),
             model: "m1".to_owned(),
+            ..Default::default()
         };
         let now = VisionRuntime::now_ms();
         let until = runtime
@@ -882,6 +841,7 @@ mod tests {
             vec![vision::VisionModelRef {
                 connection: "a".to_owned(),
                 model: "m1".to_owned(),
+                ..Default::default()
             }],
         );
         let describer = queue(vec![Err(DescribeFailure::Auth)]);
@@ -898,6 +858,7 @@ mod tests {
         let row = vision::VisionModelRef {
             connection: "a".to_owned(),
             model: "m1".to_owned(),
+            ..Default::default()
         };
         let now = VisionRuntime::now_ms();
         let until = runtime
@@ -937,10 +898,12 @@ mod tests {
                 vision::VisionModelRef {
                     connection: "a".to_owned(),
                     model: "m1".to_owned(),
+                    ..Default::default()
                 },
                 vision::VisionModelRef {
                     connection: "b".to_owned(),
                     model: "m2".to_owned(),
+                    ..Default::default()
                 },
             ],
         );
@@ -983,6 +946,7 @@ mod tests {
             vec![vision::VisionModelRef {
                 connection: "a".to_owned(),
                 model: "m1".to_owned(),
+                ..Default::default()
             }],
         );
         let describer = queue(vec![Err(DescribeFailure::Other("测试".to_owned()))]);
@@ -1010,6 +974,7 @@ mod tests {
             vec![vision::VisionModelRef {
                 connection: "a".to_owned(),
                 model: "m1".to_owned(),
+                ..Default::default()
             }],
         );
         let describer = queue(vec![Err(DescribeFailure::RateLimited {
@@ -1045,6 +1010,7 @@ mod tests {
         let row = vision::VisionModelRef {
             connection: "a".to_owned(),
             model: "m1".to_owned(),
+            ..Default::default()
         };
         let now = VisionRuntime::now_ms();
         let until = runtime
@@ -1065,6 +1031,7 @@ mod tests {
         let row = vision::VisionModelRef {
             connection: "a".to_owned(),
             model: "m1".to_owned(),
+            ..Default::default()
         };
         let runtime = VisionRuntime::with_describer(
             dir.path().to_path_buf(),

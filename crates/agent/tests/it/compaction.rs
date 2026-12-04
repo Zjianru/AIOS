@@ -116,7 +116,7 @@ async fn setup_with_model(
 }
 
 #[tokio::test]
-async fn summary_uses_model_default_effort_not_wanted() {
+async fn summary_uses_the_conversation_model_and_effort_with_the_same_prefix() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -154,19 +154,32 @@ async fn summary_uses_model_default_effort_not_wanted() {
         .unwrap();
     wait_idle(&harness.agent, 60).await;
     let requests = server.received_requests().await.unwrap();
-    let summary = requests
+    let bodies: Vec<serde_json::Value> = requests
         .iter()
-        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
-        .find(|body| body.contains("compaction engine"))
+        .map(|request| {
+            serde_json::from_slice(&request.body).unwrap_or_else(|error| {
+                panic!(
+                    "请求不是 JSON：{error}：{}",
+                    String::from_utf8_lossy(&request.body)
+                )
+            })
+        })
+        .collect();
+    let summary = bodies
+        .iter()
+        .find(|body| body.to_string().contains("compaction engine"))
         .expect("应有一次摘要请求");
-    let value: serde_json::Value = serde_json::from_str(&summary).expect("摘要请求 JSON");
-    // 借来的 M3.1-Flash 在目录里是 effort 五档，默认 medium；用户要 none，摘要必须按
-    // 默认 medium 发 enabled + budget 10000，不是用户要的 none。
+    // 本轮真正的对话请求：压缩之后发的那一次（请求顺序：第一轮、摘要、第二轮）。
+    let conversation = bodies.last().expect("第二轮请求");
+    // 摘要和对话这一轮同一个模型、同一份系统提示和工具定义；档也按用户要的 none 发。
+    assert_eq!(summary["model"], conversation["model"]);
+    assert_eq!(summary["system"], conversation["system"]);
+    assert_eq!(summary["tools"], conversation["tools"]);
+    assert_eq!(summary["thinking"], conversation["thinking"]);
     assert_eq!(
-        value["thinking"]["type"], "enabled",
-        "摘要请求用模型 DefaultEffort（medium），不是用户要的 none：{summary}"
+        summary["thinking"]["type"], "disabled",
+        "摘要请求跟对话这一轮的 none 档，不再换成模型默认档：{summary}"
     );
-    assert_eq!(value["thinking"]["budget_tokens"], 10_000);
 }
 
 #[tokio::test]

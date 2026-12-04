@@ -108,15 +108,6 @@ impl DeepSeek {
         })
     }
 
-    /// 这个模型的 DefaultEffort（压缩摘要用）。
-    pub fn default_effort(&self) -> Effort {
-        Effort::new(default_effort_for(
-            &self.config.provider,
-            &self.config.base_url,
-            &self.config.model,
-        ))
-    }
-
     /// 同一连接/模型换一个要的档（压缩摘要用；不改原实例）。
     /// 克隆不继承运行时冻结的档（压缩摘要用 config.effort）。
     pub fn with_effort(&self, effort: Effort) -> Self {

@@ -941,16 +941,9 @@ fn checkpoint_message(
     )
 }
 
-/// 一次摘要请求：回放被压缩的较早历史（含 system），带工具定义与输出上限，
-/// 末尾追加摘要指令——system/tools/前缀与上次请求一致，命中 provider 前缀缓存。
-async fn pre_compaction_diary(
-    host: &dyn LoopAccess,
-    prefix: &[Message],
-    instruction: &str,
-) -> Result<String, AgentError> {
-    let mut input = crate::tool_pairing::sanitize(prefix.to_vec());
-    input.push(Message::user_text(instruction));
-    let (tools, history) = {
+/// 这一次压缩请求的工具表/加载历史：和主请求同一份（含无工作区的绝对路径说明）。
+fn compaction_tool_request(host: &dyn LoopAccess) -> model::ToolRequest {
+    let (mut tools, mut history) = {
         let store = host.session().lock().expect("agent 会话锁被毒化");
         let derived = store.derive_messages_with_seqs();
         crate::tool_gate::request_tools(
@@ -961,12 +954,42 @@ async fn pre_compaction_diary(
             host.model().config().tool_update,
         )
     };
-    let tool_request = model::ToolRequest { tools, history };
+    if host.tool_session().absolute_paths_only() {
+        crate::tool_gate::absolute_tool_schemas(&mut tools);
+        if let Some(history) = history.as_mut() {
+            crate::tool_gate::absolute_tool_schemas(&mut history.baseline);
+            for addition in &mut history.updates {
+                crate::tool_gate::absolute_tool_schemas(&mut addition.additions);
+            }
+        }
+    }
+    model::ToolRequest { tools, history }
+}
+
+/// 这次压缩请求用哪个模型：设置指定了别的连接/模型/档就用它，否则 None = 跟这段对话。
+///
+/// 指定的用不了时停下并报原因，不悄悄换回对话模型。
+fn compaction_model(host: &dyn LoopAccess) -> Result<Option<model::DeepSeek>, AgentError> {
+    host.compaction_model()
+        .map_err(|reason| AgentError::Compaction(format!("压缩指定的模型用不了：{reason}")))
+}
+
+/// 一次摘要请求：回放被压缩的较早历史（含 system），带工具定义与输出上限，
+/// 末尾追加摘要指令——system/tools/前缀与上次请求一致，命中 provider 前缀缓存。
+async fn pre_compaction_diary(
+    host: &dyn LoopAccess,
+    prefix: &[Message],
+    instruction: &str,
+) -> Result<String, AgentError> {
+    let mut input = crate::tool_pairing::sanitize(prefix.to_vec());
+    input.push(Message::user_text(instruction));
+    let tool_request = compaction_tool_request(host);
     let cancel = model::CancelToken::new(
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         std::sync::Arc::new(tokio::sync::Notify::new()),
     );
-    let diary_model = host.model().with_effort(host.model().default_effort());
+    let specified = compaction_model(host)?;
+    let diary_model = specified.as_ref().unwrap_or(host.model());
     let mut stream = diary_model.stream(&input, &tool_request, &cancel).await?;
     let mut text = String::new();
     while let Some(chunk) = stream.next().await {
@@ -993,24 +1016,14 @@ async fn summarize(
     let mut input = crate::tool_pairing::sanitize(prefix.to_vec());
     input.push(Message::user_text(instruction));
     // 摘要请求与主请求用同一份工具表/投影：没开出的工具不能进摘要请求。
-    let (tools, history) = {
-        let store = host.session().lock().expect("agent 会话锁被毒化");
-        let derived = store.derive_messages_with_seqs();
-        crate::tool_gate::request_tools(
-            host.tools(),
-            store.events(),
-            &derived,
-            &host.tool_keys(),
-            host.model().config().tool_update,
-        )
-    };
-    let tool_request = model::ToolRequest { tools, history };
+    let tool_request = compaction_tool_request(host);
     let cancel = model::CancelToken::new(
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         std::sync::Arc::new(tokio::sync::Notify::new()),
     );
-    // 摘要请求用这个模型的 DefaultEffort（生产调用点，不再用用户/CLI 档）。
-    let summary_model = host.model().with_effort(host.model().default_effort());
+    // 摘要请求跟这段对话当前的模型/档（同一前缀、共用缓存）；设置指定了别的就用它。
+    let specified = compaction_model(host)?;
+    let summary_model = specified.as_ref().unwrap_or(host.model());
     let mut stream = summary_model
         .stream_with_max_tokens(&input, &tool_request, &cancel, Some(max_tokens))
         .await?;

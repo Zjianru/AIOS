@@ -142,6 +142,15 @@ type DreamModel = (
     String,
 );
 
+/// 这次做梦实际要用哪条模型：跟 Kind（每次跑重读）或后台设置指定的一个。
+#[derive(Debug, Clone)]
+struct DreamChoice {
+    mode: crate::settings::BackgroundMode,
+    connection: Option<String>,
+    model: String,
+    effort: Option<String>,
+}
+
 /// 做梦想用的运行时：库、根会话槽、模型选择、任务事实，都只借用不拥有。
 pub struct DreamRuntime {
     data_dir: PathBuf,
@@ -155,6 +164,10 @@ pub struct DreamRuntime {
     fallback_credentials: Option<Arc<dyn model::CredentialSource>>,
     /// 任务执行者也只弱持有：做梦检查不能把任务库/效果泵的写者留到根宿主之后。
     task_runtime: Option<std::sync::Weak<TaskRuntime>>,
+    /// Keyring 位置：做梦指定了连接/模型时按它签发。
+    identity: Option<PathBuf>,
+    /// 每轮解析缓存：指定模型的窗口/输出/推理类型和设置读面同一份。
+    model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
     /// 同时只跑一个。
     running: AtomicBool,
     /// 触发/检查的计数：测试用它等启动那次检查收尾，避免和回合结束的触发抢。
@@ -176,6 +189,8 @@ impl DreamRuntime {
         fallback_model: model::DeepSeekConfig,
         fallback_credentials: Option<Arc<dyn model::CredentialSource>>,
         task_runtime: Option<Arc<TaskRuntime>>,
+        identity: Option<PathBuf>,
+        model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
     ) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
@@ -187,6 +202,8 @@ impl DreamRuntime {
             fallback_model,
             fallback_credentials,
             task_runtime: task_runtime.map(|runtime| std::sync::Arc::downgrade(&runtime)),
+            identity,
+            model_settings,
             running: AtomicBool::new(false),
             checks_started: AtomicU64::new(0),
             checks_finished: AtomicU64::new(0),
@@ -472,6 +489,31 @@ impl DreamRuntime {
     async fn run_once(self: &Arc<Self>) -> Result<DreamReport, String> {
         let store = self.memory.store();
         let settings = store.dream_settings().map_err(|error| error.to_string())?;
+        // 每次跑都重读后台设置和 Kind 现在的选择，不缓存上一次的选择。
+        let choice = self.choice();
+        monitor::emit_ops(
+            "aios.background.dream",
+            monitor::Severity::Info,
+            vec![
+                (
+                    "aios.background.purpose".to_owned(),
+                    serde_json::json!("dream"),
+                ),
+                (
+                    "aios.model.connection".to_owned(),
+                    serde_json::json!(choice.connection.clone().unwrap_or_default()),
+                ),
+                (
+                    "aios.model.model".to_owned(),
+                    serde_json::json!(choice.model.clone()),
+                ),
+                (
+                    "gen_ai.request.reasoning_effort".to_owned(),
+                    serde_json::json!(choice.effort.clone().unwrap_or_default()),
+                ),
+            ],
+            json!({"cause": "一次做梦", "result": "用途 dream；模型和档照后台设置"}),
+        );
         let root_events = self.root_events();
         let max_seq = self.root_events().last().map_or(0, |event| event.seq);
         let now = store.now();
@@ -489,7 +531,7 @@ impl DreamRuntime {
                 memory::types::WriteOp::DreamApply {
                     run: memory::types::DreamRunInput {
                         id: run_id.clone(),
-                        model: self.model_name(),
+                        model: choice.model.clone(),
                         started_at: now,
                         ended_at: now,
                         outcome: "running".to_owned(),
@@ -504,7 +546,9 @@ impl DreamRuntime {
 
         // 开始整理：页面靠推送重读，看到「正在整理」。
         self.notify_changed();
-        let result = self.dream_agent_run(&run_id, &root_events, &settings).await;
+        let result = self
+            .dream_agent_run(&run_id, &root_events, &settings, &choice)
+            .await;
         let ended = store.now();
         match result {
             Ok((session_id, usage_json)) => {
@@ -517,6 +561,9 @@ impl DreamRuntime {
                     "applied": changes.len(),
                     "skipped": Vec::<String>::new(),
                     "max_seq": max_seq,
+                    "purpose": "dream",
+                    "model": choice.model.clone(),
+                    "effort": choice.effort.clone(),
                 })
                 .to_string();
                 store
@@ -541,7 +588,14 @@ impl DreamRuntime {
                 })
             }
             Err(error) => {
-                let report = json!({ "run_id": run_id, "error": error }).to_string();
+                let report = json!({
+                    "run_id": run_id,
+                    "error": error,
+                    "purpose": "dream",
+                    "model": choice.model.clone(),
+                    "effort": choice.effort.clone(),
+                })
+                .to_string();
                 if let Err(write) =
                     store.finish_dream_run(&run_id, ended, "failed", &report, "{}", &error)
                 {
@@ -556,13 +610,31 @@ impl DreamRuntime {
         }
     }
 
-    fn model_name(&self) -> String {
-        self.selection
-            .lock()
-            .expect("selection 锁被毒化")
-            .as_ref()
-            .map(|selection| selection.model.clone())
-            .unwrap_or_else(|| self.fallback_model.model.clone())
+    /// 这次做梦用哪条模型：后台设置指定的优先；没指定就跟 Kind 现在的选择（每次跑重读）。
+    fn choice(&self) -> DreamChoice {
+        let stored = crate::settings::load(&self.data_dir).background.dream;
+        match stored.mode {
+            crate::settings::BackgroundMode::Follow => {
+                let selection = self.selection.lock().expect("selection 锁被毒化").clone();
+                DreamChoice {
+                    mode: crate::settings::BackgroundMode::Follow,
+                    connection: selection
+                        .as_ref()
+                        .map(|selection| selection.connection.clone()),
+                    model: selection
+                        .as_ref()
+                        .map(|selection| selection.model.clone())
+                        .unwrap_or_else(|| self.fallback_model.model.clone()),
+                    effort: selection.map(|selection| selection.effort_wanted),
+                }
+            }
+            crate::settings::BackgroundMode::Model => DreamChoice {
+                mode: crate::settings::BackgroundMode::Model,
+                connection: stored.connection,
+                model: stored.model.unwrap_or_default(),
+                effort: stored.effort,
+            },
+        }
     }
 
     fn resolve_model(&self) -> Result<DreamModel, String> {
@@ -579,23 +651,55 @@ impl DreamRuntime {
         ))
     }
 
-    async fn dream_agent_run(
-        self: &Arc<Self>,
-        run_id: &str,
-        root_events: &[session::Event],
-        settings: &memory::types::DreamSettings,
-    ) -> Result<(String, String), String> {
-        let (model_config, credentials, _) = self.resolve_model()?;
-        let Some(credentials) = credentials else {
-            return Err("没有可用的凭证".to_owned());
-        };
-        let config = agent::AgentConfig {
+    /// 做梦的 agent 配置：不给记忆注入、不给压缩前日记，只留这份 agent 自己的活。
+    fn dream_agent_config(&self, connection: Option<&str>) -> agent::AgentConfig {
+        let mut config = agent::AgentConfig {
             instruction_roots: Vec::new(),
             skill_roots: Vec::new(),
             bundled_skills: Vec::new(),
             memory_context: None,
             pre_compaction: None,
             ..agent::AgentConfig::default()
+        };
+        if let Some(connection) = connection {
+            config.model_resolver = Some(self.model_settings.resolver(
+                &self.data_dir,
+                self.identity.as_deref(),
+                connection,
+            ));
+        }
+        config
+    }
+
+    async fn dream_agent_run(
+        self: &Arc<Self>,
+        run_id: &str,
+        root_events: &[session::Event],
+        settings: &memory::types::DreamSettings,
+        choice: &DreamChoice,
+    ) -> Result<(String, String), String> {
+        // 指定了连接/模型就按指定的构造；任何一步用不了都返回原因（失败卡写它），不换回 Kind。
+        let (model_config, credentials, agent_config) = match choice.mode {
+            crate::settings::BackgroundMode::Follow => {
+                let (model_config, credentials, _) = self.resolve_model()?;
+                (model_config, credentials, self.dream_agent_config(None))
+            }
+            crate::settings::BackgroundMode::Model => {
+                let resolved = crate::model_access::resolve_background_model(
+                    &self.data_dir,
+                    self.identity.as_deref(),
+                    &self.model_settings,
+                    choice.connection.as_deref().unwrap_or_default(),
+                    &choice.model,
+                    choice.effort.as_deref(),
+                    None,
+                )?;
+                let config = self.dream_agent_config(Some(&resolved.connection));
+                (resolved.config, Some(resolved.credentials), config)
+            }
+        };
+        let Some(credentials) = credentials else {
+            return Err("没有可用的凭证".to_owned());
         };
         let invalid_exhausted = Arc::new(AtomicBool::new(false));
         let extra_tools = self.dream_tools(run_id, settings, Arc::clone(&invalid_exhausted));
@@ -604,7 +708,7 @@ impl DreamRuntime {
             cwd: self.cwd.clone(),
             resume: None,
             model: model_config,
-            config,
+            config: agent_config,
             credentials: Some(credentials),
             append_hook_factory: None,
             extra_tools,
@@ -1208,7 +1312,7 @@ impl Tool for DreamApplyTool {
                 memory::types::WriteOp::DreamApply {
                     run: memory::types::DreamRunInput {
                         id: self.run_id.clone(),
-                        model: self.runtime.model_name(),
+                        model: self.runtime.choice().model,
                         started_at: now,
                         ended_at: now,
                         outcome: "running".to_owned(),

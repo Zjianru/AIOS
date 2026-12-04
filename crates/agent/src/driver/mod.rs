@@ -61,6 +61,8 @@ pub(crate) struct Inner {
     authorized_tools: Option<crate::AuthorizedTools>,
     /// 追加在系统提示末尾的产品规则；只在建系统提示那一次用到。
     policy_prompt: Option<String>,
+    /// 压缩请求用的模型来源；None = 跟这段对话。
+    compaction_model: Option<crate::CompactionModelFactory>,
     /// 压缩前记一笔的钩子；只给 Kind 根会话配。
     pre_compaction: Option<crate::PreCompactionHook>,
     pre_compaction_instruction: Option<String>,
@@ -315,6 +317,13 @@ impl LoopAccess for Inner {
         })
     }
 
+    fn compaction_model(&self) -> Result<Option<DeepSeek>, String> {
+        match self.compaction_model.as_ref() {
+            Some(source) => source(),
+            None => Ok(None),
+        }
+    }
+
     fn pre_compaction(&self) -> Option<&crate::PreCompactionHook> {
         self.pre_compaction.as_ref()
     }
@@ -511,6 +520,7 @@ impl Inner {
             tool_keys,
             authorized_tools: config.authorized_tools.clone(),
             policy_prompt,
+            compaction_model: config.compaction_model.clone(),
             pre_compaction: config.pre_compaction.clone(),
             pre_compaction_instruction: config.pre_compaction_instruction.clone(),
             background_only: std::sync::atomic::AtomicBool::new(false),

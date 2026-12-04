@@ -15,6 +15,26 @@ use crate::protocol::{
 use crate::root_lifecycle::RootHost;
 use crate::{quota, settings};
 
+/// 读面的一个看图链：实际值（缺省也填）和来源；写面填成缺省按没改存。
+fn vision_model_view(row: &vision::VisionModelRef) -> VisionModelRefView {
+    VisionModelRefView {
+        connection: row.connection.clone(),
+        model: row.model.clone(),
+        effort: Some(row.effort_or_default().to_owned()),
+        max_tokens: Some(row.max_tokens_or_default()),
+        effort_source: Some(if row.effort.is_some() {
+            model::resolve::Source::User
+        } else {
+            model::resolve::Source::Default
+        }),
+        max_tokens_source: Some(if row.max_tokens.is_some() {
+            model::resolve::Source::User
+        } else {
+            model::resolve::Source::Default
+        }),
+    }
+}
+
 /// 把设置页路径里的 ~ 展开为 home；非绝对路径/未知 ~ 用户明确拒绝。
 pub(crate) fn expand_user_path(raw: &str, home: Option<&Path>) -> Result<PathBuf, ServiceError> {
     let raw = raw.trim();
@@ -148,6 +168,13 @@ impl RootHost {
         let cache_invalidation =
             crate::model_settings_write::cache_invalidation_of(&view.connections);
         let settings = settings::load(&self.options.data_dir);
+        let selection = self.selection.lock().expect("selection 锁被毒化").clone();
+        let background_models = crate::background_models::view(
+            &settings,
+            Some(&view),
+            &self.options.data_dir,
+            selection.as_ref(),
+        );
         Ok(ModelSettingsResponse {
             settings: view,
             disabled_models: disabled.models,
@@ -158,14 +185,12 @@ impl RootHost {
                 .vision
                 .models
                 .iter()
-                .map(|row| VisionModelRefView {
-                    connection: row.connection.clone(),
-                    model: row.model.clone(),
-                })
+                .map(vision_model_view)
                 .collect(),
             screen_capture: settings.vision.screen_capture,
             resolved_models,
             cache_invalidation: Some(cache_invalidation),
+            background_models: Some(background_models),
         })
     }
 
@@ -674,9 +699,35 @@ impl RootHost {
                         row.connection, row.model
                     )));
                 }
+                // 填成缺省（low / 1024）按「没改」存，来源仍是缺省值。
+                let effort = row
+                    .effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|effort| !effort.is_empty())
+                    .map(str::to_owned)
+                    .filter(|effort| effort != vision::DEFAULT_VISION_EFFORT);
+                let max_tokens = match row.max_tokens {
+                    None => None,
+                    Some(0) => {
+                        return Err(ServiceError::SettingsInvalid(
+                            "看图的输出上限不能是 0".to_owned(),
+                        ));
+                    }
+                    Some(value) if value > model::resolve::MAX_OUTPUT_LIMIT => {
+                        return Err(ServiceError::SettingsInvalid(format!(
+                            "看图的输出上限最多 {}：{value}",
+                            model::resolve::MAX_OUTPUT_LIMIT
+                        )));
+                    }
+                    Some(value) if value == vision::DEFAULT_VISION_MAX_TOKENS => None,
+                    Some(value) => Some(value),
+                };
                 checked.push(vision::VisionModelRef {
                     connection: row.connection.clone(),
                     model: row.model.clone(),
+                    effort,
+                    max_tokens,
                 });
             }
             Some(checked)
@@ -766,10 +817,7 @@ impl RootHost {
                 .vision
                 .models
                 .iter()
-                .map(|row| VisionModelRefView {
-                    connection: row.connection.clone(),
-                    model: row.model.clone(),
-                })
+                .map(vision_model_view)
                 .collect(),
             screen_capture: settings.vision.screen_capture,
         })
