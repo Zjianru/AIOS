@@ -882,7 +882,7 @@ fn templates_ship_the_prototype_graphs_with_all_roles_and_skills() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let cases = [
         ("content", "内容运营", "content-flow.json"),
-        ("writing", "写作与审校", "aios-flow.json"),
+        ("writing", "写作与审校", "writing-flow.json"),
     ];
     for (key, title, fixture) in cases {
         let bytes = fs::read(

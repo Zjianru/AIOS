@@ -1,0 +1,149 @@
+{
+  "id": "draft-writing",
+  "name": "写作与审校",
+  "version": 0,
+  "draft": true,
+  "source": "来自内置模板「写作与审校」",
+  "used": 0,
+  "lines": [
+    {
+      "id": "s1",
+      "index": 1,
+      "name": "写作",
+      "what": "一篇一篇",
+      "color": "#1AA3BA"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "x-start",
+      "kind": "start",
+      "name": "起点",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "start": "manual"
+    },
+    {
+      "id": "x1",
+      "kind": "station",
+      "name": "写初稿",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 108,
+        "y": 0
+      },
+      "who": [
+        "writer"
+      ],
+      "skills": [],
+      "recv": "题目和要求",
+      "give": "初稿 ×1",
+      "dod": [
+        {
+          "text": "字数在要求内",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "x2",
+      "kind": "gate",
+      "name": "审读门",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 216,
+        "y": 0
+      },
+      "members": [
+        "reviewer",
+        "factcheck"
+      ],
+      "rule": "全部通过",
+      "fail": "退回修改。",
+      "recv": "初稿",
+      "give": "过审稿、审读意见",
+      "dod": [
+        {
+          "text": "两人都给出结论",
+          "auto": true
+        }
+      ]
+    },
+    {
+      "id": "x3",
+      "kind": "station",
+      "name": "修改",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 324,
+        "y": 0
+      },
+      "who": [
+        "writer"
+      ],
+      "loop": {
+        "max": 3,
+        "until": "审读门全过"
+      },
+      "recv": "审读意见",
+      "give": "定稿 ×1",
+      "dod": [
+        {
+          "text": "每条意见都有回应",
+          "auto": false
+        }
+      ]
+    },
+    {
+      "id": "x-end",
+      "kind": "end",
+      "name": "终点",
+      "lines": [
+        "s1"
+      ],
+      "position": {
+        "x": 432,
+        "y": 0
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "xe1",
+      "source": "x-start",
+      "target": "x1",
+      "lineId": "s1"
+    },
+    {
+      "id": "xe2",
+      "source": "x1",
+      "target": "x2",
+      "lineId": "s1"
+    },
+    {
+      "id": "xe3",
+      "source": "x2",
+      "target": "x3",
+      "lineId": "s1"
+    },
+    {
+      "id": "xe4",
+      "source": "x3",
+      "target": "x-end",
+      "lineId": "s1"
+    }
+  ],
+  "versions": [],
+  "instances": []
+}

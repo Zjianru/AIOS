@@ -54,7 +54,7 @@ static TEMPLATES: &[Template] = &[
     Template {
         key: TEMPLATE_WRITING,
         title: "写作与审校",
-        description: "内置 原型完整图，能做成 3 件事：新功能上线；线上问题不漏；问题修好",
+        description: "内置  写 → 审读门 → 改，循环到过",
         bytes: include_bytes!("../assets/templates/写作与审校.aios"),
     },
 ];
