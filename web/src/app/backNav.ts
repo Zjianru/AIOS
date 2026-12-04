@@ -18,6 +18,7 @@ import { crumbIdOf, crumbOf, type ParsedRoute } from '@/app/route';
 import { useRouteStore } from '@/app/routeStore';
 import { useTaskChromeStore } from '@/app/taskChrome';
 import { useProjectStore } from '@/pages/project/projectStore';
+import { useAbilities } from '@/pages/ability/abilityStore';
 import { useRoleStore } from '@/pages/team/roleStore';
 import { useTeamStore } from '@/pages/team/teamStore';
 
@@ -92,6 +93,12 @@ function withProject(base: string, id: string | null): string {
   return base + ' · ' + (projectName(id) ?? id);
 }
 
+/** 设置/记忆的范围参数可能带 project: 前缀，项目名统一去掉前缀再查。 */
+function projectIdOf(scope: string | null): string | null {
+  if (!scope) return null;
+  return scope.startsWith('project:') ? scope.slice('project:'.length) : scope;
+}
+
 /** 返回按钮上写的名字：写那一处自己的名字（项目名、任务名、角色名、文件名），不写页的类别。 */
 export function labelOf(route: ParsedRoute): string {
   const p = route.query.get('p');
@@ -108,15 +115,25 @@ export function labelOf(route: ParsedRoute): string {
       return withProject('监控', p);
     case 'role':
       return roleName(route.id) ?? '团队';
-    case 'ability':
-      // 能力页的名单/详情各自取数，没有全站那一份；写页名（旧「← 能力」也是这两个字）。
-      return '能力';
+    case 'ability': {
+      if (!route.id) return '能力';
+      const abilities = useAbilities.getState();
+      const detail = abilities.skill?.id === route.id ? abilities.skill.name : undefined;
+      return detail ?? abilities.skills?.find((item) => item.id === route.id)?.name ?? route.id;
+    }
     case 'read':
       return route.id || '资料';
     case 'settings':
-      return route.id ? '设置 › ' + crumbIdOf(route) : '设置';
-    case 'memory':
+      return route.id
+        ? withProject('设置 › ' + crumbIdOf(route), projectIdOf(route.query.get('s')))
+        : '设置';
+    case 'memory': {
+      const scope = route.query.get('scope');
+      if (scope?.startsWith('project:')) {
+        return withProject('记忆', projectIdOf(scope));
+      }
       return '记忆';
+    }
     case 'work':
       return withProject('工作', p);
     case 'flow':
@@ -126,7 +143,11 @@ export function labelOf(route: ParsedRoute): string {
     case 'kind':
       return 'Kind';
     default:
-      return crumbOf(route);
+      return (
+        crumbOf(route) +
+        (route.id ? ' › ' + crumbIdOf(route) : '') +
+        (p ? ' · ' + (projectName(p) ?? p) : '')
+      );
   }
 }
 
