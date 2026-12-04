@@ -911,7 +911,9 @@ function ModelFields({
             ) : (
               <span className="text-ink-2">
                 {test.thinkingTokens === null || test.thinkingTokens === undefined
-                  ? '请求成功'
+                  ? test.outputTokens === null || test.outputTokens === undefined
+                    ? '请求成功'
+                    : '输出 ' + test.outputTokens + ' token，厂商没单独给思考数'
                   : '思考 ' + test.thinkingTokens + ' token'}{' '}
                 · {((test.elapsedMs ?? 0) / 1000).toFixed(1)} 秒
               </span>
@@ -926,9 +928,27 @@ function ModelFields({
 /* ───────── 单 ───────── */
 
 type TestState =
-  | { running: true; error?: undefined; thinkingTokens?: undefined; elapsedMs?: undefined }
-  | { running: false; error?: undefined; thinkingTokens: number | null; elapsedMs: number }
-  | { running: false; error: string; thinkingTokens?: undefined; elapsedMs?: undefined };
+  | {
+      running: true;
+      error?: undefined;
+      thinkingTokens?: undefined;
+      outputTokens?: undefined;
+      elapsedMs?: undefined;
+    }
+  | {
+      running: false;
+      error?: undefined;
+      thinkingTokens: number | null;
+      outputTokens: number | null;
+      elapsedMs: number;
+    }
+  | {
+      running: false;
+      error: string;
+      thinkingTokens?: undefined;
+      outputTokens?: undefined;
+      elapsedMs?: undefined;
+    };
 
 export interface ModelSheetProps {
   open: boolean;
@@ -1000,6 +1020,7 @@ export function ModelSheet({
       .then((response) => {
         const data = response.data as {
           thinkingTokens?: number | null;
+          outputTokens?: number | null;
           elapsedMs?: number;
           error?: string | null;
         };
@@ -1012,6 +1033,7 @@ export function ModelSheet({
           [key]: {
             running: false,
             thinkingTokens: data.thinkingTokens ?? null,
+            outputTokens: data.outputTokens ?? null,
             elapsedMs: data.elapsedMs ?? 0,
           },
         }));

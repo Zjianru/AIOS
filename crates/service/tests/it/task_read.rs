@@ -680,6 +680,7 @@ async fn stats_are_computed_from_all_events_and_catalog_prices() {
                 usage: Some(Usage {
                     input_tokens: Some(1_000),
                     output_tokens: Some(500),
+                    reasoning_tokens: None,
                     cache_read_input_tokens: Some(250_000),
                     // 目录里 deepseek-flash 只有 cache_read 价、没有 cache_write 价：写缓存有量时
                     // 这一轮本就无价（T012 规则），所以这里缓存写留 0，专测「缓存读计入 + 目录价折算」。

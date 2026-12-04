@@ -224,6 +224,7 @@ fn model_and_tool_records_carry_otel_fields_and_exit_codes() {
     let usage = Usage {
         input_tokens: Some(10),
         output_tokens: Some(5),
+        reasoning_tokens: None,
         cache_read_input_tokens: Some(3),
         cache_creation_input_tokens: Some(2),
     };
@@ -598,6 +599,7 @@ fn otel_usage_fields_and_core_cost_follow_the_contract() {
                 Some(Usage {
                     input_tokens: Some(1_000),
                     output_tokens: Some(10),
+                    reasoning_tokens: None,
                     cache_read_input_tokens: Some(400),
                     cache_creation_input_tokens: Some(100),
                 }),

@@ -18,7 +18,7 @@ use crate::model_access::resolve_background_model;
 use crate::model_settings_write::APPLY_ORDER;
 use crate::root_lifecycle::RootHost;
 
-/// 只回一个字，厂商给的总输出 token 基本就是思考花掉的。
+/// 只回一个字，回答本身几乎不占输出；思考数只认厂商单列的那一项。
 pub(crate) const MODEL_TEST_PROMPT: &str = "只回复一个字：好。不要解释，不要调用工具。";
 
 /// 一次测试最多等这么久。
@@ -200,7 +200,7 @@ impl RootHost {
             Ok(Err((error, usage))) => {
                 let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let mut result = ModelTestResult::failed(&spec, effort, elapsed_ms, budget, error);
-                result.thinking_tokens = usage.as_ref().and_then(|usage| usage.output_tokens);
+                result.thinking_tokens = usage.as_ref().and_then(|usage| usage.reasoning_tokens);
                 result.output_tokens = usage.and_then(|usage| usage.output_tokens);
                 Ok(result)
             }
@@ -211,7 +211,7 @@ impl RootHost {
                     connection: spec.connection.clone(),
                     model: spec.model.clone(),
                     effort,
-                    thinking_tokens: usage.as_ref().and_then(|usage| usage.output_tokens),
+                    thinking_tokens: usage.as_ref().and_then(|usage| usage.reasoning_tokens),
                     output_tokens: usage.and_then(|usage| usage.output_tokens),
                     elapsed_ms,
                     budget,

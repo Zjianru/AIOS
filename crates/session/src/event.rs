@@ -61,10 +61,12 @@ use crate::SessionId;
 /// v23：compaction/summary 新增可选 connection（压缩实际用的连接 id，指定压缩模型时记；
 /// 旧日志没有，算价退回这一轮对话连接）；旧日志原样读，旧版本读不了带新字段的日志，
 /// 按 spec 升版本、旧版本仍拒绝（不迁移）。
-pub const FORMAT_VERSION: u64 = 23;
+/// v24：Usage 新增可选 reasoningTokens（厂商单独报的思考 token；旧日志没有、原样读，
+/// 旧版本读不了带新字段的日志，按 spec 升版本、旧版本仍拒绝（不迁移））。
+pub const FORMAT_VERSION: u64 = 24;
 
-/// 读取器最早能读的版本。14–23 版日志原样读、续写时 header 留原版本；
-/// 13 及以下、24 及以上拒绝（文件一字不改）。
+/// 读取器最早能读的版本。14–24 版日志原样读、续写时 header 留原版本；
+/// 13 及以下、25 及以上拒绝（文件一字不改）。
 pub const MIN_READ_VERSION: u64 = 14;
 
 /// JSONL 第一行的会话 header。

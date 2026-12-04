@@ -292,6 +292,55 @@ fn todo_write_matches_dsh_payload() {
     );
 }
 
+/// Usage 的可选 reasoningTokens 进日志再读回来；厂商没给时省略（旧日志读成 None）。
+#[test]
+fn assistant_usage_keeps_optional_reasoning_tokens() {
+    let (data_dir, _cwd, mut store) = create_store();
+    let id = store.id().clone();
+    store
+        .append(&[EventKind::AssistantMessage {
+            effort: None,
+            effort_wanted: None,
+            turn: 1,
+            step: 1,
+            message: Message::assistant(
+                vec![ContentBlock::text("回答")],
+                "deepseek",
+                "deepseek-flash",
+            ),
+            stream: Vec::new(),
+            usage: Some(Usage {
+                input_tokens: Some(7),
+                output_tokens: Some(5),
+                reasoning_tokens: Some(3),
+                ..Usage::default()
+            }),
+            interrupted: None,
+            request_at: None,
+            context_parts: None,
+        }])
+        .unwrap();
+
+    let (_header, rows) = log_rows(&store);
+    assert_eq!(
+        rows[0]["data"]["usage"],
+        json!({"inputTokens": 7, "outputTokens": 5, "reasoningTokens": 3}),
+        "厂商单列的思考数带 camelCase 字段进日志"
+    );
+
+    drop(store);
+    let reopened = crate::SessionStore::open_read_only(data_dir.path(), &id).unwrap();
+    let usage = reopened
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::AssistantMessage { usage, .. } => usage.as_ref(),
+            _ => None,
+        })
+        .expect("读回 assistant 的 usage");
+    assert_eq!(usage.reasoning_tokens, Some(3));
+}
+
 /// DSH 的 assistant 结算事件（types.ts:349-363）：message 带必填 stream；usage 是
 /// TokenUsage camelCase；interrupted 只在取消收尾时写 true；assistant/attempt 只带流。
 #[test]
@@ -1334,7 +1383,7 @@ fn conversation_rewound_roundtrips_and_is_the_only_range_source() {
     let wire = serde_json::to_value(rewound).unwrap();
     assert_eq!(wire["type"], "conversation/rewound");
     assert_eq!(wire["surfaceOp"]["op"], "replace");
-    assert_eq!(crate::FORMAT_VERSION, 23);
+    assert_eq!(crate::FORMAT_VERSION, 24);
 }
 
 /// 旧日志的上下文只有八块总数；新日志多带逐项和预算字段，两边都能读回。

@@ -171,6 +171,14 @@ pub fn text_sse(text: &str) -> String {
     )
 }
 
+/// 一句最终回答的 SSE；厂商单独报了思考 token（output_tokens_details.thinking_tokens）。
+pub fn text_sse_with_reasoning(text: &str, thinking_tokens: u64, output_tokens: u64) -> String {
+    let text = serde_json::json!(text).to_string();
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_text\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-flash\",\"content\":[],\"usage\":{{\"input_tokens\":50,\"output_tokens\":1}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{text}}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":{output_tokens},\"output_tokens_details\":{{\"thinking_tokens\":{thinking_tokens}}}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
 /// 只读打开根会话日志（决定之类的事件在空闲时也会追加，用这个读回）。
 pub fn read_root_events(data_dir: &Path) -> Vec<session::Event> {
     #[derive(serde::Deserialize)]

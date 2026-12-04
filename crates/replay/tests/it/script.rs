@@ -17,6 +17,7 @@ fn usage() -> Usage {
     Usage {
         input_tokens: Some(5),
         output_tokens: Some(2),
+        reasoning_tokens: None,
         cache_read_input_tokens: Some(1),
         cache_creation_input_tokens: None,
     }

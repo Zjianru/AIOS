@@ -409,7 +409,7 @@ test('测试按钮：没有 key 时禁用并写提示', async ({ page, request }
   }
 });
 
-test('测试按钮：有 key 时测草稿当前值，回思考 token 和秒数', async ({ page }) => {
+test('测试按钮：有 key 时测草稿当前值；厂商没单列思考数就只报输出和原因', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture();
   try {
@@ -421,12 +421,35 @@ test('测试按钮：有 key 时测草稿当前值，回思考 token 和秒数',
     await maxInput.fill('32000');
     await maxInput.press('Tab');
     await sheet.locator('[data-settings="test"]').click();
+    await expect(sheet.locator('[data-settings="test-result"]')).toContainText(
+      '输出 3 token，厂商没单独给思考数',
+      { timeout: 30_000 },
+    );
+    await expect(sheet.locator('[data-settings="test-result"]')).not.toContainText('思考 3');
+    await expect(sheet.locator('[data-settings="test-result"]')).toContainText('秒');
+    const request = await fixture.lastRequest();
+    expect(request?.max_tokens).toBe(32000);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('测试按钮：厂商单独回思考数时报思考 token，不写「没单独给」', async ({ page }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({ t135TestReasoning: true });
+  try {
+    await openModelSettings(page, fixture);
+    const editor = await openEditor(page, 'deepseek');
+    await editor.locator('[data-settings="row-settings"][data-model="deepseek-flash"]').click();
+    const sheet = page.locator('[data-settings="model-sheet"]');
+    await sheet.locator('[data-settings="test"]').click();
     await expect(sheet.locator('[data-settings="test-result"]')).toContainText('思考 3 token', {
       timeout: 30_000,
     });
     await expect(sheet.locator('[data-settings="test-result"]')).toContainText('秒');
-    const request = await fixture.lastRequest();
-    expect(request?.max_tokens).toBe(32000);
+    await expect(sheet.locator('[data-settings="test-result"]')).not.toContainText(
+      '厂商没单独给思考数',
+    );
   } finally {
     await fixture.close();
   }
@@ -609,9 +632,12 @@ test('Kind 卡 1/3：显示改前改后和缓存；卡后表变了回「没有�
     await expect(testCard.locator('[data-kind="confirm-facts"]')).toContainText('high');
     await expect(testCard.locator('[data-kind="confirm-facts"]')).toContainText('预算');
     await testCard.locator('[data-action="card-confirm"]').click();
-    await expect(page.getByText('思考 37 token', { exact: false })).toBeVisible({
+    await expect(
+      page.getByText('输出 37 token，厂商没单独给思考数', { exact: false }),
+    ).toBeVisible({
       timeout: 30_000,
     });
+    await expect(page.getByText('思考 37 token', { exact: false })).toHaveCount(0);
   } finally {
     await fixture.close();
   }
