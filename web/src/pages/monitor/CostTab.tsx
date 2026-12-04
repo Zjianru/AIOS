@@ -402,7 +402,10 @@ export function CostTab() {
         ? (projectsList.find((project) => project.id === row.projectId)?.name ?? row.projectId)
         : '个人';
   const rankKey = (row: MonitorUsageRow) =>
-    (row.projectId ?? (row.isKind ? 'kind' : 'personal')) + ':' + row.key;
+    (row.isDream ? 'dream:' : '') +
+    (row.projectId ?? (row.isKind ? 'kind' : 'personal')) +
+    ':' +
+    row.key;
 
   return (
     <div data-tab="cost" className="space-y-4 pt-4">
