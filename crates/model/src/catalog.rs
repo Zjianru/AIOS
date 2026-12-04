@@ -1210,6 +1210,43 @@ mod tests {
         events
     }
 
+    /// 只给测试用：把进程里的目录状态清回「刚启动、没拉过」，等价 Magpie
+    /// 9257d80 的 `Reset` 加 `lastFetch.Store(0)`。
+    ///
+    /// 全局目录、来源、代次、日志接收、上次拉取时间都清掉。单飞是持锁式的
+    /// `FETCH_GATE`，没有可清的持久标记：这里抢一次再放掉，上一次拉取已经
+    /// 结束时就拿到，仍有人在拉就留给单飞规则处理。
+    fn reset_globals() {
+        if let Some(lock) = GLOBAL.get()
+            && let Ok(mut guard) = lock.write()
+        {
+            *guard = None;
+        }
+        if let Ok(mut source) = LAST_SOURCE.write() {
+            *source = None;
+        }
+        GENERATION.store(0, Ordering::Relaxed);
+        set_log_sink(None);
+        LAST_FETCH_SECS.store(0, Ordering::SeqCst);
+        drop(FETCH_GATE.try_lock());
+    }
+
+    /// 测试开头复位、结尾（含 panic）再清一次；对应 Magpie 的 `t.Cleanup(Reset)`。
+    struct ResetGlobals;
+
+    impl ResetGlobals {
+        fn new() -> Self {
+            reset_globals();
+            Self
+        }
+    }
+
+    impl Drop for ResetGlobals {
+        fn drop(&mut self) {
+            reset_globals();
+        }
+    }
+
     /// 只给合并测试用的小目录：顶层直接是厂商。
     fn catalog_with(models: &[(&str, f64)]) -> CatalogSnapshot {
         let entries: Vec<String> = models
@@ -1322,6 +1359,7 @@ mod tests {
     /// 首次运行：内置 gzip 原始字节写进缓存，mtime 记它的拉取时间；来源是内置。
     #[test]
     fn bootstrap_seeds_bundled_with_its_fetch_time() {
+        let _reset = ResetGlobals::new();
         let dir = TempDir::new("seed");
         let events = capture_events();
         let source = bootstrap_global(dir.path());
@@ -1350,6 +1388,7 @@ mod tests {
     /// 坏缓存和旧格式缓存都跳过，改读内置；缓存文件本身不动。
     #[test]
     fn bootstrap_skips_broken_and_old_format_cache() {
+        let _reset = ResetGlobals::new();
         for (name, bytes) in [
             ("empty", b"".as_slice()),
             ("garbage", b"not json".as_slice()),
@@ -1375,6 +1414,7 @@ mod tests {
 
     #[tokio::test]
     async fn network_writes_server_bytes_then_cache_hits() {
+        let _reset = ResetGlobals::new();
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1406,6 +1446,7 @@ mod tests {
     /// 失败时上一份留着，日志里写来源和原因。
     #[tokio::test]
     async fn failure_keeps_previous_and_logs_reason() {
+        let _reset = ResetGlobals::new();
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1449,6 +1490,7 @@ mod tests {
     /// 空对象/空正文是 unexpected payload：不写缓存，上一份留着。
     #[tokio::test]
     async fn empty_payload_is_unexpected_and_keeps_previous() {
+        let _reset = ResetGlobals::new();
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1483,6 +1525,7 @@ mod tests {
     /// 内容没变：只更新 mtime，不换目录对象。
     #[tokio::test]
     async fn unchanged_payload_only_touches_mtime() {
+        let _reset = ResetGlobals::new();
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1524,6 +1567,7 @@ mod tests {
     /// 同一时间只拉一次；并发的第二次让给第一次。
     #[tokio::test]
     async fn single_flight_makes_one_request() {
+        let _reset = ResetGlobals::new();
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -1676,6 +1720,7 @@ mod tests {
 
     #[test]
     fn missing_wanted_needs_both_old_catalog_and_old_fetch() {
+        let _reset = ResetGlobals::new();
         let dir = TempDir::new("missing-wanted");
         let now = SystemTime::now();
         assert!(missing_wanted(dir.path(), now), "没有缓存时可以补拉");
@@ -1699,6 +1744,7 @@ mod tests {
     /// Missing 真的会在后台拉一次，日志写 Missing。
     #[tokio::test]
     async fn missing_fetches_in_background() {
+        let _reset = ResetGlobals::new();
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
