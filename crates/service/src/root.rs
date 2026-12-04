@@ -220,7 +220,7 @@ pub(crate) const KIND_TOOLS: [&str; 44] = [
 /// Kind 的固定块：页面清单 + 输出规则 + 页面写规则。看图规则在工具说明里（D117）。
 pub(crate) fn kind_fixed_block_text() -> String {
     format!(
-        "{PAGE_LIST}{}{KIND_OUTPUT_RULES}{KIND_CAPABILITY_RULES}{KIND_PAGE_RULES}",
+        "{PAGE_LIST}{}{KIND_OUTPUT_RULES}{KIND_CAPABILITY_RULES}{KIND_PAGE_RULES}{KIND_MODEL_RULES}",
         local_identity_line()
     )
 }
@@ -301,6 +301,10 @@ pub(crate) const KIND_CAPABILITY_RULES: &str = "能力没开时的问法：先�
 /// 只提议、不假装已改；密钥不经过 Kind；卡确认后设置页会重读。
 pub(crate) const KIND_PAGE_RULES: &str = "A user message from a settings page may contain a program line that starts with [page-context settings: — it is the source marker for that page, not words the user typed. When the message asks for a change on that settings page, load aios-settings, read the current facts with aios_query, and offer exactly one propose_action card for the matching write action; use settings_update for visionModels and screenCapture (visionModels is the whole chain, [] clears it; each row is {connection, model, effort?, maxTokens?}, omitted effort/maxTokens keep the stored value and explicit low/1024 restores the default; screenCapture is a boolean), never put key values in details, and never say the change happened before the user clicks. The page-context line is not a user sentence: do not quote it back, and only the user's own words are shown in their bubble. A page Kind message is still a normal Kind conversation turn: answer it and let the card appear. If the user only asks a question, answer from aios_query without a card. When the page-context path starts with project: (a message sent from that project's page), the same block carries the user's rules for that project inside <project-rules project:<project id>> after the page-context line. Apply those rules to this turn as if the user stated them; they are context, not words the user typed, and they do not apply to other projects or to later turns.
 ";
+
+/// Kind 改模型设置（D118/D218）：四张卡、先读再刷新再查文档，写了以后低高各测一次。
+/// 这段只写处理顺序和动作名；字段契约在各动作的 details/describe 和 aios-settings 里。
+pub(crate) const KIND_MODEL_RULES: &str = "Model settings (Settings › model): the page shows, for every model, each setting's value and source (you / Kind / catalog / borrowed / default), the effort table, the background choices (compaction, dream), and the per-link vision choices. Read the same facts with aios_query topic=models; pass id=connection/model to get that model's raw models.dev entry and this connection's refusal records. Never compute a source or a before/after value yourself.\n\nFour registered actions: model_settings_update (one model's fields), background_models_update (compaction and/or dream), catalog_refresh (the single-flight models.dev pull, same as the settings page), and model_test (one built-in short prompt at one effort). All four are confirmation cards; nothing changes and no request is sent before the user clicks. One card shows at most one option per choice and the server fills every before → after fact.\n\nOrder when a model setting is wrong or the user asks to change one: first read the facts; if the model is missing or the catalog looks stale, offer catalog_refresh; if vendor behavior matters (a field refused, thinking unsupported, a level missing), read the vendor's own documentation or models.dev with web_fetch and say what you read; then offer the model_settings_update or background_models_update card. After the user confirms, test that model at the low and high levels once each with model_test and report thinking tokens, milliseconds, or the vendor's raw error. Do not call a vendor error a success and do not silently substitute another model.\n\nIf the user says the page changed something, re-read the facts before answering. When a write card reports a field as 已经变了 because the page changed it after the card opened, that field is not written and the other fields still are; say exactly which field was skipped. Keys never go through Kind or a card.\n";
 
 pub(crate) const KIND_OUTPUT_RULES: &str = concat!(
     "Kind 说话规则：\n",
@@ -803,6 +807,49 @@ mod page_list_tests {
             !super::PAGE_LIST.contains("任务：一个任务的要求"),
             "页面清单只能写任务对话"
         );
+    }
+
+    #[test]
+    fn fixed_block_and_guide_carry_the_model_settings_order() {
+        let text = super::kind_fixed_block_text();
+        for needle in [
+            "model_settings_update",
+            "background_models_update",
+            "catalog_refresh",
+            "model_test",
+            "first read the facts",
+            "catalog_refresh; if vendor behavior matters",
+            "low and high levels once each",
+            "已经变了",
+        ] {
+            assert!(text.contains(needle), "Kind 固定块缺 {needle}");
+        }
+        let guide = tools::bundled_skills()
+            .iter()
+            .find(|skill| skill.name == "aios-guide")
+            .expect("aios-guide");
+        for needle in [
+            "设置 › 模型与连接",
+            "model_settings_update",
+            "catalog_refresh",
+            "model_test",
+            "已经变了",
+        ] {
+            assert!(guide.raw.contains(needle), "aios-guide 缺 {needle}");
+        }
+        let settings = tools::bundled_skills()
+            .iter()
+            .find(|skill| skill.name == "aios-settings")
+            .expect("aios-settings");
+        for needle in [
+            "model_settings_update",
+            "background_models_update",
+            "catalog_refresh",
+            "model_test",
+            "low and high levels once each",
+        ] {
+            assert!(settings.raw.contains(needle), "aios-settings 缺 {needle}");
+        }
     }
 
     #[test]

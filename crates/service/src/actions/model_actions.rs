@@ -1,0 +1,1114 @@
+//! Kind 改模型设置的四个确认卡动作：改一个模型的设置、改后台用的模型、
+//! 现在刷新目录、测试一个模型。
+//!
+//! 前两个动作真正写的时候走设置页同一条服务命令（model-settings-update /
+//! background-models-update）；卡上带打开时的 expected，点卡时被页面改过的那一项
+//! 不写、其他项照写，回执写「已经变了」。后两个动作只读/只发一次测试请求。
+
+use std::path::Path;
+use std::time::SystemTime;
+
+use serde_json::{Map, Value, json};
+
+use credentials::{Keyring, ModelRow};
+use model::resolve::{EffortVariant, ModelResolution, ReasoningKind};
+
+use super::{ActionEnv, ActionFuture, ActionKind, ActionOutcome, CardFact};
+use crate::model_settings_cache::ModelSettingsCache;
+use crate::model_settings_write::{
+    APPLY_ORDER, CONFLICT_REASON, Field, apply_field, current_field_value, same_value,
+};
+use crate::model_test::{MODEL_TEST_PROMPT, model_test_budget};
+use crate::protocol::{
+    BackgroundChoiceInput, BackgroundModelsUpdateRequest, ModelSettingsUpdateRequest,
+};
+use crate::root_lifecycle::RootHost;
+use crate::settings::{self, BackgroundChoice, BackgroundMode, Settings};
+
+const MODEL_SETTINGS: &str = "model_settings_update";
+const BACKGROUND_MODELS: &str = "background_models_update";
+const CATALOG_REFRESH: &str = "catalog_refresh";
+const MODEL_TEST: &str = "model_test";
+
+fn object(raw: &Value) -> Result<&Map<String, Value>, String> {
+    raw.as_object()
+        .ok_or_else(|| "details 必须是 JSON 对象".to_owned())
+}
+
+fn text(object: &Map<String, Value>, key: &str) -> Result<String, String> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("details.{key} 必须是非空字符串"))
+}
+
+fn model_key(object: &Map<String, Value>) -> Result<(String, String), String> {
+    Ok((text(object, "connection")?, text(object, "model")?))
+}
+
+fn keyring(env: &ActionEnv<'_>) -> Result<Keyring, String> {
+    Keyring::open_read_only(env.data_dir, env.identity)
+        .map_err(|error| format!("Keyring 读不出来：{error}"))
+}
+
+fn resolution_for(
+    connection: &credentials::ConnectionInfo,
+    provider: &str,
+    model: &str,
+    row: Option<&ModelRow>,
+    live: Option<&model::catalog::ModelInfo>,
+) -> ModelResolution {
+    // 动作自己的解析用一份新缓存；结果和设置读面/begin_turn 的解析相同。
+    ModelSettingsCache::new().resolve_with_row(&connection.id, provider, model, row, live)
+}
+
+fn connection_row(
+    env: &ActionEnv<'_>,
+    connection_id: &str,
+    model_id: &str,
+) -> Result<(credentials::ConnectionInfo, ModelRow), String> {
+    let view = keyring(env)?.view();
+    let connection = view
+        .connections
+        .into_iter()
+        .find(|connection| connection.id == connection_id)
+        .ok_or_else(|| format!("找不到连接 {connection_id}"))?;
+    let row = connection
+        .models
+        .as_deref()
+        .and_then(|rows| rows.iter().find(|row| row.id == model_id))
+        .cloned()
+        .ok_or_else(|| {
+            format!("模型 {model_id} 不在连接 {connection_id} 的模型目录里；先把它加进目录再改")
+        })?;
+    Ok((connection, row))
+}
+
+fn live_model(
+    data_dir: &Path,
+    connection: &credentials::ConnectionInfo,
+    model: &str,
+) -> Option<model::catalog::ModelInfo> {
+    model::catalog::read_live(data_dir, &connection.id)
+        .and_then(|list| list.models.into_iter().find(|info| info.id == model))
+}
+
+fn reasoning_label(kind: ReasoningKind) -> &'static str {
+    match kind {
+        ReasoningKind::Effort => "按档",
+        ReasoningKind::BudgetTokens => "按预算",
+        ReasoningKind::Toggle => "只开关",
+        ReasoningKind::None => "不思考",
+    }
+}
+
+fn price_text(value: &Value) -> String {
+    match value {
+        Value::Null => "没有价格".to_owned(),
+        Value::Number(number) => number.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn variants(value: &Value) -> Vec<EffortVariant> {
+    serde_json::from_value::<Vec<EffortVariant>>(value.clone()).unwrap_or_default()
+}
+
+fn render_value(field: Field, value: &Value) -> String {
+    match field {
+        Field::Name => value
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("（空）")
+            .to_owned(),
+        Field::ContextWindow | Field::MaxTokens => value
+            .as_u64()
+            .map(|number| number.to_string())
+            .unwrap_or_else(|| value.to_string()),
+        Field::PriceInput | Field::PriceOutput | Field::PriceCacheRead | Field::PriceCacheWrite => {
+            price_text(value)
+        }
+        Field::Images => match value.as_bool() {
+            Some(true) => "能看图".to_owned(),
+            Some(false) => "不能看图".to_owned(),
+            None => value.to_string(),
+        },
+        Field::ReasoningKind => value
+            .as_str()
+            .and_then(ReasoningKind::parse)
+            .map(reasoning_label)
+            .unwrap_or("（未知）")
+            .to_owned(),
+        Field::Efforts => value
+            .as_array()
+            .map(|levels| {
+                levels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            })
+            .filter(|levels| !levels.is_empty())
+            .unwrap_or_else(|| "（空）".to_owned()),
+        Field::EffortTable => variants(value)
+            .iter()
+            .map(|variant| variant.name.clone())
+            .collect::<Vec<_>>()
+            .join("、"),
+    }
+}
+
+fn variant_text(variant: &EffortVariant) -> String {
+    let body = serde_json::to_string(&variant.body).unwrap_or_else(|_| "{}".to_owned());
+    let headers = if variant.headers.is_empty() {
+        "无".to_owned()
+    } else {
+        serde_json::to_string(&variant.headers).unwrap_or_else(|_| "{}".to_owned())
+    };
+    format!("请求体 {body}；请求头 {headers}")
+}
+
+/// 档位表前后变化里真正新增/改过的档，卡上写清那一档是什么。
+fn variant_facts(before: &Value, after: &Value) -> Vec<CardFact> {
+    let before = variants(before);
+    let after = variants(after);
+    let mut facts = Vec::new();
+    for variant in &after {
+        match before.iter().find(|old| old.name == variant.name) {
+            None => facts.push(CardFact {
+                name: format!("新档 {}", variant.name),
+                value: variant_text(variant),
+            }),
+            Some(old) if old.body != variant.body || old.headers != variant.headers => {
+                facts.push(CardFact {
+                    name: format!("改过的档 {}", variant.name),
+                    value: variant_text(variant),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    if facts.len() > 8 {
+        let rest = facts.len() - 8;
+        facts.truncate(8);
+        facts.push(CardFact {
+            name: "档位表".to_owned(),
+            value: format!("还有 {rest} 档一起变了"),
+        });
+    }
+    facts
+}
+
+pub(crate) struct ModelSettingsAction;
+
+impl ModelSettingsAction {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    fn changes(details: &Value) -> Result<&Map<String, Value>, String> {
+        details
+            .get("changes")
+            .and_then(Value::as_object)
+            .filter(|changes| !changes.is_empty())
+            .ok_or_else(|| "details.changes 至少要带一项".to_owned())
+    }
+
+    fn target(
+        env: &ActionEnv<'_>,
+        details: &Value,
+    ) -> Result<
+        (
+            credentials::ConnectionInfo,
+            ModelRow,
+            String,
+            Option<model::catalog::ModelInfo>,
+            ModelResolution,
+        ),
+        String,
+    > {
+        let (connection_id, model_id) = model_key(object(details)?)?;
+        let (connection, row) = connection_row(env, &connection_id, &model_id)?;
+        let provider =
+            model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);
+        let live = live_model(env.data_dir, &connection, &model_id);
+        let resolution =
+            resolution_for(&connection, &provider, &model_id, Some(&row), live.as_ref());
+        Ok((connection, row, provider, live, resolution))
+    }
+}
+
+impl ActionKind for ModelSettingsAction {
+    fn name(&self) -> &str {
+        MODEL_SETTINGS
+    }
+
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let object = object(raw)?;
+        let (connection, model) = model_key(object)?;
+        let changes = object
+            .get("changes")
+            .and_then(Value::as_object)
+            .filter(|changes| !changes.is_empty())
+            .ok_or_else(|| "details.changes 至少要带一项".to_owned())?;
+        let mut normalized = Map::new();
+        for (name, value) in changes {
+            Field::parse(name).ok_or_else(|| format!("不认识的项：{name}"))?;
+            normalized.insert(name.clone(), value.clone());
+        }
+        // 点卡时 details 已经带着打开时看到的 expected；这里原样保留，不重新读现在值。
+        let expected = object
+            .get("$expected")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        Ok(json!({
+            "connection": connection,
+            "model": model,
+            "changes": normalized,
+            "$expected": expected,
+        }))
+    }
+
+    fn prepare(&self, raw: &Value, env: &ActionEnv<'_>) -> Result<Value, String> {
+        let details = self.details(raw)?;
+        let changes = Self::changes(&details)?;
+        let (connection, mut row, provider, live, before) = Self::target(env, &details)?;
+        let model_id = details["model"].as_str().unwrap_or_default();
+        let mut actual = Map::new();
+        let mut expected = Map::new();
+        for field in APPLY_ORDER {
+            let Some(value) = changes.get(field.name()) else {
+                continue;
+            };
+            let mut after_row = row.clone();
+            apply_field(&mut after_row, *field, value)
+                .map_err(|reason| format!("{}：{reason}", field.label()))?;
+            let after = resolution_for(
+                &connection,
+                &provider,
+                model_id,
+                Some(&after_row),
+                live.as_ref(),
+            );
+            let before_value = current_field_value(&before, *field);
+            let after_value = current_field_value(&after, *field);
+            if same_value(&before_value, &after_value) {
+                continue;
+            }
+            row = after_row;
+            actual.insert(field.name().to_owned(), value.clone());
+            expected.insert(field.name().to_owned(), before_value);
+        }
+        if actual.is_empty() {
+            return Err("这些项已经是这个值了，不用改".to_owned());
+        }
+        Ok(json!({
+            "connection": details["connection"].clone(),
+            "model": details["model"].clone(),
+            "changes": actual,
+            "$expected": expected,
+        }))
+    }
+
+    fn describe(&self, details: &Value, env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let changes = Self::changes(details)?;
+        let (connection, row, provider, live, before) = Self::target(env, details)?;
+        let model_id = details["model"].as_str().unwrap_or_default();
+        let mut after_row = row.clone();
+        for field in APPLY_ORDER {
+            if let Some(value) = changes.get(field.name()) {
+                apply_field(&mut after_row, *field, value)
+                    .map_err(|reason| format!("{}：{reason}", field.label()))?;
+            }
+        }
+        let after = resolution_for(
+            &connection,
+            &provider,
+            model_id,
+            Some(&after_row),
+            live.as_ref(),
+        );
+        let mut facts = Vec::new();
+        let mut cache_breaking = false;
+        for field in APPLY_ORDER {
+            let Some(value) = changes.get(field.name()) else {
+                continue;
+            };
+            let before_value = current_field_value(&before, *field);
+            let after_value = current_field_value(&after, *field);
+            if same_value(&before_value, &after_value) {
+                continue;
+            }
+            if field.cache_breaking() {
+                cache_breaking = true;
+            }
+            let separator = if value.is_null() { "恢复成" } else { "→" };
+            facts.push(CardFact {
+                name: field.label().to_owned(),
+                value: format!(
+                    "{} {separator} {}",
+                    render_value(*field, &before_value),
+                    render_value(*field, &after_value)
+                ),
+            });
+            if matches!(*field, Field::Efforts | Field::EffortTable) {
+                facts.extend(variant_facts(
+                    &current_field_value(&before, Field::EffortTable),
+                    &current_field_value(&after, Field::EffortTable),
+                ));
+            }
+        }
+        if facts.is_empty() {
+            return Err("这些项已经是这个值了，不用改".to_owned());
+        }
+        if cache_breaking {
+            facts.push(CardFact {
+                name: "消息缓存".to_owned(),
+                value: model::resolve::CACHE_BREAK_NOTICE.to_owned(),
+            });
+        }
+        Ok(facts)
+    }
+
+    fn reconcile(
+        &self,
+        _details: &Value,
+        _facts: &[CardFact],
+        _env: &ActionEnv<'_>,
+    ) -> Result<(), String> {
+        // 逐项冲突由写命令按 expected 处理：一项变了不挡其他项，所以不在卡片层整张拒绝。
+        Ok(())
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let object = object(details)?;
+            let (connection, model) = model_key(object)?;
+            let changes = Self::changes(details)?;
+            let expected = object
+                .get("$expected")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let response = host
+                .model_settings_update(ModelSettingsUpdateRequest {
+                    connection: connection.clone(),
+                    model: model.clone(),
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    changes: changes.clone().into_iter().collect(),
+                    expected: expected.into_iter().collect(),
+                    by: Some(model::resolve::By::Kind),
+                })
+                .map_err(|error| error.to_string())?;
+            let applied = response.applied.len();
+            let restored = response.restored.len();
+            let conflicts: Vec<&str> = response
+                .conflicts
+                .iter()
+                .map(|failure| failure.field.as_str())
+                .collect();
+            let failed: Vec<&str> = response
+                .failed
+                .iter()
+                .map(|failure| failure.field.as_str())
+                .collect();
+            if applied == 0 && restored == 0 {
+                if !conflicts.is_empty() {
+                    return Err(format!(
+                        "没有执行：已经变了：{}（{}）",
+                        conflicts.join("、"),
+                        CONFLICT_REASON
+                    ));
+                }
+                if !failed.is_empty() {
+                    return Err(format!("没有执行：没写成：{}", failed.join("、")));
+                }
+                return Err("没有执行：没有项写进去".to_owned());
+            }
+            let mut summary = format!("改好了 {applied} 项");
+            if restored > 0 {
+                summary.push_str(&format!("，恢复 {restored} 项"));
+            }
+            if !conflicts.is_empty() {
+                summary.push_str(&format!("；已经变了：{}（没有写）", conflicts.join("、")));
+            }
+            if !failed.is_empty() {
+                summary.push_str(&format!("；没写成：{}", failed.join("、")));
+            }
+            if let Some(cache) = &response.cache_invalidation {
+                summary.push_str(&format!("；{}", cache.notice));
+            }
+            let data = serde_json::to_value(&response)
+                .map_err(|error| format!("回执没法序列化：{error}"))?;
+            Ok(ActionOutcome { summary, data })
+        })
+    }
+}
+
+/// 后台两个用途在卡上的名字。
+fn purpose_label(compaction: bool) -> &'static str {
+    if compaction { "压缩对话" } else { "做梦" }
+}
+
+fn parse_background_choice(value: &Value, purpose: &str) -> Result<BackgroundChoice, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("{purpose} 必须是 JSON 对象"))?;
+    let mode = object
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .and_then(BackgroundMode::parse)
+        .ok_or_else(|| format!("{purpose}.mode 只认 follow 或 model"))?;
+    if mode == BackgroundMode::Follow {
+        return Ok(BackgroundChoice::default());
+    }
+    let connection = object
+        .get("connection")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{purpose} 指定模型要带 connection"))?;
+    let model = object
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{purpose} 指定模型要带 model"))?;
+    let effort = object
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(BackgroundChoice {
+        mode,
+        connection: Some(connection.to_owned()),
+        model: Some(model.to_owned()),
+        effort,
+    })
+}
+
+fn choice_json(choice: &BackgroundChoice) -> Value {
+    json!({
+        "mode": choice.mode.as_str(),
+        "connection": choice.connection,
+        "model": choice.model,
+        "effort": choice.effort,
+    })
+}
+
+fn same_choice(left: &BackgroundChoice, right: &BackgroundChoice) -> bool {
+    left.mode == right.mode
+        && left.connection == right.connection
+        && left.model == right.model
+        && left.effort == right.effort
+}
+
+fn describe_choice(compaction: bool, choice: &crate::protocol::BackgroundChoiceView) -> String {
+    if choice.mode == "follow" {
+        format!(
+            "跟着{}（现在 {}/{} · {}）",
+            if compaction { "对话" } else { "Kind 对话" },
+            choice.current_connection,
+            choice.current_model,
+            choice.current_effort
+        )
+    } else {
+        format!(
+            "指定 {}/{} · {}",
+            choice.current_connection, choice.current_model, choice.current_effort
+        )
+    }
+}
+
+pub(crate) struct BackgroundModelsAction;
+
+impl BackgroundModelsAction {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    fn requested(details: &Value) -> Result<Vec<(bool, BackgroundChoice)>, String> {
+        let object = object(details)?;
+        let mut requested = Vec::new();
+        if let Some(value) = object.get("compaction") {
+            requested.push((true, parse_background_choice(value, "compaction")?));
+        }
+        if let Some(value) = object.get("dream") {
+            requested.push((false, parse_background_choice(value, "dream")?));
+        }
+        if requested.is_empty() {
+            return Err("details 至少要带 compaction 或 dream 一项".to_owned());
+        }
+        Ok(requested)
+    }
+
+    fn next_settings(current: &Settings, requested: &[(bool, BackgroundChoice)]) -> Settings {
+        let mut next = current.clone();
+        for (compaction, choice) in requested {
+            if *compaction {
+                next.background.compaction = choice.clone();
+            } else {
+                next.background.dream = choice.clone();
+            }
+        }
+        next
+    }
+}
+
+impl ActionKind for BackgroundModelsAction {
+    fn name(&self) -> &str {
+        BACKGROUND_MODELS
+    }
+
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let requested = Self::requested(raw)?;
+        let mut out = Map::new();
+        for (compaction, choice) in requested {
+            out.insert(
+                if compaction { "compaction" } else { "dream" }.to_owned(),
+                choice_json(&choice),
+            );
+        }
+        let expected = raw
+            .get("$expected")
+            .filter(|value| value.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        out.insert("$expected".to_owned(), expected);
+        Ok(Value::Object(out))
+    }
+
+    fn prepare(&self, raw: &Value, env: &ActionEnv<'_>) -> Result<Value, String> {
+        let details = self.details(raw)?;
+        let requested = Self::requested(&details)?;
+        let current = settings::load(env.data_dir);
+        let view = keyring(env)?.view();
+        let mut actual = Map::new();
+        let mut expected = Map::new();
+        for (compaction, choice) in requested {
+            if choice.mode == BackgroundMode::Model {
+                let connection = choice.connection.clone().unwrap_or_default();
+                if !view.connections.iter().any(|known| known.id == connection) {
+                    return Err(format!("后台用的模型指向的连接不存在：{connection}"));
+                }
+            }
+            let now = if compaction {
+                current.background.compaction.clone()
+            } else {
+                current.background.dream.clone()
+            };
+            if same_choice(&now, &choice) {
+                continue;
+            }
+            actual.insert(
+                if compaction { "compaction" } else { "dream" }.to_owned(),
+                choice_json(&choice),
+            );
+            expected.insert(
+                if compaction { "compaction" } else { "dream" }.to_owned(),
+                choice_json(&now),
+            );
+        }
+        if actual.is_empty() {
+            return Err("这些设置已经是这个值了，不用改".to_owned());
+        }
+        Ok(json!({
+            "$expected": expected,
+            "compaction": actual.get("compaction").cloned(),
+            "dream": actual.get("dream").cloned(),
+        }))
+    }
+
+    fn describe(&self, details: &Value, env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let requested = Self::requested(details)?;
+        let current = settings::load(env.data_dir);
+        let next = Self::next_settings(&current, &requested);
+        let keyring_view = Keyring::open_read_only(env.data_dir, env.identity)
+            .ok()
+            .map(|keyring| keyring.view());
+        let selection = settings::current_selection(env.data_dir, env.events);
+        let before = crate::background_models::view(
+            &current,
+            keyring_view.as_ref(),
+            env.data_dir,
+            env.identity,
+            &ModelSettingsCache::new(),
+            selection.as_ref(),
+        );
+        let after = crate::background_models::view(
+            &next,
+            keyring_view.as_ref(),
+            env.data_dir,
+            env.identity,
+            &ModelSettingsCache::new(),
+            selection.as_ref(),
+        );
+        let mut facts = Vec::new();
+        for (compaction, choice) in requested {
+            let old = if compaction {
+                &before.compaction
+            } else {
+                &before.dream
+            };
+            let new = if compaction {
+                &after.compaction
+            } else {
+                &after.dream
+            };
+            if old.mode == choice.mode.as_str()
+                && old.connection == choice.connection
+                && old.model == choice.model
+                && old.effort == choice.effort
+            {
+                continue;
+            }
+            facts.push(CardFact {
+                name: purpose_label(compaction).to_owned(),
+                value: format!(
+                    "{} → {}",
+                    describe_choice(compaction, old),
+                    describe_choice(compaction, new)
+                ),
+            });
+            if let Some(note) = &new.cache_note {
+                facts.push(CardFact {
+                    name: "缓存".to_owned(),
+                    value: note.clone(),
+                });
+            }
+            if let Some(problem) = &new.problem {
+                facts.push(CardFact {
+                    name: "用不了".to_owned(),
+                    value: problem.clone(),
+                });
+            }
+        }
+        if facts.is_empty() {
+            return Err("这些设置已经是这个值了，不用改".to_owned());
+        }
+        Ok(facts)
+    }
+
+    fn reconcile(
+        &self,
+        _details: &Value,
+        _facts: &[CardFact],
+        _env: &ActionEnv<'_>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let requested = Self::requested(details)?;
+            let expected = details
+                .get("$expected")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let current = settings::load(&host.options.data_dir);
+            let mut request = BackgroundModelsUpdateRequest {
+                compaction: None,
+                dream: None,
+            };
+            let mut conflicts = Vec::new();
+            let mut changed = Vec::new();
+            for (compaction, choice) in requested {
+                let key = if compaction { "compaction" } else { "dream" };
+                let now = if compaction {
+                    &current.background.compaction
+                } else {
+                    &current.background.dream
+                };
+                let expected_choice = expected
+                    .get(key)
+                    .map(|value| parse_background_choice(value, key))
+                    .transpose()?;
+                if let Some(expected_choice) = expected_choice
+                    && !same_choice(now, &expected_choice)
+                {
+                    conflicts.push(purpose_label(compaction));
+                    continue;
+                }
+                let input = BackgroundChoiceInput {
+                    mode: choice.mode.as_str().to_owned(),
+                    connection: choice.connection.clone(),
+                    model: choice.model.clone(),
+                    effort: choice.effort.clone(),
+                };
+                if compaction {
+                    request.compaction = Some(input);
+                } else {
+                    request.dream = Some(input);
+                }
+                changed.push(purpose_label(compaction));
+            }
+            if request.compaction.is_none() && request.dream.is_none() {
+                return Err(format!(
+                    "没有执行：已经变了：{}（{CONFLICT_REASON}）",
+                    conflicts.join("、")
+                ));
+            }
+            let view = host
+                .background_models_update(request)
+                .await
+                .map_err(|error| error.to_string())?;
+            let mut summary = format!("改好了：{}", changed.join("、"));
+            if !conflicts.is_empty() {
+                summary.push_str(&format!("；已经变了：{}（没有写）", conflicts.join("、")));
+            }
+            let data =
+                serde_json::to_value(&view).map_err(|error| format!("读面没法序列化：{error}"))?;
+            Ok(ActionOutcome { summary, data })
+        })
+    }
+}
+
+pub struct CatalogRefreshAction {
+    url: Option<String>,
+}
+
+impl CatalogRefreshAction {
+    pub(crate) fn new() -> Self {
+        Self { url: None }
+    }
+
+    /// 只换拉取地址（测试/镜像用）；单飞、缓存、失败留旧份的行为不变。
+    #[doc(hidden)]
+    pub fn with_url(url: impl Into<String>) -> Self {
+        Self {
+            url: Some(url.into()),
+        }
+    }
+
+    fn endpoint(&self) -> &str {
+        self.url
+            .as_deref()
+            .unwrap_or(model::catalog::MODELS_DEV_URL)
+    }
+}
+
+impl ActionKind for CatalogRefreshAction {
+    fn name(&self) -> &str {
+        CATALOG_REFRESH
+    }
+
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let object = object(raw)?;
+        if !object.is_empty() {
+            return Err("现在刷新目录不带参数".to_owned());
+        }
+        Ok(json!({}))
+    }
+
+    fn describe(&self, _details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+        let models: usize = catalog
+            .providers
+            .values()
+            .map(|provider| provider.models.len())
+            .sum();
+        Ok(vec![
+            CardFact {
+                name: "目录".to_owned(),
+                value: format!("{} 个厂商，{} 个模型", catalog.providers.len(), models),
+            },
+            CardFact {
+                name: "这次刷新".to_owned(),
+                value: format!(
+                    "拉 {} 一次；同一时间只拉一次，失败留上一份",
+                    self.endpoint()
+                ),
+            },
+        ])
+    }
+
+    fn act<'a>(
+        &'a self,
+        _details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let now = SystemTime::now();
+            let outcome = if let Some(url) = &self.url {
+                model::catalog::refresh_from(&host.options.data_dir, url, now).await
+            } else {
+                model::catalog::refresh_global(&host.options.data_dir, now).await
+            };
+            let data = json!({
+                "source": outcome.source.as_str(),
+                "changed": outcome.changed,
+                "attempted": outcome.attempted,
+                "error": outcome.error,
+            });
+            if let Some(error) = &outcome.error {
+                return Err(format!("没刷新：{error}；上一份目录还在"));
+            }
+            let summary = if !outcome.attempted {
+                format!(
+                    "另一次刷新正在进行，这次没重复拉；目录来源 {}",
+                    outcome.source.as_str()
+                )
+            } else if outcome.changed {
+                format!("目录刷新了；来源 {}", outcome.source.as_str())
+            } else {
+                format!("目录内容没变；来源 {}", outcome.source.as_str())
+            };
+            Ok(ActionOutcome { summary, data })
+        })
+    }
+}
+
+/// 测试模型前的解析结果：模型、实际档、预算和这一轮的解析。
+struct TestTarget {
+    effort: String,
+    fitted: String,
+    budget: Option<u32>,
+    resolution: ModelResolution,
+    changes: Map<String, Value>,
+}
+
+fn test_target(
+    env: &ActionEnv<'_>,
+    connection_id: &str,
+    model_id: &str,
+    effort: Option<&str>,
+    changes: &Map<String, Value>,
+) -> Result<TestTarget, String> {
+    let view = keyring(env)?.view();
+    let connection = view
+        .connections
+        .into_iter()
+        .find(|connection| connection.id == connection_id)
+        .ok_or_else(|| format!("找不到连接 {connection_id}"))?;
+    if !connection.key_saved {
+        return Err(format!(
+            "连接 {connection_id} 没有存密钥；先在设置页填，测试要真发一次请求"
+        ));
+    }
+    crate::disabled::admit(env.data_dir, connection_id, model_id)
+        .map_err(|error| format!("这个模型现在用不了：{error}"))?;
+    let provider =
+        model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);
+    let live = live_model(env.data_dir, &connection, model_id);
+    let row = connection
+        .models
+        .as_deref()
+        .and_then(|rows| rows.iter().find(|row| row.id == model_id))
+        .cloned();
+    if row.is_none() && !changes.is_empty() {
+        return Err(format!(
+            "模型 {model_id} 不在连接 {connection_id} 的模型目录里；先把它加进目录再测草稿"
+        ));
+    }
+    let mut row = row.unwrap_or_else(|| ModelRow {
+        id: model_id.to_owned(),
+        name: None,
+        context_window: None,
+        max_tokens: None,
+        price_input: None,
+        price_output: None,
+        price_cache_read: None,
+        price_cache_write: None,
+        input: None,
+        reasoning_kind: None,
+        efforts: None,
+        effort_table: None,
+        overrides_by: Default::default(),
+    });
+    for field in APPLY_ORDER {
+        if let Some(value) = changes.get(field.name()) {
+            apply_field(&mut row, *field, value)
+                .map_err(|reason| format!("{}：{reason}", field.label()))?;
+        }
+    }
+    let resolution = resolution_for(&connection, &provider, model_id, Some(&row), live.as_ref());
+    let effort = effort
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| model::default_effort(&resolution.reasoning.efforts));
+    let fitted = if resolution.reasoning.efforts.is_empty() {
+        effort.clone()
+    } else {
+        model::fit_effort(&effort, &resolution.reasoning.efforts)
+    };
+    let budget = model_test_budget(&resolution, &fitted);
+    Ok(TestTarget {
+        effort,
+        fitted,
+        budget,
+        resolution,
+        changes: changes.clone(),
+    })
+}
+
+pub(crate) struct ModelTestAction;
+
+impl ModelTestAction {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    fn changes(object: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+        let Some(value) = object.get("changes") else {
+            return Ok(Map::new());
+        };
+        let changes = value
+            .as_object()
+            .ok_or_else(|| "details.changes 必须是 JSON 对象".to_owned())?;
+        for name in changes.keys() {
+            Field::parse(name).ok_or_else(|| format!("不认识的项：{name}"))?;
+        }
+        Ok(changes.clone())
+    }
+}
+
+impl ActionKind for ModelTestAction {
+    fn name(&self) -> &str {
+        MODEL_TEST
+    }
+
+    fn skill(&self) -> &str {
+        "aios-settings"
+    }
+
+    fn details(&self, raw: &Value) -> Result<Value, String> {
+        let object = object(raw)?;
+        let (connection, model) = model_key(object)?;
+        let effort = object
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let changes = Self::changes(object)?;
+        Ok(json!({
+            "connection": connection,
+            "model": model,
+            "effort": effort,
+            "changes": changes,
+        }))
+    }
+
+    fn describe(&self, details: &Value, env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
+        let object = object(details)?;
+        let (connection, model) = model_key(object)?;
+        let effort = object.get("effort").and_then(Value::as_str);
+        let changes = Self::changes(object)?;
+        let target = test_target(env, &connection, &model, effort, &changes)?;
+        let mut facts = vec![
+            CardFact {
+                name: "模型".to_owned(),
+                value: format!("{connection} / {model}"),
+            },
+            CardFact {
+                name: "档".to_owned(),
+                value: describe_test_effort(&target),
+            },
+            CardFact {
+                name: "这次".to_owned(),
+                value: format!("1 次内置小题：{MODEL_TEST_PROMPT}"),
+            },
+        ];
+        if !target.changes.is_empty() {
+            let fields: Vec<&str> = APPLY_ORDER
+                .iter()
+                .filter(|field| target.changes.contains_key(field.name()))
+                .map(|field| field.label())
+                .collect();
+            facts.push(CardFact {
+                name: "用草稿值".to_owned(),
+                value: fields.join("、"),
+            });
+        }
+        Ok(facts)
+    }
+
+    fn act<'a>(
+        &'a self,
+        details: &'a Value,
+        host: &'a RootHost,
+    ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
+        Box::pin(async move {
+            let object = object(details)?;
+            let (connection, model) = model_key(object)?;
+            let effort = object
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let changes = Self::changes(object)?;
+            let result = host
+                .model_test(crate::model_test::ModelTestSpec {
+                    connection,
+                    model,
+                    effort,
+                    changes,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            let data = serde_json::to_value(&result)
+                .map_err(|error| format!("测试结果没法序列化：{error}"))?;
+            let summary = if let Some(error) = &result.error {
+                format!("测试失败：{error}")
+            } else if let Some(tokens) = result.thinking_tokens {
+                format!("思考 {tokens} token · {} 毫秒", result.elapsed_ms)
+            } else {
+                format!("请求成功 · {} 毫秒（厂商没给用量）", result.elapsed_ms)
+            };
+            Ok(ActionOutcome { summary, data })
+        })
+    }
+}
+
+fn describe_test_effort(target: &TestTarget) -> String {
+    if target.resolution.reasoning.kind == ReasoningKind::None {
+        return "不思考".to_owned();
+    }
+    let mut text = target.fitted.clone();
+    if target.fitted != target.effort {
+        text.push_str(&format!("（表里没有 {}，按最近一档）", target.effort));
+    }
+    if let Some(budget) = target.budget {
+        text.push_str(&format!("，预算 {budget} token"));
+    } else {
+        text.push_str("，不发思考");
+    }
+    text
+}
+
+pub(crate) fn actions() -> Vec<std::sync::Arc<dyn ActionKind>> {
+    vec![
+        std::sync::Arc::new(ModelSettingsAction::new()),
+        std::sync::Arc::new(BackgroundModelsAction::new()),
+        std::sync::Arc::new(CatalogRefreshAction::new()),
+        std::sync::Arc::new(ModelTestAction::new()),
+    ]
+}

@@ -111,7 +111,7 @@ impl ProposeActionTool {
                 )));
             }
             let mut details = kind
-                .details(&option.details)
+                .prepare(&option.details, &env)
                 .map_err(|reason| ToolFailure::plain(format!("Invalid details: {reason}")))?;
             // 压缩卡同 CompactThreadTool 一样带这张卡的 callId：点卡的动作身份不共用。
             if option.action == crate::compact_card::COMPACT

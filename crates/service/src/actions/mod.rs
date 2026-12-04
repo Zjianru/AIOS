@@ -13,6 +13,9 @@ mod flow_actions;
 mod install_package;
 mod mask;
 mod memory_actions;
+mod model_actions;
+
+pub use model_actions::CatalogRefreshAction;
 mod plugin_set;
 mod project_actions;
 mod resume_task;
@@ -75,6 +78,16 @@ pub trait ActionKind: Send + Sync {
 
     /// 校验并规范化 details；不合法时返回给模型看的原因。
     fn details(&self, raw: &serde_json::Value) -> Result<serde_json::Value, String>;
+
+    /// 提议时在 details 上补卡片需要的当前事实（比如逐项 expected），卡片打开后
+    /// details 不再重算这些值；点卡时才能拿它和现在比出「已经变了」。默认同 details。
+    fn prepare(
+        &self,
+        raw: &serde_json::Value,
+        _env: &ActionEnv<'_>,
+    ) -> Result<serde_json::Value, String> {
+        self.details(raw)
+    }
 
     /// 读当前状态，给出这一项的事实行。做不到时（模型不存在、已经是要改成的样子）
     /// 返回原因，这次提议就被拒绝。
@@ -271,6 +284,9 @@ impl ActionRegistry {
         registry.register(Arc::new(memory_actions::MemoryAction::resolve_about_draft(
             data_dir.clone(),
         )));
+        for action in model_actions::actions() {
+            registry.register(action);
+        }
         registry.register(Arc::new(settings_actions::SettingsUpdateAction::new(
             data_dir.clone(),
         )));

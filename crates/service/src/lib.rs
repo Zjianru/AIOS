@@ -150,6 +150,7 @@ mod diagnostics;
 pub mod memory;
 pub mod model_settings_cache;
 pub(crate) mod model_settings_write;
+pub(crate) mod model_test;
 pub mod models;
 pub(crate) mod monitor_facts;
 mod notifications;
