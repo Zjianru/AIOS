@@ -32,7 +32,7 @@ async fn create_agent(
     let agent = agent::Agent::create(
         isolated_config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(config, test_credential()).unwrap(),
+            model: model::DeepSeek::with_catalog_resolution(config, test_credential()).unwrap(),
             tools: ToolSet::builtin(),
             store,
         },

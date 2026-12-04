@@ -1017,6 +1017,31 @@ fn resolve_table(
     }
 }
 
+/// 这一档的预算是不是用户写的：和按当前类型/档位生成的默认表比，预算值不同或默认没有。
+///
+/// 只改了这一档的其它字段（比如 temperature）时，预算仍是生成值，照旧由内核收；
+/// 用户真写了预算（含改成超上限的值）才照写发。
+pub(crate) fn variant_budget_is_written(
+    reasoning: &ReasoningValue,
+    table: &EffortTable,
+    name: &str,
+) -> bool {
+    let Some(variant) = table.variants.iter().find(|variant| variant.name == name) else {
+        return false;
+    };
+    let generated = table_for(reasoning.kind, &reasoning.efforts);
+    let generated_budget = generated
+        .iter()
+        .find(|default| default.name == variant.name)
+        .and_then(|default| default.body.pointer("/thinking/budget_tokens"))
+        .and_then(Value::as_u64);
+    let written_budget = variant
+        .body
+        .pointer("/thinking/budget_tokens")
+        .and_then(Value::as_u64);
+    written_budget.is_some() && written_budget != generated_budget
+}
+
 /// 和默认表比改过几档：同名不同体算改，多出来的算加，少掉的算删。
 fn edited_count(variants: &[EffortVariant], generated: &[EffortVariant]) -> u32 {
     let changed = variants
@@ -1791,6 +1816,41 @@ mod tests {
         let plan = resolved(&borrowed_27_catalog(1, 1, 3), "custom", "MiniMax-M2.7");
         assert_eq!(plan.reasoning.kind, ReasoningKind::BudgetTokens);
         assert!(plan.reasoning.efforts.is_empty());
+    }
+
+    /// 完整 models.dev 目录里 MiniMax-M2.7 的借来票本身就是分票：多数只开关、少数列档。
+    ///
+    /// 样本是内置 gzip 原文（来源和拉取时间见 `catalog/README.md`）；这里先证明样本能造出
+    /// 分票，再断言多数票的结果，别让「样本里只有一种类型」把规则测成空转。
+    #[test]
+    fn the_full_catalog_has_a_split_vote_for_borrowed_reasoning_type() {
+        let catalog = crate::catalog::snapshot();
+        let borrowed = borrowed_models(&catalog, "custom", "MiniMax-M2.7");
+        let toggles = borrowed
+            .iter()
+            .filter(|(_, model)| model_reasoning(model) == ReasoningKind::Toggle)
+            .count();
+        let efforts = borrowed
+            .iter()
+            .filter(|(_, model)| model_reasoning(model) == ReasoningKind::Effort)
+            .count();
+        assert!(
+            toggles > 0 && efforts > 0,
+            "完整目录里的 M2.7 要同时有只开关和列档的厂商才能造出分票：toggle={toggles} effort={efforts}"
+        );
+        assert!(
+            borrowed.len() >= 30,
+            "样本要够多家（实际 {} 家），5 家截取造不出分票",
+            borrowed.len()
+        );
+
+        let plan = resolved(&catalog, "custom", "MiniMax-M2.7");
+        assert_eq!(
+            plan.reasoning.kind,
+            ReasoningKind::Toggle,
+            "多数厂商只开关：{toggles} 只开关 / {efforts} 列档"
+        );
+        assert!(plan.reasoning.efforts.is_empty(), "只开关没有命名档");
     }
 
     #[test]

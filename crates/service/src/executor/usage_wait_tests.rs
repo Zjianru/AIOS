@@ -51,8 +51,14 @@ fn runtime_with_events(
     let receiver = events
         .as_ref()
         .map(tokio::sync::broadcast::Sender::subscribe);
-    let runtime =
-        TaskRuntime::new(&options, Arc::new(Mutex::new(None)), Weak::new(), events).unwrap();
+    let runtime = TaskRuntime::new(
+        &options,
+        Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        Arc::new(Mutex::new(None)),
+        Weak::new(),
+        events,
+    )
+    .unwrap();
     (directory, Arc::new(runtime), receiver)
 }
 

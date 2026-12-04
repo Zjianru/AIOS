@@ -27,8 +27,11 @@ async fn old_session_gets_changed_fixed_block_at_tail_then_stays() {
     let id = store.id().clone();
     drop(store);
     let deps = || Deps {
-        model: model::DeepSeek::with_credentials(model_config(&server.uri()), test_credential())
-            .unwrap(),
+        model: model::DeepSeek::with_catalog_resolution(
+            model_config(&server.uri()),
+            test_credential(),
+        )
+        .unwrap(),
         tools: tools::ToolSet::builtin(),
         store: SessionStore::open(data.path(), &id).unwrap(),
     };
@@ -108,8 +111,11 @@ async fn old_session_gets_a_new_bundled_skill_directory_at_tail() {
     let id = store.id().clone();
     drop(store);
     let deps = || Deps {
-        model: model::DeepSeek::with_credentials(model_config(&server.uri()), test_credential())
-            .unwrap(),
+        model: model::DeepSeek::with_catalog_resolution(
+            model_config(&server.uri()),
+            test_credential(),
+        )
+        .unwrap(),
         tools: tools::ToolSet::builtin(),
         store: SessionStore::open(data.path(), &id).unwrap(),
     };
@@ -170,7 +176,7 @@ async fn now_message_follows_this_turns_user_message_in_the_model_request() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -212,8 +218,11 @@ async fn first_round_only_user_words_are_outside_system_reminder() {
     let id = store.id().clone();
     drop(store);
     let deps = || Deps {
-        model: model::DeepSeek::with_credentials(model_config(&server.uri()), test_credential())
-            .unwrap(),
+        model: model::DeepSeek::with_catalog_resolution(
+            model_config(&server.uri()),
+            test_credential(),
+        )
+        .unwrap(),
         tools: tools::ToolSet::builtin(),
         store: SessionStore::open(data.path(), &id).unwrap(),
     };
@@ -297,8 +306,11 @@ async fn dynamic_block_appends_only_when_its_text_changes() {
     let text = Arc::new(Mutex::new("项目清单甲".to_owned()));
     let source = Arc::clone(&text);
     let deps = || Deps {
-        model: model::DeepSeek::with_credentials(model_config(&server.uri()), test_credential())
-            .unwrap(),
+        model: model::DeepSeek::with_catalog_resolution(
+            model_config(&server.uri()),
+            test_credential(),
+        )
+        .unwrap(),
         tools: tools::ToolSet::builtin(),
         store: SessionStore::open(data.path(), &id).unwrap(),
     };

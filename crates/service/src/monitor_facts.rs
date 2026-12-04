@@ -68,6 +68,7 @@ pub(crate) fn snapshot(
     running_request_at: &HashMap<String, u64>,
     seats: u64,
     kind_events: &[session::Event],
+    model_settings: &crate::model_settings_cache::ModelSettingsCache,
 ) -> Result<MonitorSnapshotResponse, ServiceError> {
     let now = Utc::now();
     let tz: Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
@@ -109,6 +110,7 @@ pub(crate) fn snapshot(
             &mut rings,
             &mut project_rings,
             &mut personal_rings,
+            model_settings,
         )?
         else {
             continue;
@@ -302,6 +304,7 @@ impl Agg {
         rings: &mut MonitorRings,
         project_rings: &mut HashMap<String, MonitorRings>,
         personal_rings: &mut MonitorRings,
+        model_settings: &crate::model_settings_cache::ModelSettingsCache,
     ) -> Result<Option<MonitorTaskSummary>, ServiceError> {
         let selection = session::ModelSelection {
             connection: task.model.connection.clone(),
@@ -422,7 +425,8 @@ impl Agg {
             .count() as u64;
         summary.context_used = context_used(&latest_events);
         summary.context_window =
-            crate::session_select::model_context_window(data_dir, None, &selection).unwrap_or(0);
+            crate::session_select::model_context_window(data_dir, None, &selection, model_settings)
+                .unwrap_or(0);
         if summary.requests == 0 && summary.input_tokens == 0 {
             return Ok(None);
         }
@@ -1094,6 +1098,7 @@ mod tests {
             &HashMap::new(),
             3,
             &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
         )
         .unwrap();
         assert_eq!(snapshot.personal_rings.tokens, 1_100, "个人任务一份环");
@@ -1119,6 +1124,7 @@ mod tests {
             &HashMap::new(),
             3,
             &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
         )
         .unwrap();
         assert!(snapshot.tasks.is_empty());
@@ -1230,6 +1236,7 @@ mod tests {
             &HashMap::new(),
             3,
             &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
         )
         .unwrap();
         eprintln!("200 tasks cold snapshot: {:?}", started.elapsed());
@@ -2078,6 +2085,7 @@ mod t075_usage_tests {
             &HashMap::new(),
             3,
             &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
         )
         .unwrap();
         let entry = snapshot
@@ -2197,6 +2205,7 @@ mod t075_usage_tests {
             &HashMap::new(),
             3,
             &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
         )
         .unwrap();
         let anomaly = snapshot
@@ -2388,6 +2397,7 @@ mod t075_usage_tests {
             &HashMap::new(),
             3,
             &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
         )
         .unwrap();
         let entry = snapshot

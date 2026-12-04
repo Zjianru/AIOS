@@ -31,12 +31,17 @@ fn options(
     base_url: &str,
     resume: Option<session::SessionId>,
 ) -> AgentOpenOptions {
+    let model = model_config(base_url);
+    let resolver = crate::common::fixed_catalog_resolver(&model);
     AgentOpenOptions {
         data_dir: data_dir.to_path_buf(),
         cwd: cwd.to_path_buf(),
         resume,
-        model: model_config(base_url),
-        config: isolated_config(data_dir),
+        model,
+        config: agent::AgentConfig {
+            model_resolver: Some(resolver),
+            ..isolated_config(data_dir)
+        },
         credentials: Some(crate::common::test_credential()),
         append_hook_factory: None,
         extra_tools: Vec::new(),

@@ -22,7 +22,7 @@ async fn create_result(config: AgentConfig) -> Result<Agent, AgentError> {
     Agent::create(
         config,
         Deps {
-            model: DeepSeek::with_credentials(
+            model: DeepSeek::with_catalog_resolution(
                 model_config("http://127.0.0.1:1"),
                 crate::common::test_credential(),
             )

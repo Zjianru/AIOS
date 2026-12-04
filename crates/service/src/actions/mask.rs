@@ -118,7 +118,7 @@ impl ActionKind for MaskAction {
             .iter()
             .find(|connection| connection.id == parts.connection)
             .ok_or_else(|| format!("找不到连接 {}", parts.connection))?;
-        let models = crate::models::selectable_models(&self.data_dir, connection);
+        let models = crate::models::selectable_models_raw(&self.data_dir, connection);
         if !models.iter().any(|info| info.id == parts.model) {
             return Err(format!("这个连接里没有模型 {}", parts.model));
         }

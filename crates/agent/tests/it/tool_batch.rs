@@ -59,7 +59,7 @@ async fn setup(
             ..crate::common::isolated_config(data_dir.path())
         },
         Deps {
-            model: DeepSeek::with_credentials(
+            model: DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 crate::common::test_credential(),
             )
@@ -239,7 +239,7 @@ async fn agent_config_rejects_zero_parallelism() {
             ..crate::common::isolated_config(data_dir.path())
         },
         Deps {
-            model: DeepSeek::with_credentials(
+            model: DeepSeek::with_catalog_resolution(
                 model_config("http://127.0.0.1:1"),
                 crate::common::test_credential(),
             )

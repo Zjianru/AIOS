@@ -137,6 +137,19 @@ impl Describer for TestDescriber {
 
 impl VisionRuntime {
     pub fn new(data_dir: PathBuf, identity: Option<PathBuf>) -> Self {
+        Self::with_model_settings(
+            data_dir,
+            identity,
+            Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        )
+    }
+
+    /// 和根宿主共用同一份模型设置缓存（看图也读用户改过的模型设置）。
+    pub(crate) fn with_model_settings(
+        data_dir: PathBuf,
+        identity: Option<PathBuf>,
+        model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
+    ) -> Self {
         let describer: Arc<dyn Describer> = if TEST_OUTCOMES
             .lock()
             .expect("测试看图队列锁被毒化")
@@ -144,7 +157,8 @@ impl VisionRuntime {
         {
             Arc::new(KeyringDescriber {
                 data_dir: data_dir.clone(),
-                identity: identity.clone(),
+                identity,
+                model_settings,
             })
         } else {
             Arc::new(TestDescriber)
@@ -358,6 +372,7 @@ impl VisionRuntime {
 struct KeyringDescriber {
     data_dir: PathBuf,
     identity: Option<PathBuf>,
+    model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
 }
 
 impl Describer for KeyringDescriber {
@@ -399,6 +414,14 @@ impl Describer for KeyringDescriber {
             };
             let client = model::DeepSeek::with_credentials(config, source)
                 .map_err(|error| DescribeFailure::Other(error.to_string()))?;
+            let resolution = self.model_settings.resolve_from_keyring(
+                &self.data_dir,
+                self.identity.as_deref(),
+                &row.connection,
+                &row.model,
+            );
+            client.set_turn_resolution(Some(resolution));
+            client.begin_turn();
             let image_block = ContentBlock::Image {
                 attachment_id: image.attachment_id.clone(),
                 name: image.name.clone(),

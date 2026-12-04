@@ -12,9 +12,12 @@ use model::catalog::ModelInfo;
 ///
 /// 每行的窗口/输出/思考/档/看图都过每轮解析（目录→借来的→缺省值），页面选择器
 /// 和设置读面拿到的就是这一轮的取值；价格等展示字段原样保留。
-pub fn selectable_models(data_dir: &Path, connection: &ConnectionInfo) -> Vec<ModelInfo> {
-    let cache = crate::model_settings_cache::ModelSettingsCache::new();
-    selectable_models_with_resolution(data_dir, connection, &cache)
+pub fn selectable_models(
+    data_dir: &Path,
+    connection: &ConnectionInfo,
+    cache: &crate::model_settings_cache::ModelSettingsCache,
+) -> Vec<ModelInfo> {
+    selectable_models_with_resolution(data_dir, connection, cache)
         .into_iter()
         .map(|(info, _, _)| info)
         .collect()
@@ -105,8 +108,10 @@ pub(crate) fn selectable_models_raw(
 }
 
 /// 连接现在的默认模型：显式勾的第一个，或者跟厂商走时可选的第一个。
+///
+/// 只读 id，不需要解析：默认就是列表第一项，和窗口/档位无关。
 pub fn primary_model(data_dir: &Path, connection: &ConnectionInfo) -> String {
-    selectable_models(data_dir, connection)
+    selectable_models_raw(data_dir, connection)
         .first()
         .map(|model| model.id.clone())
         .unwrap_or_else(|| connection.primary_model().to_owned())
@@ -120,7 +125,7 @@ pub fn tool_update_for(
     connection: &ConnectionInfo,
     model: &str,
 ) -> Option<model::ToolUpdate> {
-    let info = selectable_models(data_dir, connection)
+    let info = selectable_models_raw(data_dir, connection)
         .into_iter()
         .find(|info| info.id == model)
         .and_then(|info| info.tool_update);
@@ -135,7 +140,12 @@ pub fn tool_update_for(
 
 /// 这个模型能不能看图：用户填的 input 覆盖 > 目录 modalities.input。
 /// 没有声明就按看不了（页面/请求都照实降级）。
-pub fn supports_images(data_dir: &Path, connection: &ConnectionInfo, model: &str) -> bool {
+pub fn supports_images(
+    data_dir: &Path,
+    connection: &ConnectionInfo,
+    model: &str,
+    cache: &crate::model_settings_cache::ModelSettingsCache,
+) -> bool {
     let user = connection
         .models
         .as_deref()
@@ -144,7 +154,7 @@ pub fn supports_images(data_dir: &Path, connection: &ConnectionInfo, model: &str
     if let Some(input) = user {
         return input.iter().any(|item| item == "image");
     }
-    let from_model = selectable_models(data_dir, connection)
+    let from_model = selectable_models(data_dir, connection, cache)
         .into_iter()
         .find(|info| info.id == model)
         .is_some_and(|info| info.input.iter().any(|item| item == "image"));
@@ -215,7 +225,8 @@ mod tests {
     #[test]
     fn hand_added_unknown_model_gets_the_three_effort_defaults() {
         let dir = tempfile::tempdir().expect("数据目录");
-        let models = selectable_models(dir.path(), &connection("custom", "made-up"));
+        let cache = crate::model_settings_cache::ModelSettingsCache::new();
+        let models = selectable_models(dir.path(), &connection("custom", "made-up"), &cache);
         let model = &models[0];
         assert!(model.thinks, "什么都不知道也要给低中高三档，不能当成不思考");
         assert_eq!(model.efforts, vec!["low", "medium", "high"]);

@@ -344,7 +344,11 @@ async fn project_topic_returns_goal_dir_agents_memory_and_active_tasks() {
         .unwrap();
     drop(task_store);
 
-    let tool = service::aios_query::QueryTool::new(data.path(), None);
+    let tool = service::aios_query::QueryTool::new(
+        data.path(),
+        None,
+        std::sync::Arc::new(service::model_settings_cache::ModelSettingsCache::new()),
+    );
     let context = ToolContext::with_session(
         data.path(),
         std::sync::Arc::new(ToolSessionState::new(data.path(), "query-project")),

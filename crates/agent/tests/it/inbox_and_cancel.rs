@@ -32,7 +32,7 @@ async fn new_agent(
             ..crate::common::isolated_config(data_dir.path())
         },
         Deps {
-            model: DeepSeek::with_credentials(
+            model: DeepSeek::with_catalog_resolution(
                 model_config(base_url),
                 crate::common::test_credential(),
             )

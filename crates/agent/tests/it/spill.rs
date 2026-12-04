@@ -62,7 +62,7 @@ async fn setup(
     Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 crate::common::test_credential(),
             )
@@ -432,7 +432,7 @@ async fn auto_pressure_compaction_prunes_tool_results() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config,
                 crate::common::test_credential(),
             )
@@ -568,7 +568,7 @@ async fn old_spill_files_are_cleaned_on_agent_start() {
     let agent = Agent::create(
         crate::common::isolated_config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 crate::common::model_config("http://127.0.0.1:1"),
                 crate::common::test_credential(),
             )

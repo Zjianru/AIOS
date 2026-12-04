@@ -225,8 +225,14 @@ pub(crate) fn kind_fixed_block_text() -> String {
 
 /// 固定块里的当前模型和思考强度（E3）：Kind 的请求跑在这份模型配置上，
 /// 估花费/时长时按它算；用户中途换选择会在会话末尾再追加一行。
-pub(crate) fn kind_model_line(config: &model::DeepSeekConfig) -> String {
-    let actual = model::actual_effort(&config.base_url, &config.model, &config.effort);
+pub(crate) fn kind_model_line(
+    config: &model::DeepSeekConfig,
+    resolution: Option<&model::resolve::ModelResolution>,
+) -> String {
+    // 有每轮解析时读它（含用户覆盖）；没有解析（定制宿主/测试直开）时只能说想要的档。
+    let actual = resolution
+        .map(|resolution| model::actual_effort_for(&resolution.reasoning, &config.effort))
+        .unwrap_or_else(|| config.effort.as_str().to_owned());
     format!(
         "当前模型：{} · 思考强度 {actual}。估花费和时长时按这一份模型和强度算。
 ",
@@ -363,6 +369,32 @@ pub async fn open_root_session_with(
     memory: Option<std::sync::Arc<crate::memory::MemoryRuntime>>,
     dream: Option<std::sync::Arc<crate::memory::DreamRuntime>>,
 ) -> Result<RootSession, RootError> {
+    open_root_session_with_settings(options, None, memory, dream).await
+}
+
+/// 根宿主把自己的模型设置缓存递进来：QueryTool 和每轮解析共用同一份。
+///
+/// 没有宿主的直接打开（CLI/测试）不传，这里为这条根会话建一份；服务产品路径总是传。
+pub(crate) async fn open_root_session_with_settings(
+    mut options: RootSessionOptions,
+    model_settings: Option<std::sync::Arc<crate::model_settings_cache::ModelSettingsCache>>,
+    memory: Option<std::sync::Arc<crate::memory::MemoryRuntime>>,
+    dream: Option<std::sync::Arc<crate::memory::DreamRuntime>>,
+) -> Result<RootSession, RootError> {
+    let model_settings = model_settings.unwrap_or_else(|| {
+        std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new())
+    });
+    // 没有宿主传解析器的直接打开（CLI/测试）：按会话选择绑一份，读同一份缓存。
+    if options.config.model_resolver.is_none() {
+        let connection = session_model_selection(&options.data_dir)
+            .map(|selection| selection.connection)
+            .unwrap_or_else(|| "deepseek".to_owned());
+        options.config.model_resolver = Some(model_settings.resolver(
+            &options.data_dir,
+            options.identity.as_deref(),
+            &connection,
+        ));
+    }
     let state_path = RootSession::state_path(&options.data_dir);
     // 根会话独有的工具：`aios_query` 读服务里已存的数据，`propose_action` 出确认卡，
     // `web_search`/`web_fetch` 联网（要 Exa 的 key 且加载过 `web`），任务工具
@@ -373,8 +405,12 @@ pub async fn open_root_session_with(
         std::sync::Arc::new(crate::kind_output::KindSayTool::new())
             as std::sync::Arc<dyn tools::Tool>,
         std::sync::Arc::new(
-            crate::aios_query::QueryTool::new(options.data_dir.clone(), options.identity.clone())
-                .with_tool_names(kind_tool_names(options.task_runtime.is_some())),
+            crate::aios_query::QueryTool::new(
+                options.data_dir.clone(),
+                options.identity.clone(),
+                std::sync::Arc::clone(&model_settings),
+            )
+            .with_tool_names(kind_tool_names(options.task_runtime.is_some())),
         ) as std::sync::Arc<dyn tools::Tool>,
         std::sync::Arc::new(crate::propose::ProposeActionTool::new(
             std::sync::Arc::clone(&options.actions),
@@ -405,9 +441,10 @@ pub async fn open_root_session_with(
     extra_tools.extend(
         crate::vision_tools::VisionTools::new(
             options.data_dir.clone(),
-            std::sync::Arc::new(crate::vision_runtime::VisionRuntime::new(
+            std::sync::Arc::new(crate::vision_runtime::VisionRuntime::with_model_settings(
                 options.data_dir.clone(),
                 options.identity.clone(),
+                std::sync::Arc::clone(&model_settings),
             )),
             std::sync::Arc::new(crate::vision_tools::SystemScreenPermission),
         )
@@ -469,11 +506,16 @@ pub async fn open_root_session_with(
     config.absolute_paths_only = !crate::e2e_legacy_mode();
     config.cwd_override = Some(options.cwd.clone());
     config.project_instructions_path_only = false;
+    let model_resolution = options
+        .config
+        .model_resolver
+        .as_ref()
+        .map(|resolver| resolver(&options.model.model));
     config.fixed_block = Some(agent::FixedBlock {
         text: format!(
             "{}{}",
             kind_fixed_block_text(),
-            kind_model_line(&options.model)
+            kind_model_line(&options.model, model_resolution.as_ref())
         ),
         now_message: true,
     });
@@ -851,7 +893,11 @@ mod kind_office_tools {
             effort: model::Effort::new("minimal"),
             ..Default::default()
         };
-        let line = super::kind_model_line(&config);
+        let catalog = model::catalog::snapshot();
+        let resolution =
+            model::resolve::resolve(&catalog, "deepseek", "deepseek-v4-pro", &Default::default())
+                .resolution;
+        let line = super::kind_model_line(&config, Some(&resolution));
         assert!(line.contains("deepseek-v4-pro"), "{line}");
         assert!(
             line.contains("低") || line.contains("low"),

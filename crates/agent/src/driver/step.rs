@@ -246,6 +246,8 @@ pub(super) async fn prepare_step(
         tools: tool_schemas,
         history: tool_history,
     };
+    // 设置是每次读的：工具调用后的下一步请求也按新的档位表/窗口算（D218）。
+    inner.refresh_step_resolution();
     let budget = inner.context_budget();
     let context_parts = estimate_context_parts(
         &messages,

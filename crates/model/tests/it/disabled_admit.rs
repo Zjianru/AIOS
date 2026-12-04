@@ -64,7 +64,7 @@ async fn request_count(server: &MockServer) -> usize {
 async fn 被屏蔽的模型一次也不出站() {
     let server = text_server().await;
     let deepseek =
-        DeepSeek::with_credentials(config(&server), Arc::new(RefusingSource)).expect("构造");
+        DeepSeek::with_catalog_resolution(config(&server), Arc::new(RefusingSource)).expect("构造");
     let error = deepseek
         .stream(&[], &model::ToolRequest::default(), &cancel())
         .await
@@ -86,7 +86,7 @@ async fn 被屏蔽的模型一次也不出站() {
 async fn 压缩摘要的请求同样被拒() {
     let server = text_server().await;
     let deepseek =
-        DeepSeek::with_credentials(config(&server), Arc::new(RefusingSource)).expect("构造");
+        DeepSeek::with_catalog_resolution(config(&server), Arc::new(RefusingSource)).expect("构造");
     let error = deepseek
         .stream_with_max_tokens(&[], &model::ToolRequest::default(), &cancel(), Some(256))
         .await
@@ -109,7 +109,8 @@ impl CredentialSource for AllowingSource {
 async fn 放行的模型照常出站() {
     let server = text_server().await;
     let deepseek =
-        DeepSeek::with_credentials(config(&server), Arc::new(AllowingSource)).expect("构造");
+        DeepSeek::with_catalog_resolution(config(&server), Arc::new(AllowingSource)).expect("构造");
+    crate::common::start_with_catalog_resolution(&deepseek, "deepseek", "deepseek-flash");
     deepseek
         .stream(&[], &model::ToolRequest::default(), &cancel())
         .await

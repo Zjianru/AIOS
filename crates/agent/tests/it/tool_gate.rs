@@ -222,7 +222,7 @@ async fn setup_with_keys(
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -254,7 +254,8 @@ async fn setup_full_route(
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(model, test_credential()).expect("模型"),
+            model: model::DeepSeek::with_catalog_resolution(model, test_credential())
+                .expect("模型"),
             tools,
             store,
         },
@@ -277,7 +278,8 @@ async fn setup_with_model(
     let agent = Agent::create(
         config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(model, test_credential()).expect("模型"),
+            model: model::DeepSeek::with_catalog_resolution(model, test_credential())
+                .expect("模型"),
             tools,
             store,
         },
@@ -415,7 +417,7 @@ async fn tool_registry_records_additions_once_and_restores() {
         id.clone(),
         config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -490,7 +492,7 @@ async fn restored_request_is_byte_identical_to_the_same_step_before_restore() {
         id.clone(),
         config(restored_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 addition_only_config(&server.uri()),
                 test_credential(),
             )
@@ -577,7 +579,7 @@ async fn summary_request_uses_the_same_enabled_tool_table() {
     let agent = Agent::create(
         agent_config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(model_config, test_credential())
+            model: model::DeepSeek::with_catalog_resolution(model_config, test_credential())
                 .expect("模型"),
             tools: tool_set(),
             store,
@@ -672,7 +674,7 @@ async fn compaction_shadowing_the_load_point_still_sends_summary_and_main_reques
             ..test_config
         },
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model::DeepSeekConfig {
                     context_window: 3000,
                     max_tokens: 100,

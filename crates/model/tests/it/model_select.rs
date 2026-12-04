@@ -22,7 +22,9 @@ async fn 换模型后下一次请求用新模型() {
         base_url: server.uri(),
         ..DeepSeekConfig::default()
     };
-    let deepseek = DeepSeek::with_credentials(config, test_credential()).expect("构造");
+    let deepseek = DeepSeek::with_catalog_resolution(config, test_credential()).expect("构造");
+    let resolved = deepseek.config().clone();
+    crate::common::start_with_catalog_resolution(&deepseek, &resolved.provider, &resolved.model);
     deepseek.set_model("deepseek-pro".to_owned());
     deepseek.begin_turn();
     let cancel = CancelToken::new(
@@ -60,7 +62,9 @@ async fn 本轮冻结模型中途换模型下一轮才生效() {
         base_url: server.uri(),
         ..DeepSeekConfig::default()
     };
-    let deepseek = DeepSeek::with_credentials(config, test_credential()).expect("构造");
+    let deepseek = DeepSeek::with_catalog_resolution(config, test_credential()).expect("构造");
+    let resolved = deepseek.config().clone();
+    crate::common::start_with_catalog_resolution(&deepseek, &resolved.provider, &resolved.model);
     let cancel = CancelToken::new(
         Arc::new(AtomicBool::new(false)),
         Arc::new(tokio::sync::Notify::new()),
@@ -110,8 +114,8 @@ async fn 本轮冻结模型中途换模型下一轮才生效() {
 /// 本轮冻结的模型是只读事实：begin_turn 后固定，set_model 只改下一轮；end_turn 清掉。
 #[test]
 fn frozen_model_is_set_at_begin_turn_and_cleared_at_end() {
-    let deepseek =
-        DeepSeek::with_credentials(DeepSeekConfig::default(), test_credential()).expect("构造");
+    let deepseek = DeepSeek::with_catalog_resolution(DeepSeekConfig::default(), test_credential())
+        .expect("构造");
     assert_eq!(deepseek.frozen_model(), None, "开始一轮前没有冻结");
     deepseek.begin_turn();
     assert_eq!(

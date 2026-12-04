@@ -52,7 +52,7 @@ async fn create_agent(data_dir: &Path, cwd: &Path, base_url: &str) -> (Agent, Se
     let agent = Agent::create(
         isolated_config(data_dir),
         Deps {
-            model: DeepSeek::with_credentials(
+            model: DeepSeek::with_catalog_resolution(
                 model_config(base_url),
                 crate::common::test_credential(),
             )
@@ -76,7 +76,7 @@ async fn resume_agent(
         id.clone(),
         isolated_config(data_dir),
         Deps {
-            model: DeepSeek::with_credentials(
+            model: DeepSeek::with_catalog_resolution(
                 model_config(base_url),
                 crate::common::test_credential(),
             )

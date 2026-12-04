@@ -375,7 +375,7 @@ async fn resume_reconciles_instead_of_reinjecting_baseline() {
         session_id.clone(),
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 crate::common::model_config(&server.uri()),
                 crate::common::test_credential(),
             )
@@ -586,7 +586,7 @@ async fn default_config_without_home_is_valid() {
     let created = agent::Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&base_url),
                 crate::common::test_credential(),
             )

@@ -127,10 +127,11 @@ pub fn hits_by_rule(
     data_dir: &Path,
     connections: &[credentials::ConnectionInfo],
     rules: &[String],
+    cache: &crate::model_settings_cache::ModelSettingsCache,
 ) -> Vec<Vec<String>> {
     let mut models: Vec<(&str, String)> = Vec::new();
     for connection in connections {
-        for row in crate::models::selectable_models(data_dir, connection) {
+        for row in crate::models::selectable_models(data_dir, connection, cache) {
             models.push((connection.id.as_str(), row.id));
         }
     }
@@ -217,9 +218,14 @@ impl RootHost {
         let rules = vec![pattern.to_owned()];
         let view = self.keyring()?.view();
         // 和「现在匹配 n 个」（`model-settings` 的 disabledHits）同源，确认框和行下写的一致。
-        let hits = hits_by_rule(&self.options.data_dir, &view.connections, &rules)
-            .pop()
-            .unwrap_or_default();
+        let hits = hits_by_rule(
+            &self.options.data_dir,
+            &view.connections,
+            &rules,
+            &self.model_settings,
+        )
+        .pop()
+        .unwrap_or_default();
 
         let running = self.running_turn_model().await;
         let current = running.clone().or_else(|| {

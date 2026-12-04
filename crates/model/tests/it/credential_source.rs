@@ -47,7 +47,8 @@ fn cancel() -> CancelToken {
 
 #[test]
 fn 来源失败原样返回() {
-    let deepseek = DeepSeek::with_credentials(config(), Arc::new(FailingSource)).expect("构造");
+    let deepseek =
+        DeepSeek::with_catalog_resolution(config(), Arc::new(FailingSource)).expect("构造");
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     let result = runtime.block_on(deepseek.stream(&[], &model::ToolRequest::default(), &cancel()));
     let error = result.err().expect("凭证来源失败时应失败");
@@ -68,7 +69,7 @@ fn 每次请求都重新申请() {
         calls: AtomicUsize::new(0),
         last: Mutex::new(None),
     });
-    let deepseek = DeepSeek::with_credentials(config(), source.clone()).expect("构造");
+    let deepseek = DeepSeek::with_catalog_resolution(config(), source.clone()).expect("构造");
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     #[expect(
         clippy::let_underscore_must_use,
@@ -93,7 +94,7 @@ fn 来源收到本次run和轮() {
         calls: AtomicUsize::new(0),
         last: Mutex::new(None),
     });
-    let deepseek = DeepSeek::with_credentials(config(), source.clone()).expect("构造");
+    let deepseek = DeepSeek::with_catalog_resolution(config(), source.clone()).expect("构造");
     deepseek.set_issue_context(CredentialContext {
         run: Some("run-1".to_owned()),
         turn: Some(3),
@@ -119,7 +120,7 @@ fn 来源收到本次run和轮() {
 fn runtime_supports_images_overrides_the_config() {
     let mut config = config();
     config.supports_images = false;
-    let deepseek = DeepSeek::with_credentials(
+    let deepseek = DeepSeek::with_catalog_resolution(
         config,
         Arc::new(CountingSource {
             calls: AtomicUsize::new(0),

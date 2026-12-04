@@ -120,3 +120,107 @@ async fn kind_supplement_reaches_the_running_turn_with_its_source() {
         "送话不出卡"
     );
 }
+
+/// 任务跑到一半改了档位表里的预算：下一次请求用新解析（每轮读同一份设置缓存）。
+#[tokio::test]
+async fn a_settings_change_reaches_the_running_tasks_next_request() {
+    use credentials::{Keyring, ModelEffortVariant, ModelRow, NewConnection};
+
+    fn save_budget(dir: &std::path::Path, budget: u64) {
+        let identity = dir.join("identity.txt");
+        let keyring = Keyring::open(dir, Some(&identity)).expect("keyring");
+        keyring
+            .save_connection(NewConnection {
+                id: "deepseek".to_owned(),
+                name: "deepseek".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                api_key: "sk-test".to_owned(),
+                preset: Some("deepseek".to_owned()),
+                models: Some(vec![ModelRow {
+                    id: "deepseek-flash".to_owned(),
+                    name: None,
+                    context_window: None,
+                    max_tokens: None,
+                    price_input: None,
+                    price_output: None,
+                    price_cache_read: None,
+                    price_cache_write: None,
+                    input: None,
+                    reasoning_kind: Some("effort".to_owned()),
+                    efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+                    effort_table: Some(vec![ModelEffortVariant {
+                        name: "high".to_owned(),
+                        body: serde_json::json!({
+                            "thinking": {"type": "enabled", "budget_tokens": budget}
+                        }),
+                        headers: Default::default(),
+                    }]),
+                    overrides_by: Default::default(),
+                }]),
+                auth_header: None,
+            })
+            .expect("保存 deepseek 连接");
+    }
+
+    let fixture = Fixture::new().await;
+    let title = "改档任务";
+    save_budget(fixture.data(), 2_000);
+    fixture.router.push_thin_for_title(
+        title,
+        crate::common::tool_use_sse(
+            1,
+            "call-todo",
+            "todo_write",
+            &serde_json::json!({"todos": [{"content": "查", "status": "in_progress"}]}).to_string(),
+        ),
+    );
+    fixture
+        .router
+        .push_thin_for_title(title, report_sse(2, "call-report", "ready", "查好了", None));
+    // 第一次回复慢一点：在这段时间里改设置，下一次请求才读得到。
+    fixture.router.set_thin_delay(Duration::from_secs(2));
+    let task = dispatch_task(&fixture, title).await;
+    wait_until("任务第一次请求", || {
+        fixture
+            .router
+            .bodies(true)
+            .iter()
+            .any(|body| body.contains(title))
+    })
+    .await;
+
+    save_budget(fixture.data(), 4_000);
+    say_in_task_dialog(&fixture.host, &task, "继续").await;
+    wait_until("任务下一次请求带补充", || {
+        fixture
+            .router
+            .bodies(true)
+            .iter()
+            .any(|body| body.contains(title) && body.contains("继续"))
+    })
+    .await;
+    fixture.router.clear_thin_delay();
+
+    let bodies = fixture.router.bodies(true);
+    let budget_of = |body: &str| -> u64 {
+        let request: Value = serde_json::from_str(body).expect("请求体 JSON");
+        request["thinking"]["budget_tokens"]
+            .as_u64()
+            .expect("思考预算")
+    };
+    let first = bodies
+        .iter()
+        .find(|body| body.contains(title))
+        .expect("第一次请求");
+    assert_eq!(budget_of(first), 2_000, "第一次请求读的是改前的 2000");
+    let second = bodies
+        .iter()
+        .find(|body| body.contains(title) && body.contains("继续"))
+        .expect("改档后的下一次请求");
+    assert_eq!(
+        budget_of(second),
+        4_000,
+        "任务里改档后，下一次请求用新的预算：{second}"
+    );
+}

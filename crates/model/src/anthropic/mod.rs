@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 pub use config::{DEFAULT_BASE_URL, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DeepSeekConfig};
 pub use serialize::file_handle_text;
 /// F2：这一轮实际会发的档（内核规则；页面不另抄表）。
-pub use vendors::actual_effort;
+pub use vendors::actual_effort_for;
 
 use crate::resolve::ModelResolution;
 use crate::{
@@ -30,12 +30,6 @@ use config::STREAM_IDLE_TIMEOUT;
 
 /// 对话中途加工具（`tool_addition`）要求的 beta 头（照 DSH `deepseek-messages-api.ts:7`）。
 pub const MESSAGES_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
-
-/// 模型自己的默认档：按目录（借来的、缺省值）算；不再看地址或模型名。
-/// 新连接没有用户选择时用它（不是写死 high）。
-pub fn default_effort_for(provider: &str, _base_url: &str, model: &str) -> String {
-    crate::default_effort(&vendors::reasoning_for(provider, model).efforts)
-}
 
 /// DeepSeek 的 Messages 适配器。
 #[derive(Clone)]
@@ -63,6 +57,9 @@ pub struct DeepSeek {
     next_resolution: Arc<Mutex<Option<ModelResolution>>>,
     /// 本轮冻结的解析；stream 只读这里。
     turn_resolution: Arc<Mutex<Option<ModelResolution>>>,
+    /// 装配时给的解析（按目录 + 装配的窗口/输出上限）：测试和没有服务解析器的直接用户。
+    /// 产品服务在每轮注入 turn_resolution，不走这一份。
+    initial_resolution: Option<ModelResolution>,
     /// 这一 step 的输出上限（按窗口剩余收过）；begin_turn 清空，每 step 重设。
     step_output_limit: Arc<Mutex<Option<u32>>>,
     /// 学到的连接事实（关不掉思考、被拒的 output_config、通过的鉴权头），同实例的 clone 共享。
@@ -103,18 +100,41 @@ impl DeepSeek {
             runtime_supports_images: Arc::new(Mutex::new(None)),
             next_resolution: Arc::new(Mutex::new(None)),
             turn_resolution: Arc::new(Mutex::new(None)),
+            initial_resolution: None,
             step_output_limit: Arc::new(Mutex::new(None)),
             learned: Arc::new(Learned::default()),
         })
     }
 
-    /// 这个模型的 DefaultEffort（压缩摘要用）。
+    /// 用目录给一份装配解析（不含用户覆盖）；窗口沿用装配值，输出上限按目录。
+    ///
+    /// 给测试和没有服务解析器的直接用户；产品服务每轮注入解析器，不走这一份。
+    pub fn with_catalog_resolution(
+        config: DeepSeekConfig,
+        credentials: Arc<dyn CredentialSource>,
+    ) -> Result<Self, ModelError> {
+        let catalog = crate::catalog::global().unwrap_or_else(crate::catalog::snapshot);
+        let mut resolution = crate::resolve::resolve(
+            &catalog,
+            &config.provider,
+            &config.model,
+            &Default::default(),
+        )
+        .resolution;
+        // 测试夹具常把装配窗口改小来压压缩；请求的输出上限仍按目录，不拿装配值冒充模型上限。
+        resolution.context_window.value = config.context_window;
+        let mut adapter = Self::with_credentials(config, credentials)?;
+        adapter.initial_resolution = Some(resolution);
+        Ok(adapter)
+    }
+
+    /// 这个模型的 DefaultEffort（压缩摘要用）。读本轮解析；没有解析时按内核缺省 high。
     pub fn default_effort(&self) -> Effort {
-        Effort::new(default_effort_for(
-            &self.config.provider,
-            &self.config.base_url,
-            &self.config.model,
-        ))
+        let efforts = self
+            .resolution()
+            .map(|resolution| resolution.reasoning.efforts)
+            .unwrap_or_default();
+        Effort::new(crate::default_effort(&efforts))
     }
 
     /// 同一连接/模型换一个要的档（压缩摘要用；不改原实例）。
@@ -146,9 +166,9 @@ impl DeepSeek {
             .and_then(|current| current.clone())
             .unwrap_or_else(|| self.config.effort.as_str().to_owned());
         let effort = Effort::new(wanted.clone());
-        let reasoning = match self.resolution() {
-            Some(resolution) => resolution.reasoning,
-            None => vendors::reasoning_for(&self.config.provider, &model),
+        // 产品路径本轮一定有解析；没有时日志只能说想要的档，不能另按目录编一份。
+        let Some(reasoning) = self.resolution().map(|resolution| resolution.reasoning) else {
+            return (wanted, effort.as_str().to_owned());
         };
         let actual = if effort.is_off()
             && self
@@ -235,6 +255,22 @@ impl DeepSeek {
     pub fn set_turn_resolution(&self, resolution: Option<ModelResolution>) {
         if let Ok(mut current) = self.next_resolution.lock() {
             *current = resolution;
+        }
+    }
+
+    /// 同一轮里的下一步刷新设置解析和窗口：模型和档仍按本轮冻结（D26）。
+    ///
+    /// 「改完下一次请求生效」不只跨轮：工具调用后的下一步请求也要读到新的档位表。
+    pub fn refresh_step_resolution(&self, resolution: ModelResolution) {
+        let window = resolution.context_window.value;
+        if let Ok(mut current) = self.turn_resolution.lock() {
+            *current = Some(resolution);
+        }
+        if let Ok(mut current) = self.turn_context_window.lock() {
+            *current = Some(window);
+        }
+        if let Ok(mut current) = self.next_context_window.lock() {
+            *current = Some(window);
         }
     }
 
@@ -325,6 +361,7 @@ impl DeepSeek {
             .lock()
             .ok()
             .and_then(|current| current.clone())
+            .or_else(|| self.initial_resolution.clone())
     }
 
     fn step_output_limit(&self) -> Option<u32> {
@@ -401,11 +438,14 @@ impl DeepSeek {
         self.credentials.admit(&effective.model)?;
         let api_key = self.credentials.issue("model-request", &context)?;
         let base_url = effective.base_url.clone();
-        let resolution = self.resolution();
-        let reasoning = match &resolution {
-            Some(resolution) => resolution.reasoning.clone(),
-            None => vendors::reasoning_for(&effective.provider, &effective.model),
-        };
+        // 解析器没注入时不另按目录编一份：这一轮没有解析就明确失败，不再走不读覆盖的退路。
+        let resolution = self.resolution().ok_or_else(|| {
+            ModelError::new(
+                ErrorCode::InvalidRequest,
+                "这一轮没有模型解析；服务没有注入解析器".to_owned(),
+            )
+        })?;
+        let reasoning = resolution.reasoning.clone();
         // 学到的「关不掉思考」：要 none 也按最低非关档发。
         if self.learned.thinking_required(&base_url, &effective.model) && effective.effort.is_off()
         {
@@ -421,11 +461,7 @@ impl DeepSeek {
         // 这一轮先定输出上限：显式摘要 > 这一 step 按窗口算好的 > 解析的模型上限 > 装配值。
         let limit = max_tokens
             .or_else(|| self.step_output_limit())
-            .or_else(|| {
-                resolution
-                    .as_ref()
-                    .and_then(|resolution| u32::try_from(resolution.max_tokens.value).ok())
-            })
+            .or_else(|| u32::try_from(resolution.max_tokens.value).ok())
             .unwrap_or(effective.max_tokens);
         let prepared = serialize::request_body_with(
             &effective,
@@ -435,7 +471,7 @@ impl DeepSeek {
             serialize::RequestOptions {
                 max_tokens: Some(limit),
                 validate_pairing,
-                resolution: resolution.as_ref(),
+                resolution: &resolution,
                 output_config,
             },
         )?;
@@ -476,7 +512,7 @@ impl DeepSeek {
                 serialize::RequestOptions {
                     max_tokens: Some(limit),
                     validate_pairing,
-                    resolution: resolution.as_ref(),
+                    resolution: &resolution,
                     output_config: serialize::OutputConfigPolicy::Omit,
                 },
             )?;
@@ -514,7 +550,7 @@ impl DeepSeek {
                 serialize::RequestOptions {
                     max_tokens: Some(limit),
                     validate_pairing,
-                    resolution: resolution.as_ref(),
+                    resolution: &resolution,
                     output_config,
                 },
             )?;
@@ -552,7 +588,7 @@ impl DeepSeek {
                     serialize::RequestOptions {
                         max_tokens: Some(limit),
                         validate_pairing,
-                        resolution: resolution.as_ref(),
+                        resolution: &resolution,
                         output_config,
                     },
                 )?;

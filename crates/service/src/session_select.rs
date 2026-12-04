@@ -67,26 +67,24 @@ impl RootHost {
             .expect("selection 锁被毒化")
             .clone()
             .unwrap_or(target);
+        // 这一轮的解析只算一次：窗口和「实际档」都读它，不再按连接地址另算一份。
+        let resolution = self.model_settings.resolve_from_keyring(
+            &self.options.data_dir,
+            self.options.identity.as_deref(),
+            &actual.connection,
+            &actual.model,
+        );
         // 窗口跟实际生效的模型：同一连接换模型不重建根 agent，这里先换窗口；
         // 跨连接热切换由 reopen 按新 factory 配置/解析结果换，不能再用旧连接的重算盖回去。
-        if !cross_connection && let Some(window) = self.model_context_window(&actual) {
+        if !cross_connection {
+            let window = resolution.context_window.value;
             self.context.lock().expect("context 锁被毒化").window = window;
             let guard = self.inner.lock().await;
             if let Some(host) = guard.as_ref() {
                 host.agent().set_context_window(window);
             }
         }
-        let effort_actual = self
-            .keyring()
-            .ok()
-            .and_then(|keyring| {
-                let view = keyring.view();
-                view.connections
-                    .iter()
-                    .find(|connection| connection.id == actual.connection)
-                    .map(|connection| stats::actual_effort_of(connection, &actual))
-            })
-            .unwrap_or_else(|| actual.effort_wanted.clone());
+        let effort_actual = stats::actual_effort_of(&resolution.reasoning, &actual.effort_wanted);
         // E3（D73）：同一连接换选择后，从对话末尾接一句当前模型 · 思考强度；
         // 旧消息前缀一字不改，只在末尾追加一条程序消息，下一轮请求看得到。
         if !cross_connection
@@ -139,21 +137,6 @@ impl RootHost {
             cache_invalidation,
         })
     }
-
-    /// 这个 (连接, 模型) 的这一轮窗口：和 begin_turn 同一个解析（目录→借来的→缺省 200k）。
-    fn model_context_window(&self, selection: &session::ModelSelection) -> Option<u64> {
-        Some(
-            self.model_settings
-                .resolve_from_keyring(
-                    &self.options.data_dir,
-                    self.options.identity.as_deref(),
-                    &selection.connection,
-                    &selection.model,
-                )
-                .context_window
-                .value,
-        )
-    }
 }
 
 /// 按 Keyring 当前视图解析 (连接, 模型) 的上下文窗口：显式模型行优先，其次厂商存下的
@@ -165,9 +148,9 @@ pub(crate) fn model_context_window(
     data_dir: &std::path::Path,
     identity: Option<&std::path::Path>,
     selection: &session::ModelSelection,
+    cache: &crate::model_settings_cache::ModelSettingsCache,
 ) -> Option<u64> {
-    // 和每轮解析同一个函数：目录没有这个模型时借同名/缺省 200k，不再返回 None 留着旧窗口。
-    let cache = crate::model_settings_cache::ModelSettingsCache::new();
+    // 和每轮解析同一个函数、同一份缓存：目录没有这个模型时借同名/缺省 200k。
     Some(
         cache
             .resolve_from_keyring(data_dir, identity, &selection.connection, &selection.model)

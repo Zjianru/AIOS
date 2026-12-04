@@ -145,6 +145,27 @@ async fn update_full(
     }
 }
 
+/// 读面这一行现在解析成什么（和设置页/请求同一个解析）。
+async fn resolved(
+    host: &RootHost,
+    connection: &str,
+    model: &str,
+) -> model::resolve::ModelResolution {
+    let response = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("model-settings");
+    let service::Response::ModelSettings(response) = response else {
+        panic!("不是 model-settings 回执");
+    };
+    response
+        .resolved_models
+        .into_iter()
+        .find(|row| row.connection == connection && row.model == model)
+        .unwrap_or_else(|| panic!("读面没有 {connection}/{model}"))
+        .resolution
+}
+
 async fn send(host: &RootHost, request_id: &str, content: &str) {
     host.dispatch(Call::Send(SendRequest {
         request_id: request_id.to_owned(),
@@ -331,8 +352,11 @@ async fn write_read_restore_each_item_and_idempotent_request_id() {
     }));
 
     // Kind 读面（aios_query models）用同一句、同一份来源。
-    let tool =
-        service::aios_query::QueryTool::new(dir.path(), Some(dir.path().join("identity.txt")));
+    let tool = service::aios_query::QueryTool::new(
+        dir.path(),
+        Some(dir.path().join("identity.txt")),
+        std::sync::Arc::new(service::model_settings_cache::ModelSettingsCache::new()),
+    );
     let context = ToolContext::with_session(
         dir.path(),
         Arc::new(ToolSessionState::new(dir.path(), "settings-write")),
@@ -761,6 +785,7 @@ async fn a_bad_item_falls_through_logs_once_and_other_items_still_write() {
                 preset: None,
                 models: Some(models),
                 auth_header: None,
+                models_write: credentials::ModelRowsWrite::Complete,
             },
         )
         .expect("改坏存储");
@@ -967,4 +992,262 @@ async fn a_touched_field_that_changed_after_open_is_reported_and_others_still_wr
     assert_eq!(duplicate.conflicts, saved.conflicts);
     assert_eq!(duplicate.resolution.max_tokens.value, 30_000);
     assert_eq!(duplicate.resolution.name.value, "新名字");
+}
+
+/// 换档回应里的「实际档」读的是每轮解析（用户改过的档位列表），不是目录/地址另算一份。
+#[tokio::test]
+async fn the_reported_actual_effort_reads_the_same_resolution_as_the_request() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    assert!(
+        matches!(host.info().root, service::RootState::Ok),
+        "{:?}",
+        host.info().root
+    );
+
+    let written = update(
+        &host,
+        "only-low-max",
+        &[("efforts", serde_json::json!(["low", "max"]))],
+    )
+    .await;
+    assert_eq!(written.applied, vec!["efforts"]);
+
+    let selected = match host
+        .dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+            connection: Some("custom".to_owned()),
+            model: Some("MiniMax-M3.1-Flash".to_owned()),
+            effort_wanted: Some("high".to_owned()),
+        }))
+        .await
+        .expect("选模型")
+    {
+        service::Response::SessionModelSelect(selected) => selected,
+        other => panic!("期望 SessionModelSelect，实际 {other:?}"),
+    };
+    assert_eq!(selected.effort_wanted, "high");
+    assert_eq!(
+        selected.effort_actual, "max",
+        "目录那五档里 high 会被照发；用户档位只有 low/max 时实际是 max"
+    );
+}
+
+/// 设置页存连接只带看得见的列；思考类型/档位/档位表/作者由写命令管，
+/// 存一次连接不能把它们冲掉，恢复也只走 model-settings-update（D218）。
+#[tokio::test]
+async fn saving_a_connection_keeps_the_model_settings_the_page_does_not_carry() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+
+    // 先由写命令落下三项覆盖，作者记成 Kind；档位表里有一档是用户改过的。
+    let written = update_full(
+        &host,
+        "write-before-page-save",
+        model::resolve::By::Kind,
+        &[],
+        &[
+            ("reasoningKind", serde_json::json!("effort")),
+            ("efforts", serde_json::json!(["low", "high"])),
+            (
+                "effortTable",
+                serde_json::json!([{
+                    "name": "high",
+                    "body": {"temperature": 0.4},
+                    "headers": {"x-aios-variant": "high"}
+                }]),
+            ),
+        ],
+    )
+    .await;
+    assert!(written.failed.is_empty(), "{:?}", written.failed);
+    assert_eq!(written.resolution.effort_table.source, Source::User);
+
+    // 老页面形状：模型行只有看得见的列，没有 reasoningKind/efforts/effortTable/overridesBy。
+    let page_rows = || {
+        vec![ModelRow {
+            id: "MiniMax-M3.1-Flash".to_owned(),
+            name: None,
+            context_window: None,
+            max_tokens: None,
+            price_input: None,
+            price_output: None,
+            price_cache_read: None,
+            price_cache_write: None,
+            input: None,
+            reasoning_kind: None,
+            efforts: None,
+            effort_table: None,
+            overrides_by: Default::default(),
+        }]
+    };
+
+    // connection-update（不换 key）。
+    host.dispatch(Call::ConnectionUpdate(service::ConnectionUpdateRequest {
+        id: "custom".to_owned(),
+        endpoint: server.uri(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        models: Some(page_rows()),
+        ..Default::default()
+    }))
+    .await
+    .expect("connection-update");
+
+    let read = resolved(&host, "custom", "MiniMax-M3.1-Flash").await;
+    assert_eq!(
+        read.effort_table.source,
+        Source::User,
+        "存连接不能把档位表冲掉"
+    );
+    assert_eq!(read.reasoning.source, Source::User, "思考类型还在");
+    assert_eq!(
+        read.reasoning.efforts,
+        vec!["low".to_owned(), "high".to_owned()],
+        "档位列表还在"
+    );
+    assert_eq!(
+        read.by.get("effortTable"),
+        Some(&model::resolve::By::Kind),
+        "作者标记不变"
+    );
+    assert_eq!(
+        read.by.get("reasoningKind"),
+        Some(&model::resolve::By::Kind),
+        "思考类型的作者也不变"
+    );
+    assert_eq!(
+        read.by.get("efforts"),
+        Some(&model::resolve::By::Kind),
+        "档位列表的作者也不变"
+    );
+
+    // connection-save（带 key 的 upsert）同样只带看得见的列。
+    host.dispatch(Call::ConnectionSave(service::ConnectionSaveRequest {
+        id: "custom".to_owned(),
+        name: "custom".to_owned(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        endpoint: server.uri(),
+        api_key: "sk-test".to_owned(),
+        preset: Some("custom".to_owned()),
+        models: Some(page_rows()),
+        auth_header: None,
+    }))
+    .await
+    .expect("connection-save");
+
+    let read = resolved(&host, "custom", "MiniMax-M3.1-Flash").await;
+    assert_eq!(
+        read.effort_table.source,
+        Source::User,
+        "换 key 存连接也不能把档位表冲掉"
+    );
+    assert_eq!(
+        read.by.get("effortTable"),
+        Some(&model::resolve::By::Kind),
+        "作者标记不变"
+    );
+
+    // 恢复只走写命令：null 把这一项从存储里清掉，其他两项不动。
+    // （读面的 effortTable.source 会跟着 reasoning 的 user 来源走，这里看存储和 by。）
+    update(
+        &host,
+        "restore-after-page-saves",
+        &[("effortTable", serde_json::Value::Null)],
+    )
+    .await;
+    let keyring =
+        Keyring::open(dir.path(), Some(&dir.path().join("identity.txt"))).expect("keyring");
+    let view = keyring.view();
+    let row = view
+        .connections
+        .iter()
+        .find(|connection| connection.id == "custom")
+        .and_then(|connection| connection.models.as_deref())
+        .and_then(|models| models.first())
+        .expect("第一行");
+    assert!(row.effort_table.is_none(), "写命令能恢复档位表");
+    assert!(
+        !row.overrides_by.contains_key("effortTable"),
+        "恢复后作者标记没了"
+    );
+    let restored = resolved(&host, "custom", "MiniMax-M3.1-Flash").await;
+    assert!(restored.by.contains_key("efforts"), "恢复一项不影响别的项");
+}
+
+/// Kind 改主模型：旧模型行上的覆盖和作者跟着旧模型走，不跟到新模型上（D218）。
+#[tokio::test]
+async fn kind_switching_the_primary_model_drops_the_old_rows_overrides() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let mut options = options(dir.path(), &server.uri());
+    options.actions = Arc::new(service::ActionRegistry::settings(
+        dir.path().to_path_buf(),
+        Some(dir.path().join("identity.txt")),
+    ));
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+
+    // 旧模型写满覆盖，作者记成 Kind。
+    let written = update_full(
+        &host,
+        "write-old-model",
+        model::resolve::By::Kind,
+        &[],
+        &[
+            ("name", serde_json::json!("旧模型的手改名")),
+            ("reasoningKind", serde_json::json!("toggle")),
+            ("efforts", serde_json::json!(["low", "high"])),
+            (
+                "effortTable",
+                serde_json::json!([{
+                    "name": "high",
+                    "body": {"temperature": 0.2},
+                    "headers": {}
+                }]),
+            ),
+        ],
+    )
+    .await;
+    assert!(written.failed.is_empty(), "{:?}", written.failed);
+    assert_eq!(written.resolution.name.value, "旧模型的手改名");
+
+    // Kind 走 connection_update 动作换主模型：models 是 None，改的是第一行 id。
+    host.dispatch(Call::ActionAct(service::ActionActRequest {
+        action: "connection_update".to_owned(),
+        details: serde_json::json!({
+            "id": "custom",
+            "endpoint": server.uri(),
+            "model": "MiniMax-M2.7",
+        }),
+    }))
+    .await
+    .expect("Kind 改主模型");
+
+    // 新模型没有旧模型的任何覆盖。
+    let after = resolved(&host, "custom", "MiniMax-M2.7").await;
+    assert!(after.by.is_empty(), "作者标记不跟过去：{:?}", after.by);
+    assert_ne!(after.name.source, Source::User, "名字不跟过去");
+    assert_ne!(after.reasoning.source, Source::User, "思考类型不跟过去");
+    assert_ne!(after.effort_table.source, Source::User, "档位表不跟过去");
+
+    // 存着的第一行也只留 id。
+    let keyring =
+        Keyring::open(dir.path(), Some(&dir.path().join("identity.txt"))).expect("keyring");
+    let view = keyring.view();
+    let row = view
+        .connections
+        .iter()
+        .find(|connection| connection.id == "custom")
+        .and_then(|connection| connection.models.as_deref())
+        .and_then(|models| models.first())
+        .expect("第一行");
+    assert_eq!(row.id, "MiniMax-M2.7");
+    assert!(row.name.is_none(), "旧名字清掉");
+    assert!(row.reasoning_kind.is_none(), "旧思考类型清掉");
+    assert!(row.efforts.is_none(), "旧档位列表清掉");
+    assert!(row.effort_table.is_none(), "旧档位表清掉");
+    assert!(row.overrides_by.is_empty(), "旧作者标记清掉");
 }

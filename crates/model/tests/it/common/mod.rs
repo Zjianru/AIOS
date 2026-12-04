@@ -41,3 +41,12 @@ impl Respond for SequenceResponder {
             .unwrap_or_else(|| ResponseTemplate::new(500))
     }
 }
+
+/// 测试装配：按目录算这一轮的解析并冻结；产品由服务按连接注入解析器。
+pub fn start_with_catalog_resolution(deepseek: &model::DeepSeek, provider: &str, model_id: &str) {
+    let catalog = model::catalog::snapshot();
+    let resolution =
+        model::resolve::resolve(&catalog, provider, model_id, &Default::default()).resolution;
+    deepseek.set_turn_resolution(Some(resolution));
+    deepseek.begin_turn();
+}

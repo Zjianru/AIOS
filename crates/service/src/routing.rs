@@ -39,6 +39,7 @@ impl RootHost {
                         &self.options.data_dir,
                         &connection,
                         &selection.model,
+                        &self.model_settings,
                     );
                     let guard = self.inner.lock().await;
                     if let Some(host) = guard.as_ref() {

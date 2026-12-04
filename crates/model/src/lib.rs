@@ -16,11 +16,11 @@ pub mod request_log;
 pub mod resolve;
 mod tool_updates;
 
-pub use anthropic::actual_effort;
+pub use anthropic::actual_effort_for;
 pub use anthropic::file_handle_text;
 pub use anthropic::{
     ChunkStream, DEFAULT_BASE_URL, DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DeepSeek,
-    DeepSeekConfig, default_effort_for,
+    DeepSeekConfig,
 };
 pub use assistant_stream::{
     AssistantStreamAccumulator, AssistantStreamRecord, TimedStreamChunk, expand_assistant_stream,

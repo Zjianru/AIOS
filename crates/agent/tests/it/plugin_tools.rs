@@ -60,12 +60,16 @@ fn options_for_route(
         // 全量工具表路由：每次请求按当前开关重算。
         model.tool_update = None;
     }
+    let resolver = crate::common::fixed_catalog_resolver(&model);
     AgentOpenOptions {
         data_dir: data_dir.to_path_buf(),
         cwd: cwd.to_path_buf(),
         resume: None,
         model,
-        config: isolated_config(data_dir),
+        config: agent::AgentConfig {
+            model_resolver: Some(resolver),
+            ..isolated_config(data_dir)
+        },
         credentials: Some(test_credential()),
         append_hook_factory: None,
         extra_tools: vec![Arc::new(OfficeRead)],

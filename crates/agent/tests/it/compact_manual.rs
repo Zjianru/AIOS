@@ -37,7 +37,7 @@ async fn setup(server: &MockServer, tools: ToolSet, retain_ratio: f64) -> Harnes
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config,
                 crate::common::test_credential(),
             )
@@ -309,7 +309,7 @@ async fn resume_after_compaction_derives_same_messages() {
         harness.id.clone(),
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config,
                 crate::common::test_credential(),
             )
@@ -383,7 +383,7 @@ async fn compaction_ids_are_unique_across_resume() {
         harness.id.clone(),
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config,
                 crate::common::test_credential(),
             )
@@ -761,7 +761,7 @@ async fn compaction_fixed_blocks_after(
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config,
                 crate::common::test_credential(),
             )

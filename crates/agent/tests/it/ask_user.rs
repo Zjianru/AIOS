@@ -28,7 +28,7 @@ async fn setup(server: &MockServer) -> (Agent, tempfile::TempDir, SessionId) {
     let agent = Agent::create(
         isolated_config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 crate::common::test_credential(),
             )
@@ -131,7 +131,7 @@ async fn resume_agent(data_dir: &std::path::Path, id: &SessionId, base_url: &str
         id.clone(),
         isolated_config(data_dir),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(base_url),
                 crate::common::test_credential(),
             )
@@ -565,7 +565,7 @@ async fn pending_questions_survive_restart_and_answer_continues_as_late_reply() 
     let agent = Agent::create(
         isolated_config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 crate::common::test_credential(),
             )

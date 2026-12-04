@@ -4,7 +4,7 @@
 //! 运维日志，其他项照写。改完下一轮 begin_turn 从同一个解析函数读新值，不重启。
 //! requestId 幂等：同一进程里重复发送只落一次，返回第一次的回执。
 
-use credentials::{ConnectionUpdate, ModelEffortVariant, ModelRow};
+use credentials::{ConnectionUpdate, ModelEffortVariant, ModelRow, ModelRowsWrite};
 use model::resolve::{EffortVariant, MAX_OUTPUT_LIMIT, ReasoningKind};
 use serde_json::{Value, json};
 
@@ -292,6 +292,8 @@ impl RootHost {
                     preset: None,
                     models: Some(models),
                     auth_header: None,
+                    // 写命令传的就是整表：恢复（null）也要照传的落盘，不能被“沿用存着的”救回来。
+                    models_write: ModelRowsWrite::Complete,
                 },
             )?;
             self.emit_settings_changed(&["model.connections", "model.catalog"]);

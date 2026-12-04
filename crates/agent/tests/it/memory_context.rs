@@ -43,7 +43,7 @@ async fn memory_context_is_injected_once_then_replaced_when_identity_changes() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -124,7 +124,7 @@ async fn memory_context_is_not_reinjected_inside_a_turn_after_identity_changes()
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -210,7 +210,7 @@ async fn memory_context_replacement_keeps_the_conversation_between_two_injection
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -301,7 +301,7 @@ async fn pre_compaction_diary_uses_model_and_reports_text_to_hook() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(model, test_credential()).unwrap(),
+            model: model::DeepSeek::with_catalog_resolution(model, test_credential()).unwrap(),
             tools: tools::ToolSet::builtin(),
             store,
         },
@@ -356,7 +356,7 @@ async fn pre_compaction_failure_does_not_block_compaction_or_turn() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(model, test_credential()).unwrap(),
+            model: model::DeepSeek::with_catalog_resolution(model, test_credential()).unwrap(),
             tools: tools::ToolSet::builtin(),
             store,
         },
@@ -414,7 +414,7 @@ async fn memory_is_reinjected_after_compaction() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(model, test_credential()).unwrap(),
+            model: model::DeepSeek::with_catalog_resolution(model, test_credential()).unwrap(),
             tools: tools::ToolSet::builtin(),
             store,
         },
@@ -482,7 +482,7 @@ async fn memory_delivery_is_recorded_only_after_a_successful_turn() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -559,7 +559,7 @@ async fn aborted_turn_does_not_record_delivery_and_next_turn_resends() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.base_url()),
                 test_credential(),
             )
@@ -628,7 +628,7 @@ async fn restart_derives_delivery_state_from_the_log_and_does_not_reinject() {
     let agent = Agent::create(
         config(),
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -651,7 +651,7 @@ async fn restart_derives_delivery_state_from_the_log_and_does_not_reinject() {
         session_id,
         config(),
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
@@ -718,7 +718,7 @@ async fn flashback_is_injected_once_with_ids_and_not_repeated() {
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )
