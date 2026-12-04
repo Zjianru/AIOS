@@ -89,6 +89,8 @@ pub(crate) struct Inner {
     pub(crate) model: DeepSeek,
     /// 服务注入的每轮解析；None = 沿用装配配置的窗口。
     model_resolver: Option<model::resolve::ModelResolver>,
+    /// 本轮冻结的解析；输出上限按它算，begin_turn 时换掉。
+    turn_resolution: Mutex<Option<model::resolve::ModelResolution>>,
     pub(crate) tools: ToolSet,
     /// 本轮图片投影用的会话旁注（attachmentId → 冻结文字）；None = 不投影。
     pub(crate) image_notes: Mutex<Option<std::collections::BTreeMap<String, String>>>,
@@ -525,6 +527,7 @@ impl Inner {
             stop_after_report: AtomicBool::new(false),
             model,
             model_resolver: config.model_resolver.clone(),
+            turn_resolution: Mutex::new(None),
             tools,
             image_notes: Mutex::new(None),
             tool_gate,
@@ -1088,20 +1091,32 @@ impl Inner {
     }
     /// 这一轮开始前按当前目录+覆盖解析；读 Keyring 在拿状态锁之前做。
     ///
-    /// 输出上限和思考类型留到发送侧；这里只接窗口，压缩阈值跟着窗口走。
+    /// 窗口、输出上限、推理类型和档位表都在这里定；发送侧只读冻结的那一份。
     pub(crate) fn resolve_turn_resolution(&self) -> Option<model::resolve::ModelResolution> {
         self.model_resolver
             .as_ref()
             .map(|resolver| resolver(&self.model.planned_model()))
     }
 
-    /// 冻结本轮模型/档/窗口；调用方先 resolve_turn_resolution，再在状态锁里调它。
+    /// 冻结本轮模型/档/窗口/解析；调用方先 resolve_turn_resolution，再在状态锁里调它。
     pub(crate) fn freeze_turn(&self, resolution: Option<model::resolve::ModelResolution>) {
-        if let Some(resolution) = resolution {
+        if let Some(resolution) = resolution.as_ref() {
             self.model
                 .set_context_window(resolution.context_window.value);
         }
+        self.model.set_turn_resolution(resolution.clone());
+        if let Ok(mut current) = self.turn_resolution.lock() {
+            *current = resolution;
+        }
         self.model.begin_turn();
+    }
+
+    /// 本轮冻结的解析；输出上限按它算（没有注入解析时为空）。
+    pub(crate) fn turn_resolution(&self) -> Option<model::resolve::ModelResolution> {
+        self.turn_resolution
+            .lock()
+            .ok()
+            .and_then(|current| current.clone())
     }
 
     /// 起驱动或在 Running 时置 latch。

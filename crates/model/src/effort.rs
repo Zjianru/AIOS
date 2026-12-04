@@ -130,19 +130,6 @@ pub fn budget_of(effort: &str) -> u32 {
     }
 }
 
-/// 模型把档放在 output_config.effort 而不是只看预算（Magpie outputEffortAt）：
-/// DeepSeek 自己的地址所有模型，或模型名匹配 MiniMax-M3.1-Flash。
-pub fn output_effort_at(host: &str, model: &str) -> bool {
-    host == "api.deepseek.com" || {
-        let model = model.to_ascii_lowercase();
-        model == "minimax-m3.1-flash"
-            || model.starts_with("minimax-m3.1-flash-")
-            || model.starts_with("minimax-m3.1-flash.")
-            || model.starts_with("minimax-m3.1-flash/")
-            || model.starts_with("minimax-m3.1-flash[")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,12 +225,5 @@ mod tests {
         assert_eq!(budget_of("xhigh"), 32_000);
         assert_eq!(budget_of("max"), 32_000);
         assert_eq!(budget_of("none"), 10_000);
-        assert!(output_effort_at("api.deepseek.com", "deepseek-flash"));
-        assert!(output_effort_at(
-            "api.minimax.cn",
-            "MiniMax-M3.1-Flash-Preview"
-        ));
-        assert!(!output_effort_at("api.minimax.cn", "MiniMax-M3"));
-        assert!(!output_effort_at("relay.example.com", "deepseek-flash"));
     }
 }

@@ -12,6 +12,7 @@ mod error;
 pub mod http;
 mod image_projection;
 mod ir;
+pub mod request_log;
 pub mod resolve;
 mod tool_updates;
 
@@ -28,7 +29,7 @@ pub use cancel::CancelToken;
 pub use credential::{CredentialContext, CredentialSource};
 pub use effort::{
     EFFORT_ALIASES, EFFORT_RANK, Effort, budget_of, default_effort, effort_level, fit_effort,
-    nearest_effort, output_effort_at,
+    nearest_effort,
 };
 pub use error::{ErrorCode, ModelError};
 pub use image_projection::project_images;

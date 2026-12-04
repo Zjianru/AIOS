@@ -1,8 +1,11 @@
 //! 把 provider 无关的消息序列化成 Messages 协议的请求体。
 
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::resolve::{EffortVariant, ModelResolution, ReasoningKind};
 use crate::{ContentBlock, ErrorCode, Message, ModelError, Role, ToolRequest, ToolUpdate};
 
 use super::config::DeepSeekConfig;
@@ -175,6 +178,13 @@ fn image_source(mime: Option<&str>, path: Option<&str>) -> Option<WireImageSourc
     })
 }
 
+/// 已学的连接事实决定这一次带不带 `output_config`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OutputConfigPolicy {
+    Send,
+    Omit,
+}
+
 /// 序列化一次请求。
 ///
 /// 开头的静态 system 消息（第一个非 system 消息之前）合并成 system 字段；之后历史中段的
@@ -182,6 +192,7 @@ fn image_source(mime: Option<&str>, path: Option<&str>) -> Option<WireImageSourc
 /// 对话前缀字节稳定，缓存不会因为一条回执整段重算（T045）。
 /// tool_call / tool_result 分别走 wire 的 tool_use / tool_result 块；用户、助手、工具消息
 /// 按 wire 角色合并相邻项（照 DSH 的 serialize）；空文本块和空消息跳过。
+#[cfg(test)]
 pub(super) fn request_body(
     config: &DeepSeekConfig,
     messages: &[Message],
@@ -190,6 +201,42 @@ pub(super) fn request_body(
     max_tokens: Option<u32>,
     validate_pairing: bool,
 ) -> Result<PreparedRequest, ModelError> {
+    request_body_with(
+        config,
+        messages,
+        tools,
+        tool_update,
+        RequestOptions {
+            max_tokens,
+            validate_pairing,
+            resolution: None,
+            output_config: OutputConfigPolicy::Send,
+        },
+    )
+}
+
+/// 一次请求的可变部分：显式输出上限、防御校验、这一轮解析和拒收策略。
+pub(super) struct RequestOptions<'a> {
+    pub max_tokens: Option<u32>,
+    pub validate_pairing: bool,
+    pub resolution: Option<&'a ModelResolution>,
+    pub output_config: OutputConfigPolicy,
+}
+
+/// 带这一轮解析和拒收策略的序列化；正常发送走这里。
+pub(super) fn request_body_with(
+    config: &DeepSeekConfig,
+    messages: &[Message],
+    tools: &ToolRequest,
+    tool_update: Option<ToolUpdate>,
+    options: RequestOptions<'_>,
+) -> Result<PreparedRequest, ModelError> {
+    let RequestOptions {
+        max_tokens,
+        validate_pairing,
+        resolution,
+        output_config,
+    } = options;
     if validate_pairing {
         validate_tool_pairing(messages)?;
     }
@@ -473,36 +520,32 @@ pub(super) fn request_body(
                 .collect(),
         )
     };
-    let mut wire = super::vendors::wire_effort(
-        &config.base_url,
-        &config.model,
-        effort,
-        max_tokens,
-        config.max_tokens,
-    );
-    // 请求的输出上限不能超过这个模型自己声明的上限。装配时的全局上限（256k）
-    // 是初值；换到上限更小的模型（MiniMax-M2.7 这类）后照旧发会被厂商按 400 拒绝。
-    // 目录里没有这个模型（自定义连接）就不改。
-    if let Some(limit) = crate::catalog::output_limit(&config.provider, &config.model) {
-        wire.max_tokens = wire.max_tokens.min(limit);
-    }
-    let thinking = wire.thinking.map(|thinking| match thinking {
+    let reasoning = match resolution {
+        Some(resolution) => resolution.reasoning.clone(),
+        None => super::vendors::reasoning_for(&config.provider, &config.model),
+    };
+    let limit = request_limit(config, resolution, max_tokens);
+    let wire = super::vendors::wire_effort(&reasoning, effort, limit);
+    let thinking = wire.thinking.as_ref().map(|thinking| match thinking {
         super::vendors::ThinkingWire::Disabled => WireThinking {
             kind: "disabled",
             budget_tokens: None,
         },
         super::vendors::ThinkingWire::Enabled { budget_tokens } => WireThinking {
             kind: "enabled",
-            budget_tokens: Some(budget_tokens),
+            budget_tokens: Some(*budget_tokens),
         },
     });
-    let body = WireRequest {
+    let base = WireRequest {
         model: config.model.clone(),
         stream: true,
         messages: wire_messages,
         max_tokens: wire.max_tokens,
         thinking,
-        output_config: wire.output_effort.map(|effort| WireOutputConfig { effort }),
+        output_config: wire
+            .output_effort
+            .clone()
+            .map(|effort| WireOutputConfig { effort }),
         system: if system.is_empty() {
             None
         } else {
@@ -510,6 +553,21 @@ pub(super) fn request_body(
         },
         tools: wire_tools,
     };
+    let mut body = serde_json::to_value(&base).map_err(|error| {
+        ModelError::new(
+            ErrorCode::InvalidRequest,
+            format!("请求序列化失败: {error}"),
+        )
+    })?;
+    let mut headers = BTreeMap::new();
+    if let Some(resolution) = resolution
+        && let Some(variant) = selected_variant(resolution, &reasoning, effort)
+    {
+        merge_value(&mut body, &variant.body);
+        headers.extend(variant.headers.clone());
+    }
+    enforce_kernel_fields(&mut body, &wire, output_config);
+    let has_output_config = body.get("output_config").is_some();
     let body = serde_json::to_vec(&body).map_err(|error| {
         ModelError::new(
             ErrorCode::InvalidRequest,
@@ -519,13 +577,136 @@ pub(super) fn request_body(
     Ok(PreparedRequest {
         body,
         tool_changes: !projected.insertions.is_empty(),
+        headers,
+        has_output_config,
     })
+}
+
+/// 这一轮先定输出上限：显式请求（摘要）> 调用方算好的上限 > 装配值；有解析时不超过
+/// 解析出的模型上限，没有解析时按目录上限收（旧调用方）。
+fn request_limit(
+    config: &DeepSeekConfig,
+    resolution: Option<&ModelResolution>,
+    explicit: Option<u32>,
+) -> u32 {
+    let mut limit = explicit.unwrap_or(config.max_tokens);
+    if let Some(resolution) = resolution {
+        limit = limit.min(u32::try_from(resolution.max_tokens.value).unwrap_or(u32::MAX));
+    } else if let Some(cap) = crate::catalog::output_limit(&config.provider, &config.model) {
+        limit = limit.min(cap);
+    }
+    limit.max(1)
+}
+
+/// 选中那一档的请求体/请求头。档名先从解析的档位里取，档位表里删掉这一档时取最近的。
+fn selected_variant<'a>(
+    resolution: &'a ModelResolution,
+    reasoning: &crate::resolve::ReasoningValue,
+    effort: &crate::Effort,
+) -> Option<&'a EffortVariant> {
+    let variants = &resolution.effort_table.variants;
+    if variants.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = variants
+        .iter()
+        .map(|variant| variant.name.clone())
+        .collect();
+    let wanted = match reasoning.kind {
+        ReasoningKind::Effort | ReasoningKind::BudgetTokens => {
+            let actual = crate::fit_effort(effort.as_str(), &reasoning.efforts);
+            if names.iter().any(|name| name == &actual) {
+                actual
+            } else {
+                crate::fit_effort(&actual, &names)
+            }
+        }
+        ReasoningKind::Toggle => {
+            if effort.is_off() {
+                "none".to_owned()
+            } else {
+                "thinking".to_owned()
+            }
+        }
+        ReasoningKind::None => return None,
+    };
+    variants.iter().find(|variant| variant.name == wanted)
+}
+
+/// 内核字段最后落：max_tokens、thinking 的开关与预算、output_config.effort 由这一轮
+/// 解析决定；用户在档位表里写的预算不覆盖它。其他字段保留。
+fn enforce_kernel_fields(
+    body: &mut Value,
+    wire: &super::vendors::EffortWire,
+    output_config: OutputConfigPolicy,
+) {
+    let Some(object) = body.as_object_mut() else {
+        return;
+    };
+    object.insert("max_tokens".to_owned(), serde_json::json!(wire.max_tokens));
+    match &wire.thinking {
+        None => {
+            object.remove("thinking");
+        }
+        Some(super::vendors::ThinkingWire::Disabled) => {
+            object.insert(
+                "thinking".to_owned(),
+                serde_json::json!({"type": "disabled"}),
+            );
+        }
+        Some(super::vendors::ThinkingWire::Enabled { budget_tokens }) => {
+            let entry = object
+                .entry("thinking".to_owned())
+                .or_insert_with(|| serde_json::json!({}));
+            if !entry.is_object() {
+                *entry = serde_json::json!({});
+            }
+            entry["type"] = serde_json::json!("enabled");
+            entry["budget_tokens"] = serde_json::json!(budget_tokens);
+        }
+    }
+    let keep_output_config =
+        output_config == OutputConfigPolicy::Send && wire.output_effort.is_some();
+    if !keep_output_config {
+        object.remove("output_config");
+    } else if let Some(effort) = &wire.output_effort {
+        let entry = object
+            .entry("output_config".to_owned())
+            .or_insert_with(|| serde_json::json!({}));
+        if !entry.is_object() {
+            *entry = serde_json::json!({});
+        }
+        entry["effort"] = serde_json::json!(effort);
+    }
+}
+
+/// 逐层合并请求体字段：同名的对象往下叠，数组和标量整个替换。
+fn merge_value(base: &mut Value, overlay: &Value) {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            for (name, value) in overlay {
+                match base.get_mut(name) {
+                    Some(current) if current.is_object() && value.is_object() => {
+                        merge_value(current, value);
+                    }
+                    _ => {
+                        base.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (base, overlay) => *base = overlay.clone(),
+    }
 }
 
 /// 序列化好的一次请求：请求体 + 是否需要工具变更 beta 头（照 DSH：有 tool_addition 块才加）。
 pub(super) struct PreparedRequest {
     pub body: Vec<u8>,
     pub tool_changes: bool,
+    /// 选中档位叠上来的请求头。
+    pub headers: BTreeMap<String, String>,
+    /// 这一次的请求体确实带了 `output_config`；拒收重发只在这种请求上做。
+    pub has_output_config: bool,
 }
 
 /// DSH DeepSeek 序列化的三类防御校验（照 llm-deepseek/src/serialize.ts:136-146）
@@ -852,17 +1033,23 @@ mod effort_wire_tests {
     }
 
     #[test]
-    fn minimax_m31_always_thinks_but_uses_lowest_level_for_none() {
-        let value = body(
+    fn effort_models_send_both_output_effort_and_a_budget() {
+        let value = with_provider(
+            "minimax",
             "https://api.minimax.cn/anthropic",
             "MiniMax-M3.1-Flash",
             "none",
             Some(64_000),
         );
-        assert_eq!(thinking(&value), Some(("enabled", Some(4096))));
-        assert_eq!(output_effort(&value), Some("low"));
+        assert_eq!(
+            thinking(&value),
+            Some(("disabled", None)),
+            "目录没拦着关思考；关不掉时由适配器学 400 后重发"
+        );
+        assert_eq!(output_effort(&value), None);
 
-        let value = body(
+        let value = with_provider(
+            "minimax",
             "https://api.minimax.cn/anthropic",
             "MiniMax-M3.1-Flash",
             "xhigh",
@@ -873,8 +1060,9 @@ mod effort_wire_tests {
     }
 
     #[test]
-    fn budget_only_models_do_not_get_output_effort() {
-        let value = body(
+    fn toggle_models_do_not_get_output_effort() {
+        let value = with_provider(
+            "minimax",
             "https://api.minimax.cn/anthropic",
             "MiniMax-M3",
             "high",
@@ -882,8 +1070,12 @@ mod effort_wire_tests {
         );
         assert_eq!(thinking(&value), Some(("enabled", Some(24_000))));
         assert_eq!(output_effort(&value), None);
+    }
 
-        let value = body(
+    #[test]
+    fn a_relay_uses_the_catalog_type_not_the_host_or_model_name() {
+        let value = with_provider(
+            "deepseek",
             "https://relay.example.com/anthropic",
             "deepseek-flash",
             "high",
@@ -892,8 +1084,8 @@ mod effort_wire_tests {
         assert_eq!(thinking(&value), Some(("enabled", Some(24_000))));
         assert_eq!(
             output_effort(&value),
-            None,
-            "别的地址上的 DeepSeek 不当自己人"
+            Some("high"),
+            "目录说 effort，换到哪个地址都按 effort 发"
         );
     }
 

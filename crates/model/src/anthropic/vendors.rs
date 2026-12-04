@@ -1,96 +1,19 @@
-//! T012.2/T012.3：厂商之间的差别集中在这个文件。
+//! 厂商之间的差别集中在「档怎么变成请求字段」这一处。
 //!
-//! 只有一套 Anthropic Messages 实现；厂商差异按地址/模型名匹配后写在这里。
-//! 档位、thinking 预算和 output_config.effort 随地址/模型不同，写死在协议层会串厂商，所以集中在这里按地址/模型匹配。
+//! 类型（effort / budget_tokens / toggle）和档位由每轮解析按目录给出，这里不再按地址或
+//! 模型名猜；适配器只做预算上限和字段形态。
 
-use crate::{Effort, budget_of, fit_effort, output_effort_at};
+use crate::resolve::{self, ModelOverrides, ReasoningKind, ReasoningValue};
+use crate::{Effort, budget_of, fit_effort};
 
-/// 一个模型的思考能力（T012.3 的内置表；T012.5 接目录后由目录提供）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ModelReasoning {
-    pub thinks: bool,
-    /// 能选的档；空 = 会思考但不能调（只有 toggle）或不知道档。
-    pub efforts: Vec<String>,
-    /// 关不掉思考的模型（MiniMax M3.1-Flash 实测 2013）。
-    pub always_thinks: bool,
-}
-
-fn model_is_minimax_m31_flash(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model == "minimax-m3.1-flash"
-        || model.starts_with("minimax-m3.1-flash-")
-        || model.starts_with("minimax-m3.1-flash.")
-        || model.starts_with("minimax-m3.1-flash/")
-        || model.starts_with("minimax-m3.1-flash[")
-}
-
-fn model_is_minimax_m3(model: &str) -> bool {
-    let model = model.to_ascii_lowercase();
-    model == "minimax-m3" || model.starts_with("minimax-m3-") || model.starts_with("minimax-m3.")
-}
-
-fn host_of(base_url: &str) -> String {
-    reqwest::Url::parse(base_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
-/// 内置的厂商思考能力表（T012.3 的临时来源；T012.5 换成 models.dev 目录）。
-pub(crate) fn reasoning(base_url: &str, model: &str) -> ModelReasoning {
-    let host = host_of(base_url);
-    // T012.5：目录是档位的权威来源；模型在目录里时用目录的 thinks/efforts。
-    if let Some(snapshot) = crate::catalog::global() {
-        let provider_id = if host == "api.deepseek.com" {
-            "deepseek".to_owned()
-        } else {
-            crate::catalog::provider_id_for_endpoint(base_url)
-        };
-        if let Some((thinks, efforts)) = snapshot.reasoning_for(&provider_id, model) {
-            return ModelReasoning {
-                thinks,
-                efforts,
-                always_thinks: model_is_minimax_m31_flash(model),
-            };
-        }
-    }
-    if host == "api.deepseek.com" {
-        return ModelReasoning {
-            thinks: true,
-            efforts: vec![
-                "none".to_owned(),
-                "low".to_owned(),
-                "high".to_owned(),
-                "max".to_owned(),
-            ],
-            always_thinks: false,
-        };
-    }
-    if model_is_minimax_m31_flash(model) {
-        return ModelReasoning {
-            thinks: true,
-            efforts: vec![
-                "low".to_owned(),
-                "medium".to_owned(),
-                "high".to_owned(),
-                "xhigh".to_owned(),
-                "max".to_owned(),
-            ],
-            always_thinks: true,
-        };
-    }
-    if model_is_minimax_m3(model) {
-        return ModelReasoning {
-            thinks: true,
-            efforts: Vec::new(),
-            always_thinks: false,
-        };
-    }
-    ModelReasoning {
-        thinks: true,
-        efforts: Vec::new(),
-        always_thinks: false,
-    }
+/// 这个连接的模型这一轮按目录（借来的、缺省值）是什么推理类型和档。
+///
+/// 解析器没有注入时的退路：直接调用同一个解析函数，结果和 begin_turn 一致。
+pub(crate) fn reasoning_for(provider: &str, model: &str) -> ReasoningValue {
+    let catalog = crate::catalog::global().unwrap_or_else(crate::catalog::snapshot);
+    resolve::resolve(&catalog, provider, model, &ModelOverrides::default())
+        .resolution
+        .reasoning
 }
 
 /// 序列化时 thinking 的形态（构造请求体用）。
@@ -107,86 +30,111 @@ pub(crate) enum ThinkingWire {
     Enabled { budget_tokens: u32 },
 }
 
-/// 把一个想要的档按模型规则翻成请求参数（R3）。
+/// 把想要的档按这一轮的推理类型翻成请求参数。
+///
+/// `max_tokens` 是这一轮先定好的输出上限，预算不许超过它减 1024（Magpie
+/// anthropic.go 的预算放在输出上限里）；没有预算的模型只发开关。
 pub(crate) fn wire_effort(
-    base_url: &str,
-    model: &str,
+    reasoning: &ReasoningValue,
     effort: &Effort,
-    max_tokens: Option<u32>,
-    default_max_tokens: u32,
+    max_tokens: u32,
 ) -> EffortWire {
-    let profile = reasoning(base_url, model);
-    let mut wanted = effort.as_str().to_owned();
-    if effort.is_off() {
-        if !profile.always_thinks {
-            return EffortWire {
-                thinking: Some(ThinkingWire::Disabled),
-                output_effort: None,
-                max_tokens: max_tokens.unwrap_or(default_max_tokens),
-            };
-        }
-        wanted = fit_effort("low", &profile.efforts);
+    let plain = EffortWire {
+        thinking: None,
+        output_effort: None,
+        max_tokens,
+    };
+    if reasoning.kind == ReasoningKind::None {
+        return plain;
     }
-    let mut effective = max_tokens.unwrap_or(default_max_tokens);
-    if effective <= 2048 && !profile.always_thinks {
+    if effort.is_off() {
         return EffortWire {
-            thinking: None,
+            thinking: Some(ThinkingWire::Disabled),
             output_effort: None,
-            max_tokens: effective,
+            max_tokens,
         };
     }
-    let actual = fit_effort(&wanted, &profile.efforts);
-    let mut budget = budget_of(&actual);
-    match max_tokens {
-        Some(given) => budget = budget.min(given.saturating_sub(1024).max(1)),
-        None => effective = effective.max(budget + 4096),
+    let effective = max_tokens;
+    if effective <= 2048 {
+        return plain;
     }
-    let host = host_of(base_url);
+    let actual = fit_effort(effort.as_str(), &reasoning.efforts);
+    let budget = budget_of(&actual).min(effective.saturating_sub(1024).max(1));
     EffortWire {
         thinking: Some(ThinkingWire::Enabled {
             budget_tokens: budget,
         }),
-        output_effort: output_effort_at(&host, model).then_some(actual),
+        output_effort: (reasoning.kind == ReasoningKind::Effort).then_some(actual),
         max_tokens: effective,
     }
 }
 
-/// T012.6：学到的「关不掉思考/必须思考」后，这一轮要发的最低非关档（Magpie onEffort：
-/// 取模型最少的那一档；模型没有档时按内核 low）。学到的状态替代目录里缺的 always_thinks。
-pub(crate) fn lowest_non_off_effort(base_url: &str, model: &str) -> String {
-    let profile = reasoning(base_url, model);
-    fit_effort("low", &profile.efforts)
+/// 这一轮实际会发的档（用于日志；与 wire_effort 的选择一致）。
+pub(crate) fn actual_effort_for(reasoning: &ReasoningValue, effort: &Effort) -> String {
+    if effort.is_off() {
+        return "none".to_owned();
+    }
+    fit_effort(effort.as_str(), &reasoning.efforts)
 }
 
-/// 这一轮实际会发的档（用于日志；与 wire_effort 的选择一致）。
+/// 厂商不接受关思考后，这一轮重发的最低非关档。
+pub(crate) fn lowest_non_off_effort(reasoning: &ReasoningValue) -> String {
+    fit_effort("low", &reasoning.efforts)
+}
+
+/// 按连接地址推断厂商，再用目录算实际档（服务读面/日志用；解析器不在这里）。
 pub fn actual_effort(base_url: &str, model: &str, effort: &Effort) -> String {
-    let profile = reasoning(base_url, model);
-    if effort.is_off() && profile.always_thinks {
-        return fit_effort("low", &profile.efforts);
-    }
-    fit_effort(effort.as_str(), &profile.efforts)
+    let provider = crate::catalog::provider_id_for_endpoint(base_url);
+    actual_effort_for(&reasoning_for(&provider, model), effort)
 }
 
 #[cfg(test)]
-mod effort_state_tests {
+mod tests {
     use super::*;
 
+    fn reasoning(provider: &str, model: &str) -> ReasoningValue {
+        reasoning_for(provider, model)
+    }
+
     #[test]
-    fn wanted_none_on_an_always_thinking_model_logs_the_lowest_level() {
-        let (wanted, actual) = (
-            Effort::new("none"),
+    fn catalog_types_drive_the_wire_shape() {
+        let deepseek = reasoning("deepseek", "deepseek-flash");
+        assert_eq!(deepseek.kind, ReasoningKind::Effort);
+        assert_eq!(deepseek.efforts, vec!["none", "low", "high", "max"]);
+        let wire = wire_effort(&deepseek, &Effort::new("high"), 64_000);
+        assert_eq!(
+            wire.thinking,
+            Some(ThinkingWire::Enabled {
+                budget_tokens: 24_000
+            })
+        );
+        assert_eq!(wire.output_effort.as_deref(), Some("high"));
+
+        let m3 = reasoning("minimax", "MiniMax-M3");
+        assert_eq!(m3.kind, ReasoningKind::Toggle);
+        let wire = wire_effort(&m3, &Effort::new("high"), 64_000);
+        assert_eq!(
+            wire.thinking,
+            Some(ThinkingWire::Enabled {
+                budget_tokens: 24_000
+            })
+        );
+        assert_eq!(
+            wire.output_effort, None,
+            "toggle 只开关，不发 output_config"
+        );
+    }
+
+    #[test]
+    fn off_stays_off_until_a_refusal_is_learned() {
+        assert_eq!(
             actual_effort(
                 "https://api.minimax.cn/anthropic",
                 "MiniMax-M3.1-Flash",
                 &Effort::new("none"),
             ),
+            "none"
         );
-        assert_eq!(wanted.as_str(), "none");
-        assert_eq!(actual, "low");
-    }
-
-    #[test]
-    fn deepseek_high_stays_high() {
         assert_eq!(
             actual_effort(
                 "https://api.deepseek.com/anthropic",
@@ -194,24 +142,6 @@ mod effort_state_tests {
                 &Effort::new("high"),
             ),
             "high"
-        );
-    }
-}
-
-#[cfg(test)]
-mod catalog_wiring_tests {
-    use super::*;
-
-    #[test]
-    fn catalog_global_feeds_adapter_reasoning() {
-        crate::catalog::set_global(crate::catalog::snapshot());
-        let deepseek = reasoning("https://api.deepseek.com/anthropic", "deepseek-flash");
-        assert!(deepseek.thinks);
-        assert_eq!(deepseek.efforts, vec!["none", "low", "high", "max"]);
-        let minimax = reasoning("https://api.minimaxi.com/anthropic", "MiniMax-M3.1-Flash");
-        assert_eq!(
-            minimax.efforts,
-            vec!["low", "medium", "high", "xhigh", "max"]
         );
     }
 }

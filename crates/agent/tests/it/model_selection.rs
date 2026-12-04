@@ -26,14 +26,13 @@ async fn create_agent(
     let cwd = tempfile::tempdir().unwrap();
     let store = SessionStore::create(data_dir.path(), cwd.path()).unwrap();
     let id = store.id().clone();
+    let mut config = model_config(&server.uri());
+    // 装配的 2k 输出上限放不下思考预算；这里验的是换模型/换档，用生产的 64k 量级。
+    config.max_tokens = 64_000;
     let agent = agent::Agent::create(
         isolated_config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
-                model_config(&server.uri()),
-                test_credential(),
-            )
-            .unwrap(),
+            model: model::DeepSeek::with_credentials(config, test_credential()).unwrap(),
             tools: ToolSet::builtin(),
             store,
         },

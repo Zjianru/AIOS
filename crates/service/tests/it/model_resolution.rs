@@ -54,6 +54,40 @@ fn save_connection(dir: &std::path::Path, id: &str, model: &str, endpoint: &str)
         .expect("保存连接");
 }
 
+fn save_connection_with_limits(
+    dir: &std::path::Path,
+    id: &str,
+    model: &str,
+    endpoint: &str,
+    context_window: Option<u64>,
+    max_tokens: Option<u32>,
+) {
+    let identity = dir.join("identity.txt");
+    let keyring = Keyring::open(dir, Some(&identity)).expect("keyring");
+    keyring
+        .save_connection(NewConnection {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            model: model.to_owned(),
+            endpoint: endpoint.to_owned(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("custom".to_owned()),
+            models: Some(vec![ModelRow {
+                id: model.to_owned(),
+                name: None,
+                context_window,
+                max_tokens,
+                price_input: None,
+                price_output: None,
+                price_cache_read: None,
+                price_cache_write: None,
+                input: None,
+            }]),
+            auth_header: None,
+        })
+        .expect("保存连接");
+}
+
 fn test_options(
     dir: &std::path::Path,
     endpoint: &str,
@@ -218,8 +252,17 @@ async fn kind_window_and_compact_point_come_from_resolution() {
     let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("请求体");
     assert_eq!(body["model"], "MiniMax-M2.7");
     assert_eq!(
-        body["max_tokens"], 2_048,
-        "输出上限还没接进请求（留给 .3），这里只证明窗口/阈值"
+        body["max_tokens"], 131_072,
+        "请求的输出上限来自每轮解析（借来的 M2.7），不是装配的 2048"
+    );
+    assert_eq!(
+        body["thinking"]["type"], "enabled",
+        "会思考的模型带开关和预算"
+    );
+    assert_eq!(body["thinking"]["budget_tokens"], 24_000);
+    assert_eq!(
+        body["output_config"]["effort"], "high",
+        "目录多数厂商给 effort 时带 output_config"
     );
 
     let settings = host
@@ -293,4 +336,189 @@ async fn kind_window_and_compact_point_come_from_resolution() {
         unknown.get("priceInput").is_none(),
         "价格不借，没有就写没有"
     );
+}
+#[tokio::test]
+async fn sixteen_k_override_caps_the_max_budget_in_the_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(TEXT_SSE),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    save_connection_with_limits(
+        dir.path(),
+        "cap",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        None,
+        Some(16_000),
+    );
+    let data_dir = dir.path().to_path_buf();
+    let endpoint = server.uri();
+    let factory: ModelFactory = Arc::new(move |_selection| {
+        let config = DeepSeekConfig {
+            provider: "custom".to_owned(),
+            base_url: endpoint.clone(),
+            model: "MiniMax-M3.1-Flash".to_owned(),
+            max_tokens: 2_048,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            effort: Effort::new("max"),
+            tool_update: None,
+            supports_images: false,
+        };
+        Ok((
+            "cap".to_owned(),
+            config,
+            Some(
+                Arc::new(crate::common::TestCredential::new(&data_dir, "cap"))
+                    as Arc<dyn model::CredentialSource>,
+            ),
+        ))
+    });
+    let options = test_options(dir.path(), &server.uri(), factory);
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    assert!(
+        matches!(host.info().root, service::RootState::Ok),
+        "{:?}",
+        host.info().root
+    );
+
+    host.dispatch(Call::Send(SendRequest {
+        request_id: "r1".to_owned(),
+        content: "你好".to_owned(),
+        delivery: DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: Vec::new(),
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    }))
+    .await
+    .expect("Send");
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+
+    let requests = server.received_requests().await.expect("请求记录");
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("请求体");
+    assert_eq!(body["max_tokens"], 16_000, "用户覆盖的输出上限进请求");
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(
+        body["thinking"]["budget_tokens"], 14_976,
+        "预算不超过 16000 - 1024"
+    );
+    assert_eq!(body["output_config"]["effort"], "max");
+}
+
+#[tokio::test]
+async fn output_config_refusal_retries_once_logs_once_and_sticks_to_the_connection() {
+    let server = MockServer::start().await;
+    let refused = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "output_config: Extra inputs are not permitted"
+        }
+    }));
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            refused,
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(TEXT_SSE),
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(TEXT_SSE),
+        ]))
+        .expect(3)
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let monitor = monitor::Monitor::open(dir.path()).expect("monitor");
+    let log_path = monitor.path();
+    service::model_events::install(&monitor);
+
+    let data_dir = dir.path().to_path_buf();
+    let endpoint = server.uri();
+    let factory: ModelFactory = Arc::new(move |_selection| {
+        let config = DeepSeekConfig {
+            provider: "custom".to_owned(),
+            base_url: endpoint.clone(),
+            model: "MiniMax-M3.1-Flash".to_owned(),
+            max_tokens: 2_048,
+            context_window: DEFAULT_CONTEXT_WINDOW,
+            effort: Effort::new("high"),
+            tool_update: None,
+            supports_images: false,
+        };
+        Ok((
+            "custom".to_owned(),
+            config,
+            Some(
+                Arc::new(crate::common::TestCredential::new(&data_dir, "custom"))
+                    as Arc<dyn model::CredentialSource>,
+            ),
+        ))
+    });
+    let options = test_options(dir.path(), &server.uri(), factory);
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    for (request_id, text, turns) in [("r1", "第一轮", 1), ("r2", "第二轮", 2)] {
+        host.dispatch(Call::Send(SendRequest {
+            request_id: request_id.to_owned(),
+            content: text.to_owned(),
+            delivery: DeliveryMode::FollowUp,
+            pastes: Vec::new(),
+            attachments: Vec::new(),
+            object_refs: Vec::new(),
+            quotes: Vec::new(),
+            canvas: None,
+            result_card: None,
+            result_cards: Vec::new(),
+            canvases: Vec::new(),
+            source: None,
+        }))
+        .await
+        .expect("Send");
+        crate::common::wait_turns(&host, dir.path(), turns).await;
+    }
+
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 3, "400 + 重发 + 第二轮");
+    let bodies: Vec<serde_json::Value> = requests
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).expect("请求体"))
+        .collect();
+    assert!(bodies[0].get("output_config").is_some());
+    assert!(bodies[0].get("thinking").is_some(), "第一次预算在");
+    assert!(
+        bodies[1].get("output_config").is_none(),
+        "重发去掉 output_config"
+    );
+    assert!(bodies[1].get("thinking").is_some(), "重发时预算照发");
+    assert!(
+        bodies[2].get("output_config").is_none(),
+        "同一连接下一轮也不带"
+    );
+
+    drop(host);
+    monitor.shutdown();
+    let text = std::fs::read_to_string(&log_path).expect("运维日志");
+    let hits = text
+        .lines()
+        .filter(|line| line.contains("aios.model.request.refused"))
+        .count();
+    assert_eq!(hits, 1, "拒收只记一条：{text}");
+    assert!(text.contains("output_config"), "{text}");
 }
