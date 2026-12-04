@@ -402,6 +402,70 @@ async fn 获取可用模型合并目录与厂商列表且用户字段不动() {
     assert!(!find("my-only-model").model.thinks);
 }
 
+/// 真实目录里的 M4 五档：获取可用模型和设置页的 listed 读的是同一份目录，
+/// 不再给 M4 写 thinks=false / 空档位。
+#[tokio::test]
+async fn 获取可用模型时目录里的M4保留五档() {
+    let sample = model::catalog::deserialize_snapshot(include_str!(
+        "../../../model/tests/test_data/models.dev-20261204.json"
+    ));
+    model::catalog::set_global(std::sync::Arc::new(sample));
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {"id": "MiniMax-M4", "display_name": "MiniMax M4"},
+                {"id": "MiniMax-M3.1-Flash", "display_name": "MiniMax M3.1 Flash"}
+            ]
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempdir().unwrap();
+    let host = host(dir.path()).await;
+    let saved = host
+        .dispatch(Call::ConnectionSave(ConnectionSaveRequest {
+            id: "minimax".to_owned(),
+            name: "MiniMax 国内站".to_owned(),
+            model: "MiniMax-M4".to_owned(),
+            endpoint: server.uri(),
+            api_key: TEST_KEY.to_owned(),
+            preset: Some("minimax-cn".to_owned()),
+            ..Default::default()
+        }))
+        .await;
+    assert!(saved.is_ok(), "save: {saved:?}");
+    let list = available_models(&host, discover_request("minimax")).await;
+    let m4 = list
+        .models
+        .iter()
+        .find(|row| row.model.id == "MiniMax-M4")
+        .expect("M4 在可用模型里");
+    assert!(m4.model.thinks, "M4 会思考");
+    assert_eq!(
+        m4.model.efforts,
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+
+    // 设置页的 listed 也走目录，不自己写空档位。
+    let response = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("model-settings");
+    let service::Response::ModelSettings(settings) = response else {
+        panic!("expected ModelSettings");
+    };
+    let listed = settings.listed.get("minimax").expect("存下的厂商列表");
+    let m4 = listed
+        .models
+        .iter()
+        .find(|row| row.id == "MiniMax-M4")
+        .expect("listed 里有 M4");
+    assert!(m4.thinks);
+    assert_eq!(m4.efforts.len(), 5);
+}
+
 /// 「获取可用模型」（用户按了按钮）：服务端会把这一次的厂商列表存下来。
 fn discover_request(id: &str) -> service::AvailableModelsRequest {
     service::AvailableModelsRequest {
