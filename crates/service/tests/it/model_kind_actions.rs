@@ -912,6 +912,52 @@ async fn model_settings_action_result_equals_the_write_command() {
 }
 
 #[tokio::test]
+async fn background_card_can_change_only_compaction() {
+    let fixture = setup(
+        "minimax-cn",
+        "http://127.0.0.1:1",
+        vec![row("MiniMax-M3.1-Flash"), row("MiniMax-M2.7")],
+    )
+    .await;
+    let action = action(&fixture, "background_models_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "compaction": {
+                    "mode": "model",
+                    "connection": "conn",
+                    "model": "MiniMax-M2.7",
+                    "effort": "high"
+                }
+            }),
+            &env,
+        )
+        .expect("只改压缩");
+    assert!(prepared.get("dream").is_none(), "{prepared}");
+    let facts = action.describe(&prepared, &env).expect("卡事实");
+    assert!(
+        fact(&facts, "压缩对话").contains("MiniMax-M2.7"),
+        "{facts:?}"
+    );
+    assert_eq!(fact(&facts, "缓存"), "这次用不上对话缓存");
+    let outcome = action.act(&prepared, &fixture.host).await.expect("点卡");
+    assert!(
+        outcome.summary.contains("改好了：压缩对话"),
+        "{}",
+        outcome.summary
+    );
+    let settings = service::settings::load(&fixture.data_dir);
+    assert_eq!(settings.background.compaction.mode.as_str(), "model");
+    assert_eq!(
+        settings.background.compaction.model.as_deref(),
+        Some("MiniMax-M2.7")
+    );
+    assert_eq!(settings.background.dream.mode.as_str(), "follow");
+}
+
+#[tokio::test]
 #[ignore = "需要真 MiniMax key；没有 key 时记 skipped，真 key 走收口"]
 async fn real_minimax_model_test() {
     let Ok(key) = std::env::var("MINIMAX_API_KEY") else {

@@ -631,11 +631,14 @@ impl ActionKind for BackgroundModelsAction {
         if actual.is_empty() {
             return Err("这些设置已经是这个值了，不用改".to_owned());
         }
-        Ok(json!({
-            "$expected": expected,
-            "compaction": actual.get("compaction").cloned(),
-            "dream": actual.get("dream").cloned(),
-        }))
+        let mut out = Map::new();
+        out.insert("$expected".to_owned(), Value::Object(expected));
+        for key in ["compaction", "dream"] {
+            if let Some(value) = actual.get(key) {
+                out.insert(key.to_owned(), value.clone());
+            }
+        }
+        Ok(Value::Object(out))
     }
 
     fn describe(&self, details: &Value, env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
