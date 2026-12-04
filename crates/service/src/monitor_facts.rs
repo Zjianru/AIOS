@@ -2422,6 +2422,10 @@ mod t075_usage_tests {
                     price_cache_read: Some(0.0),
                     price_cache_write: Some(0.0),
                     input: None,
+                    reasoning_kind: None,
+                    efforts: None,
+                    effort_table: None,
+                    overrides_by: Default::default(),
                 }]),
                 auth_header: None,
             })
@@ -2487,6 +2491,10 @@ mod t075_price_tests {
                 price_cache_read: None,
                 price_cache_write: None,
                 input: None,
+                reasoning_kind: None,
+                efforts: None,
+                effort_table: None,
+                overrides_by: Default::default(),
             }]),
             auth_header: None,
         }

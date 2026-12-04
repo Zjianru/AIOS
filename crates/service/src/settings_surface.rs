@@ -132,7 +132,7 @@ impl RootHost {
         );
         let mut resolved_models = Vec::new();
         for connection in &view.connections {
-            for (info, resolution) in crate::models::selectable_models_with_resolution(
+            for (info, resolution, restore) in crate::models::selectable_models_with_resolution(
                 &self.options.data_dir,
                 connection,
                 &self.model_settings,
@@ -141,9 +141,12 @@ impl RootHost {
                     connection: connection.id.clone(),
                     model: info.id,
                     resolution,
+                    restore: Some(restore),
                 });
             }
         }
+        let cache_invalidation =
+            crate::model_settings_write::cache_invalidation_of(&view.connections);
         let settings = settings::load(&self.options.data_dir);
         Ok(ModelSettingsResponse {
             settings: view,
@@ -162,6 +165,7 @@ impl RootHost {
                 .collect(),
             screen_capture: settings.vision.screen_capture,
             resolved_models,
+            cache_invalidation: Some(cache_invalidation),
         })
     }
 

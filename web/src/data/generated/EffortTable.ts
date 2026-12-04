@@ -5,4 +5,8 @@ import type { Source } from "./Source";
 /**
  * 档位表：默认按当前协议生成，用户改过的整表覆盖。
  */
-export type EffortTable = { variants: Array<EffortVariant>, source: Source, };
+export type EffortTable = { variants: Array<EffortVariant>, source: Source,
+/**
+ * 和按当前类型/档位生成的默认表比，改过、加过、删过几档（页面确认横条用它）。
+ */
+edited: number, };

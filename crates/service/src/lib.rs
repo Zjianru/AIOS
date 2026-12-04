@@ -146,6 +146,7 @@ pub mod commands;
 mod diagnostics;
 pub mod memory;
 pub mod model_settings_cache;
+pub(crate) mod model_settings_write;
 pub mod models;
 pub(crate) mod monitor_facts;
 mod notifications;

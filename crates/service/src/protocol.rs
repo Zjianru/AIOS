@@ -64,6 +64,8 @@ pub enum Call {
     /// 再检查一次根会话（修好 missing/corrupt/busy 之后回到对话）。
     Recheck(RecheckRequest),
     ModelSettings(ModelSettingsRequest),
+    /// 改一个模型的设置（逐项改/恢复；下一轮生效，requestId 幂等）。
+    ModelSettingsUpdate(ModelSettingsUpdateRequest),
     /// 整表替换屏蔽的模型规则（立即保存、立即生效）。
     DisabledModelsSet(DisabledModelsSetRequest),
     /// 一条屏蔽规则现在匹配哪些模型、谁在用（确认框）。
@@ -264,6 +266,7 @@ pub enum Response {
     MonitorReport(MonitorReportResponse),
     Recheck(RecheckResponse),
     ModelSettings(ModelSettingsResponse),
+    ModelSettingsUpdate(ModelSettingsUpdateResponse),
     DisabledModelsSet(DisabledModelsSetResponse),
     DisabledModelsCheck(DisabledModelsCheckResponse),
     ConnectionSave(ConnectionSaveResponse),
@@ -1527,6 +1530,107 @@ pub struct ModelSettingsResponse {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub resolved_models: Vec<ResolvedModelRow>,
+    /// 会断下一轮消息缓存的项和现在受影响的模型（只增可选；旧页忽略）。
+    #[serde(
+        rename = "cacheInvalidation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_invalidation: Option<CacheInvalidationView>,
+}
+
+/// 会断下一轮消息缓存的几项（推理类型、档位表、选的档）和同一句事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheInvalidationView {
+    /// 固定一句「下一轮的消息缓存会失效」；设置页和 Kind 卡用同一份。
+    pub notice: String,
+    /// 哪几项会断缓存（camelCase 字段名；"effort" 指选的档）。
+    pub fields: Vec<String>,
+    /// 现在这些项被用户改过的模型（只读面填）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<CacheInvalidationModel>,
+}
+
+impl CacheInvalidationView {
+    pub fn new(fields: Vec<String>, models: Vec<CacheInvalidationModel>) -> Self {
+        Self {
+            notice: model::resolve::CACHE_BREAK_NOTICE.to_owned(),
+            fields,
+            models,
+        }
+    }
+}
+
+/// 一个模型的哪几项会断缓存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheInvalidationModel {
+    pub connection: String,
+    pub model: String,
+    pub fields: Vec<String>,
+}
+
+/// 改一个模型的设置：changes 的键是字段名，值是原始 JSON；null = 恢复目录/下一层。
+///
+/// 字段名：name/contextWindow/maxTokens/priceInput/priceOutput/priceCacheRead/
+/// priceCacheWrite/images/reasoningKind/efforts/effortTable。一次可以改多项；
+/// 某一项写坏只退回该项，其他项照写。
+///
+/// 只写草稿里动过的项：没出现在 changes 的项原样保留（包括打开以后 Kind 改的）。
+/// expected 是打开时看到的值（键和 changes 一样），只对 changes 里出现的项比较；
+/// 对不上说明打开后被改过，该项不写，回 conflicts。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSettingsUpdateRequest {
+    pub connection: String,
+    pub model: String,
+    /// 幂等键：同一个 requestId 只落一次；重复发送返回第一次的回执（duplicate=true）。
+    pub request_id: String,
+    #[ts(type = "Record<string, unknown>")]
+    pub changes: std::collections::BTreeMap<String, serde_json::Value>,
+    /// 打开时看到的值（键和 changes 一样）；只比较 changes 里出现的项。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(type = "Record<string, unknown>")]
+    pub expected: std::collections::BTreeMap<String, serde_json::Value>,
+    /// 这次是谁改的：you（用户/设置页）或 kind（Kind 卡）；没带 = you。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<model::resolve::By>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSettingsUpdateResponse {
+    pub connection: String,
+    pub model: String,
+    /// 同一 requestId 之前已经落过：这次没写。
+    pub duplicate: bool,
+    /// 这次真的写进去的项（camelCase 字段名）。
+    pub applied: Vec<String>,
+    /// 这次恢复成下一层的项。
+    pub restored: Vec<String>,
+    /// 写坏、没有应用的项和原因；其他项不受影响。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<ModelSettingFailure>,
+    /// 打开后被改过、这次没写的项和原因（「已经变了」）；其他项照写。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<ModelSettingFailure>,
+    /// 写完之后这一轮会用的取值（读面和 begin_turn 同一个解析）。
+    pub resolution: model::resolve::ModelResolution,
+    /// 改的是会断消息缓存的项时带同一句事实。
+    #[serde(
+        rename = "cacheInvalidation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_invalidation: Option<CacheInvalidationView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSettingFailure {
+    pub field: String,
+    pub reason: String,
 }
 
 /// 一个 (连接, 模型) 的这一轮取值；读面和 begin_turn 用同一个解析函数。
@@ -1536,6 +1640,9 @@ pub struct ResolvedModelRow {
     pub connection: String,
     pub model: String,
     pub resolution: model::resolve::ModelResolution,
+    /// 每项去掉覆盖以后的值和来源；单项恢复的写命令（null）走同一条解析。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<model::resolve::RestoreView>,
 }
 
 /// 设置页的一个看图后端；只带页面需要的连接 id + 模型 id。
@@ -2161,6 +2268,13 @@ pub struct SessionModelSelectResponse {
     /// 这一轮实际会发的档（没有想要的档时是最近档；页面据此显示并告诉用户）。
     #[serde(rename = "effortActual")]
     pub effort_actual: String,
+    /// 换了选的档时带同一句「下一轮的消息缓存会失效」。
+    #[serde(
+        rename = "cacheInvalidation",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_invalidation: Option<CacheInvalidationView>,
 }
 
 /// 确认卡/结果卡上的一个动作：确认一项、暂不，或者门判定的通过/需修正。
@@ -3296,6 +3410,17 @@ pub struct SkillFileReadView {
 ///   contextWindow/maxTokens/reasoning（kind/efforts/source）/effortTable（variants 的
 ///   name/body/headers、source）/images，每项带四选一来源 user/catalog/borrowed/default。
 ///   只增可选字段，旧页忽略。
+///   70 内再追加用户改设置：model-settings-update 写命令（ModelSettingsUpdateRequest/
+///   Response：requestId 幂等、changes 逐项改或 null 恢复、applied/restored/failed、改后的
+///   resolution）；ModelRow 加 reasoningKind/efforts/effortTable（只增可选）；model-settings
+///   和 session-model-select 加 cacheInvalidation（CacheInvalidationView：notice/fields/models），
+///   只在改推理类型/档位表/选的档时带。只增可选，旧页忽略。
+///   70 内再追加读面补齐：ModelResolution 加 name（用户/目录/模型 id）、price
+///   （四格各带 user/catalog 来源，不借不默认）和 by（字段→you/kind，只列 user 来源），
+///   effortTable 加 edited（和按类型生成的默认表比改过几档）；ResolvedModelRow 加 restore
+///   （每项恢复后的值和来源，和写命令 null 恢复同一解析）；model-settings-update 加
+///   expected（逐项打开时的值，对不上回 conflicts「已经变了」）和 by（you/kind，默认
+///   you），回执加 conflicts；ModelRow 加 overridesBy（只增可选，没写按 you 读）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。

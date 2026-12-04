@@ -1,7 +1,10 @@
 //! 选择模型：写会话日志与 settings.json，空闲跨连接时重开根会话。
 
 use crate::error::ServiceError;
-use crate::protocol::{SessionModelSelectRequest, SessionModelSelectResponse};
+use crate::protocol::{
+    CacheInvalidationModel, CacheInvalidationView, SessionModelSelectRequest,
+    SessionModelSelectResponse,
+};
 use crate::root_lifecycle::{ReopenMode, RootHost};
 use crate::stats;
 
@@ -116,11 +119,24 @@ impl RootHost {
                 }
             }
         }
+        let effort_changed = actual.effort_wanted != current.effort_wanted;
+        let cache_invalidation = effort_changed.then(|| {
+            let fields = vec!["effort".to_owned()];
+            CacheInvalidationView::new(
+                fields.clone(),
+                vec![CacheInvalidationModel {
+                    connection: actual.connection.clone(),
+                    model: actual.model.clone(),
+                    fields,
+                }],
+            )
+        });
         Ok(SessionModelSelectResponse {
             connection: actual.connection,
             model: actual.model,
             effort_wanted: actual.effort_wanted,
             effort_actual,
+            cache_invalidation,
         })
     }
 

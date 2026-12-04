@@ -20,6 +20,7 @@ mod legacy_root_session;
 mod memory;
 mod memory_index;
 mod model_resolution;
+mod model_settings_write;
 mod notifications;
 mod office_create;
 mod package_installer;

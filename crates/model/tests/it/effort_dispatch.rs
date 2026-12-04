@@ -69,6 +69,10 @@ fn reasoning(kind: ReasoningKind, efforts: &[&str], table: Vec<EffortVariant>) -
         source: Source::Catalog,
     };
     ModelResolution {
+        name: model::resolve::NameValue {
+            value: "test".to_owned(),
+            source: Source::Catalog,
+        },
         context_window: NumberValue {
             value: 200_000,
             source: Source::Default,
@@ -77,12 +81,15 @@ fn reasoning(kind: ReasoningKind, efforts: &[&str], table: Vec<EffortVariant>) -
             value: 64_000,
             source: Source::Catalog,
         },
+        price: model::resolve::PriceValue::EMPTY,
         reasoning,
         effort_table: EffortTable {
             variants: table,
             source: Source::Catalog,
+            edited: 0,
         },
         images: model::resolve::ModelResolution::default().images,
+        by: Default::default(),
     }
 }
 

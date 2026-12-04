@@ -128,6 +128,10 @@ fn seed_connections(data_dir: &Path, identity: &Path, endpoint: &str) {
                 price_cache_read: None,
                 price_cache_write: None,
                 input: None,
+                reasoning_kind: None,
+                efforts: None,
+                effort_table: None,
+                overrides_by: Default::default(),
             }]),
             auth_header: None,
         })
