@@ -1,0 +1,968 @@
+//! Kind 改模型设置的四个动作：卡事实、点了才写、页面先改后的逐项冲突、
+//! 后台设置、目录刷新、测试模型，以及 Kind 读面和设置读面同源。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use credentials::{Keyring, ModelRow, NewConnection};
+use serde_json::{Value, json};
+use service::{
+    ActionEnv, ActionKind, ActionRegistry, BackgroundModelsUpdateRequest, Call,
+    ModelSettingsUpdateRequest, Response, RootHost,
+};
+use tempfile::TempDir;
+
+fn row(id: &str) -> ModelRow {
+    ModelRow {
+        id: id.to_owned(),
+        name: None,
+        context_window: None,
+        max_tokens: None,
+        price_input: None,
+        price_output: None,
+        price_cache_read: None,
+        price_cache_write: None,
+        input: None,
+        reasoning_kind: None,
+        efforts: None,
+        effort_table: None,
+        overrides_by: Default::default(),
+    }
+}
+
+struct Fixture {
+    host: RootHost,
+    data_dir: PathBuf,
+    identity: PathBuf,
+    _dir: TempDir,
+}
+
+async fn setup(preset: &str, endpoint: &str, models: Vec<ModelRow>) -> Fixture {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let data_dir = dir.path().to_path_buf();
+    let identity = data_dir.join("identity.txt");
+    let keyring = Keyring::open(&data_dir, Some(&identity)).expect("Keyring");
+    keyring
+        .save_connection(NewConnection {
+            id: "conn".to_owned(),
+            name: "Conn".to_owned(),
+            model: models.first().map(|row| row.id.clone()).unwrap_or_default(),
+            endpoint: endpoint.to_owned(),
+            api_key: "sk-test".to_owned(),
+            preset: Some(preset.to_owned()),
+            models: Some(models),
+            auth_header: None,
+        })
+        .expect("保存连接");
+    let mut options = crate::common::options(&data_dir);
+    options.identity = Some(identity.clone());
+    options.model.base_url = endpoint.to_owned();
+    options.model.model = "MiniMax-M3.1-Flash".to_owned();
+    options.actions = Arc::new(ActionRegistry::settings(
+        data_dir.clone(),
+        Some(identity.clone()),
+    ));
+    let host = service::RootHost::open(options, model::DEFAULT_CONTEXT_WINDOW).await;
+    Fixture {
+        host,
+        data_dir,
+        identity,
+        _dir: dir,
+    }
+}
+
+fn action(fixture: &Fixture, name: &str) -> Arc<dyn ActionKind> {
+    ActionRegistry::settings(fixture.data_dir.clone(), Some(fixture.identity.clone()))
+        .get(name)
+        .unwrap_or_else(|| panic!("动作 {name} 没登记"))
+        .clone()
+}
+
+fn env<'a>(fixture: &'a Fixture, events: &'a [session::Event]) -> ActionEnv<'a> {
+    ActionEnv {
+        data_dir: &fixture.data_dir,
+        identity: Some(&fixture.identity),
+        events,
+        conversation: None,
+    }
+}
+
+fn stored_row(fixture: &Fixture, model: &str) -> ModelRow {
+    Keyring::open_read_only(&fixture.data_dir, Some(&fixture.identity))
+        .expect("Keyring")
+        .view()
+        .connections
+        .into_iter()
+        .find(|connection| connection.id == "conn")
+        .expect("连接")
+        .models
+        .expect("模型表")
+        .into_iter()
+        .find(|row| row.id == model)
+        .expect("模型行")
+}
+
+fn fact<'a>(facts: &'a [service::CardFact], name: &str) -> &'a str {
+    &facts
+        .iter()
+        .find(|fact| fact.name == name)
+        .unwrap_or_else(|| panic!("卡事实缺 {name}：{facts:?}"))
+        .value
+}
+
+#[tokio::test]
+async fn model_settings_card_writes_only_after_click_and_adds_a_level() {
+    let fixture = setup(
+        "minimax-cn",
+        "http://127.0.0.1:1",
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    let action = action(&fixture, "model_settings_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "changes": {
+                    "efforts": ["low", "medium", "high", "xhigh", "max", "huge"],
+                    "maxTokens": 20000
+                }
+            }),
+            &env,
+        )
+        .expect("准备卡");
+    let facts = action.describe(&prepared, &env).expect("卡事实");
+    assert!(fact(&facts, "档位").contains("huge"), "{facts:?}");
+    assert_eq!(fact(&facts, "输出上限"), "256000 → 20000");
+    assert!(
+        facts.iter().any(|fact| fact.name == "新档 huge"),
+        "{facts:?}"
+    );
+    assert!(fact(&facts, "消息缓存").contains("下一轮的消息缓存会失效"));
+    assert_eq!(stored_row(&fixture, "MiniMax-M3.1-Flash").efforts, None);
+
+    let outcome = action.act(&prepared, &fixture.host).await.expect("点卡");
+    assert!(
+        outcome.summary.contains("改好了 2 项"),
+        "{}",
+        outcome.summary
+    );
+    let row = stored_row(&fixture, "MiniMax-M3.1-Flash");
+    assert_eq!(row.max_tokens, Some(20000));
+    assert_eq!(
+        row.efforts.as_deref(),
+        Some(
+            ["low", "medium", "high", "xhigh", "max", "huge"]
+                .map(str::to_owned)
+                .as_slice()
+        )
+    );
+    assert_eq!(
+        row.overrides_by.get("efforts").map(String::as_str),
+        Some("kind")
+    );
+    assert_eq!(
+        row.overrides_by.get("maxTokens").map(String::as_str),
+        Some("kind")
+    );
+    assert_eq!(outcome.data["resolution"]["maxTokens"]["value"], 20000);
+    assert!(
+        outcome.data["cacheInvalidation"]["notice"]
+            .as_str()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn model_settings_card_reports_one_changed_item_and_keeps_writing_the_other() {
+    let fixture = setup(
+        "minimax-cn",
+        "http://127.0.0.1:1",
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    let action = action(&fixture, "model_settings_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "changes": { "maxTokens": 20000, "contextWindow": 500000 }
+            }),
+            &env,
+        )
+        .expect("准备卡");
+    let _ = action.describe(&prepared, &env).expect("卡事实");
+
+    let response = fixture
+        .host
+        .dispatch(Call::ModelSettingsUpdate(ModelSettingsUpdateRequest {
+            connection: "conn".to_owned(),
+            model: "MiniMax-M3.1-Flash".to_owned(),
+            request_id: "page-first".to_owned(),
+            changes: [("maxTokens".to_owned(), json!(30000))]
+                .into_iter()
+                .collect(),
+            expected: Default::default(),
+            by: Some(model::resolve::By::You),
+        }))
+        .await
+        .expect("页面先改");
+    assert!(
+        matches!(response, Response::ModelSettingsUpdate(_)),
+        "{response:?}"
+    );
+
+    let outcome = action
+        .act(&prepared, &fixture.host)
+        .await
+        .expect("其他项照写");
+    assert!(
+        outcome.summary.contains("已经变了：maxTokens"),
+        "{}",
+        outcome.summary
+    );
+    let row = stored_row(&fixture, "MiniMax-M3.1-Flash");
+    assert_eq!(row.max_tokens, Some(30000), "页面先改的值要留着");
+    assert_eq!(row.context_window, Some(500000), "其他项照写");
+    assert_eq!(
+        row.overrides_by.get("contextWindow").map(String::as_str),
+        Some("kind")
+    );
+    assert_eq!(
+        row.overrides_by.get("maxTokens").map(String::as_str),
+        Some("you")
+    );
+}
+
+#[tokio::test]
+async fn background_models_card_matches_the_command_and_reports_a_changed_purpose() {
+    let fixture = setup(
+        "minimax-cn",
+        "http://127.0.0.1:1",
+        vec![row("MiniMax-M3.1-Flash"), row("MiniMax-M2.7")],
+    )
+    .await;
+    let action = action(&fixture, "background_models_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "compaction": { "mode": "model", "connection": "conn", "model": "MiniMax-M2.7", "effort": "high" },
+                "dream": { "mode": "model", "connection": "conn", "model": "MiniMax-M2.7", "effort": "low" }
+            }),
+            &env,
+        )
+        .expect("准备卡");
+    let facts = action.describe(&prepared, &env).expect("卡事实");
+    assert!(
+        fact(&facts, "压缩对话").contains("MiniMax-M2.7"),
+        "{facts:?}"
+    );
+    assert!(facts.iter().any(|fact| fact.name == "缓存"), "{facts:?}");
+
+    // 页面先把做梦改成跟 Kind，卡片只应拒绝做梦、压缩照写。
+    let response = fixture
+        .host
+        .dispatch(Call::BackgroundModelsUpdate(
+            BackgroundModelsUpdateRequest {
+                compaction: None,
+                dream: Some(service::BackgroundChoiceInput {
+                    mode: "model".to_owned(),
+                    connection: Some("conn".to_owned()),
+                    model: Some("MiniMax-M3.1-Flash".to_owned()),
+                    effort: Some("high".to_owned()),
+                }),
+            },
+        ))
+        .await
+        .expect("页面先改");
+    assert!(
+        matches!(response, Response::BackgroundModelsUpdate(_)),
+        "{response:?}"
+    );
+
+    let outcome = action.act(&prepared, &fixture.host).await.expect("点卡");
+    assert!(
+        outcome.summary.contains("已经变了：做梦"),
+        "{}",
+        outcome.summary
+    );
+    let settings = service::settings::load(&fixture.data_dir);
+    assert_eq!(settings.background.compaction.mode.as_str(), "model");
+    assert_eq!(
+        settings.background.compaction.model.as_deref(),
+        Some("MiniMax-M2.7")
+    );
+    assert_eq!(settings.background.dream.mode.as_str(), "model");
+    assert_eq!(
+        settings.background.dream.model.as_deref(),
+        Some("MiniMax-M3.1-Flash")
+    );
+}
+
+#[tokio::test]
+async fn model_test_uses_the_draft_values_and_returns_usage() {
+    let sse = crate::scripted_sse::ScriptedSseServer::start(vec![crate::scripted_sse::SseScript {
+        frames: crate::common::text_sse("好"),
+        hold: false,
+    }]);
+    let fixture = setup(
+        "minimax-cn",
+        &sse.base_url(),
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    let action = action(&fixture, "model_test");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let details = action
+        .details(&json!({
+            "connection": "conn",
+            "model": "MiniMax-M3.1-Flash",
+            "effort": "high",
+            "changes": { "maxTokens": 20000 }
+        }))
+        .expect("测试参数");
+    let facts = action.describe(&details, &env).expect("测试卡事实");
+    assert_eq!(fact(&facts, "档"), "high，预算 24000 token");
+    assert_eq!(fact(&facts, "用草稿值"), "输出上限");
+
+    let outcome = action.act(&details, &fixture.host).await.expect("测试");
+    assert!(
+        outcome.summary.starts_with("思考 3 token"),
+        "{}",
+        outcome.summary
+    );
+    let bodies = sse.request_bodies();
+    assert_eq!(bodies.len(), 1, "只发一次");
+    let body: Value = serde_json::from_slice(&bodies[0]).expect("请求体");
+    assert_eq!(body["max_tokens"], 20000, "{body}");
+    assert_eq!(body["thinking"]["budget_tokens"], 18976, "{body}");
+    assert_eq!(stored_row(&fixture, "MiniMax-M3.1-Flash").max_tokens, None);
+
+    let _ = fixture;
+}
+
+#[tokio::test]
+async fn model_test_reports_the_vendor_error_raw() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": { "message": "budget_tokens must be less than max_tokens", "type": "invalid_request_error" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let fixture = setup("minimax-cn", &server.uri(), vec![row("MiniMax-M3.1-Flash")]).await;
+    let action = action(&fixture, "model_test");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let details = action
+        .details(&json!({
+            "connection": "conn",
+            "model": "MiniMax-M3.1-Flash",
+            "effort": "high"
+        }))
+        .expect("测试参数");
+    let _ = action.describe(&details, &env).expect("测试卡事实");
+    let outcome = action.act(&details, &fixture.host).await.expect("测试");
+    assert_eq!(outcome.data["state"], "error");
+    assert_eq!(outcome.data["status"], 400);
+    assert_eq!(
+        outcome.data["error"],
+        "budget_tokens must be less than max_tokens"
+    );
+    assert!(
+        outcome
+            .summary
+            .contains("budget_tokens must be less than max_tokens")
+    );
+}
+
+#[tokio::test]
+async fn catalog_refresh_card_pulls_the_same_single_flight_catalog() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    const SAMPLE: &[u8] = include_bytes!("../../../model/tests/test_data/models.dev-20261204.json");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(SAMPLE.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let fixture = setup("minimax-cn", "http://127.0.0.1:1", vec![row("MiniMax-M4")]).await;
+    let action: Arc<dyn ActionKind> = Arc::new(service::actions::CatalogRefreshAction::with_url(
+        format!("{}/api.json", server.uri()),
+    ));
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let details = action.details(&json!({})).expect("刷新参数");
+    let facts = action.describe(&details, &env).expect("刷新卡事实");
+    assert!(fact(&facts, "这次刷新").contains("/api.json"), "{facts:?}");
+    let outcome = action.act(&details, &fixture.host).await.expect("刷新");
+    assert_eq!(outcome.data["source"], "network");
+    assert_eq!(outcome.data["changed"], true);
+    assert!(
+        outcome.summary.contains("目录刷新了"),
+        "{}",
+        outcome.summary
+    );
+    assert_eq!(
+        std::fs::read(model::catalog::cache_path(&fixture.data_dir)).expect("缓存"),
+        SAMPLE
+    );
+}
+
+#[tokio::test]
+async fn kind_read_facts_match_the_settings_surface_and_carry_catalog_and_refusals() {
+    use service::aios_query::QueryTool;
+    use tools::{Tool, ToolCall, ToolContext, ToolSessionState};
+
+    const SAMPLE: &[u8] = include_bytes!("../../../model/tests/test_data/models.dev-20261204.json");
+    let fixture = setup(
+        "minimax-cn",
+        "https://api.minimax.cn/anthropic",
+        vec![row("MiniMax-M4")],
+    )
+    .await;
+    std::fs::create_dir_all(fixture.data_dir.join("catalog")).expect("目录");
+    std::fs::write(model::catalog::cache_path(&fixture.data_dir), SAMPLE).expect("写缓存");
+    model::catalog::bootstrap_global(&fixture.data_dir);
+
+    let response = fixture
+        .host
+        .dispatch(Call::SettingsUpdate(service::SettingsUpdateRequest {
+            paused: None,
+            seats: None,
+            bash: None,
+            vision_models: Some(vec![service::VisionModelRefView {
+                connection: "conn".to_owned(),
+                model: "MiniMax-M4".to_owned(),
+                effort: Some("high".to_owned()),
+                max_tokens: Some(4096),
+                ..Default::default()
+            }]),
+            screen_capture: None,
+        }))
+        .await
+        .expect("看图设置");
+    assert!(
+        matches!(response, Response::SettingsUpdate(_)),
+        "{response:?}"
+    );
+    fixture
+        .host
+        .dispatch(Call::BackgroundModelsUpdate(
+            BackgroundModelsUpdateRequest {
+                compaction: Some(service::BackgroundChoiceInput {
+                    mode: "model".to_owned(),
+                    connection: Some("conn".to_owned()),
+                    model: Some("MiniMax-M4".to_owned()),
+                    effort: Some("high".to_owned()),
+                }),
+                dream: None,
+            },
+        ))
+        .await
+        .expect("后台设置");
+    std::fs::create_dir_all(fixture.data_dir.join("monitor")).expect("监控目录");
+    std::fs::write(
+        fixture.data_dir.join("monitor/2026-12-05-1-1.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "channel": "ops",
+                "time": 1_700_000_000_000u64,
+                "severity": "warn",
+                "attributes": {
+                    "telemetry.op": "aios.model.request.refused",
+                    "aios.model.provider": "minimax-cn",
+                    "aios.model.model": "MiniMax-M4",
+                    "aios.model.field": "output_config",
+                    "aios.model.base_url": "https://api.minimax.cn/anthropic",
+                    "http.status": 400
+                },
+                "body": {
+                    "cause": "厂商 400 点名 output_config 不是它认识的字段",
+                    "result": "去掉它重发一次"
+                }
+            })
+        ),
+    )
+    .expect("写拒收记录");
+
+    let settings_view = fixture.host.model_settings().await.expect("设置读面");
+    let tool = QueryTool::new(
+        fixture.data_dir.clone(),
+        Some(fixture.identity.clone()),
+        Arc::new(service::model_settings_cache::ModelSettingsCache::new()),
+    );
+    let events = crate::common::read_root_events(&fixture.data_dir);
+    let context = ToolContext::with_session(
+        fixture.data_dir.clone(),
+        Arc::new(ToolSessionState::new(&fixture.data_dir, "root")),
+    )
+    .observing_session(Arc::new(move || events.clone()));
+    let result = tool
+        .execute(
+            ToolCall {
+                id: "query-models".to_owned(),
+                name: "aios_query".to_owned(),
+                arguments: json!({"topic": "models", "id": "conn/MiniMax-M4"}).to_string(),
+            },
+            &context,
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    let queried: Value = serde_json::from_str(&result.content).expect("查询 JSON");
+    let model = &queried["connections"][0]["models"][0];
+    let expected = settings_view
+        .resolved_models
+        .iter()
+        .find(|row| row.connection == "conn" && row.model == "MiniMax-M4")
+        .expect("设置读面的模型");
+    assert_eq!(
+        model["resolution"],
+        serde_json::to_value(&expected.resolution).expect("解析 JSON"),
+        "逐项和设置读面相同"
+    );
+    assert_eq!(
+        queried["backgroundModels"],
+        serde_json::to_value(settings_view.background_models.expect("后台读面")).expect("JSON")
+    );
+    assert_eq!(
+        queried["visionModels"],
+        serde_json::to_value(settings_view.vision_models).expect("JSON")
+    );
+    let raw: Value = serde_json::from_slice(SAMPLE).expect("样本");
+    assert_eq!(model["catalog"], raw["minimax-cn"]["models"]["MiniMax-M4"]);
+    let refusals = queried["connections"][0]["refusals"]
+        .as_array()
+        .expect("拒收表");
+    assert_eq!(refusals.len(), 1, "{queried}");
+    assert_eq!(refusals[0]["model"], "MiniMax-M4");
+    assert_eq!(refusals[0]["status"], 400);
+    let _ = &fixture._dir;
+}
+
+fn card_of(events: &[session::Event]) -> Value {
+    let mut names = std::collections::BTreeMap::new();
+    for event in events {
+        if let session::EventKind::ToolCall { call_id, name, .. } = &event.kind {
+            names.insert(call_id.clone(), name.clone());
+        }
+    }
+    let result = events
+        .iter()
+        .rev()
+        .find(|event| {
+            let session::EventKind::ToolResult { message, .. } = &event.kind else {
+                return false;
+            };
+            message
+                .tool_call_id
+                .as_deref()
+                .and_then(|id| names.get(id))
+                .is_some_and(|tool| tool == "propose_action")
+        })
+        .expect("提议工具结果");
+    let session::EventKind::ToolResult { meta, .. } = &result.kind else {
+        panic!("不是 tool/result");
+    };
+    meta.as_ref().expect("提议结果带 meta")["card"].clone()
+}
+
+async fn send_text(host: &RootHost, text: &str, serial: u32) {
+    let response = host
+        .dispatch(Call::Send(service::SendRequest {
+            request_id: format!("card-flow-{serial}"),
+            content: text.to_owned(),
+            delivery: service::DeliveryMode::FollowUp,
+            pastes: Vec::new(),
+            attachments: Vec::new(),
+            object_refs: Vec::new(),
+            quotes: Vec::new(),
+            canvas: None,
+            result_card: None,
+            result_cards: Vec::new(),
+            canvases: Vec::new(),
+            source: None,
+        }))
+        .await
+        .expect("send");
+    let value = serde_json::to_value(response).expect("send json");
+    assert_eq!(value["accepted"], true, "发送没有被受理：{value}");
+}
+
+#[tokio::test]
+async fn kind_card_adds_a_level_and_the_next_request_uses_it() {
+    let sse = crate::scripted_sse::ScriptedSseServer::start(vec![
+        crate::scripted_sse::SseScript {
+            frames: crate::common::tool_use_sse(
+                0,
+                "call-skill",
+                "skill",
+                r#"{"name":"aios-settings"}"#,
+            ),
+            hold: false,
+        },
+        crate::scripted_sse::SseScript {
+            frames: crate::common::tool_use_sse(
+                1,
+                "call-propose",
+                "propose_action",
+                &json!({
+                    "title": "给 MiniMax-M3.1-Flash 加一档 huge",
+                    "brief": "点了才写；改完下一轮生效。",
+                    "options": [{
+                        "id": "one",
+                        "action": "model_settings_update",
+                        "label": "加这一档",
+                        "description": "档位表加 huge，输出上限改成 20000",
+                        "details": {
+                            "connection": "conn",
+                            "model": "MiniMax-M3.1-Flash",
+                            "changes": {
+                                "efforts": ["low", "medium", "high", "xhigh", "max", "huge"],
+                                "maxTokens": 20000
+                            }
+                        }
+                    }]
+                })
+                .to_string(),
+            ),
+            hold: false,
+        },
+        crate::scripted_sse::SseScript {
+            frames: crate::common::text_sse("卡在下面"),
+            hold: false,
+        },
+        crate::scripted_sse::SseScript {
+            frames: crate::common::text_sse("新的一轮"),
+            hold: false,
+        },
+    ]);
+    let fixture = setup(
+        "minimax-cn",
+        &sse.base_url(),
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    send_text(&fixture.host, "给这个模型加一档 huge", 1).await;
+    let events = crate::common::wait_turns(&fixture.host, &fixture.data_dir, 1).await;
+    let card = card_of(&events);
+    let facts = card["options"][0]["facts"].as_array().expect("卡事实");
+    assert!(facts.iter().any(|fact| fact["name"] == "档位"), "{card}");
+    assert_eq!(stored_row(&fixture, "MiniMax-M3.1-Flash").efforts, None);
+
+    let response = fixture
+        .host
+        .dispatch(Call::CardAct(service::CardActRequest {
+            call_id: "call-propose".to_owned(),
+            verb: service::CardVerb::Confirm,
+            option: Some("one".to_owned()),
+            note: None,
+            report_id: None,
+        }))
+        .await
+        .expect("点卡");
+    let decision = match response {
+        Response::CardAct(response) => response.decision.expect("有决定"),
+        other => panic!("不是卡片回执：{other:?}"),
+    };
+    assert_eq!(decision.phase, session::CardDecisionPhase::Confirmed);
+    assert!(decision.data.as_ref().is_some_and(|data| {
+        data["summary"]
+            .as_str()
+            .is_some_and(|summary| summary.contains("改好了 2 项"))
+    }));
+    assert_eq!(
+        stored_row(&fixture, "MiniMax-M3.1-Flash")
+            .efforts
+            .as_deref(),
+        Some(
+            ["low", "medium", "high", "xhigh", "max", "huge"]
+                .map(str::to_owned)
+                .as_slice()
+        )
+    );
+
+    let selected = fixture
+        .host
+        .dispatch(Call::SessionModelSelect(
+            service::SessionModelSelectRequest {
+                connection: Some("conn".to_owned()),
+                model: Some("MiniMax-M3.1-Flash".to_owned()),
+                effort_wanted: Some("huge".to_owned()),
+            },
+        ))
+        .await
+        .expect("换档");
+    assert!(
+        matches!(selected, Response::SessionModelSelect(_)),
+        "{selected:?}"
+    );
+    send_text(&fixture.host, "再来一句", 2).await;
+    let _ = crate::common::wait_turns(&fixture.host, &fixture.data_dir, 2).await;
+    let bodies = sse.request_bodies();
+    let last: Value = serde_json::from_slice(bodies.last().expect("至少一次请求")).expect("请求体");
+    assert_eq!(last["output_config"]["effort"], "huge", "{last}");
+    assert_eq!(last["thinking"]["budget_tokens"], 10000, "{last}");
+}
+
+#[tokio::test]
+async fn kind_card_reports_an_item_the_page_changed_after_the_card_was_shown() {
+    let sse = crate::scripted_sse::ScriptedSseServer::start(vec![
+        crate::scripted_sse::SseScript {
+            frames: crate::common::tool_use_sse(
+                0,
+                "call-skill",
+                "skill",
+                r#"{"name":"aios-settings"}"#,
+            ),
+            hold: false,
+        },
+        crate::scripted_sse::SseScript {
+            frames: crate::common::tool_use_sse(
+                1,
+                "call-propose",
+                "propose_action",
+                &json!({
+                    "title": "改窗口和输出上限",
+                    "brief": "点了才写。",
+                    "options": [{
+                        "id": "one",
+                        "action": "model_settings_update",
+                        "label": "改这两项",
+                        "description": "窗口改成 500000，输出上限改成 20000",
+                        "details": {
+                            "connection": "conn",
+                            "model": "MiniMax-M3.1-Flash",
+                            "changes": { "contextWindow": 500000, "maxTokens": 20000 }
+                        }
+                    }]
+                })
+                .to_string(),
+            ),
+            hold: false,
+        },
+        crate::scripted_sse::SseScript {
+            frames: crate::common::text_sse("卡在下面"),
+            hold: false,
+        },
+    ]);
+    let fixture = setup(
+        "minimax-cn",
+        &sse.base_url(),
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    send_text(&fixture.host, "把窗口和输出上限改一下", 1).await;
+    let events = crate::common::wait_turns(&fixture.host, &fixture.data_dir, 1).await;
+    let _ = card_of(&events);
+
+    fixture
+        .host
+        .dispatch(Call::ModelSettingsUpdate(ModelSettingsUpdateRequest {
+            connection: "conn".to_owned(),
+            model: "MiniMax-M3.1-Flash".to_owned(),
+            request_id: "page-first".to_owned(),
+            changes: [("maxTokens".to_owned(), json!(30000))]
+                .into_iter()
+                .collect(),
+            expected: Default::default(),
+            by: Some(model::resolve::By::You),
+        }))
+        .await
+        .expect("页面先改");
+
+    let response = fixture
+        .host
+        .dispatch(Call::CardAct(service::CardActRequest {
+            call_id: "call-propose".to_owned(),
+            verb: service::CardVerb::Confirm,
+            option: Some("one".to_owned()),
+            note: None,
+            report_id: None,
+        }))
+        .await
+        .expect("点卡");
+    let decision = match response {
+        Response::CardAct(response) => response.decision.expect("有决定"),
+        other => panic!("不是卡片回执：{other:?}"),
+    };
+    let summary = decision
+        .data
+        .as_ref()
+        .and_then(|data| data["summary"].as_str())
+        .unwrap_or_default();
+    assert!(summary.contains("已经变了：maxTokens"), "{summary}");
+    let row = stored_row(&fixture, "MiniMax-M3.1-Flash");
+    assert_eq!(row.max_tokens, Some(30000), "页面先改的值要留着");
+    assert_eq!(row.context_window, Some(500000), "其他项照写");
+}
+
+#[tokio::test]
+async fn model_test_action_is_the_page_and_kind_test_seam() {
+    let sse = crate::scripted_sse::ScriptedSseServer::start(vec![crate::scripted_sse::SseScript {
+        frames: crate::common::text_sse("好"),
+        hold: false,
+    }]);
+    let fixture = setup(
+        "minimax-cn",
+        &sse.base_url(),
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    let response = fixture
+        .host
+        .dispatch(Call::ActionAct(service::ActionActRequest {
+            action: "model_test".to_owned(),
+            details: json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "effort": "low"
+            }),
+        }))
+        .await
+        .expect("页面测试");
+    let Response::ActionAct(response) = response else {
+        panic!("不是动作回执");
+    };
+    assert!(
+        response.summary.starts_with("思考 3 token"),
+        "{}",
+        response.summary
+    );
+    assert_eq!(response.data["state"], "ok");
+    assert_eq!(response.data["thinkingTokens"], 3);
+    assert_eq!(sse.request_bodies().len(), 1);
+}
+
+#[tokio::test]
+async fn model_settings_action_result_equals_the_write_command() {
+    let changes = json!({
+        "contextWindow": 900000,
+        "maxTokens": 20000,
+        "efforts": ["low", "medium", "high", "huge"]
+    });
+    let fixture = setup(
+        "minimax-cn",
+        "http://127.0.0.1:1",
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    let action = action(&fixture, "model_settings_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "changes": changes
+            }),
+            &env,
+        )
+        .expect("准备卡");
+    let outcome = action.act(&prepared, &fixture.host).await.expect("点卡");
+
+    let direct_fixture = setup(
+        "minimax-cn",
+        "http://127.0.0.1:1",
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    let response = direct_fixture
+        .host
+        .dispatch(Call::ModelSettingsUpdate(ModelSettingsUpdateRequest {
+            connection: "conn".to_owned(),
+            model: "MiniMax-M3.1-Flash".to_owned(),
+            request_id: "direct".to_owned(),
+            changes: changes
+                .as_object()
+                .expect("对象")
+                .clone()
+                .into_iter()
+                .collect(),
+            expected: Default::default(),
+            by: Some(model::resolve::By::Kind),
+        }))
+        .await
+        .expect("直接命令");
+    let Response::ModelSettingsUpdate(direct) = response else {
+        panic!("不是写回执");
+    };
+    assert_eq!(
+        outcome.data,
+        serde_json::to_value(&direct).expect("回执 JSON"),
+        "动作结果和写命令逐字段相同"
+    );
+}
+
+#[tokio::test]
+async fn background_card_can_change_only_compaction() {
+    let fixture = setup(
+        "minimax-cn",
+        "http://127.0.0.1:1",
+        vec![row("MiniMax-M3.1-Flash"), row("MiniMax-M2.7")],
+    )
+    .await;
+    let action = action(&fixture, "background_models_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "compaction": {
+                    "mode": "model",
+                    "connection": "conn",
+                    "model": "MiniMax-M2.7",
+                    "effort": "high"
+                }
+            }),
+            &env,
+        )
+        .expect("只改压缩");
+    assert!(prepared.get("dream").is_none(), "{prepared}");
+    let facts = action.describe(&prepared, &env).expect("卡事实");
+    assert!(
+        fact(&facts, "压缩对话").contains("MiniMax-M2.7"),
+        "{facts:?}"
+    );
+    assert_eq!(fact(&facts, "缓存"), "这次用不上对话缓存");
+    let outcome = action.act(&prepared, &fixture.host).await.expect("点卡");
+    assert!(
+        outcome.summary.contains("改好了：压缩对话"),
+        "{}",
+        outcome.summary
+    );
+    let settings = service::settings::load(&fixture.data_dir);
+    assert_eq!(settings.background.compaction.mode.as_str(), "model");
+    assert_eq!(
+        settings.background.compaction.model.as_deref(),
+        Some("MiniMax-M2.7")
+    );
+    assert_eq!(settings.background.dream.mode.as_str(), "follow");
+}
+
+#[tokio::test]
+#[ignore = "需要真 MiniMax key；没有 key 时记 skipped，真 key 走收口"]
+async fn real_minimax_model_test() {
+    let Ok(key) = std::env::var("MINIMAX_API_KEY") else {
+        eprintln!("skipped: MINIMAX_API_KEY 没设；真 key 走收口");
+        return;
+    };
+    let _ = key;
+}

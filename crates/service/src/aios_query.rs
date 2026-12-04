@@ -8,7 +8,7 @@
 //! 挂在 skill `aios-settings` 后面：本会话加载过它以后，下一步才开出这个工具。
 
 use chrono::{Datelike, Local, TimeZone};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -84,9 +84,9 @@ impl QueryTool {
                     "topic": {
                         "type": "string",
                         "enum": ["settings", "connections", "models", "usage", "product", "calendar", "work", "project", "skill", "team", "flow"],
-                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream, plus heldBy and usedBy (roles by current version and flow steps by current version; derived, never stored). team: the same roster the team page reads (list without id; one role with id) — status, project, current version and version chain; the role side also has joinedAt, works (履历), active (手上的事), stats and skillFacts (技能来源/用不了). id is the skill id, or the role id with topic=team, or the flow id with topic=flow. flow: the same flow facts the flow page reads (list without id; one flow with id) — name, source, draft/archived, current version and version chain, steps, role ids, skill ids, the thirteen checks, and what the flow can do (能做成的事)."
+                        "description": "settings: this conversation's model and effort, the selection new conversations use. connections: connections already stored, with whether a key is saved and the last verification result. models: the models each connection can pick, with masking rules, the same per-item resolution as the settings page, background and vision model choices, and each connection's refusal records. Pass id as connection/model to include that model's raw models.dev entry and narrow the result to it. usage: this conversation's turns, steps, tokens and cost. product: what AIOS can and cannot do. calendar: appointments, their triggers/bindings/watch/cycle, and recent runs. work: the same work snapshot the work page reads, projected into facts and actions (no graph edges). project: one project by id — goal, default directory, its AGENTS.md as project material (not system instructions), project-scoped memory, and its active tasks. Requires id. skill: the same skill facts the ability page reads (list without id; one skill with id) — origin/copies/versions/acts/files/upstream, plus heldBy and usedBy (roles by current version and flow steps by current version; derived, never stored). team: the same roster the team page reads (list without id; one role with id) — status, project, current version and version chain; the role side also has joinedAt, works (履历), active (手上的事), stats and skillFacts (技能来源/用不了). id is the skill id, or the role id with topic=team, or the flow id with topic=flow. flow: the same flow facts the flow page reads (list without id; one flow with id) — name, source, draft/archived, current version and version chain, steps, role ids, skill ids, the thirteen checks, and what the flow can do (能做成的事)."
                     },
-                    "id": {"type": "string", "description": "Project id with topic=project, or skill id with topic=skill. Use ids from the fixed block / ability page; never invent one."}
+                    "id": {"type": "string", "description": "Project id with topic=project, skill id with topic=skill, team role id with topic=team, flow id with topic=flow, or connection/model with topic=models (adds that model's raw catalog entry and this connection's refusal records). Use ids from the fixed block / pages; never invent one."}
                 },
                 "required": ["topic"]
             }),
@@ -107,7 +107,7 @@ impl QueryTool {
         match topic {
             Topic::Settings => self.settings(context),
             Topic::Connections => self.connections(),
-            Topic::Models => self.models(),
+            Topic::Models => self.models(context, project_id),
             Topic::Usage => self.usage(context),
             Topic::Product => Ok(product(&self.tool_names)),
             Topic::Calendar => self.calendar(),
@@ -526,54 +526,115 @@ impl QueryTool {
         Ok(json!({ "connections": rows }))
     }
 
-    fn models(&self) -> Result<Value, ToolFailure> {
+    /// 目录里这个模型那一条的原文（缓存优先，没有缓存读内置）。
+    ///
+    /// 只在带 id 查一个模型时读：整份目录几十 MB，不能每行列一份。
+    fn catalog_raw_model(data_dir: &Path, provider: &str, model: &str) -> Value {
+        let raw = model::catalog::read_cache_bytes(data_dir)
+            .unwrap_or_else(|| model::catalog::bundled_json().to_vec());
+        let Ok(root) = serde_json::from_slice::<Value>(&raw) else {
+            return Value::Null;
+        };
+        root.get(provider)
+            .and_then(|provider| provider.get("models"))
+            .and_then(|models| models.get(model))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn models(&self, context: &ToolContext, id: Option<&str>) -> Result<Value, ToolFailure> {
         let view = self.keyring()?.view();
         let disabled = crate::disabled::table(&self.data_dir);
-        let rows: Vec<Value> = view
-            .connections
+        let (want_connection, want_model) = match id {
+            Some(raw) => {
+                let (connection, model) = raw
+                    .split_once('/')
+                    .filter(|(connection, model)| !connection.is_empty() && !model.is_empty())
+                    .ok_or_else(|| {
+                        ToolFailure::plain(format!("models 带 id 时要写成 connection/model：{raw}"))
+                    })?;
+                (Some(connection), Some(model))
+            }
+            None => (None, None),
+        };
+        let settings = crate::settings::load(&self.data_dir);
+        let selection =
+            crate::settings::current_selection(&self.data_dir, &context.session_events());
+        let background = crate::background_models::view(
+            &settings,
+            Some(&view),
+            &self.data_dir,
+            self.identity.as_deref(),
+            &self.model_settings,
+            selection.as_ref(),
+        );
+        let vision_models: Vec<Value> = settings
+            .vision
+            .models
             .iter()
-            .map(|connection| {
-                let primary = crate::models::primary_model(&self.data_dir, connection);
-                let provider = model::catalog::provider_id_for_connection(
-                    &connection.preset,
-                    &connection.endpoint,
-                );
-                let models: Vec<Value> = crate::models::selectable_models_raw(
-                    &self.data_dir,
-                    connection,
-                )
-                .into_iter()
-                .map(|info| {
-                    let masked =
-                        crate::disabled::match_disabled(&disabled.models, &connection.id, &info.id);
-                    let row = connection
-                        .models
-                        .as_deref()
-                        .and_then(|rows| rows.iter().find(|row| row.id == info.id));
-                    let resolution = self.model_settings.resolve_with_row(
-                        &connection.id,
-                        &provider,
-                        &info.id,
-                        row,
-                        Some(&info),
+            .map(crate::settings_surface::vision_model_view)
+            .map(|view| serde_json::to_value(view).unwrap_or(Value::Null))
+            .collect();
+        let mut rows = Vec::new();
+        for connection in &view.connections {
+            if want_connection.is_some_and(|want| want != connection.id) {
+                continue;
+            }
+            let primary = crate::models::primary_model(&self.data_dir, connection);
+            let models: Vec<Value> = crate::models::selectable_models_with_resolution(
+                &self.data_dir,
+                connection,
+                &self.model_settings,
+            )
+            .into_iter()
+            .filter(|(info, _, _)| want_model.is_none_or(|want| want == info.id))
+            .map(|(info, resolution, _)| {
+                let masked =
+                    crate::disabled::match_disabled(&disabled.models, &connection.id, &info.id);
+                let mut row = json!({
+                    "id": info.id,
+                    "name": info.name,
+                    "input": info.input,
+                    "primary": info.id == primary,
+                    "disabled": masked.is_some(),
+                    "resolution": serde_json::to_value(resolution).unwrap_or(Value::Null),
+                });
+                if want_model.is_some() {
+                    let provider = model::catalog::provider_id_for_connection(
+                        &connection.preset,
+                        &connection.endpoint,
                     );
-                    json!({
-                        "id": info.id,
-                        "name": info.name,
-                        "input": info.input,
-                        "primary": info.id == primary,
-                        "disabled": masked.is_some(),
-                        "resolution": serde_json::to_value(resolution).unwrap_or(Value::Null),
-                    })
-                })
-                .collect();
-                json!({
-                    "id": connection.id,
-                    "name": connection.name,
-                    "models": models,
-                })
+                    row["catalog"] = Self::catalog_raw_model(&self.data_dir, &provider, &info.id);
+                }
+                row
             })
             .collect();
+            if want_model.is_some() && models.is_empty() {
+                return Err(ToolFailure::plain(format!(
+                    "连接 {} 里没有模型 {}",
+                    connection.id,
+                    want_model.unwrap_or_default()
+                )));
+            }
+            rows.push(json!({
+                "id": connection.id,
+                "name": connection.name,
+                "models": models,
+                "refusals": crate::model_events::refusals_for(&self.data_dir, &connection.endpoint),
+            }));
+        }
+        if want_connection.is_some() && rows.is_empty() {
+            return Err(ToolFailure::plain(format!(
+                "没有这个连接：{}",
+                want_connection.unwrap_or_default()
+            )));
+        }
+        let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+        let model_count: usize = catalog
+            .providers
+            .values()
+            .map(|provider| provider.models.len())
+            .sum();
         let cache_invalidation = serde_json::to_value(
             crate::model_settings_write::cache_invalidation_of(&view.connections),
         )
@@ -583,6 +644,13 @@ impl QueryTool {
             "disabled": disabled.models,
             "disabledUnknown": disabled.unknown,
             "cacheInvalidation": cache_invalidation,
+            "backgroundModels": serde_json::to_value(background).unwrap_or(Value::Null),
+            "visionModels": vision_models,
+            "catalog": {
+                "providers": catalog.providers.len(),
+                "models": model_count,
+                "path": model::catalog::cache_path(&self.data_dir).display().to_string(),
+            },
         }))
     }
 

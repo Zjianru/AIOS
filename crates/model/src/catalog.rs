@@ -1077,7 +1077,12 @@ fn bundled_snapshot() -> Option<Arc<CatalogSnapshot>> {
 
 /// 后台刷新一次（单飞）。失败时上一份目录留着。
 pub async fn refresh_global(data_dir: &Path, now: SystemTime) -> RefreshOutcome {
-    refresh_with(data_dir, MODELS_DEV_URL, now, CatalogOperation::Refresh).await
+    refresh_from(data_dir, MODELS_DEV_URL, now).await
+}
+
+/// 从指定地址刷新一次；单飞、缓存、失败留旧份的行为和 refresh_global 相同。
+pub async fn refresh_from(data_dir: &Path, url: &str, now: SystemTime) -> RefreshOutcome {
+    refresh_with(data_dir, url, now, CatalogOperation::Refresh).await
 }
 
 /// 拉取失败后的下一次等待：2 分钟起翻倍，最长一小时（Magpie nextRetry）。

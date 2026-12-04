@@ -20,6 +20,7 @@ mod host;
 mod legacy_root_session;
 mod memory;
 mod memory_index;
+mod model_kind_actions;
 mod model_resolution;
 mod model_settings_write;
 mod notifications;

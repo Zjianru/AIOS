@@ -47,7 +47,7 @@ pub(crate) fn merged_vision_row(
 }
 
 /// 读面的一个看图链：实际值（缺省也填）和来源；写面填成缺省按没改存。
-fn vision_model_view(row: &vision::VisionModelRef) -> VisionModelRefView {
+pub(crate) fn vision_model_view(row: &vision::VisionModelRef) -> VisionModelRefView {
     VisionModelRefView {
         connection: row.connection.clone(),
         model: row.model.clone(),

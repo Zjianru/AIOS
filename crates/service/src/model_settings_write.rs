@@ -17,7 +17,7 @@ use crate::root_lifecycle::RootHost;
 
 /// 写命令认的项；和 Changes 的键一一对应。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Field {
+pub(crate) enum Field {
     Name,
     ContextWindow,
     MaxTokens,
@@ -32,7 +32,7 @@ enum Field {
 }
 
 impl Field {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Name => "name",
             Self::ContextWindow => "contextWindow",
@@ -48,7 +48,24 @@ impl Field {
         }
     }
 
-    fn parse(raw: &str) -> Option<Self> {
+    /// 卡事实上的中文名。
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Name => "显示名称",
+            Self::ContextWindow => "上下文窗口",
+            Self::MaxTokens => "输出上限",
+            Self::PriceInput => "输入价",
+            Self::PriceOutput => "输出价",
+            Self::PriceCacheRead => "缓存读价",
+            Self::PriceCacheWrite => "缓存写价",
+            Self::Images => "能看图",
+            Self::ReasoningKind => "思考类型",
+            Self::Efforts => "档位",
+            Self::EffortTable => "档位表",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
         Some(match raw {
             "name" => Self::Name,
             "contextWindow" => Self::ContextWindow,
@@ -65,7 +82,7 @@ impl Field {
         })
     }
 
-    fn cache_breaking(self) -> bool {
+    pub(crate) fn cache_breaking(self) -> bool {
         matches!(
             self,
             Self::ReasoningKind | Self::Efforts | Self::EffortTable
@@ -75,7 +92,7 @@ impl Field {
 
 /// 应用顺序固定（不跟 JSON 键的字典序走）：
 /// 先改档位表，再改档位列表，删档时才能把对应表项一起清掉。
-const APPLY_ORDER: &[Field] = &[
+pub(crate) const APPLY_ORDER: &[Field] = &[
     Field::Name,
     Field::ContextWindow,
     Field::MaxTokens,
@@ -116,10 +133,13 @@ pub(crate) fn cache_invalidation_of(
 }
 
 /// 打开以后被改过时的回执原因（页面写「没有存：…已经变了」）。
-const CONFLICT_REASON: &str = "已经变了：这项在你打开之后被改过，没有存";
+pub(crate) const CONFLICT_REASON: &str = "已经变了：这项在你打开之后被改过，没有存";
 
 /// 现在这一项的显示值；形状和读面 `ModelResolution` 一致，页面用它当 expected。
-fn current_field_value(resolution: &model::resolve::ModelResolution, field: Field) -> Value {
+pub(crate) fn current_field_value(
+    resolution: &model::resolve::ModelResolution,
+    field: Field,
+) -> Value {
     match field {
         Field::Name => json!(resolution.name.value),
         Field::ContextWindow => json!(resolution.context_window.value),
@@ -139,7 +159,7 @@ fn current_field_value(resolution: &model::resolve::ModelResolution, field: Fiel
 
 /// 期望值和现在值是不是同一个值。数字按值比（JS 会把 1.0 发成 1），
 /// 数组和对象逐层比；其余按 JSON 相等。
-fn same_value(expected: &Value, current: &Value) -> bool {
+pub(crate) fn same_value(expected: &Value, current: &Value) -> bool {
     match (expected, current) {
         (Value::Number(expected), Value::Number(current)) => expected.as_f64() == current.as_f64(),
         (Value::Array(expected), Value::Array(current)) => {
@@ -343,7 +363,7 @@ impl RootHost {
 }
 
 /// 改一项；Ok(true) = 恢复成下一层，Ok(false) = 写入了值。
-fn apply_field(row: &mut ModelRow, field: Field, value: &Value) -> Result<bool, String> {
+pub(crate) fn apply_field(row: &mut ModelRow, field: Field, value: &Value) -> Result<bool, String> {
     if value.is_null() {
         restore_field(row, field);
         return Ok(true);
