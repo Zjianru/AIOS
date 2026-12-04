@@ -676,4 +676,39 @@ mod tests {
         expected.extend_from_slice(&decode_hex_32(&sha256_hex(b"hello\n")).unwrap());
         assert_eq!(sha256_hex(&expected), manifest.digest);
     }
+
+    #[test]
+    fn concurrent_snapshots_of_the_same_tree_both_succeed() {
+        let source = tempfile::tempdir().unwrap();
+        write(&source.path().join("SKILL.md"), b"body");
+        for index in 0..32 {
+            write(
+                &source.path().join("files").join(format!("{index}.txt")),
+                b"body",
+            );
+        }
+        let holding = tempfile::tempdir().unwrap();
+        let snapshot = holding.path().join("v1");
+        let barrier = std::sync::Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    snapshot_tree(source.path(), &snapshot).unwrap();
+                });
+            }
+        });
+
+        assert_eq!(
+            tree_hash(&snapshot).unwrap(),
+            tree_hash(source.path()).unwrap(),
+            "先拍好的那份是完整快照"
+        );
+        let entries: Vec<OsString> = fs::read_dir(holding.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsString::from("v1")], "临时目录要清掉");
+    }
 }
