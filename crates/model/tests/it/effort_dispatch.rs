@@ -504,6 +504,40 @@ async fn a_user_written_budget_over_the_limit_is_sent_and_the_vendor_400_is_repo
 }
 
 #[tokio::test]
+async fn a_user_variant_that_changes_only_other_fields_keeps_the_kernel_budget() {
+    let server = MockServer::start().await;
+    mount(&server, vec![ok()]).await;
+    let mut table = effort_table(&["low", "high", "max"]);
+    table
+        .iter_mut()
+        .find(|variant| variant.name == "high")
+        .expect("high")
+        .body["temperature"] = json!(0.3);
+    let mut resolution = reasoning(ReasoningKind::Effort, &["low", "high", "max"], table);
+    resolution.effort_table.source = Source::User;
+    resolution.max_tokens = NumberValue {
+        value: 16_000,
+        source: Source::Catalog,
+    };
+
+    let deepseek =
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-a"), test_credential())
+            .expect("构造");
+    deepseek.set_turn_resolution(Some(resolution));
+    deepseek.begin_turn();
+    drain(&deepseek).await.expect("用户字段照发");
+
+    let requests = server.received_requests().await.expect("请求记录");
+    let body = body_of(&requests[0]);
+    assert_eq!(body["temperature"], 0.3);
+    assert_eq!(
+        thinking(&body),
+        Some(("enabled", Some(14_976))),
+        "只改 temperature 时预算仍是生成值，内核照旧按上限收：{body}"
+    );
+}
+
+#[tokio::test]
 async fn a_user_variant_is_layered_and_a_refused_user_field_stays() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

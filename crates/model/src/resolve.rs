@@ -1017,10 +1017,11 @@ fn resolve_table(
     }
 }
 
-/// 这一档是不是用户写的：按当前类型/档位生成的默认表里没有同名同体同头的一档。
+/// 这一档的预算是不是用户写的：和按当前类型/档位生成的默认表比，预算值不同或默认没有。
 ///
-/// 档位表整表来源是用户时也要逐档判断：用户只改了一档，其余默认生成的档仍由内核收。
-pub(crate) fn variant_is_edited(
+/// 只改了这一档的其它字段（比如 temperature）时，预算仍是生成值，照旧由内核收；
+/// 用户真写了预算（含改成超上限的值）才照写发。
+pub(crate) fn variant_budget_is_written(
     reasoning: &ReasoningValue,
     table: &EffortTable,
     name: &str,
@@ -1029,11 +1030,16 @@ pub(crate) fn variant_is_edited(
         return false;
     };
     let generated = table_for(reasoning.kind, &reasoning.efforts);
-    !generated.iter().any(|default| {
-        default.name == variant.name
-            && default.body == variant.body
-            && default.headers == variant.headers
-    })
+    let generated_budget = generated
+        .iter()
+        .find(|default| default.name == variant.name)
+        .and_then(|default| default.body.pointer("/thinking/budget_tokens"))
+        .and_then(Value::as_u64);
+    let written_budget = variant
+        .body
+        .pointer("/thinking/budget_tokens")
+        .and_then(Value::as_u64);
+    written_budget.is_some() && written_budget != generated_budget
 }
 
 /// 和默认表比改过几档：同名不同体算改，多出来的算加，少掉的算删。

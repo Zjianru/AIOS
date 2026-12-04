@@ -568,10 +568,10 @@ pub(super) fn request_body_with(
     let mut headers = BTreeMap::new();
     let keep_written_budget;
     if let Some(variant) = selected_variant(resolution, &reasoning, effort) {
-        // 用户改过这一档、又在档位表里写了预算：照写的发，厂商拒了照原文报（D211）。
-        // 默认生成的档仍然由内核按「上限−1024」收。
+        // 用户在档位表里写了预算（和生成值不同）：照写的发，厂商拒了照原文报（D211）。
+        // 只改其它字段时预算仍是生成值，照旧由内核按「上限−1024」收。
         keep_written_budget = resolution.effort_table.source == Source::User
-            && crate::resolve::variant_is_edited(
+            && crate::resolve::variant_budget_is_written(
                 &reasoning,
                 &resolution.effort_table,
                 &variant.name,
