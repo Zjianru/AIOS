@@ -4,7 +4,7 @@
  * vision-test、screen-permission、package-status、package-uninstall。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { go } from '@/app/navigate';
@@ -13,7 +13,12 @@ import { Switch } from '@/components/ui/switch';
 import {
   screenPermission, updateSettings, visionPackageStatus, visionPackageUninstall, visionTest,
 } from '@/data/service';
-import type { ModelSettingsView, ModelRow, VisionModelRefView } from '@/data/keyring';
+import type {
+  ModelSettingsView, ModelRow, ResolvedModelView, VisionModelRefView,
+} from '@/data/keyring';
+import {
+  visionDefaultEffort, visionLevels, visionMaxTokensValue, visionSourceLabel, visionThinks,
+} from './visionFacts';
 import type { PackageStatusView } from '@/data/generated/PackageStatusView';
 import type { ScreenPermissionResponse } from '@/data/generated/ScreenPermissionResponse';
 import type { VisionTestResponse } from '@/data/generated/VisionTestResponse';
@@ -140,23 +145,39 @@ function testOf(response: VisionTestResponse): TestState {
 }
 
 function ChainRow({
-  view, link, index, count, test, onTest, onMove, onRemove,
+  view, link, index, count, test, resolved, saving, onTest, onMove, onRemove, onOptions,
 }: {
   view: ModelSettingsView;
   link: VisionModelRefView;
   index: number;
   count: number;
   test: TestState;
+  resolved?: ResolvedModelView;
+  saving: boolean;
   onTest: () => void;
   onMove: (delta: number) => void;
   onRemove: () => void;
+  onOptions: (patch: Pick<VisionModelRefView, 'effort'> | Pick<VisionModelRefView, 'maxTokens'>) => void;
 }) {
   const connection = view.connections.find((item) => item.id === link.connection);
   const row = connection ? modelsOf(connection).find((item) => item.id === link.model) : undefined;
   const line = testLine(test);
+  const levels = visionLevels(resolved?.resolution);
+  const thinks = visionThinks(resolved?.resolution);
+  const fallbackEffort = visionDefaultEffort(levels);
+  const effort = link.effort && levels.includes(link.effort) ? link.effort : fallbackEffort;
+  const maxTokens = visionMaxTokensValue(link);
+  const sourceTag = (source?: string | null) => (
+    <span
+      data-kind="vision-source"
+      className={cn('rounded-btn px-1 text-1', source === 'user' ? 'bg-hover text-ink' : 'text-ink-3')}
+    >
+      {visionSourceLabel(source)}
+    </span>
+  );
   return (
     <div
-      className={cn('flex items-center gap-3 px-4 py-3', index > 0 && 'border-t border-line')}
+      className={cn('flex items-start gap-3 px-4 py-3', index > 0 && 'border-t border-line')}
       data-kind="vision-model"
       data-test-state={test.kind}
     >
@@ -164,7 +185,7 @@ function ChainRow({
       <div className="min-w-0">
         <div className="flex items-center gap-2 text-3 text-ink">
           <span className="grid size-[18px] shrink-0 place-items-center rounded-full bg-hover text-1 text-ink-2">{index + 1}</span>
-          {row?.name ?? link.model}
+          {resolved?.resolution.name.value ?? row?.name ?? link.model}
           <span className="text-2 text-ink-3">{(connection?.name ?? link.connection) + (index === 0 ? ' · 先用' : ' · 备用')}</span>
         </div>
         <div
@@ -172,6 +193,53 @@ function ChainRow({
           style={{ color: line.tone === 'idle' || line.tone === 'run' ? undefined : TONE[line.tone] }}
         >
           <span className={line.tone === 'idle' || line.tone === 'run' ? 'text-ink-3' : ''}>{line.text}</span>
+        </div>
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-1 text-ink-3" data-kind="vision-options">
+          {!resolved ? (
+            <span data-kind="vision-no-value">这一轮还没有取值：档和上限等读面有了再显示，页面不自己拼。</span>
+          ) : (
+            <>
+              {thinks ? (
+                <label className="flex items-center gap-1">
+                  档
+                  <select
+                    className={cn(inputClass, 'w-auto px-1 py-0.5 text-1')}
+                    value={effort ?? ''}
+                    disabled={saving}
+                    onChange={(event) => onOptions({ effort: event.target.value })}
+                    data-kind="vision-effort"
+                  >
+                    {levels.map((level) => (
+                      <option key={level} value={level}>{level}</option>
+                    ))}
+                  </select>
+                  {sourceTag(link.effortSource)}
+                </label>
+              ) : (
+                <span data-kind="vision-no-effort">不思考，不带档</span>
+              )}
+              <label className="flex items-center gap-1">
+                输出上限
+                <input
+                  key={'vision-max-tokens-' + String(maxTokens)}
+                  className={cn(inputClass, 'brand-type w-[76px] px-1 py-0.5 text-1')}
+                  defaultValue={maxTokens.toLocaleString('en-US')}
+                  inputMode="numeric"
+                  disabled={saving}
+                  data-kind="vision-max-tokens"
+                  onBlur={(event) => {
+                    const parsed = Number(event.target.value.replace(/[,\s]/g, ''));
+                    if (!Number.isInteger(parsed) || parsed <= 0) {
+                      event.target.value = maxTokens.toLocaleString('en-US');
+                      return;
+                    }
+                    onOptions({ maxTokens: parsed });
+                  }}
+                />
+                {sourceTag(link.maxTokensSource)}
+              </label>
+            </>
+          )}
         </div>
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-1">
@@ -382,19 +450,47 @@ function ScreenRow({ view, onChanged }: { view: ModelSettingsView; onChanged: ()
 export function VisionSection({ view, onChanged }: { view: ModelSettingsView; onChanged: () => void }) {
   const [chain, setChain] = useState<VisionModelRefView[]>(view.visionModels);
   const [tests, setTests] = useState<Record<string, TestState>>({});
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
   useEffect(() => {
     setChain(view.visionModels);
   }, [view.visionModels]);
+  // 档/上限都从这一份读面取；页面不放第二份模型设置。
+  const resolvedBy = useMemo(
+    () => new Map((view.resolvedModels ?? []).map((entry) => [entry.connection + '/' + entry.model, entry])),
+    [view.resolvedModels],
+  );
   const save = async (next: VisionModelRefView[]) => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
     setChain(next);
     try {
-      await updateSettings({ visionModels: next });
+      // 写面整表替换；只发值，来源是读面的事实，不写回去。
+      await updateSettings({
+        visionModels: next.map((link) => ({
+          connection: link.connection,
+          model: link.model,
+          effort: link.effort,
+          maxTokens: link.maxTokens,
+        })),
+      });
       notifyVisionSettings();
       onChanged();
     } catch (error) {
       setChain(view.visionModels);
       toast.error((error as Error).message);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
     }
+  };
+  const setOptions = (
+    index: number,
+    patch: Pick<VisionModelRefView, 'effort'> | Pick<VisionModelRefView, 'maxTokens'>,
+  ) => {
+    const next = chain.map((link, at) => (at === index ? { ...link, ...patch } : link));
+    void save(next);
   };
   const addOptions = useMemo(
     () =>
@@ -455,6 +551,8 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
               index={index}
               count={chain.length}
               test={tests[link.connection + '/' + link.model] ?? { kind: 'idle' }}
+              resolved={resolvedBy.get(link.connection + '/' + link.model)}
+              saving={saving}
               onTest={() => void test(link)}
               onMove={(delta) => {
                 const next = [...chain];
@@ -464,6 +562,7 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
                 void save(next);
               }}
               onRemove={() => void save(chain.filter((_, at) => at !== index))}
+              onOptions={(patch) => setOptions(index, patch)}
             />
           ))
         )}

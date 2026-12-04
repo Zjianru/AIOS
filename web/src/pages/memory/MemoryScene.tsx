@@ -16,6 +16,7 @@ import type {
 } from '@/data/service';
 import { memoryRead } from '@/data/service';
 import type { MemoryActionKind } from '@/data/service';
+import { formatCost } from '@/lib/numbers';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
 import { useProjectName, useProjectStore } from '@/pages/project/projectStore';
@@ -261,17 +262,21 @@ function DreamRun({ run, onUndoAll, onUndoOne }: {
 }) {
   return (
     <div data-kind="dream-run" data-run-id={run.id} className="border-t border-line-2 py-2">
-      <div className="flex items-center gap-2 text-2 text-ink-3">
+      <div className="flex flex-wrap items-center gap-2 text-2 text-ink-3">
         <span>{clock(run.startedAt)}</span>
         <span>· {run.outcome === 'done' ? '整理完了' : run.outcome === 'failed' ? '没跑成' : '在跑'}</span>
         <span>· {run.changes.length} 处</span>
+        <span data-kind="dream-run-model">· {run.model}{run.effort ? ' · ' + run.effort : ''}</span>
+        <span data-kind="dream-run-cost">
+          · 本次花费 {run.costUsd == null ? (run.unpriced ? '未知' : '没采到') : formatCost(run.costUsd, run.unpriced)}
+        </span>
         {run.outcome === 'done' && run.changes.some((change) => change.reversible) ? (
           <button type="button" data-action="dream-undo" onClick={onUndoAll} className={actionClass}>
             全部撤销
           </button>
         ) : null}
       </div>
-      {run.error ? <p className="mt-1 text-2 text-fail">{run.error}</p> : null}
+      {run.error ? <p className="mt-1 text-2 text-fail" data-kind="dream-run-error">{run.error}</p> : null}
       {run.changes.map((change) => (
         <div
           key={change.memoryId}
