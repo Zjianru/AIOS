@@ -1,11 +1,15 @@
 //! 接缝 1：models.dev 目录的 status（已下线）过滤、发布日期排序，以及和厂商列表合并时的过滤。
+//!
+//! 样本从 models.dev 原样截取（来源和日期见 tests/test_data/README.md）。
 
 use model::catalog::{
-    CatalogSnapshot, LiveModel, ModelInfo, deserialize_snapshot, merge_live, snapshot_json,
+    CatalogSnapshot, LiveModel, ModelInfo, ReasoningOption, deserialize_snapshot, merge_live,
 };
 
+const SAMPLE: &str = include_str!("../test_data/models.dev-20261204.json");
+
 fn snapshot() -> CatalogSnapshot {
-    deserialize_snapshot(snapshot_json())
+    deserialize_snapshot(SAMPLE)
 }
 
 fn ids(models: &[ModelInfo]) -> Vec<&str> {
@@ -29,7 +33,7 @@ fn models_for_drops_deprecated_and_sorts_newest_first() {
     let snapshot = snapshot();
     assert_eq!(
         ids(&snapshot.models_for("minimax-cn")),
-        vec!["MiniMax-M3.1-Flash", "MiniMax-M3"],
+        vec!["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"],
     );
     // deepseek-flash 和 deepseek-v4-pro 同日（2026-10-17），按 id 升序；
     // 两个 v4-flash 在 models.dev 标了 deprecated。
@@ -39,7 +43,8 @@ fn models_for_drops_deprecated_and_sorts_newest_first() {
     );
 }
 
-/// 快照带着 models.dev 的 status：MiniMax 国内站的 M2.x 全部 deprecated，M3/M3.1-Flash 没有。
+/// 快照带着 models.dev 的 status：MiniMax 国内站的 M2.x 全部 deprecated，
+/// M3/M3.1-Flash/M4 没有。
 #[test]
 fn snapshot_keeps_models_dev_status() {
     let snapshot = snapshot();
@@ -59,7 +64,7 @@ fn snapshot_keeps_models_dev_status() {
             "{id} 应标 deprecated",
         );
     }
-    for id in ["MiniMax-M3", "MiniMax-M3.1-Flash"] {
+    for id in ["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M4"] {
         assert_eq!(
             snapshot
                 .model("minimax-cn", id)
@@ -68,6 +73,28 @@ fn snapshot_keeps_models_dev_status() {
             "{id} 不应标 deprecated",
         );
     }
+}
+
+/// 目录保留推理类型：M4 是 effort 一档，而不是只剩一列档名。
+#[test]
+fn snapshot_keeps_the_reasoning_option_type() {
+    let snapshot = snapshot();
+    let m4 = snapshot
+        .model("minimax-cn", "MiniMax-M4")
+        .expect("MiniMax-M4");
+    assert!(m4.reasoning);
+    assert_eq!(
+        m4.reasoning_options,
+        vec![ReasoningOption::Effort {
+            values: vec![
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ],
+        }]
+    );
 }
 
 /// merge_live 去掉目录标了 deprecated 的 live id；目录没有的 id 保留；厂商列表自身的顺序不动。
@@ -87,9 +114,19 @@ fn merge_live_drops_catalog_deprecated_and_keeps_unknown_ids() {
     );
     assert_eq!(
         ids(&merged),
-        vec!["MiniMax-M3", "MiniMax-M3.1-Flash", "vendor-future"],
-        "厂商顺序保留；目录 deprecated 的去掉；目录没有的保留",
+        vec![
+            "MiniMax-M3",
+            "MiniMax-M3.1-Flash",
+            "vendor-future",
+            "MiniMax-M4"
+        ],
+        "厂商顺序保留；目录 deprecated 的去掉；目录没有的保留；目录独有项排后面",
     );
+    let m4 = merged
+        .iter()
+        .find(|model| model.id == "MiniMax-M4")
+        .expect("目录独有的 M4 也列出来");
+    assert_eq!(m4.efforts.len(), 5, "M4 的五档来自目录");
     let m3 = merged
         .iter()
         .find(|model| model.id == "MiniMax-M3")
@@ -105,11 +142,9 @@ fn merge_live_drops_catalog_deprecated_and_keeps_unknown_ids() {
 /// 目录快照保留 models.dev 的输入模态；MiniMax-M3.1-Flash 声明能看图。
 #[test]
 fn snapshot_keeps_models_dev_input_modalities() {
-    let snapshot = deserialize_snapshot(snapshot_json());
+    let snapshot = deserialize_snapshot(SAMPLE);
     let flash = snapshot
-        .models_for("minimax")
-        .into_iter()
-        .find(|model| model.id == "MiniMax-M3.1-Flash")
+        .model_for("minimax", "MiniMax-M3.1-Flash")
         .expect("目录里有 MiniMax-M3.1-Flash");
     assert!(
         flash.input.iter().any(|item| item == "image"),
@@ -117,9 +152,7 @@ fn snapshot_keeps_models_dev_input_modalities() {
         flash.input
     );
     let text_only = snapshot
-        .models_for("deepseek")
-        .into_iter()
-        .find(|model| model.id == "deepseek-v4-pro")
+        .model_for("deepseek", "deepseek-v4-pro")
         .expect("目录里有 deepseek-v4-pro");
     assert!(
         !text_only.input.iter().any(|item| item == "image"),

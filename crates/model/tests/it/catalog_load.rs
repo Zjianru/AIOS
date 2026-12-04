@@ -1,12 +1,17 @@
-//! T012.5 测试清单 6：目录拉取/缓存/快照三种来源给同样字段；获取可用模型时厂商字段优先。
+//! 接缝一：目录拉取/缓存/内置三种来源给同样字段；获取可用模型时厂商字段优先。
+//!
+//! 样本是从 models.dev 原样截取的（来源和日期见 tests/test_data/README.md）。
 
 use std::time::{Duration, SystemTime};
 
 use model::catalog::{
-    CatalogSource, LiveModel, cache_path, load_with, merge_live, snapshot, snapshot_json,
+    CatalogSnapshot, CatalogSource, LiveModel, ModelInfo, cache_path, load_with, merge_live,
+    snapshot,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const SAMPLE: &[u8] = include_bytes!("../test_data/models.dev-20261204.json");
 
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let unique = SystemTime::now()
@@ -21,45 +26,65 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn flash(snapshot: &model::catalog::CatalogSnapshot) -> model::catalog::ModelInfo {
+fn model(snapshot: &CatalogSnapshot, provider: &str, id: &str) -> ModelInfo {
     snapshot
-        .models_for("deepseek")
+        .models_for(provider)
         .into_iter()
-        .find(|model| model.id == "deepseek-flash")
-        .expect("deepseek-flash")
+        .find(|model| model.id == id)
+        .unwrap_or_else(|| panic!("{provider}/{id} 在目录里"))
+}
+
+/// 真实截取的 models.dev 样本：MiniMax 国内站 M4 会思考，五档都在。
+#[test]
+fn real_sample_keeps_minimax_m4_five_efforts() {
+    let catalog =
+        model::catalog::deserialize_snapshot(std::str::from_utf8(SAMPLE).expect("样本是 UTF-8"));
+    let m4 = model(&catalog, "minimax-cn", "MiniMax-M4");
+    assert!(m4.thinks, "M4 会思考");
+    assert_eq!(m4.efforts, vec!["low", "medium", "high", "xhigh", "max"]);
+    assert!(m4.context_window.is_some());
+    assert!(m4.max_tokens.is_some());
 }
 
 #[tokio::test]
-async fn network_cache_and_snapshot_give_the_same_fields() {
+async fn network_cache_and_bundled_give_the_same_fields() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/catalog.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(snapshot_json()))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(SAMPLE.to_vec()))
+        .expect(1)
         .mount(&server)
         .await;
-    let url = format!("{}/catalog.json", server.uri());
+    let url = format!("{}/api.json", server.uri());
     let dir = temp_dir("network");
     let now = SystemTime::now();
 
     let (network, source) = load_with(&dir, &url, now).await;
     assert_eq!(source, CatalogSource::Network);
-    assert!(cache_path(&dir).exists(), "网络成功要写缓存");
-    let expected = flash(&snapshot());
-    assert_eq!(flash(&network), expected, "网络与内置快照字段一致");
+    assert_eq!(
+        std::fs::read(cache_path(&dir)).expect("缓存写出来了"),
+        SAMPLE,
+        "缓存存服务端原始字节"
+    );
+    let expected = model(&network, "minimax-cn", "MiniMax-M4");
+    assert_eq!(expected.efforts.len(), 5);
 
     let (cached, source) = load_with(&dir, "http://127.0.0.1:1/nope", now).await;
     assert_eq!(source, CatalogSource::Cache);
-    assert_eq!(flash(&cached), expected, "缓存与网络字段一致");
+    assert_eq!(model(&cached, "minimax-cn", "MiniMax-M4"), expected);
 
     let stale = now + Duration::from_secs(48 * 60 * 60);
     let (fallback, source) = load_with(&dir, "http://127.0.0.1:1/nope", stale).await;
     assert_eq!(source, CatalogSource::Cache);
-    assert_eq!(flash(&fallback), expected, "过期缓存+网络失败仍用缓存");
+    assert_eq!(model(&fallback, "minimax-cn", "MiniMax-M4"), expected);
 
-    let empty = temp_dir("snapshot");
-    let (snap, source) = load_with(&empty, "http://127.0.0.1:1/nope", now).await;
+    // 没有缓存 + 网络失败：内置 gzip 的目录，MiniMax 的档位字段照常可用。
+    let empty = temp_dir("bundled");
+    let (bundled, source) = load_with(&empty, "http://127.0.0.1:1/nope", now).await;
     assert_eq!(source, CatalogSource::Snapshot);
-    assert_eq!(flash(&snap), expected, "内置快照字段与网络/缓存一致");
+    let flash = model(&bundled, "minimax-cn", "MiniMax-M3.1-Flash");
+    assert!(flash.thinks);
+    assert_eq!(flash.efforts.len(), 5);
     std::fs::remove_dir_all(dir).ok();
     std::fs::remove_dir_all(empty).ok();
 }

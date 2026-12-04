@@ -5,6 +5,7 @@
 //! 两条线：时间线（从总任务开跑按钟点走）和花费线（各层合计），先碰哪条照哪条算。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use credentials::ConnectionInfo;
 use model::catalog::CatalogSnapshot;
@@ -75,7 +76,7 @@ impl UsageSource for NoUsage {
 pub(crate) struct DiskUsage {
     data_dir: PathBuf,
     connections: Vec<ConnectionInfo>,
-    catalog: CatalogSnapshot,
+    catalog: Arc<CatalogSnapshot>,
 }
 
 impl DiskUsage {
