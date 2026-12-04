@@ -43,6 +43,9 @@ impl TaskGraphProposeTool {
                                 "program_gate": {"type": "object", "description": "A read-only program gate that runs these commands in order after the checked step reports. Use only when the user names commands that decide pass/fail (all exit codes 0 = pass). Mutually exclusive with milestone.", "properties": {"commands": {"type": "array", "minItems": 1, "items": {"type": "object", "properties": {"command": {"type": "string", "description": "The command exactly as the user said it, in bash -c syntax; do not rewrite or add arguments."}, "timeout_ms": {"type": "integer", "description": "Only set when the user named a timeout; otherwise omit (default 120 seconds, max 600000)."}}, "required": ["command"]}}}, "required": ["commands"]},
                                 "role": {"type": "string", "description": "Role id from the team facts when the user assigned this step to a specific person. Copy the stable id, not the name; omit for the default role or for program gates. For a flow step it must be the role the flow step names."},
                                 "role_version": {"type": "integer", "description": "Only when the user pinned a specific role version; otherwise omit."},
+                                "connection": {"type": "string", "description": "Only when the user explicitly named which connection this step should use. Copy the connection id from aios_query topic=settings. Omit to use the step role's model, then this Kind conversation's current connection. A connection/model that cannot run rejects the whole graph before anything is created."},
+                                "model": {"type": "string", "description": "Only when the user explicitly named which model this step should use. Copy the model id from aios_query topic=settings. Omit to use the step role's model, then this Kind conversation's current model. Missing, disabled, or an effort outside its table rejects the whole graph and creates nothing."},
+                                "effort": {"type": "string", "description": "Only when the user explicitly named the thinking effort for this step. Copy a level from that model's effort table; omit to use the role's effort, then the Kind conversation's current effort."},
                                 "step": {"type": "string", "description": "Only for a flow-backed graph: the flow step id (node id) this subtask carries out. One subtask per step; start/end/pool/join steps are not tasks. The program records \"flow id@version › step id\" and rejects unknown, duplicated, or non-task steps."}
                             },
                             "required": ["title", "requirement", "dod"]
@@ -178,7 +181,7 @@ impl Tool for TaskGraphProposeTool {
     }
 
     fn description(&self) -> &str {
-        "Propose one ordered task graph when the user's request has steps that must run in order, or when the user says to apply a saved flow to a project or matter. Always pass quote on the root: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Child tasks inherit the root quote. Put Kind's understanding in requirement and any Kind-only addition in kind_note. Creates the graph and returns its id; then call propose_action once with action start_task_graph and that id so the user confirms on the card. A graph may belong to at most one project: pass project only when the whole graph clearly belongs to one project. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. For a flow-backed graph pass flow_id and flow_version and one step per subtask; the program stores the instance source and each step, it never runs the flow or picks a branch. Independent work belongs in task_accept, not here."
+        "Propose one ordered task graph when the user's request has steps that must run in order, or when the user says to apply a saved flow to a project or matter. Always pass quote on the root: the user's request copied verbatim from a user message, never paraphrased; the call is rejected if it is not a contiguous substring of a user message. Child tasks inherit the root quote. Put Kind's understanding in requirement and any Kind-only addition in kind_note. Creates the graph and returns its id; then call propose_action once with action start_task_graph and that id so the user confirms on the card. A graph may belong to at most one project: pass project only when the whole graph clearly belongs to one project. Decide it from what the user is talking about — which client or matter, and whether they named a project. Never infer it from cwd or from a task directory, and the project list having only one project is not a reason by itself. If it is genuinely unclear, ask one short question and include a personal option (不归项目（个人）). If the user explicitly asks you to create a project, call project_create; if you merely infer that one is needed, propose create_project through propose_action and wait for confirmation. For a flow-backed graph pass flow_id and flow_version and one step per subtask; the program stores the instance source and each step, it never runs the flow or picks a branch. If the user explicitly names a connection, model, or thinking effort for a step, pass connection/model/effort on that subtask; they are checked before the graph is created, and a bad value rejects the whole graph with nothing created. Independent work belongs in task_accept, not here."
     }
 
     fn parameters(&self) -> &Value {
@@ -429,6 +432,7 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
                 "subtasks[{index}] 是只读检查/门，不能派给角色"
             )));
         }
+        let model_spec = parse_model_spec(object)?;
         let step = match object.get("step") {
             None | Some(Value::Null) => None,
             Some(Value::String(value)) => {
@@ -470,6 +474,7 @@ fn parse_graph_args(args: &serde_json::Map<String, Value>) -> Result<TaskGraphAr
             program_gate,
             role,
             role_version,
+            model_spec,
             step,
         });
     }

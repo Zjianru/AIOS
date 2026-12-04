@@ -37,6 +37,7 @@ fn create_appointment(
                 start_at: now,
             },
             binding: Binding::Kind,
+            model: None,
             watch: None,
             cycle: None,
             duration_minutes: None,

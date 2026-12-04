@@ -30,6 +30,7 @@ pub(crate) fn canonicalize(details: &Value, now: i64) -> Result<Value, String> {
     let timezone = text("timezone").unwrap_or_else(|| "Asia/Shanghai".to_owned());
     let start_at = parse_start_at(object.get("startAt"), object.get("delaySeconds"), now)?;
     let binding = parse_binding(object.get("binding"), object.get("taskId"))?;
+    let model = parse_model(object.get("model"))?;
     let watch = parse_watch(object.get("watch"))?;
     let cycle = parse_cycle(object)?;
     let duration = parse_duration(object.get("durationMinutes"))?;
@@ -42,6 +43,7 @@ pub(crate) fn canonicalize(details: &Value, now: i64) -> Result<Value, String> {
         "startAt": start_at,
         "durationMinutes": duration,
         "binding": binding_json(&binding),
+        "model": model.as_ref().map(model_json).unwrap_or(Value::Null),
         "watch": watch.as_ref().map(watch_json).unwrap_or(Value::Null),
         "cycleTaskId": cycle.as_ref().map(|cycle| cycle.task_id.clone()),
         "maxRounds": cycle.as_ref().and_then(|cycle| cycle.max_rounds),
@@ -70,6 +72,7 @@ pub(crate) fn new_appointment(details: &Value) -> Result<NewAppointment, String>
         .and_then(Value::as_i64)
         .ok_or_else(|| "canonical details.startAt 必须是毫秒时间戳".to_owned())?;
     let binding = parse_binding(object.get("binding"), object.get("taskId"))?;
+    let model = parse_model(object.get("model"))?;
     let watch = parse_watch(object.get("watch"))?;
     let cycle = parse_cycle(object)?;
     let duration_minutes = parse_duration(object.get("durationMinutes"))?;
@@ -82,6 +85,7 @@ pub(crate) fn new_appointment(details: &Value) -> Result<NewAppointment, String>
             start_at,
         },
         binding,
+        model,
         watch,
         cycle,
         duration_minutes,
@@ -193,6 +197,52 @@ fn parse_binding(value: Option<&Value>, fallback_task: Option<&Value>) -> Result
             "details.binding.kind 只认 chat/kind/task，收到 {other:?}"
         )),
     }
+}
+
+/// 给约定触发任务指定模型：{connection, model, effort?}；不写 = 派的那一刻 Kind 的选择。
+pub(crate) fn parse_model(
+    value: Option<&Value>,
+) -> Result<Option<calendar::AppointmentModel>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let object = value
+        .as_object()
+        .ok_or_else(|| "details.model 必须是对象 {connection, model, effort?}".to_owned())?;
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    let connection =
+        text("connection").ok_or_else(|| "details.model.connection 必须是非空字符串".to_owned())?;
+    let model = text("model").ok_or_else(|| "details.model.model 必须是非空字符串".to_owned())?;
+    let effort = match object.get("effort") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err("details.model.effort 不能为空".to_owned());
+            }
+            Some(value.to_owned())
+        }
+        Some(_) => return Err("details.model.effort 必须是字符串".to_owned()),
+    };
+    Ok(Some(calendar::AppointmentModel {
+        connection: connection.to_owned(),
+        model: model.to_owned(),
+        effort,
+    }))
+}
+
+fn model_json(model: &calendar::AppointmentModel) -> Value {
+    json!({
+        "connection": model.connection,
+        "model": model.model,
+        "effort": model.effort,
+    })
 }
 
 /// 时长：可选的整数分钟；0 也接受（原型允许）。
@@ -362,5 +412,30 @@ mod tests {
         bad.insert("binding".to_owned(), json!({ "kind": "nope" }));
         let error = canonicalize(&Value::Object(bad), NOW).unwrap_err();
         assert!(error.contains("只认 chat/kind/task"), "{error}");
+    }
+
+    #[test]
+    fn appointment_model_is_normalized_and_optional() {
+        let mut with_model = base();
+        with_model.insert("startAt".to_owned(), json!(NOW));
+        with_model.insert(
+            "model".to_owned(),
+            json!({"connection": " custom ", "model": " MiniMax-M4 ", "effort": " high "}),
+        );
+        let canonical = canonicalize(&Value::Object(with_model), 0).unwrap();
+        assert_eq!(canonical["model"]["connection"], "custom");
+        assert_eq!(canonical["model"]["model"], "MiniMax-M4");
+        assert_eq!(canonical["model"]["effort"], "high");
+
+        let mut no_model = base();
+        no_model.insert("startAt".to_owned(), json!(NOW));
+        let canonical = canonicalize(&Value::Object(no_model), 0).unwrap();
+        assert_eq!(canonical["model"], Value::Null);
+
+        let mut bad = base();
+        bad.insert("startAt".to_owned(), json!(NOW));
+        bad.insert("model".to_owned(), json!({"connection": "custom"}));
+        let error = canonicalize(&Value::Object(bad), 0).unwrap_err();
+        assert!(error.contains("details.model.model"), "{error}");
     }
 }

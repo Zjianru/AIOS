@@ -120,6 +120,19 @@ impl ActionKind for CreateAppointmentAction {
             .get("startAt")
             .and_then(Value::as_i64)
             .ok_or_else(|| "canonical details.startAt 必须是毫秒时间戳".to_owned())?;
+        let model = crate::appointments::parse_model(details.get("model"))?;
+        if let Some(model) = &model {
+            // 写明了就当场核：连接在、模型可选、没屏蔽、档在表里；不对就不出这张卡。
+            let cache = crate::model_settings_cache::ModelSettingsCache::new();
+            crate::model_choice::validate(
+                env.data_dir,
+                env.identity,
+                &cache,
+                &model.connection,
+                &model.model,
+                model.effort.as_deref(),
+            )?;
+        }
         Ok(vec![
             CardFact {
                 name: "原话".to_owned(),
@@ -136,6 +149,18 @@ impl ActionKind for CreateAppointmentAction {
             CardFact {
                 name: "绑定".to_owned(),
                 value: source_fact(details)?,
+            },
+            CardFact {
+                name: "模型".to_owned(),
+                value: match &model {
+                    Some(model) => match &model.effort {
+                        Some(effort) => {
+                            format!("{}/{}（{} 档）", model.connection, model.model, effort)
+                        }
+                        None => format!("{}/{}", model.connection, model.model),
+                    },
+                    None => "跟 Kind（派的那一刻冻结）".to_owned(),
+                },
             },
         ])
     }

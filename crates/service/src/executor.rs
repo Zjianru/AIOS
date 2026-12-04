@@ -357,6 +357,8 @@ pub(crate) struct TaskAcceptArgs {
     role: Option<String>,
     /// 明确指定的角色版本；None = 用当前版。
     role_version: Option<u32>,
+    /// 派工时可选写明的连接/模型/档；空这一项就按角色，再按 Kind。
+    model_spec: crate::model_choice::ModelSpec,
 }
 
 /// T052：task_graph_propose 的一个子任务参数。
@@ -376,6 +378,8 @@ struct GraphSubtaskArgs {
     /// 这一步派给哪个角色、哪一版（可选）。
     role: Option<String>,
     role_version: Option<u32>,
+    /// 这一步可选写明的连接/模型/档。
+    model_spec: crate::model_choice::ModelSpec,
     /// 这一步对应流程里的哪个步骤（节点 id）；普通任务图为空。
     step: Option<String>,
 }
@@ -552,6 +556,27 @@ fn register_attempt_session(
             origin_trace_id: link.origin_trace_id,
         },
     );
+}
+
+/// 任务模型选择的整体来源词：写了的 > 角色 > 派时 Kind（逐项另有来源）。
+fn model_source_word(sources: &tasks::ModelSources) -> &'static str {
+    let all = [sources.connection, sources.model, sources.effort];
+    if all.contains(&tasks::ModelSource::Specified) {
+        "specified"
+    } else if all.contains(&tasks::ModelSource::Role) {
+        "role"
+    } else {
+        "kind"
+    }
+}
+
+/// 任务头/状态里给人看的来源词。
+fn model_source_label(source: tasks::ModelSource) -> &'static str {
+    match source {
+        tasks::ModelSource::Specified => "写明的",
+        tasks::ModelSource::Role => "角色",
+        tasks::ModelSource::Kind => "派时 Kind",
+    }
 }
 
 /// 调度事件的起因词：Attempt 是怎么开始的。
@@ -985,6 +1010,18 @@ impl TaskRuntime {
         let Some(attempt) = task.latest_attempt().cloned() else {
             return Err("这个任务还没开跑，不能接着做".to_owned());
         };
+        // 指定模型晚一步用不了时，最新 Attempt 只记了缺项、没开成会话；
+        // 改好后接着做要回到更早那条原会话，不要求重新派发。
+        let resume_attempt = if attempt.end == Some(AttemptEnd::NotOpened) {
+            match task.latest_conversation_attempt().cloned() {
+                Some(earlier) => earlier,
+                None => {
+                    return Err("上一次 Attempt 没开成会话，接不上；任务要重新派发".to_owned());
+                }
+            }
+        } else {
+            attempt.clone()
+        };
         // 真在等用量时，效果留到会话/席位确认打开之后再删：打不开就原样等着。
         let waiting_usage = self.truly_waiting_usage(&task).then_some(attempt.id);
         // T053：按上游当前可放行报告交接（需重评时拿到的是新结果）。
@@ -997,7 +1034,7 @@ impl TaskRuntime {
             note: request.note.clone(),
         };
         let opened = match self
-            .open_resume(&task, &attempt, trigger, SlotKind::Person, handoffs)
+            .open_resume(&task, &resume_attempt, trigger, SlotKind::Person, handoffs)
             .await
         {
             Ok(opened) => opened,
@@ -1644,6 +1681,16 @@ impl TaskRuntime {
                     }
                 }),
                 model: task.model.model.clone(),
+                model_choice: task.model_sources.as_ref().map(|sources| {
+                    crate::protocol::TaskModelChoiceView {
+                        connection: task.model.connection.clone(),
+                        model: task.model.model.clone(),
+                        effort: task.model.effort_wanted.clone(),
+                        connection_source: sources.connection.as_str().to_owned(),
+                        model_source: sources.model.as_str().to_owned(),
+                        effort_source: sources.effort.as_str().to_owned(),
+                    }
+                }),
                 sees_images: {
                     let connection = credentials::Keyring::open_read_only(
                         self.data_dir.clone(),
@@ -2054,6 +2101,41 @@ impl TaskRuntime {
             .expect("selection 锁被毒化")
             .clone()
             .ok_or_else(|| "还没有可用的模型选择，不能建触发任务".to_owned())?;
+        // 约定写明了触发任务用哪个模型就照那一份（不换回 Kind）；没写才用
+        // 派的那一刻 Kind 的选择。
+        let (model, model_sources) = match appointment.model.as_ref() {
+            Some(model) => (
+                ModelChoice {
+                    connection: model.connection.clone(),
+                    model: model.model.clone(),
+                    effort_wanted: model
+                        .effort
+                        .clone()
+                        .unwrap_or_else(|| selection.effort_wanted.clone()),
+                },
+                tasks::ModelSources {
+                    connection: tasks::ModelSource::Specified,
+                    model: tasks::ModelSource::Specified,
+                    effort: if model.effort.is_some() {
+                        tasks::ModelSource::Specified
+                    } else {
+                        tasks::ModelSource::Kind
+                    },
+                },
+            ),
+            None => (
+                ModelChoice {
+                    connection: selection.connection,
+                    model: selection.model,
+                    effort_wanted: selection.effort_wanted,
+                },
+                tasks::ModelSources {
+                    connection: tasks::ModelSource::Kind,
+                    model: tasks::ModelSource::Kind,
+                    effort: tasks::ModelSource::Kind,
+                },
+            ),
+        };
         let draft = NewTask {
             project_id: None,
             cwd_source: None,
@@ -2066,11 +2148,7 @@ impl TaskRuntime {
             dod: "到点办完".to_owned(),
             cwd: self.options.cwd.clone(),
             conversation: ConversationId::new(conversation),
-            model: ModelChoice {
-                connection: selection.connection,
-                model: selection.model,
-                effort_wanted: selection.effort_wanted,
-            },
+            model,
             tools: Vec::new(),
             flow: None,
         };
@@ -2079,6 +2157,12 @@ impl TaskRuntime {
             .store
             .create_trigger_task_once(draft, &key, Self::now())
             .map_err(|error| error.to_string())?;
+        if let Err(error) = self
+            .store
+            .set_model_sources_if_absent(&task.id, &model_sources)
+        {
+            eprintln!("触发任务 {} 的模型来源没写进库：{error}", task.id);
+        }
         let origin = AppointmentOrigin {
             appointment_id: appointment.id.clone(),
             run_id: run.id,
@@ -3404,12 +3488,25 @@ impl TaskRuntime {
             self.emit_schedule("queued", task.id.as_str(), "seats-full", None);
             return Err(ResumeBlock::Later);
         }
-        let attempt_id = match self.store.begin_followup_with_handoffs(
-            &task.id,
-            trigger.clone(),
-            handoffs,
-            Self::now(),
-        ) {
+        let after_not_opened = task
+            .latest_attempt()
+            .is_some_and(|latest| latest.end == Some(AttemptEnd::NotOpened));
+        let begun = if after_not_opened {
+            self.store.begin_followup_with_handoffs_after_not_opened(
+                &task.id,
+                trigger.clone(),
+                handoffs,
+                Self::now(),
+            )
+        } else {
+            self.store.begin_followup_with_handoffs(
+                &task.id,
+                trigger.clone(),
+                handoffs,
+                Self::now(),
+            )
+        };
+        let attempt_id = match begun {
             Ok(Some(attempt_id)) => {
                 self.record_attempt_trace(task, attempt_id, &trigger);
                 attempt_id
@@ -3428,16 +3525,8 @@ impl TaskRuntime {
         let prepared = match self.prepare(task, None) {
             Ok(prepared) => prepared,
             Err(missing) => {
-                self.record_missing(task, missing);
-                best_effort(
-                    "接不上的 Attempt 没收尾",
-                    self.store.end_attempt(
-                        &task.id,
-                        attempt_id,
-                        Self::now(),
-                        AttemptEnd::NotOpened,
-                    ),
-                );
+                // 这次接续的 Attempt 已经落了：缺项写在它上面再收尾，不另开一条。
+                self.record_missing_on(task, missing, attempt_id);
                 self.release_seat(&key);
                 return Err(ResumeBlock::PackageMissing);
             }
@@ -4144,6 +4233,23 @@ impl TaskRuntime {
 
     /// 任务包缺项先记事实、再按程序事实写一张 blocked 报告并排 relay；不开任务会话。
     fn record_missing(&self, task: &Task, missing: Vec<MissingItem>) {
+        let attempt = match self.store.begin_attempt(&task.id, Self::now()) {
+            Ok(attempt) => attempt,
+            Err(error) => {
+                eprintln!("任务 {} 记缺项 Attempt 失败：{error}", task.id);
+                return;
+            }
+        };
+        self.record_attempt_trace(&task, attempt, &tasks::AttemptTrigger::Launch);
+        self.record_attempt_rules(&task.id, attempt);
+        self.record_missing_on(task, missing, attempt);
+    }
+
+    /// 已经有一个开着的 Attempt 时记缺项：在它上面写 blocked 报告再收尾。
+    ///
+    /// 接续路径先落了 Attempt 才发现模型/角色用不了，不能另开一条（会撞「还有没结束的
+    /// Attempt」），也不能让任务只停在 eprintln；卡片原因要写在这条 Attempt 上。
+    fn record_missing_on(&self, task: &Task, missing: Vec<MissingItem>, attempt: AttemptId) {
         let summary = format!(
             "任务包缺：{}",
             missing
@@ -4156,15 +4262,6 @@ impl TaskRuntime {
             eprintln!("任务 {} 的任务包缺项没写进去：{error}", task.id);
             return;
         }
-        let attempt = match self.store.begin_attempt(&task.id, Self::now()) {
-            Ok(attempt) => attempt,
-            Err(error) => {
-                eprintln!("任务 {} 记缺项 Attempt 失败：{error}", task.id);
-                return;
-            }
-        };
-        self.record_attempt_trace(&task, attempt, &tasks::AttemptTrigger::Launch);
-        self.record_attempt_rules(&task.id, attempt);
         best_effort(
             "任务包缺项报告没写进去",
             self.store.record_report(
@@ -4362,20 +4459,28 @@ impl TaskRuntime {
             return Err(missing);
         }
 
-        // 模型按角色；角色空着就跟着 Kind 冻结的那一份（D26 的冻结口径不变）。
-        let selection = match role.as_ref().and_then(|role| role.profile.model.as_ref()) {
-            Some(model) => session::ModelSelection {
-                connection: model.connection.clone(),
-                model: model.model.clone(),
-                effort_wanted: model
-                    .effort
-                    .clone()
-                    .unwrap_or_else(|| task.model.effort_wanted.clone()),
-            },
-            None => session::ModelSelection {
+        // 新任务（有来源）在派工时已经解析并冻结，接手续跑也只认这一份，不再看角色当前
+        // 模型；旧任务行没有来源，照旧按角色优先、否则任务冻结值（D26）。
+        let selection = match task.model_sources {
+            Some(_) => session::ModelSelection {
                 connection: task.model.connection.clone(),
                 model: task.model.model.clone(),
                 effort_wanted: task.model.effort_wanted.clone(),
+            },
+            None => match role.as_ref().and_then(|role| role.profile.model.as_ref()) {
+                Some(model) => session::ModelSelection {
+                    connection: model.connection.clone(),
+                    model: model.model.clone(),
+                    effort_wanted: model
+                        .effort
+                        .clone()
+                        .unwrap_or_else(|| task.model.effort_wanted.clone()),
+                },
+                None => session::ModelSelection {
+                    connection: task.model.connection.clone(),
+                    model: task.model.model.clone(),
+                    effort_wanted: task.model.effort_wanted.clone(),
+                },
             },
         };
         let mut config = self.options.model.clone();
@@ -5256,6 +5361,7 @@ impl TaskRuntime {
             deadline_at,
             role,
             role_version,
+            model_spec,
         } = args;
         let conversation = context
             .session_id()
@@ -5291,11 +5397,26 @@ impl TaskRuntime {
             .clone()
             .ok_or_else(|| ToolFailure::plain("还没有可用的模型选择，不能派出任务"))?;
         // 派活那一刻把角色和版本冻结在任务行上；停用的角色不接新活。
-        let role = role
+        let frozen_role = role
             .as_deref()
             .map(|role_id| crate::role_assembly::freeze(&self.data_dir, role_id, role_version))
             .transpose()
             .map_err(ToolFailure::plain)?;
+        // 顺序：写了的 → 角色 → 派的那一刻 Kind 的选择；写了才核对，不对当场拒、不建任务。
+        let resolved = crate::model_choice::resolve(
+            &selection,
+            frozen_role.as_ref().and_then(|role| role.model.as_ref()),
+            &model_spec,
+        );
+        crate::model_choice::validate_if_specified(
+            &self.data_dir,
+            self.options.identity.as_deref(),
+            &self.model_settings,
+            &model_spec,
+            &resolved.choice,
+        )
+        .map_err(ToolFailure::plain)?;
+        let role = frozen_role.map(|role| role.task_role);
         // 只读任务不给写的手段，也不给 bash：开关只对写任务生效。
         let bash = writing && self.exec_bash.load(Ordering::SeqCst);
         let tools = match (writing, bash) {
@@ -5315,11 +5436,7 @@ impl TaskRuntime {
             dod,
             cwd,
             conversation: ConversationId::new(conversation.as_str()),
-            model: ModelChoice {
-                connection: selection.connection,
-                model: selection.model,
-                effort_wanted: selection.effort_wanted,
-            },
+            model: resolved.choice.clone(),
             tools,
             quote: Some(quote),
             quote_source: Some(quote_source),
@@ -5339,6 +5456,12 @@ impl TaskRuntime {
             .store
             .create_task_once_with_role(draft, policy, constraints, role, &key, Self::now())
             .map_err(|error| ToolFailure::plain(error.to_string()))?;
+        if let Err(error) = self
+            .store
+            .set_model_sources_if_absent(&task.id, &resolved.sources)
+        {
+            eprintln!("任务 {} 的模型来源没写进库：{error}", task.id);
+        }
         if created
             && let Some(project_id) = task.project_id.as_deref()
             && let Some(projects) = &self.projects
@@ -5390,7 +5513,22 @@ impl TaskRuntime {
                 "aios.model.select",
                 monitor::Severity::Info,
                 vec![
-                    ("aios.model.source".to_owned(), serde_json::json!("kind")),
+                    (
+                        "aios.model.source".to_owned(),
+                        serde_json::json!(model_source_word(&resolved.sources)),
+                    ),
+                    (
+                        "aios.model.connection.source".to_owned(),
+                        serde_json::json!(resolved.sources.connection.as_str()),
+                    ),
+                    (
+                        "aios.model.name.source".to_owned(),
+                        serde_json::json!(resolved.sources.model.as_str()),
+                    ),
+                    (
+                        "aios.model.effort.source".to_owned(),
+                        serde_json::json!(resolved.sources.effort.as_str()),
+                    ),
                     (
                         "aios.model.connection".to_owned(),
                         serde_json::json!(task.model.connection),
@@ -5623,17 +5761,19 @@ impl TaskRuntime {
             .expect("selection 锁被毒化")
             .clone()
             .ok_or_else(|| ToolFailure::plain("还没有可用的模型选择，不能建任务图"))?;
-        let model = ModelChoice {
-            connection: selection.connection,
-            model: selection.model,
-            effort_wanted: selection.effort_wanted,
-        };
+        // 总任务不跑，只记这一份 Kind 派工时的选择；子任务各自解析 。
+        let root_model = crate::model_choice::resolve(
+            &selection,
+            None,
+            &crate::model_choice::ModelSpec::default(),
+        );
         let count = subtasks.len();
         let mut frozen_subtasks = Vec::with_capacity(count);
         let mut frozen_roles: Vec<Option<tasks::TaskRole>> = Vec::with_capacity(count);
+        let mut frozen_sources: Vec<tasks::ModelSources> = Vec::with_capacity(count);
         for (item, expanded_scope) in subtasks.into_iter().zip(expanded_scopes) {
             let flow_step = item.step.clone();
-            let role = item
+            let frozen_role = item
                 .role
                 .as_deref()
                 .map(|role_id| {
@@ -5641,7 +5781,21 @@ impl TaskRuntime {
                 })
                 .transpose()
                 .map_err(ToolFailure::plain)?;
-            frozen_roles.push(role);
+            let resolved = crate::model_choice::resolve(
+                &selection,
+                frozen_role.as_ref().and_then(|role| role.model.as_ref()),
+                &item.model_spec,
+            );
+            crate::model_choice::validate_if_specified(
+                &self.data_dir,
+                self.options.identity.as_deref(),
+                &self.model_settings,
+                &item.model_spec,
+                &resolved.choice,
+            )
+            .map_err(ToolFailure::plain)?;
+            frozen_sources.push(resolved.sources.clone());
+            frozen_roles.push(frozen_role.map(|role| role.task_role));
             let writing = expanded_scope.is_some();
             let bash = writing && self.exec_bash.load(Ordering::SeqCst);
             let tools = match (writing, bash) {
@@ -5666,7 +5820,7 @@ impl TaskRuntime {
                     dod: item.dod,
                     cwd: cwd.clone(),
                     conversation: ConversationId::new(conversation.as_str()),
-                    model: model.clone(),
+                    model: resolved.choice.clone(),
                     tools,
                     project_id: project.clone(),
                     cwd_source: cwd_source.clone(),
@@ -5689,7 +5843,7 @@ impl TaskRuntime {
                 dod,
                 cwd,
                 conversation: ConversationId::new(conversation.as_str()),
-                model,
+                model: root_model.choice.clone(),
                 tools: Vec::new(),
                 quote: Some(quote),
                 quote_source: Some(quote_source),
@@ -5717,6 +5871,19 @@ impl TaskRuntime {
         }
         self.mark_dispatched(&conversation, &root);
         if created {
+            if let Err(error) = self
+                .store
+                .set_model_sources_if_absent(&root.id, &root_model.sources)
+            {
+                eprintln!("任务图 {} 的模型来源没写进库：{error}", root.id);
+            }
+            if let Ok(children) = self.store.children(&root.id) {
+                for (child, sources) in children.iter().zip(frozen_sources.iter()) {
+                    if let Err(error) = self.store.set_model_sources_if_absent(&child.id, sources) {
+                        eprintln!("子任务 {} 的模型来源没写进库：{error}", child.id);
+                    }
+                }
+            }
             // 任务 trace：图根和每个子任务都记下同一个派工 trace/callId（同一次 execute_tool）。
             let trace_id = monitor::trace_id_for_turn(&conversation, context.turn());
             let link = tasks::TraceLink {
@@ -6318,6 +6485,17 @@ Kind 的补充（不算用户要求）：{note_text}"
                 self.effective_tool_names(&task).join(", ")
             ),
         ];
+        if let Some(sources) = task.model_sources.as_ref() {
+            lines.push(format!(
+                "模型：{}/{} · 档 {}（连接 {}，模型 {}，档 {}）",
+                task.model.connection,
+                task.model.model,
+                task.model.effort_wanted,
+                model_source_label(sources.connection),
+                model_source_label(sources.model),
+                model_source_label(sources.effort),
+            ));
+        }
         lines.extend(self.recent_action_lines(&task));
         for (index, version) in task.versions.iter().enumerate() {
             if let Some(quote) = version.quote.as_deref() {
