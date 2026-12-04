@@ -1,15 +1,17 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
-// T136：每条都起一套 serve+replay。全量时如果外面还有 cargo build 在抢 CPU，
-// 首屏 bundle 加载会超过默认 60s（T110.8 现场：fill 等 composer 直接吃满 60s）。
-// 只放宽这一个文件里单跑的等待预算，不动 playwright.config 的全局 60s。
+// T136：每条都起一套 serve+replay。T110.8 全量里这一条的 fill 等 composer 到 60s
+// 被测试超时杀掉；本轮单跑首屏 275ms、8 个 yes 抢 CPU 244ms，没复现出慢。
+// 整条测试的预算（起 serve+首屏）放宽到这个文件，不动 playwright.config 的全局 60s。
 test.describe.configure({ timeout: 120_000 });
 
 let fixture: KernelFixture;
 
 test.beforeEach(async () => {
+  const startedAt = Date.now();
   fixture = await startKernelFixture({ askTurn: true });
+  console.log('[T136-timing] ask fixture ' + (Date.now() - startedAt) + 'ms');
 });
 
 test.afterEach(async () => {
@@ -29,7 +31,11 @@ async function cancelledQuestions(request: APIRequestContext): Promise<number> {
 }
 
 async function openAndAsk(page: import('@playwright/test').Page) {
+  const openedAt = Date.now();
   await page.goto(`${fixture.baseUrl}/?token=${encodeURIComponent(fixture.token)}#kind`);
+  // 全量负载下首屏要等 serve/bundle；先单独等 composer 可见，便于把这一步的秒数记下来。
+  await page.getByPlaceholder('和 Kind 说…').waitFor({ timeout: 120_000 });
+  console.log('[T136-timing] ask composer ' + (Date.now() - openedAt) + 'ms');
   await page.getByPlaceholder('和 Kind 说…').fill('问我两个问题');
   await page.getByRole('button', { name: '发送' }).click();
   await expect(page.getByText('先选一个？', { exact: false })).toBeVisible({ timeout: 20_000 });

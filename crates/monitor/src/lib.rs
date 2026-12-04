@@ -995,7 +995,9 @@ mod tests {
                 .starts_with("2026-12-01-")
         );
         let old_zst = PathBuf::from(format!("{}.zst", old.display()));
-        wait_until(|| old_zst.exists());
+        // 压缩是先发布 .zst、再删源文件两步；只等 .zst 出现，负载下会读到两步之间，
+        // 误判「源文件已删」。等完成态（.zst 在且源文件没了）再断言。
+        wait_until(|| old_zst.exists() && !old.exists());
         assert!(!old.exists(), "源文件删掉");
         let bytes = std::fs::read(&new).expect("新文件");
         assert!(String::from_utf8_lossy(&bytes).contains("\"after\""));
