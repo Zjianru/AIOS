@@ -34,6 +34,7 @@ use fixture::*;
 use store_helpers::*;
 
 mod accept_tests;
+mod background_compaction_tests;
 mod background_turn_tests;
 mod cancel_entry_tests;
 mod capabilities_tests;
