@@ -559,6 +559,24 @@ fn record_ops(
     ));
 }
 
+/// 目录的运维日志：来源、这次有没有换、失败原因。失败记 Warn。
+fn record_catalog_event(monitor: &Monitor, event: model::catalog::CatalogEvent) {
+    let mut attributes = vec![
+        ("operation", serde_json::json!(event.operation.as_str())),
+        ("source", serde_json::json!(event.source.as_str())),
+        ("changed", serde_json::json!(event.changed)),
+    ];
+    if let Some(error) = &event.error {
+        attributes.push(("error", serde_json::json!(error)));
+    }
+    let severity = if event.error.is_some() {
+        Severity::Warn
+    } else {
+        Severity::Info
+    };
+    record_ops(monitor, "catalog", severity, attributes);
+}
+
 /// F1：Keyring 当前持有的 key 刷新给监控（脱敏用；key 只在内存，不进日志/证据）。
 fn refresh_monitor_secrets(monitor: &Monitor, keyring: &credentials::Keyring) {
     if let Ok(secrets) = keyring.secrets() {
@@ -580,28 +598,16 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
         data_dir.clone(),
         args.common.identity.clone(),
     )));
-    // T012.5：目录先用缓存/内置快照（不等网络），后台刷新 models.dev。
-    let catalog_source = model::catalog::bootstrap_global(&data_dir);
-    record_ops(
-        &monitor,
-        "catalog",
-        Severity::Info,
-        vec![(
-            "source",
-            serde_json::json!(match catalog_source {
-                model::catalog::CatalogSource::Network => "network",
-                model::catalog::CatalogSource::Cache => "cache",
-                model::catalog::CatalogSource::Snapshot => "snapshot",
-            }),
-        )],
-    );
+    // 目录：先用缓存/内置（不等网络），后台按 fresh.go 的节奏刷新 models.dev。
+    // 每次启动、刷新、缺价格补拉都把来源和失败原因记进运维日志。
     {
-        let catalog_data_dir = data_dir.clone();
-        tokio::spawn(async move {
-            let _ = model::catalog::refresh_global(&catalog_data_dir, std::time::SystemTime::now())
-                .await;
-        });
+        let monitor_for_catalog = monitor.clone();
+        model::catalog::set_log_sink(Some(Arc::new(move |event| {
+            record_catalog_event(&monitor_for_catalog, event);
+        })));
     }
+    model::catalog::bootstrap_global(&data_dir);
+    tokio::spawn(model::catalog::keep_fresh(data_dir.clone()));
     record_ops(
         &monitor,
         "process-start",
@@ -1439,7 +1445,7 @@ mod tests {
         ChatInput, Cli, Command, CommonArgs, classify_answer, compact_result_text,
         config_from_args, dispatch_chat_input, is_compact_command, job_completed_text,
         pending_questions_after_event, question_asked_text, questions_asked_text,
-        run_should_cancel_for_question,
+        record_catalog_event, run_should_cancel_for_question,
     };
 
     #[test]
@@ -1456,6 +1462,30 @@ mod tests {
             job_completed_text("bash-3", JobStatus::Failed, None),
             "[任务完成：bash-3（failed）]"
         );
+    }
+
+    /// 目录的每条运维日志都带 operation/source；失败带原因，级别是 Warn。
+    #[test]
+    fn catalog_event_logs_source_and_failure_reason() {
+        let dir = tempfile::tempdir().expect("数据目录");
+        let monitor = monitor::Monitor::open(dir.path()).expect("monitor");
+        record_catalog_event(
+            &monitor,
+            model::catalog::CatalogEvent {
+                operation: model::catalog::CatalogOperation::Refresh,
+                source: model::catalog::CatalogSource::Cache,
+                changed: false,
+                error: Some("models.dev 返回 503".to_owned()),
+            },
+        );
+        let path = monitor.path().to_path_buf();
+        monitor.shutdown();
+        let text = std::fs::read_to_string(&path).expect("monitor file");
+        assert!(text.contains("\"telemetry.op\":\"catalog\""), "{text}");
+        assert!(text.contains("\"operation\":\"refresh\""), "{text}");
+        assert!(text.contains("\"source\":\"cache\""), "{text}");
+        assert!(text.contains("models.dev 返回 503"), "{text}");
+        assert!(text.contains("\"severity\":\"warn\""), "{text}");
     }
 
     #[test]
