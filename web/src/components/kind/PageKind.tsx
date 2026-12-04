@@ -93,10 +93,13 @@ export function PageKind({
       source: { path: page.path, title: page.where, group },
     });
   };
-  // 页面上的动作已经发过消息、只想把这一页的 Kind 展开时用（例如「从做过的事提炼」）。
-  const pageKindOpenRef = useRef<(detail: { group?: string }) => void>(() => {});
+  // 页面上的动作只想把这一页的 Kind 展开时用（例如「从做过的事提炼」）；
+  // 带 text 的就填成输入框草稿（例如能力页「装技能」），不替用户发出去。
+  const pageKindOpenRef = useRef<(detail: { group?: string; text?: string }) => void>(() => {});
   pageKindOpenRef.current = (detail) => {
-    if (detail?.group === group) setOpen(true);
+    if (detail?.group !== group) return;
+    setOpen(true);
+    if (detail.text !== undefined) setText(detail.text);
   };
   useEffect(() => {
     const sendListener = (event: Event) => {
@@ -106,7 +109,7 @@ export function PageKind({
     };
     const openListener = (event: Event) => {
       pageKindOpenRef.current(
-        (event as CustomEvent<{ group?: string }>).detail ?? {},
+        (event as CustomEvent<{ group?: string; text?: string }>).detail ?? {},
       );
     };
     window.addEventListener('aios:page-kind-send', sendListener);

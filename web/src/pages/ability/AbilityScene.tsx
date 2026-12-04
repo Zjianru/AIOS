@@ -2,17 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
-import { subscribeRootFrames } from '@/data/liveRoot';
-import { setPendingDraft } from '@/lib/pendingDraft';
 import {
   skillCopyChange,
   skillCopyUndo,
   skillFileRead,
   skillImportFileRead,
   skillImportInstall,
-  skillImportRead,
-  skillList,
-  skillRead,
   skillUpstreamDecide,
 } from '@/data/service';
 import type { SkillFileReadView } from '@/data/generated/SkillFileReadView';
@@ -29,6 +24,7 @@ import { ImportMark, ShareButtons, ShareDialogs, type ShareItem } from '@/compon
 import { PageKind } from '@/components/kind/PageKind';
 import { mountShareLive } from '@/components/share/shareStore';
 import { GiveRoleDialog } from './GiveRoleDialog';
+import { mountAbilitiesLive, useAbilities } from './abilityStore';
 
 type SkillTab = 'overview' | 'files' | 'versions';
 
@@ -140,11 +136,10 @@ function SkillRow({ skill }: { skill: SkillRowView }) {
 }
 
 function AbilityLibrary() {
-  const [skills, setSkills] = useState<SkillRowView[] | null>(null);
-  const [pendingImport, setPendingImport] = useState<SkillImportView | null>(null);
+  const skills = useAbilities((state) => state.skills);
+  const pendingImport = useAbilities((state) => state.pendingImport);
   // 装完那一下 abilities/changed 会把导入卡重读成 null；成功提示留在页面上，别让卡片把它一起带走。
   const [importNotice, setImportNotice] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
   const shareItems = useMemo<ShareItem[]>(() =>
     (skills ?? [])
       .filter((skill) => skill.sourceKind !== 'bundled' && skill.sourceKind !== 'plugin')
@@ -158,33 +153,6 @@ function AbilityLibrary() {
         knowledge: [],
       })),
   [skills]);
-
-  useEffect(() => {
-    return subscribeRootFrames((frame) => {
-      if (frame.type !== 'event') return;
-      // 「谁在用」从角色当前版和流程当前版推：团队/流程一改就重读，页面不自己拼。
-      if (
-        frame.event.type === 'abilities/changed' ||
-        frame.event.type === 'team/changed' ||
-        frame.event.type === 'flows/changed'
-      ) {
-        setReloadKey((value) => value + 1);
-      }
-    });
-  }, []);
-
-  useEffect(() => {
-    let alive = true;
-    void (async () => {
-      const [skillRows, importResponse] = await Promise.all([skillList(), skillImportRead()]);
-      if (!alive) return;
-      setSkills(skillRows.skills);
-      setPendingImport(importResponse.preview ?? null);
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [reloadKey]);
 
   return (
     <div className="h-full overflow-y-auto">
@@ -201,10 +169,14 @@ function AbilityLibrary() {
             <button
               type="button"
               data-action="skill-install"
-            onClick={() => {
-              setPendingDraft('装技能：');
-              go('kind');
-            }}
+              onClick={() => {
+                // 就在这一页打开 Kind 栏，草稿写「装技能：」；不跳到 Kind 页（D149）。
+                window.dispatchEvent(
+                  new CustomEvent('aios:page-kind-open', {
+                    detail: { group: 'ability', text: '装技能：' },
+                  }),
+                );
+              }}
               className="rounded-btn border border-line-2 px-3 py-1.5 text-2 text-ink-2 transition-colors hover:bg-hover"
             >
               装技能（和 Kind 说）
@@ -219,7 +191,7 @@ function AbilityLibrary() {
             skillNames={(skills ?? []).map((skill) => skill.name)}
             onDone={(text) => {
               setImportNotice(text);
-              setReloadKey((value) => value + 1);
+              void useAbilities.getState().load(null);
             }}
           />
         ) : null}
@@ -1117,44 +1089,14 @@ function SkillVersions({ skill, onRefresh }: { skill: SkillReadView; onRefresh: 
 }
 
 function SkillDetail({ skillId }: { skillId: string }) {
-  const [skill, setSkill] = useState<SkillReadView | null>(null);
+  // 详情和名单从同一份 store 来；换了 id 但新详情还没到时，不显示上一条。
+  const skill = useAbilities((state) => (state.skill?.id === skillId ? state.skill : null));
+  const error = useAbilities((state) => state.error);
   const [tab, setTab] = useState<SkillTab>('overview');
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [reloadKey, setReloadKey] = useState(0);
-
-  useEffect(() => {
-    return subscribeRootFrames((frame) => {
-      if (frame.type !== 'event') return;
-      // 团队/流程一改，「谁在用」跟着变；能力自己的改动（名字/内容/上游新版）也重读。
-      // 技能变化只发 abilities/changed，不再另听 skill/changed。
-      if (
-        frame.event.type === 'abilities/changed' ||
-        frame.event.type === 'team/changed' ||
-        frame.event.type === 'flows/changed'
-      ) {
-        setReloadKey((value) => value + 1);
-      }
-    });
-  }, [skillId]);
-
-  useEffect(() => {
-    let alive = true;
-    void (async () => {
-      try {
-        const response = await skillRead(skillId);
-        if (alive) {
-          setSkill(response.skill);
-          setError(null);
-        }
-      } catch (cause) {
-        if (alive) setError(cause instanceof Error ? cause.message : String(cause));
-      }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [skillId, reloadKey]);
+  const refresh = () => {
+    void useAbilities.getState().load(skillId);
+  };
 
   return (
     <div className="h-full overflow-y-auto" data-kind="skill-detail">
@@ -1189,7 +1131,7 @@ function SkillDetail({ skillId }: { skillId: string }) {
             </div>
             <div className="mt-4">
               {tab === 'overview' ? (
-                <SkillOverview skill={skill} onRefresh={() => setReloadKey((value) => value + 1)} />
+                <SkillOverview skill={skill} onRefresh={refresh} />
               ) : null}
               {tab === 'files' ? (
                 <SkillFiles
@@ -1199,7 +1141,7 @@ function SkillDetail({ skillId }: { skillId: string }) {
                 />
               ) : null}
               {tab === 'versions' ? (
-                  <SkillVersions skill={skill} onRefresh={() => setReloadKey((value) => value + 1)} />
+                  <SkillVersions skill={skill} onRefresh={refresh} />
                 ) : null}
             </div>
           </>
@@ -1211,7 +1153,9 @@ function SkillDetail({ skillId }: { skillId: string }) {
 
 export function AbilityScene() {
   const route = useRouteStore((state) => state.route);
+  const skillId = route.kind === 'ability' && route.id ? route.id : null;
   useEffect(() => mountShareLive(), []);
-  if (route.kind === 'ability' && route.id) return <SkillDetail skillId={route.id} />;
+  useEffect(() => mountAbilitiesLive(skillId), [skillId]);
+  if (skillId) return <SkillDetail skillId={skillId} />;
   return <AbilityLibrary />;
 }
