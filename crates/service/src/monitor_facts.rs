@@ -164,7 +164,7 @@ pub(crate) fn snapshot(
         && let Ok(runs) = memory.dream_runs(10_000)
     {
         for run in runs {
-            if run.started_at.saturating_mul(1000) < start {
+            if run.started_at < start {
                 continue;
             }
             // 没有用量的 failed/running 行不装成 0：监控不出一行，记忆页仍显示这条记录。
@@ -192,7 +192,7 @@ pub(crate) fn snapshot(
             rings.unpriced |= cost.is_none() && has_usage(&usage);
             // 用量页单列「做梦」：模型排行一行、每日组一组；不和任务/Kind 的行混。
             agg.add_usage(&run.model, &usage, cost, &CostGroup::Personal, true);
-            agg.add_dream_day(tz, run.started_at.saturating_mul(1000) as u64, &usage, cost);
+            agg.add_dream_day(tz, run.started_at as u64, &usage, cost);
         }
     }
     // 按项目的环同理算「在忙」。
