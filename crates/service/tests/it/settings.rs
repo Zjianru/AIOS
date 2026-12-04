@@ -348,6 +348,9 @@ async fn 获取可用模型合并目录与厂商列表且用户字段不动() {
                     price_cache_read: None,
                     price_cache_write: None,
                     input: None,
+                    reasoning_kind: None,
+                    efforts: None,
+                    effort_table: None,
                 },
                 credentials::ModelRow {
                     id: "my-only-model".to_owned(),
@@ -359,6 +362,9 @@ async fn 获取可用模型合并目录与厂商列表且用户字段不动() {
                     price_cache_read: None,
                     price_cache_write: None,
                     input: None,
+                    reasoning_kind: None,
+                    efforts: None,
+                    effort_table: None,
                 },
             ]),
             ..Default::default()
@@ -2197,6 +2203,9 @@ fn model_row(id: &str, context_window: u64) -> credentials::ModelRow {
         price_cache_read: None,
         price_cache_write: None,
         input: None,
+        reasoning_kind: None,
+        efforts: None,
+        effort_table: None,
     }
 }
 
@@ -3215,6 +3224,9 @@ async fn 显式模型行里的下线模型不过滤() {
             price_cache_read: None,
             price_cache_write: None,
             input: None,
+            reasoning_kind: None,
+            efforts: None,
+            effort_table: None,
         }]),
         ..Default::default()
     }))

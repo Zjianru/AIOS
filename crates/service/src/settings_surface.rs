@@ -144,6 +144,8 @@ impl RootHost {
                 });
             }
         }
+        let cache_invalidation =
+            crate::model_settings_write::cache_invalidation_of(&view.connections);
         let settings = settings::load(&self.options.data_dir);
         Ok(ModelSettingsResponse {
             settings: view,
@@ -162,6 +164,7 @@ impl RootHost {
                 .collect(),
             screen_capture: settings.vision.screen_capture,
             resolved_models,
+            cache_invalidation: Some(cache_invalidation),
         })
     }
 

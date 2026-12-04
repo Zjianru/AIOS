@@ -567,10 +567,15 @@ impl QueryTool {
                 })
             })
             .collect();
+        let cache_invalidation = serde_json::to_value(
+            crate::model_settings_write::cache_invalidation_of(&view.connections),
+        )
+        .unwrap_or(Value::Null);
         Ok(json!({
             "connections": rows,
             "disabled": disabled.models,
             "disabledUnknown": disabled.unknown,
+            "cacheInvalidation": cache_invalidation,
         }))
     }
 

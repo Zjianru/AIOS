@@ -474,6 +474,8 @@ pub struct TaskRuntime {
     data_dir: PathBuf,
     store: Arc<Store>,
     options: RootSessionOptions,
+    /// 任务每一轮也读同一份模型设置（按任务冻结的连接解析）。
+    model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
     /// 根会话当前的选择；task_accept 在这一刻冻结它（D26、D74）。
     selection: Arc<Mutex<Option<session::ModelSelection>>>,
     /// 根宿主的会话槽：relay 只走它，不拿卡锁。弱引用，免得任务工具和它成环；
@@ -761,6 +763,7 @@ impl TaskRuntime {
             data_dir: options.data_dir.clone(),
             store: Arc::new(store),
             options: options.clone(),
+            model_settings: Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
             selection,
             inner,
             notify: Arc::new(tokio::sync::Notify::new()),
@@ -4465,8 +4468,13 @@ impl TaskRuntime {
             .writable(),
         );
         let mut agent_config = self.options.config.clone();
-        // 根宿主的解析器绑定根连接；任务模型可能不同，等任务侧接上自己的解析再用。
-        agent_config.model_resolver = None;
+        // 根宿主的解析器绑定根连接；任务按自己冻结的连接每轮重新解析（
+        // 改设置后任务下一轮也用新值，不重开 Attempt）。
+        agent_config.model_resolver = Some(self.model_settings.resolver(
+            &self.data_dir,
+            self.options.identity.as_deref(),
+            &task.model.connection,
+        ));
         agent_config.plugin_switches = Some(tools::plugins::switches_for(&self.data_dir));
         agent_config.tool_keys = crate::root::tool_key_source(&self.options);
         agent_config.write_scope = task.effective_write_scope();
@@ -4715,7 +4723,12 @@ impl TaskRuntime {
             attempt_id,
         )));
         let mut agent_config = self.options.config.clone();
-        agent_config.model_resolver = None;
+        // 检查/门用的模型也按它所属连接每轮解析（和任务同一个接缝）。
+        agent_config.model_resolver = Some(self.model_settings.resolver(
+            &self.data_dir,
+            self.options.identity.as_deref(),
+            &gate.model.connection,
+        ));
         agent_config.extra_write_scope = None;
         agent_config.write_scope = None;
         agent_config.tool_keys = crate::root::tool_key_source(&self.options);

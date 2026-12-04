@@ -22,6 +22,12 @@ pub const MAX_OUTPUT_LIMIT: u64 = 256_000;
 /// 按窗口剩余收的时候至少留这么多输出（opencode OUTPUT_TOKEN_MIN）。
 pub const MIN_OUTPUT_LIMIT: u64 = 1_024;
 
+/// 改了会断下一轮消息缓存的项（Anthropic 提示缓存文档：thinking 参数和 effort 设置一改，
+/// 消息缓存失效）。设置读面、写回执和 Kind 卡用同一句。
+pub const CACHE_BREAK_NOTICE: &str = "下一轮的消息缓存会失效";
+/// 上述几项在线上/写命令里的字段名（camelCase）。
+pub const CACHE_BREAK_FIELDS: &[&str] = &["reasoningKind", "efforts", "effortTable", "effort"];
+
 /// 一项值的来源。页面按这四个值显示「你改的/目录/借来的/缺省值」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "kebab-case")]
@@ -60,6 +66,29 @@ pub enum ReasoningKind {
     Toggle,
 }
 
+impl ReasoningKind {
+    /// 存储/写命令里的规范字符串（和 serde 的 snake_case 一致）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Effort => "effort",
+            Self::BudgetTokens => "budget_tokens",
+            Self::Toggle => "toggle",
+        }
+    }
+
+    /// 只认规范字符串；写坏的存储值落到下一层，不猜。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "none" => Some(Self::None),
+            "effort" => Some(Self::Effort),
+            "budget_tokens" => Some(Self::BudgetTokens),
+            "toggle" => Some(Self::Toggle),
+            _ => None,
+        }
+    }
+}
+
 /// 这一轮推理类型和可选档。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ReasoningValue {
@@ -74,9 +103,11 @@ pub struct ReasoningValue {
 pub struct EffortVariant {
     pub name: String,
     /// 发请求时叠进请求体的字段（Anthropic Messages 默认表用 wire 名字）。
+    #[serde(default)]
     #[ts(type = "Record<string, unknown>")]
     pub body: Value,
     /// 发请求时叠上的请求头。
+    #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
 
@@ -413,9 +444,20 @@ fn resolve_reasoning(
     overrides: &ModelOverrides,
 ) -> ReasoningValue {
     if let Some(kind) = overrides.reasoning_kind {
-        let efforts = overrides.efforts.clone().unwrap_or_else(|| match kind {
-            ReasoningKind::Effort => default_efforts(),
-            ReasoningKind::None | ReasoningKind::BudgetTokens | ReasoningKind::Toggle => Vec::new(),
+        // 只改类型、没同时改档位表时：类型和目录/借来的一样就保留那几档（改 toggle→effort
+        // 这种真换类型才按新类型给缺省档）。把「改类型」误当成「删档」会让 M4 从五档掉回三档。
+        let base = resolve_reasoning(own, borrowed, &ModelOverrides::default());
+        let efforts = overrides.efforts.clone().unwrap_or_else(|| {
+            if base.kind == kind {
+                base.efforts
+            } else {
+                match kind {
+                    ReasoningKind::Effort => default_efforts(),
+                    ReasoningKind::None | ReasoningKind::BudgetTokens | ReasoningKind::Toggle => {
+                        Vec::new()
+                    }
+                }
+            }
         });
         return ReasoningValue {
             kind,
@@ -571,31 +613,10 @@ fn resolve_table(
     };
     if let Some(user_variants) = &overrides.effort_table {
         for variant in user_variants {
-            if variant.name.trim().is_empty() {
+            if let Some(reason) = variant_problem(variant) {
                 problems.push(Problem {
                     field: "effortTable".to_owned(),
-                    reason: "档名为空".to_owned(),
-                });
-                continue;
-            }
-            if !variant.body.is_object() {
-                problems.push(Problem {
-                    field: "effortTable".to_owned(),
-                    reason: "请求体字段不是对象".to_owned(),
-                });
-                continue;
-            }
-            if let Some(field) = cache_field(&variant.body) {
-                problems.push(Problem {
-                    field: "effortTable".to_owned(),
-                    reason: format!("缓存相关字段不能改：{field}"),
-                });
-                continue;
-            }
-            if let Some(header) = cache_header(&variant.headers) {
-                problems.push(Problem {
-                    field: "effortTable".to_owned(),
-                    reason: format!("缓存相关请求头不能改：{header}"),
+                    reason,
                 });
                 continue;
             }
@@ -692,6 +713,23 @@ fn merge_value(base: &mut Value, overlay: &Value) {
         }
         (base, overlay) => *base = overlay.clone(),
     }
+}
+
+/// 一档能不能用：写命令和每轮解析共用同一条判断，别让写入口放行、发送时才丢。
+pub fn variant_problem(variant: &EffortVariant) -> Option<String> {
+    if variant.name.trim().is_empty() {
+        return Some("档名为空".to_owned());
+    }
+    if !variant.body.is_object() {
+        return Some("请求体字段不是对象".to_owned());
+    }
+    if let Some(field) = cache_field(&variant.body) {
+        return Some(format!("缓存相关字段不能改：{field}"));
+    }
+    if let Some(header) = cache_header(&variant.headers) {
+        return Some(format!("缓存相关请求头不能改：{header}"));
+    }
+    None
 }
 
 const CACHE_FIELDS: &[&str] = &[
@@ -1232,6 +1270,30 @@ mod tests {
         assert_eq!(outcome.resolution.reasoning.efforts, vec!["low", "high"]);
         assert_eq!(outcome.resolution.effort_table.source, Source::User);
         assert_eq!(outcome.resolution.effort_table.variants.len(), 2);
+    }
+
+    #[test]
+    fn changing_only_the_kind_keeps_the_catalog_levels() {
+        let catalog = sample();
+        let same_kind = ModelOverrides {
+            reasoning_kind: Some(ReasoningKind::Effort),
+            ..ModelOverrides::default()
+        };
+        let plan = resolve(&catalog, "minimax-cn", "MiniMax-M4", &same_kind).resolution;
+        assert_eq!(plan.reasoning.source, Source::User);
+        assert_eq!(
+            plan.reasoning.efforts,
+            vec!["low", "medium", "high", "xhigh", "max"],
+            "只改类型、类型又和目录一样时不能把五档缩成缺省三档"
+        );
+
+        let different_kind = ModelOverrides {
+            reasoning_kind: Some(ReasoningKind::Toggle),
+            ..ModelOverrides::default()
+        };
+        let plan = resolve(&catalog, "minimax-cn", "MiniMax-M4", &different_kind).resolution;
+        assert_eq!(plan.reasoning.kind, ReasoningKind::Toggle);
+        assert!(plan.reasoning.efforts.is_empty(), "toggle 没有命名档");
     }
 
     #[test]

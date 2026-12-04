@@ -108,6 +108,9 @@ impl RootHost {
                 .await
                 .map(Response::PackageUninstall),
             Call::ModelSettings(_) => self.model_settings().await.map(Response::ModelSettings),
+            Call::ModelSettingsUpdate(request) => self
+                .model_settings_update(request)
+                .map(Response::ModelSettingsUpdate),
             Call::DisabledModelsSet(request) => self
                 .disabled_models_set(request)
                 .await

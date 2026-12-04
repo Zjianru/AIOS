@@ -141,12 +141,13 @@ impl ModelSettingsCache {
                             &connection.preset,
                             &connection.endpoint,
                         );
-                        let mut overrides = connection
+                        let (mut overrides, row_problems) = connection
                             .models
                             .as_deref()
                             .and_then(|rows| rows.iter().find(|row| row.id == model_id))
                             .map(overrides_from_row)
                             .unwrap_or_default();
+                        problems.extend(row_problems);
                         // 厂商自己的列表比 models.dev 更贴近这家服务；记目录层。
                         if let Some(vendor) = model::catalog::read_live(data_dir, connection_id)
                             .and_then(|list| {
@@ -197,12 +198,11 @@ impl ModelSettingsCache {
     ) -> ModelResolution {
         self.counters.reads.fetch_add(1, Ordering::Relaxed);
         let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
-        let mut overrides = row.map(overrides_from_row).unwrap_or_default();
+        let (mut overrides, mut problems) = row.map(overrides_from_row).unwrap_or_default();
         if let Some(vendor) = vendor {
             overrides.vendor_context_window = vendor.context_window;
             overrides.vendor_max_tokens = vendor.max_tokens.map(u64::from);
         }
-        let mut problems = Vec::new();
         self.apply(
             connection_id,
             provider,
@@ -253,17 +253,65 @@ impl ModelSettingsCache {
 }
 
 /// Keyring 的模型行到解析覆盖的唯一转换点；后续加字段也加在这里。
-pub(crate) fn overrides_from_row(row: &ModelRow) -> ModelOverrides {
-    ModelOverrides {
-        context_window: row.context_window,
-        max_tokens: row.max_tokens.map(u64::from),
-        vendor_context_window: None,
-        vendor_max_tokens: None,
-        input: row.input.clone(),
-        reasoning_kind: None,
-        efforts: None,
-        effort_table: None,
-    }
+///
+/// 存储里的思考类型/档位列表坏掉时只丢这一项并交回一条问题，其他项照常解析
+/// （「坏项落下一层」的规则同样适用新加的字段）。
+pub(crate) fn overrides_from_row(row: &ModelRow) -> (ModelOverrides, Vec<Problem>) {
+    let mut problems = Vec::new();
+    let reasoning_kind = match row.reasoning_kind.as_deref() {
+        None => None,
+        Some(raw) => match model::resolve::ReasoningKind::parse(raw) {
+            Some(kind) => Some(kind),
+            None => {
+                problems.push(Problem {
+                    field: "reasoningKind".to_owned(),
+                    reason: format!("不认识的思考类型：{raw}"),
+                });
+                None
+            }
+        },
+    };
+    let efforts = match row.efforts.as_deref() {
+        None => None,
+        Some([]) => {
+            problems.push(Problem {
+                field: "efforts".to_owned(),
+                reason: "档位列表是空的".to_owned(),
+            });
+            None
+        }
+        Some(levels) if levels.iter().any(|level| level.trim().is_empty()) => {
+            problems.push(Problem {
+                field: "efforts".to_owned(),
+                reason: "档位名有空字符串".to_owned(),
+            });
+            None
+        }
+        Some(levels) => Some(levels.to_vec()),
+    };
+    let effort_table = row.effort_table.as_ref().map(|variants| {
+        variants
+            .iter()
+            .map(|variant| model::resolve::EffortVariant {
+                name: variant.name.trim().to_owned(),
+                body: variant.body.clone(),
+                headers: variant.headers.clone(),
+            })
+            .collect()
+    });
+    (
+        ModelOverrides {
+            context_window: row.context_window,
+            max_tokens: row.max_tokens.map(u64::from),
+            vendor_context_window: None,
+            vendor_max_tokens: None,
+            input: row.input.clone(),
+            reasoning_kind,
+            efforts,
+            effort_table,
+        },
+        problems,
+    )
 }
 
 fn fingerprint(provider: &str, model_id: &str, generation: u64, overrides: &ModelOverrides) -> u64 {
@@ -320,6 +368,9 @@ mod tests {
             price_cache_read: None,
             price_cache_write: None,
             input: None,
+            reasoning_kind: None,
+            efforts: None,
+            effort_table: None,
         }
     }
 
@@ -456,5 +507,82 @@ mod tests {
         );
         assert_eq!(resolution.max_tokens.value, 40_000);
         assert_eq!(resolution.max_tokens.source, model::resolve::Source::User);
+    }
+
+    #[test]
+    fn reasoning_fields_reach_resolution_and_a_bad_kind_falls_through() {
+        let dir = tempfile::tempdir().expect("数据目录");
+        let mut model = row(None, None);
+        model.reasoning_kind = Some("toggle".to_owned());
+        model.efforts = Some(vec!["low".to_owned(), "high".to_owned()]);
+        model.effort_table = Some(vec![credentials::ModelEffortVariant {
+            name: "high".to_owned(),
+            body: serde_json::json!({"temperature": 0.3}),
+            headers: std::collections::BTreeMap::from([(
+                "x-aios-variant".to_owned(),
+                "high".to_owned(),
+            )]),
+        }]);
+        let keyring = keyring(dir.path(), vec![model]);
+        let cache = ModelSettingsCache::with_sink(Arc::new(|_, _| {}));
+        let resolution = cache.resolve_from_keyring(dir.path(), None, "conn", "made-up");
+        assert_eq!(
+            resolution.reasoning.kind,
+            model::resolve::ReasoningKind::Toggle
+        );
+        assert_eq!(resolution.reasoning.source, model::resolve::Source::User);
+        let high = resolution
+            .effort_table
+            .variants
+            .iter()
+            .find(|variant| variant.name == "high")
+            .expect("high 档");
+        assert_eq!(high.body["temperature"], 0.3);
+        assert_eq!(high.headers["x-aios-variant"], "high");
+
+        // 存储里的类改坏：只丢这一项、写一条问题，其他项（档位表）还在。
+        let view = keyring.view();
+        let mut models = view.connections[0].models.clone().expect("模型行");
+        models[0].reasoning_kind = Some("banana".to_owned());
+        keyring
+            .update_connection_details(
+                "conn",
+                credentials::ConnectionUpdate {
+                    endpoint: "https://example.invalid/anthropic".to_owned(),
+                    model: "made-up".to_owned(),
+                    preset: None,
+                    models: Some(models),
+                    auth_header: None,
+                },
+            )
+            .expect("改坏");
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let target = Arc::clone(&seen);
+        let cache = ModelSettingsCache::with_sink(Arc::new(move |connection, problem| {
+            target
+                .lock()
+                .expect("问题收集锁")
+                .push((connection.to_owned(), problem.field.clone()));
+        }));
+        let resolution = cache.resolve_from_keyring(dir.path(), None, "conn", "made-up");
+        assert_eq!(
+            resolution.reasoning.kind,
+            model::resolve::ReasoningKind::Effort,
+            "坏类型落到下一层（未知模型给缺省 effort 三档）"
+        );
+        assert_eq!(
+            resolution.reasoning.efforts,
+            vec!["low".to_owned(), "high".to_owned()],
+            "档位列表（另一项）不受类型坏项影响"
+        );
+        assert_eq!(
+            resolution.effort_table.source,
+            model::resolve::Source::User,
+            "档位表（另一项）不受类型坏项影响"
+        );
+        assert_eq!(
+            &*seen.lock().expect("问题收集锁"),
+            &[("conn".to_owned(), "reasoningKind".to_owned())]
+        );
     }
 }

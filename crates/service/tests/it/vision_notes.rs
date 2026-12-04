@@ -207,6 +207,9 @@ async fn configured_vision_chain_replaces_the_image_with_a_described_note() {
             price_cache_read: None,
             price_cache_write: None,
             input: Some(vec!["text".to_owned(), "image".to_owned()]),
+            reasoning_kind: None,
+            efforts: None,
+            effort_table: None,
         }]),
         auth_header: None,
     }))

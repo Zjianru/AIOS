@@ -45,6 +45,9 @@ async fn add_vision_connection(host: &RootHost, id: &str, model: &str, endpoint:
             price_cache_read: None,
             price_cache_write: None,
             input: Some(vec!["text".to_owned(), "image".to_owned()]),
+            reasoning_kind: None,
+            efforts: None,
+            effort_table: None,
         }]),
         auth_header: None,
     }))
@@ -70,6 +73,9 @@ async fn add_text_connection(host: &RootHost, id: &str, model: &str, endpoint: &
             price_cache_read: None,
             price_cache_write: None,
             input: Some(vec!["text".to_owned()]),
+            reasoning_kind: None,
+            efforts: None,
+            effort_table: None,
         }]),
         auth_header: None,
     }))

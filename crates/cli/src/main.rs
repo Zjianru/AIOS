@@ -1765,6 +1765,9 @@ mod tests {
                 price_cache_read: None,
                 price_cache_write: None,
                 input: None,
+                reasoning_kind: None,
+                efforts: None,
+                effort_table: None,
             }]),
             auth_header: None,
         }

@@ -85,10 +85,25 @@ impl std::fmt::Debug for IssuedSecret {
     }
 }
 
+/// 用户改的一档：档名 + 请求体字段和请求头。
+///
+/// 存储形状和 `model::resolve::EffortVariant` 同形；credentials 不认识模型语义，只存。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelEffortVariant {
+    pub name: String,
+    #[serde(default)]
+    #[ts(type = "Record<string, unknown>")]
+    pub body: serde_json::Value,
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+}
+
 /// 连接里的一行模型（价格是用户填的美元/百万 token；None = 用目录标价）。
 ///
 /// 线上和存储都用 camelCase，和目录的 `ModelInfo` 是同一套字段名，页面读一处就够。
 /// 旧存储的 `context_window`/`max_tokens` 和旧连接的 `price` 用 alias 照读，老数据不用迁移。
+/// 思考类型/档位表/档位列表是 追加的可选字段：None = 跟目录/借来的/缺省值。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRow {
@@ -116,6 +131,15 @@ pub struct ModelRow {
     /// user input modalities override (None = follow catalog; Some(vec) = override).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Vec<String>>,
+    /// 用户改的思考类型（"effort"/"budget_tokens"/"toggle"/"none"）；None = 跟目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_kind: Option<String>,
+    /// 用户改的档位名列表（删档也靠它）；None = 跟目录。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<String>>,
+    /// 用户改的档位表（按档名叠到默认表上）；None = 没改。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_table: Option<Vec<ModelEffortVariant>>,
 }
 
 /// T012.4：编辑连接时一次传的新形状字段（endpoint/model 必填，其余可选）。
@@ -199,6 +223,9 @@ fn normalize_info(info: &mut ConnectionInfo) {
             price_cache_read: None,
             price_cache_write: None,
             input: None,
+            reasoning_kind: None,
+            efforts: None,
+            effort_table: None,
         });
     }
     if info.preset.is_empty() {
@@ -447,6 +474,9 @@ mod shape_tests {
                 price_cache_read: None,
                 price_cache_write: None,
                 input: None,
+                reasoning_kind: None,
+                efforts: None,
+                effort_table: None,
             })
         );
         assert_eq!(info.preset, "deepseek");
@@ -551,6 +581,9 @@ mod shape_tests {
             price_cache_read: None,
             price_cache_write: None,
             input: None,
+            reasoning_kind: None,
+            efforts: None,
+            effort_table: None,
         };
         let json = serde_json::to_value(&row).expect("json");
         assert_eq!(json["contextWindow"], 128_000);
@@ -592,6 +625,9 @@ mod shape_tests {
                     price_cache_read: None,
                     price_cache_write: None,
                     input: None,
+                    reasoning_kind: None,
+                    efforts: None,
+                    effort_table: None,
                 }]),
                 auth_header: None,
             })

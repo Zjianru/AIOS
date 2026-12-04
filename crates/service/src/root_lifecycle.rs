@@ -108,6 +108,9 @@ pub struct RootHost {
     vision_runtime: std::sync::Arc<crate::vision_runtime::VisionRuntime>,
     /// 每轮模型解析缓存；设置读面和 begin_turn 共用。
     pub(crate) model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
+    /// 模型设置写命令的回执（requestId 幂等）；只在本进程里。
+    pub(crate) model_setting_writes:
+        Mutex<std::collections::BTreeMap<String, crate::protocol::ModelSettingsUpdateResponse>>,
 }
 
 impl RootHost {
@@ -262,6 +265,7 @@ impl RootHost {
             dream,
             vision_runtime,
             model_settings,
+            model_setting_writes: Mutex::new(std::collections::BTreeMap::new()),
         };
         // 做梦开始/结束时推 memory/changed，记忆页收到就重读（不靠轮询）。
         if let (Some(dream), Some(memory)) = (&host.dream, &host.memory) {

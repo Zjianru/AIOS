@@ -1,0 +1,803 @@
+//! 用户改模型设置（写命令、幂等、恢复目录值、下一轮生效、窗口改小先压缩、
+//! 缓存失效事实、坏项落层）。真内核 + 假厂商，不重启进程/会话。
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use credentials::{Keyring, ModelEffortVariant, ModelRow, NewConnection};
+use model::resolve::Source;
+use model::{DEFAULT_CONTEXT_WINDOW, DeepSeekConfig, Effort};
+use service::{
+    Call, DeliveryMode, ModelFactory, ModelSettingsRequest, ModelSettingsUpdateRequest, RootHost,
+    RootSessionOptions, SendRequest, SessionModelSelectRequest,
+};
+use tools::{Tool, ToolCall, ToolContext, ToolSessionState};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn row(id: &str) -> ModelRow {
+    ModelRow {
+        id: id.to_owned(),
+        name: None,
+        context_window: None,
+        max_tokens: None,
+        price_input: None,
+        price_output: None,
+        price_cache_read: None,
+        price_cache_write: None,
+        input: None,
+        reasoning_kind: None,
+        efforts: None,
+        effort_table: None,
+    }
+}
+
+fn save_connection(dir: &std::path::Path, id: &str, model: &str, endpoint: &str) {
+    let identity = dir.join("identity.txt");
+    let keyring = Keyring::open(dir, Some(&identity)).expect("keyring");
+    keyring
+        .save_connection(NewConnection {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            model: model.to_owned(),
+            endpoint: endpoint.to_owned(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("custom".to_owned()),
+            models: Some(vec![row(model)]),
+            auth_header: None,
+        })
+        .expect("保存连接");
+}
+
+fn options(dir: &std::path::Path, endpoint: &str) -> RootSessionOptions {
+    let data_dir = dir.to_path_buf();
+    let base_url = endpoint.to_owned();
+    let factory: ModelFactory = Arc::new(move |selection| {
+        let model = selection
+            .map(|selection| selection.model.clone())
+            .unwrap_or_else(|| "MiniMax-M3.1-Flash".to_owned());
+        Ok((
+            "custom".to_owned(),
+            DeepSeekConfig {
+                provider: "custom".to_owned(),
+                base_url: base_url.clone(),
+                model,
+                max_tokens: 2_048,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                effort: Effort::new("medium"),
+                tool_update: None,
+                supports_images: false,
+            },
+            Some(
+                Arc::new(crate::common::TestCredential::new(&data_dir, "custom"))
+                    as Arc<dyn model::CredentialSource>,
+            ),
+        ))
+    });
+    let mut options = crate::common::options(dir);
+    options.identity = Some(dir.join("identity.txt"));
+    options.model.base_url = endpoint.to_owned();
+    options.credentials = None;
+    options.model_factory = Some(factory);
+    options
+}
+
+fn changes(pairs: &[(&str, serde_json::Value)]) -> BTreeMap<String, serde_json::Value> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect()
+}
+
+fn update_request(
+    request_id: &str,
+    pairs: &[(&str, serde_json::Value)],
+) -> ModelSettingsUpdateRequest {
+    ModelSettingsUpdateRequest {
+        connection: "custom".to_owned(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        request_id: request_id.to_owned(),
+        changes: changes(pairs),
+    }
+}
+
+async fn update(
+    host: &RootHost,
+    request_id: &str,
+    pairs: &[(&str, serde_json::Value)],
+) -> service::ModelSettingsUpdateResponse {
+    match host
+        .dispatch(Call::ModelSettingsUpdate(update_request(request_id, pairs)))
+        .await
+        .expect("改模型设置")
+    {
+        service::Response::ModelSettingsUpdate(response) => response,
+        other => panic!("不是改模型设置的回执：{other:?}"),
+    }
+}
+
+async fn send(host: &RootHost, request_id: &str, content: &str) {
+    host.dispatch(Call::Send(SendRequest {
+        request_id: request_id.to_owned(),
+        content: content.to_owned(),
+        delivery: DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: Vec::new(),
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    }))
+    .await
+    .expect("Send");
+}
+
+fn sse(text: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(crate::common::text_sse(text))
+}
+
+#[tokio::test]
+async fn write_read_restore_each_item_and_idempotent_request_id() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    assert!(
+        matches!(host.info().root, service::RootState::Ok),
+        "{:?}",
+        host.info().root
+    );
+
+    let response = update(
+        &host,
+        "write-1",
+        &[
+            ("name", serde_json::json!("M4 自定义")),
+            ("contextWindow", serde_json::json!(300_000)),
+            ("maxTokens", serde_json::json!(20_000)),
+            ("priceInput", serde_json::json!(1.2)),
+            ("priceOutput", serde_json::json!(2.4)),
+            ("priceCacheRead", serde_json::json!(0.1)),
+            ("priceCacheWrite", serde_json::json!(0.2)),
+            ("images", serde_json::json!(true)),
+            ("reasoningKind", serde_json::json!("effort")),
+            (
+                "efforts",
+                serde_json::json!(["low", "medium", "high", "xlarge"]),
+            ),
+            (
+                "effortTable",
+                serde_json::json!([{
+                    "name": "xlarge",
+                    "body": {"temperature": 0.5},
+                    "headers": {"x-aios-variant": "xlarge"}
+                }]),
+            ),
+        ],
+    )
+    .await;
+    assert!(!response.duplicate);
+    assert_eq!(
+        response.applied,
+        vec![
+            "name",
+            "contextWindow",
+            "maxTokens",
+            "priceInput",
+            "priceOutput",
+            "priceCacheRead",
+            "priceCacheWrite",
+            "images",
+            "reasoningKind",
+            "effortTable",
+            "efforts"
+        ]
+    );
+    assert!(response.failed.is_empty(), "{:?}", response.failed);
+    assert_eq!(response.resolution.context_window.value, 300_000);
+    assert_eq!(response.resolution.context_window.source, Source::User);
+    assert_eq!(response.resolution.max_tokens.value, 20_000);
+    assert_eq!(response.resolution.max_tokens.source, Source::User);
+    assert_eq!(
+        response.resolution.reasoning.kind,
+        model::resolve::ReasoningKind::Effort
+    );
+    assert_eq!(
+        response.resolution.reasoning.efforts,
+        vec!["low", "medium", "high", "xlarge"]
+    );
+    assert_eq!(response.resolution.reasoning.source, Source::User);
+    assert_eq!(
+        response.resolution.effort_table.source,
+        Source::User,
+        "加的一档进档位表"
+    );
+    assert!(response.cache_invalidation.as_ref().is_some_and(|fact| {
+        fact.notice == model::resolve::CACHE_BREAK_NOTICE
+            && fact.fields.contains(&"effortTable".to_owned())
+    }));
+
+    // 设置页模型行读同一份：窗口/输出上限已经写进模型行。
+    let settings = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("model-settings");
+    let settings_json = serde_json::to_value(&settings).expect("json");
+    let stored = &settings_json["settings"]["connections"][0]["models"][0];
+    assert_eq!(stored["name"], "M4 自定义");
+    assert_eq!(stored["contextWindow"], 300_000);
+    assert_eq!(stored["maxTokens"], 20_000);
+    assert_eq!(stored["priceInput"], 1.2);
+    assert_eq!(stored["priceCacheRead"], 0.1);
+    assert_eq!(stored["reasoningKind"], "effort");
+    assert_eq!(
+        stored["efforts"],
+        serde_json::json!(["low", "medium", "high", "xlarge"])
+    );
+    assert_eq!(stored["effortTable"][0]["name"], "xlarge");
+    assert_eq!(stored["effortTable"][0]["body"]["temperature"], 0.5);
+    assert_eq!(stored["input"], serde_json::json!(["text", "image"]));
+    let resolved = settings_json["resolvedModels"]
+        .as_array()
+        .expect("resolvedModels")
+        .iter()
+        .find(|row| row["model"] == "MiniMax-M3.1-Flash")
+        .expect("M3.1-Flash 的取值");
+    assert_eq!(
+        resolved["resolution"],
+        serde_json::to_value(&response.resolution).unwrap()
+    );
+    let fact = &settings_json["cacheInvalidation"];
+    assert_eq!(fact["notice"], model::resolve::CACHE_BREAK_NOTICE);
+    assert!(
+        fact["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "effortTable")
+    );
+    assert!(fact["models"].as_array().unwrap().iter().any(|row| {
+        row["connection"] == "custom"
+            && row["model"] == "MiniMax-M3.1-Flash"
+            && row["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == "reasoningKind")
+    }));
+
+    // Kind 读面（aios_query models）用同一句、同一份来源。
+    let tool =
+        service::aios_query::QueryTool::new(dir.path(), Some(dir.path().join("identity.txt")));
+    let context = ToolContext::with_session(
+        dir.path(),
+        Arc::new(ToolSessionState::new(dir.path(), "settings-write")),
+    );
+    let result = tool
+        .execute(
+            ToolCall {
+                id: "call-models".to_owned(),
+                name: "aios_query".to_owned(),
+                arguments: serde_json::json!({"topic": "models"}).to_string(),
+            },
+            &context,
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    let query: serde_json::Value = serde_json::from_str(&result.content).expect("query json");
+    assert_eq!(
+        query["cacheInvalidation"]["notice"],
+        model::resolve::CACHE_BREAK_NOTICE,
+        "Kind 读到同一句缓存失效事实"
+    );
+    let kind_model = query["connections"]
+        .as_array()
+        .expect("connections")
+        .iter()
+        .flat_map(|connection| connection["models"].as_array().into_iter().flatten())
+        .find(|model| model["id"] == "MiniMax-M3.1-Flash")
+        .expect("Kind 读面上的模型");
+    assert_eq!(kind_model["resolution"], resolved["resolution"]);
+
+    // 同一个 requestId 重发：返回第一次的回执，不按第二次的内容再写。
+    let duplicate = update(&host, "write-1", &[("maxTokens", serde_json::json!(999))]).await;
+    assert!(duplicate.duplicate);
+    assert_eq!(duplicate.resolution.max_tokens.value, 20_000);
+    assert_eq!(duplicate.applied, response.applied);
+
+    // 每项单独恢复：删掉一项的覆盖，回到目录/借来的。
+    let restored = update(&host, "restore-name", &[("name", serde_json::Value::Null)]).await;
+    assert!(restored.restored.contains(&"name".to_owned()));
+    let restored = update(
+        &host,
+        "restore-window",
+        &[("contextWindow", serde_json::Value::Null)],
+    )
+    .await;
+    assert_eq!(restored.resolution.context_window.value, 1_000_000);
+    assert_eq!(restored.resolution.context_window.source, Source::Borrowed);
+    let restored = update(
+        &host,
+        "restore-output",
+        &[("maxTokens", serde_json::Value::Null)],
+    )
+    .await;
+    assert_eq!(restored.resolution.max_tokens.value, 256_000);
+    assert_eq!(restored.resolution.max_tokens.source, Source::Borrowed);
+    for (index, field) in [
+        "priceInput",
+        "priceOutput",
+        "priceCacheRead",
+        "priceCacheWrite",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let request_id = format!("restore-price-{index}");
+        let restored = update(&host, &request_id, &[(field, serde_json::Value::Null)]).await;
+        assert!(
+            restored.restored.contains(&(*field).to_owned()),
+            "第 {index} 格"
+        );
+    }
+    let restored = update(
+        &host,
+        "restore-images",
+        &[("images", serde_json::Value::Null)],
+    )
+    .await;
+    assert_eq!(restored.resolution.images.source, Source::Borrowed);
+    assert!(restored.resolution.images.value);
+    let restored = update(
+        &host,
+        "restore-efforts",
+        &[("efforts", serde_json::Value::Null)],
+    )
+    .await;
+    assert_eq!(
+        restored.resolution.reasoning.efforts,
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        restored.resolution.reasoning.source,
+        Source::User,
+        "类型仍是用户改的"
+    );
+    let restored = update(
+        &host,
+        "restore-table",
+        &[("effortTable", serde_json::Value::Null)],
+    )
+    .await;
+    assert_eq!(
+        restored
+            .resolution
+            .effort_table
+            .variants
+            .iter()
+            .map(|variant| variant.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["low", "medium", "high", "xhigh", "max"],
+        "加的一档删掉了；类型还是用户改的，来源仍算 user"
+    );
+    let restored = update(
+        &host,
+        "restore-kind",
+        &[("reasoningKind", serde_json::Value::Null)],
+    )
+    .await;
+    assert_eq!(restored.resolution.reasoning.source, Source::Borrowed);
+    assert_eq!(restored.resolution.effort_table.source, Source::Borrowed);
+    assert_eq!(
+        restored.resolution.reasoning.efforts,
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+
+    let settings = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("model-settings");
+    let json = serde_json::to_value(&settings).expect("json");
+    let stored = &json["settings"]["connections"][0]["models"][0];
+    for key in [
+        "name",
+        "contextWindow",
+        "maxTokens",
+        "priceInput",
+        "priceOutput",
+        "priceCacheRead",
+        "priceCacheWrite",
+        "input",
+        "reasoningKind",
+        "efforts",
+        "effortTable",
+    ] {
+        assert!(stored.get(key).is_none(), "{key} 应该已恢复：{stored}");
+    }
+}
+
+#[tokio::test]
+async fn next_turn_uses_new_output_limit_and_effort_without_restart() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse("好"))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+
+    let written = update(
+        &host,
+        "write-next",
+        &[
+            ("contextWindow", serde_json::json!(300_000)),
+            ("maxTokens", serde_json::json!(20_000)),
+            (
+                "efforts",
+                serde_json::json!(["low", "medium", "high", "xlarge"]),
+            ),
+            (
+                "effortTable",
+                serde_json::json!([{
+                    "name": "xlarge",
+                    "body": {"temperature": 0.42},
+                    "headers": {"x-aios-variant": "xlarge"}
+                }]),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(written.resolution.max_tokens.value, 20_000);
+
+    let selected = host
+        .dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+            connection: None,
+            model: None,
+            effort_wanted: Some("xlarge".to_owned()),
+        }))
+        .await
+        .expect("选档");
+    let session_json = serde_json::to_value(&selected).expect("json");
+    assert_eq!(session_json["effortWanted"], "xlarge");
+    assert_eq!(
+        session_json["cacheInvalidation"]["notice"],
+        model::resolve::CACHE_BREAK_NOTICE,
+        "选档改动读面带同一句"
+    );
+
+    send(&host, "turn-1", "用新档发一轮").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("请求体");
+    assert_eq!(body["max_tokens"], 20_000, "下一轮输出上限用新值");
+    assert_eq!(body["output_config"]["effort"], "xlarge", "下一轮档按新表");
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["thinking"]["budget_tokens"], 10_000);
+    assert_eq!(body["temperature"], 0.42, "新加的一档叠进请求体");
+    assert_eq!(
+        requests[0]
+            .headers
+            .get("x-aios-variant")
+            .and_then(|value| value.to_str().ok()),
+        Some("xlarge"),
+        "新加的一档叠请求头"
+    );
+
+    // 删档也下一轮生效：只留 low/high，选 low，请求里不能再出现 xlarge 的字段。
+    let deleted = update(
+        &host,
+        "delete-levels",
+        &[("efforts", serde_json::json!(["low", "high"]))],
+    )
+    .await;
+    assert_eq!(deleted.resolution.reasoning.efforts, vec!["low", "high"]);
+    host.dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+        connection: None,
+        model: None,
+        effort_wanted: Some("low".to_owned()),
+    }))
+    .await
+    .expect("选 low");
+    send(&host, "turn-2", "删档后再发一轮").await;
+    crate::common::wait_turns(&host, dir.path(), 2).await;
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 2);
+    let second: serde_json::Value = serde_json::from_slice(&requests[1].body).expect("第二次");
+    assert_eq!(second["max_tokens"], 20_000);
+    assert_eq!(second["output_config"]["effort"], "low", "删掉的档不再发");
+    assert!(
+        second.get("temperature").is_none(),
+        "xlarge 档的字段不再叠进来"
+    );
+    assert!(
+        requests[1].headers.get("x-aios-variant").is_none(),
+        "xlarge 档的头不再叠进来"
+    );
+}
+
+#[tokio::test]
+async fn a_shrunk_window_compacts_before_the_next_request() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse("第一轮"),
+            sse("日记：先给结论"),
+            sse("压缩摘要"),
+            sse("第二轮"),
+        ]))
+        .expect(4)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let mut options = options(dir.path(), &server.uri());
+    // 默认 0.8 阈值、保留 5%：6 万窗口下 4.8 万 token 就压；第一轮 1M 窗口下不压。
+    // 固定块（系统提示/技能/工具定义）约 1.5 万 token，窗口不能再小，否则压不到阈值以下。
+    options.config.compaction_retain_ratio = 0.05;
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+
+    send(&host, "long", &format!("EARLY-BIG {}", "x".repeat(200_000))).await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+
+    let written = update(
+        &host,
+        "shrink",
+        &[("contextWindow", serde_json::json!(60_000))],
+    )
+    .await;
+    assert_eq!(written.resolution.context_window.value, 60_000);
+    assert_eq!(written.resolution.context_window.source, Source::User);
+
+    send(&host, "after-shrink", "AFTER-SHRINK").await;
+    let events = crate::common::wait_turns(&host, dir.path(), 2).await;
+
+    // 事件顺序：第二轮 turn/start → step/start → compaction/start → compaction/end →
+    // 这一轮的 assistant/message；压缩之前没有发过请求（没有 assistant/message）。
+    let turn_two = events
+        .iter()
+        .position(|event| matches!(event.kind, session::EventKind::TurnStart { turn: 2 }))
+        .expect("第二轮 turn/start");
+    let step_start = events[turn_two..]
+        .iter()
+        .find(|event| matches!(event.kind, session::EventKind::StepStart { turn: 2, .. }))
+        .expect("第二步");
+    let compaction_start = events[turn_two..]
+        .iter()
+        .find(|event| {
+            matches!(
+                event.kind,
+                session::EventKind::CompactionStart { turn: Some(2), .. }
+            )
+        })
+        .expect("窗口改小后先压缩");
+    assert!(step_start.seq < compaction_start.seq, "先开 step 再压缩");
+    let before_compaction_assistant = events[turn_two..]
+        .iter()
+        .take_while(|event| event.seq < compaction_start.seq)
+        .any(|event| matches!(event.kind, session::EventKind::AssistantMessage { .. }));
+    assert!(!before_compaction_assistant, "压缩之前不能先发请求");
+    let compaction_end = events[turn_two..]
+        .iter()
+        .find(|event| {
+            matches!(
+                event.kind,
+                session::EventKind::CompactionEnd {
+                    turn: Some(2),
+                    error: None,
+                    ..
+                }
+            )
+        })
+        .expect("压缩成功收尾");
+    let assistant = events[turn_two..]
+        .iter()
+        .find(|event| {
+            matches!(
+                event.kind,
+                session::EventKind::AssistantMessage { turn: 2, .. }
+            )
+        })
+        .expect("压缩后的请求");
+    assert!(compaction_end.seq < assistant.seq, "压缩完再发");
+
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 4, "第一轮 + 日记 + 摘要 + 第二轮");
+    let bodies: Vec<String> = requests
+        .iter()
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect();
+    assert!(bodies[1].contains("整理成一条简短日记"), "压缩前先记一笔");
+    assert!(
+        bodies[2].contains("compaction engine"),
+        "下一轮先发摘要请求"
+    );
+    assert!(
+        bodies[3].contains("<compacted-summary>") && bodies[3].contains("AFTER-SHRINK"),
+        "压缩完再发新消息"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_item_falls_through_logs_once_and_other_items_still_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let monitor = monitor::Monitor::open(dir.path()).expect("monitor");
+    let log_path = monitor.path();
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        "https://example.invalid/anthropic",
+    );
+    let host = RootHost::open(
+        options(dir.path(), "https://example.invalid/anthropic"),
+        DEFAULT_CONTEXT_WINDOW,
+    )
+    .await;
+
+    let response = update(
+        &host,
+        "bad-items",
+        &[
+            ("contextWindow", serde_json::json!(0)),
+            ("maxTokens", serde_json::json!(40_000)),
+            ("priceInput", serde_json::json!(-1)),
+            ("nope", serde_json::json!(1)),
+        ],
+    )
+    .await;
+    assert_eq!(response.applied, vec!["maxTokens"]);
+    assert_eq!(
+        response
+            .failed
+            .iter()
+            .map(|failure| failure.field.as_str())
+            .collect::<Vec<_>>(),
+        vec!["contextWindow", "priceInput", "nope"]
+    );
+    assert_eq!(response.resolution.max_tokens.value, 40_000);
+    assert_eq!(response.resolution.max_tokens.source, Source::User);
+    assert_eq!(response.resolution.context_window.source, Source::Borrowed);
+    assert_eq!(response.resolution.context_window.value, 1_000_000);
+
+    // 存储被外部改坏一项：读面落到下一层并记一条 resolve 坏项，其他项照旧。
+    let identity = dir.path().join("identity.txt");
+    let keyring = Keyring::open(dir.path(), Some(&identity)).expect("keyring");
+    let view = keyring.view();
+    let connection = view
+        .connections
+        .into_iter()
+        .find(|connection| connection.id == "custom")
+        .expect("连接");
+    let mut models = connection.models.expect("模型行");
+    models[0].reasoning_kind = Some("banana".to_owned());
+    models[0].effort_table = Some(vec![ModelEffortVariant {
+        name: "high".to_owned(),
+        body: serde_json::json!("不是对象"),
+        headers: Default::default(),
+    }]);
+    keyring
+        .update_connection_details(
+            "custom",
+            credentials::ConnectionUpdate {
+                endpoint: connection.endpoint,
+                model: connection.model,
+                preset: None,
+                models: Some(models),
+                auth_header: None,
+            },
+        )
+        .expect("改坏存储");
+
+    let settings = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("model-settings");
+    let json = serde_json::to_value(&settings).expect("json");
+    let resolved = json["resolvedModels"]
+        .as_array()
+        .expect("resolvedModels")
+        .iter()
+        .find(|row| row["model"] == "MiniMax-M3.1-Flash")
+        .expect("M4");
+    assert_eq!(resolved["resolution"]["reasoning"]["source"], "borrowed");
+    assert_eq!(resolved["resolution"]["maxTokens"]["value"], 40_000);
+    assert_eq!(resolved["resolution"]["maxTokens"]["source"], "user");
+
+    drop(host);
+    monitor.shutdown();
+    let text = std::fs::read_to_string(&log_path).expect("运维日志");
+    let settings_bad = text
+        .lines()
+        .filter(|line| line.contains("aios.model.settings.bad"))
+        .count();
+    assert_eq!(settings_bad, 3, "三个坏项各一条：{text}");
+    let resolve_bad: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("aios.model.resolve.bad"))
+        .collect();
+    assert!(!resolve_bad.is_empty(), "坏项落层要记日志：{text}");
+    assert!(
+        resolve_bad
+            .iter()
+            .any(|line| line.contains("reasoningKind"))
+    );
+    assert!(resolve_bad.iter().any(|line| line.contains("effortTable")));
+    assert!(
+        resolve_bad
+            .iter()
+            .all(|line| line.contains("reasoningKind") || line.contains("effortTable")),
+        "坏项日志只认这两个字段：{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_user_field_is_reported_raw_and_sent_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "temperature: Extra inputs are not permitted"
+                }
+            })),
+            sse("第二次成了"),
+        ]))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    update(
+        &host,
+        "user-field",
+        &[
+            ("maxTokens", serde_json::json!(20_000)),
+            ("efforts", serde_json::json!(["low", "medium", "high"])),
+            (
+                "effortTable",
+                serde_json::json!([{"name": "high", "body": {"temperature": 0.9}}]),
+            ),
+        ],
+    )
+    .await;
+    host.dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+        connection: None,
+        model: None,
+        effort_wanted: Some("high".to_owned()),
+    }))
+    .await
+    .expect("选 high");
+
+    send(&host, "first", "第一次").await;
+    let events = crate::common::wait_turns(&host, dir.path(), 1).await;
+    let text = serde_json::to_string(&events).expect("events json");
+    assert!(
+        text.contains("temperature: Extra inputs are not permitted"),
+        "400 原文要照实留下：{text}"
+    );
+
+    send(&host, "second", "第二次").await;
+    crate::common::wait_turns(&host, dir.path(), 2).await;
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("第一次");
+    let second: serde_json::Value = serde_json::from_slice(&requests[1].body).expect("第二次");
+    assert_eq!(first["temperature"], 0.9);
+    assert_eq!(
+        second["temperature"], 0.9,
+        "用户字段被拒后下一次照样发，不自动去掉"
+    );
+    assert_eq!(second["max_tokens"], 20_000);
+}
