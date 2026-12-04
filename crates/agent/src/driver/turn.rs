@@ -94,7 +94,8 @@ pub(super) fn settle_idle(inner: &Arc<Inner>) {
 pub(super) fn restart_kick(inner: &Arc<Inner>, turn: u64) {
     let mut state = inner.state.lock().expect("agent 状态锁被毒化");
     // phase 翻真之前先冻结本轮模型：外面看到 running 时，frozen_model 已经有值。
-    inner.model.begin_turn();
+    // 窗口解析在 run_turn 里做一次，避免同轮读两遍设置。
+    inner.freeze_turn(None);
     state.phase = Phase::Running {
         abort: Arc::new(AtomicBool::new(false)),
         cause: Arc::new(Mutex::new(None)),
@@ -116,10 +117,11 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
     let mut step = 0u64;
     let turn = current_turn + 1;
     inner.append(&[EventKind::TurnStart { turn }]).await?;
+    let resolution = inner.resolve_turn_resolution();
     {
         // 同一把 state 锁里冻结模型、推进轮号；锁序和退出时一致（state → model）。
         let mut state = inner.state.lock().expect("agent 状态锁被毒化");
-        inner.model.begin_turn();
+        inner.freeze_turn(resolution);
         if let Phase::Running { turn: current, .. } = &mut state.phase {
             *current = turn;
         }

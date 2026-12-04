@@ -144,6 +144,7 @@ mod write_scope;
 pub mod commands;
 mod diagnostics;
 pub mod memory;
+pub mod model_settings_cache;
 pub mod models;
 pub(crate) mod monitor_facts;
 mod notifications;

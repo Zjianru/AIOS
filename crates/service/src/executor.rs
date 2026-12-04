@@ -4465,6 +4465,8 @@ impl TaskRuntime {
             .writable(),
         );
         let mut agent_config = self.options.config.clone();
+        // 根宿主的解析器绑定根连接；任务模型可能不同，等任务侧接上自己的解析再用。
+        agent_config.model_resolver = None;
         agent_config.plugin_switches = Some(tools::plugins::switches_for(&self.data_dir));
         agent_config.tool_keys = crate::root::tool_key_source(&self.options);
         agent_config.write_scope = task.effective_write_scope();
@@ -4713,6 +4715,7 @@ impl TaskRuntime {
             attempt_id,
         )));
         let mut agent_config = self.options.config.clone();
+        agent_config.model_resolver = None;
         agent_config.extra_write_scope = None;
         agent_config.write_scope = None;
         agent_config.tool_keys = crate::root::tool_key_source(&self.options);

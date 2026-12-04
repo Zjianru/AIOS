@@ -521,29 +521,45 @@ impl QueryTool {
     fn models(&self) -> Result<Value, ToolFailure> {
         let view = self.keyring()?.view();
         let disabled = crate::disabled::table(&self.data_dir);
+        let cache = crate::model_settings_cache::ModelSettingsCache::new();
         let rows: Vec<Value> = view
             .connections
             .iter()
             .map(|connection| {
                 let primary = crate::models::primary_model(&self.data_dir, connection);
-                let models: Vec<Value> =
-                    crate::models::selectable_models(&self.data_dir, connection)
-                        .into_iter()
-                        .map(|info| {
-                            let masked = crate::disabled::match_disabled(
-                                &disabled.models,
-                                &connection.id,
-                                &info.id,
-                            );
-                            json!({
-                                "id": info.id,
-                                "name": info.name,
-                                "input": info.input,
-                                "primary": info.id == primary,
-                                "disabled": masked.is_some(),
-                            })
-                        })
-                        .collect();
+                let provider = model::catalog::provider_id_for_connection(
+                    &connection.preset,
+                    &connection.endpoint,
+                );
+                let models: Vec<Value> = crate::models::selectable_models_raw(
+                    &self.data_dir,
+                    connection,
+                )
+                .into_iter()
+                .map(|info| {
+                    let masked =
+                        crate::disabled::match_disabled(&disabled.models, &connection.id, &info.id);
+                    let row = connection
+                        .models
+                        .as_deref()
+                        .and_then(|rows| rows.iter().find(|row| row.id == info.id));
+                    let resolution = cache.resolve_with_row(
+                        &connection.id,
+                        &provider,
+                        &info.id,
+                        row,
+                        Some(&info),
+                    );
+                    json!({
+                        "id": info.id,
+                        "name": info.name,
+                        "input": info.input,
+                        "primary": info.id == primary,
+                        "disabled": masked.is_some(),
+                        "resolution": serde_json::to_value(resolution).unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
                 json!({
                     "id": connection.id,
                     "name": connection.name,

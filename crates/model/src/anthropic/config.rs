@@ -7,8 +7,8 @@ pub const DEFAULT_BASE_URL: &str = "https://api.deepseek.com/anthropic";
 
 /// 默认单次请求输出上限（spec 实现决定）。
 pub const DEFAULT_MAX_TOKENS: u32 = 256_000;
-/// 默认上下文窗口（T005.8a）：DSH 的容量来自模型表；AIOS 先固定一个保守值，测试可覆盖。
-pub const DEFAULT_CONTEXT_WINDOW: u64 = 1_000_000;
+/// 默认上下文窗口：模型目录/覆盖都取不到时按 200k（D219）；测试可覆盖。
+pub const DEFAULT_CONTEXT_WINDOW: u64 = crate::resolve::DEFAULT_CONTEXT_WINDOW;
 
 /// 流读取的空闲超时（spec 实现决定：300 秒）。
 pub(crate) const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);

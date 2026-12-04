@@ -24,6 +24,7 @@ mod kind_say_stop;
 mod manual_compact_no_injection;
 mod max_tokens;
 mod memory_context;
+mod model_resolution;
 mod model_selection;
 mod plugin_tools;
 mod pre_step_phase_order;

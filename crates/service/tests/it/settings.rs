@@ -399,7 +399,15 @@ async fn 获取可用模型合并目录与厂商列表且用户字段不动() {
         Some(3000),
         "厂商多出的模型也列出"
     );
-    assert!(!find("my-only-model").model.thinks);
+    // 手加、哪家目录都没有的模型按缺省值给低中高三档，不再一律当成不思考。
+    let only = find("my-only-model");
+    assert!(only.model.thinks);
+    assert_eq!(
+        only.model.efforts,
+        vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()]
+    );
+    assert_eq!(only.model.context_window, Some(200_000));
+    assert_eq!(only.model.max_tokens, Some(32_000));
 }
 
 /// 真实目录里的 M4 五档：获取可用模型和设置页的 listed 读的是同一份目录，
