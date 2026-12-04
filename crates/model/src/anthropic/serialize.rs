@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::resolve::{EffortVariant, ModelResolution, ReasoningKind};
+use crate::resolve::{EffortVariant, ModelResolution, ReasoningKind, Source};
 use crate::{ContentBlock, ErrorCode, Message, ModelError, Role, ToolRequest, ToolUpdate};
 
 use super::config::DeepSeekConfig;
@@ -201,6 +201,15 @@ pub(super) fn request_body(
     max_tokens: Option<u32>,
     validate_pairing: bool,
 ) -> Result<PreparedRequest, ModelError> {
+    // 测试入口：按目录算一份解析，和之前「没注入解析器」的序列化结果对比；产品走注入。
+    let catalog = crate::catalog::global().unwrap_or_else(crate::catalog::snapshot);
+    let resolution = crate::resolve::resolve(
+        &catalog,
+        &config.provider,
+        &config.model,
+        &Default::default(),
+    )
+    .resolution;
     request_body_with(
         config,
         messages,
@@ -209,7 +218,7 @@ pub(super) fn request_body(
         RequestOptions {
             max_tokens,
             validate_pairing,
-            resolution: None,
+            resolution: &resolution,
             output_config: OutputConfigPolicy::Send,
         },
     )
@@ -219,7 +228,7 @@ pub(super) fn request_body(
 pub(super) struct RequestOptions<'a> {
     pub max_tokens: Option<u32>,
     pub validate_pairing: bool,
-    pub resolution: Option<&'a ModelResolution>,
+    pub resolution: &'a ModelResolution,
     pub output_config: OutputConfigPolicy,
 }
 
@@ -520,10 +529,7 @@ pub(super) fn request_body_with(
                 .collect(),
         )
     };
-    let reasoning = match resolution {
-        Some(resolution) => resolution.reasoning.clone(),
-        None => super::vendors::reasoning_for(&config.provider, &config.model),
-    };
+    let reasoning = resolution.reasoning.clone();
     let limit = request_limit(config, resolution, max_tokens);
     let wire = super::vendors::wire_effort(&reasoning, effort, limit);
     let thinking = wire.thinking.as_ref().map(|thinking| match thinking {
@@ -560,13 +566,22 @@ pub(super) fn request_body_with(
         )
     })?;
     let mut headers = BTreeMap::new();
-    if let Some(resolution) = resolution
-        && let Some(variant) = selected_variant(resolution, &reasoning, effort)
-    {
+    let keep_written_budget;
+    if let Some(variant) = selected_variant(resolution, &reasoning, effort) {
+        // 用户改过这一档、又在档位表里写了预算：照写的发，厂商拒了照原文报（D211）。
+        // 默认生成的档仍然由内核按「上限−1024」收。
+        keep_written_budget = resolution.effort_table.source == Source::User
+            && crate::resolve::variant_is_edited(
+                &reasoning,
+                &resolution.effort_table,
+                &variant.name,
+            );
         merge_value(&mut body, &variant.body);
         headers.extend(variant.headers.clone());
+    } else {
+        keep_written_budget = false;
     }
-    enforce_kernel_fields(&mut body, &wire, output_config);
+    enforce_kernel_fields(&mut body, &wire, output_config, keep_written_budget);
     let has_output_config = body.get("output_config").is_some();
     let body = serde_json::to_vec(&body).map_err(|error| {
         ModelError::new(
@@ -586,16 +601,13 @@ pub(super) fn request_body_with(
 /// 解析出的模型上限，没有解析时按目录上限收（旧调用方）。
 fn request_limit(
     config: &DeepSeekConfig,
-    resolution: Option<&ModelResolution>,
+    resolution: &ModelResolution,
     explicit: Option<u32>,
 ) -> u32 {
-    let mut limit = explicit.unwrap_or(config.max_tokens);
-    if let Some(resolution) = resolution {
-        limit = limit.min(u32::try_from(resolution.max_tokens.value).unwrap_or(u32::MAX));
-    } else if let Some(cap) = crate::catalog::output_limit(&config.provider, &config.model) {
-        limit = limit.min(cap);
-    }
-    limit.max(1)
+    let limit = explicit.unwrap_or(config.max_tokens);
+    limit
+        .min(u32::try_from(resolution.max_tokens.value).unwrap_or(u32::MAX))
+        .max(1)
 }
 
 /// 选中那一档的请求体/请求头。档名先从解析的档位里取，档位表里删掉这一档时取最近的。
@@ -634,11 +646,12 @@ fn selected_variant<'a>(
 }
 
 /// 内核字段最后落：max_tokens、thinking 的开关与预算、output_config.effort 由这一轮
-/// 解析决定；用户在档位表里写的预算不覆盖它。其他字段保留。
+/// 解析决定。用户改过的档里自己写了预算时保留它；默认生成的档仍由内核收。其他字段保留。
 fn enforce_kernel_fields(
     body: &mut Value,
     wire: &super::vendors::EffortWire,
     output_config: OutputConfigPolicy,
+    keep_written_budget: bool,
 ) {
     let Some(object) = body.as_object_mut() else {
         return;
@@ -662,7 +675,10 @@ fn enforce_kernel_fields(
                 *entry = serde_json::json!({});
             }
             entry["type"] = serde_json::json!("enabled");
-            entry["budget_tokens"] = serde_json::json!(budget_tokens);
+            if !keep_written_budget || entry.get("budget_tokens").and_then(Value::as_u64).is_none()
+            {
+                entry["budget_tokens"] = serde_json::json!(budget_tokens);
+            }
         }
     }
     let keep_output_config =
@@ -1016,9 +1032,9 @@ mod effort_wire_tests {
         assert_eq!(flash["max_tokens"], 256_000);
     }
 
-    /// 目录里没有这个模型（自定义连接）时不动装配时的输出上限。
+    /// 目录里没有这个模型（自定义连接）：按缺省输出上限 32k 收，不拿装配值当默认。
     #[test]
-    fn request_max_tokens_stay_when_catalog_has_no_model() {
+    fn unknown_model_uses_the_default_output_limit() {
         let custom = with_provider(
             "custom",
             "http://127.0.0.1:1",
@@ -1026,10 +1042,10 @@ mod effort_wire_tests {
             "low",
             Some(64_000),
         );
-        assert_eq!(custom["max_tokens"], 64_000, "目录没有该模型时不改请求上限");
+        assert_eq!(custom["max_tokens"], 32_000, "目录没有该模型时按缺省 32k");
         let default_limit =
             with_provider("custom", "http://127.0.0.1:1", "private-model", "low", None);
-        assert_eq!(default_limit["max_tokens"], 256_000);
+        assert_eq!(default_limit["max_tokens"], 32_000);
     }
 
     #[test]

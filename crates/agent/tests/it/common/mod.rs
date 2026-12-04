@@ -685,6 +685,20 @@ pub fn isolated_config(data_dir: &std::path::Path) -> agent::AgentConfig {
     }
 }
 
+/// 测试的固定解析：按目录 + 装配窗口；给走 `Agent::open`（模型在内部构造）的用例注入。
+pub fn fixed_catalog_resolver(config: &model::DeepSeekConfig) -> model::resolve::ModelResolver {
+    let catalog = model::catalog::snapshot();
+    let mut resolution = model::resolve::resolve(
+        &catalog,
+        &config.provider,
+        &config.model,
+        &Default::default(),
+    )
+    .resolution;
+    resolution.context_window.value = config.context_window;
+    std::sync::Arc::new(move |_model: &str| resolution.clone())
+}
+
 pub async fn setup_agent(
     base_url: &str,
     tools: tools::ToolSet,
@@ -701,8 +715,11 @@ pub async fn setup_agent(
     let agent = agent::Agent::create(
         isolated_config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(model_config(base_url), test_credential())
-                .unwrap(),
+            model: model::DeepSeek::with_catalog_resolution(
+                model_config(base_url),
+                test_credential(),
+            )
+            .unwrap(),
             tools,
             store,
         },
@@ -727,7 +744,7 @@ pub async fn setup_agent_with_model(
     let cwd = tempfile::tempdir().unwrap();
     let store = session::SessionStore::create(data_dir.path(), cwd.path()).unwrap();
     let id = store.id().clone();
-    let model = model::DeepSeek::with_credentials(
+    let model = model::DeepSeek::with_catalog_resolution(
         model::DeepSeekConfig {
             provider: "deepseek".to_owned(),
             base_url: base_url.to_owned(),
@@ -771,8 +788,11 @@ pub async fn setup_agent_custom(
     let agent = agent::Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(model_config(base_url), test_credential())
-                .unwrap(),
+            model: model::DeepSeek::with_catalog_resolution(
+                model_config(base_url),
+                test_credential(),
+            )
+            .unwrap(),
             tools,
             store,
         },
@@ -799,8 +819,11 @@ pub async fn setup_agent_with_roots(
     let agent = agent::Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(model_config(base_url), test_credential())
-                .unwrap(),
+            model: model::DeepSeek::with_catalog_resolution(
+                model_config(base_url),
+                test_credential(),
+            )
+            .unwrap(),
             tools,
             store,
         },

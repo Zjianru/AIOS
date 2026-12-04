@@ -63,7 +63,7 @@ async fn setup_agent(base_url: &str) -> TestAgent {
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 config_model,
                 crate::common::test_credential(),
             )

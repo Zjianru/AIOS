@@ -82,15 +82,10 @@ pub fn usage_cost_usd(usage: &Usage, price: &EffectivePrice) -> Option<f64> {
 }
 
 /// 这一轮实际会发的档（T012 F2：服务算好给页面，页面不另抄档位表）。
-pub fn actual_effort_of(
-    connection: &credentials::ConnectionInfo,
-    selection: &session::ModelSelection,
-) -> String {
-    model::actual_effort(
-        &connection.endpoint,
-        &selection.model,
-        &model::Effort::new(selection.effort_wanted.clone()),
-    )
+///
+/// 读的是每轮那同一份解析结果；不按连接地址另推厂商、另解析一遍。
+pub fn actual_effort_of(reasoning: &model::resolve::ReasoningValue, effort_wanted: &str) -> String {
+    model::actual_effort_for(reasoning, &model::Effort::new(effort_wanted))
 }
 
 /// 会话合计（status 的统计字段；规格见 DSH StatsPills/ContextMeter 与 spec 故事 4）。

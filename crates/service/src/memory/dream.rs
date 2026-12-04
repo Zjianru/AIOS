@@ -145,8 +145,11 @@ type DreamModel = (
 /// 做梦想用的运行时：库、根会话槽、模型选择、任务事实，都只借用不拥有。
 pub struct DreamRuntime {
     data_dir: PathBuf,
+    identity: Option<PathBuf>,
     cwd: PathBuf,
     memory: Arc<MemoryRuntime>,
+    /// 和根宿主同一份每轮解析缓存：做梦也读用户改过的模型设置。
+    model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
     /// 根会话槽只弱持有：做梦任务不能因为自己还活着就把根会话写锁留着。
     inner: std::sync::Weak<tokio::sync::Mutex<Option<ServiceHost>>>,
     selection: Arc<Mutex<Option<session::ModelSelection>>>,
@@ -168,8 +171,10 @@ impl DreamRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         data_dir: &Path,
+        identity: Option<PathBuf>,
         cwd: &Path,
         memory: Arc<MemoryRuntime>,
+        model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
         inner: Arc<tokio::sync::Mutex<Option<ServiceHost>>>,
         selection: Arc<Mutex<Option<session::ModelSelection>>>,
         model_factory: Option<ModelFactory>,
@@ -179,8 +184,10 @@ impl DreamRuntime {
     ) -> Self {
         Self {
             data_dir: data_dir.to_path_buf(),
+            identity,
             cwd: cwd.to_path_buf(),
             memory,
+            model_settings,
             inner: std::sync::Arc::downgrade(&inner),
             selection,
             model_factory,
@@ -589,12 +596,24 @@ impl DreamRuntime {
         let Some(credentials) = credentials else {
             return Err("没有可用的凭证".to_owned());
         };
+        let connection = self
+            .selection
+            .lock()
+            .expect("selection 锁被毒化")
+            .as_ref()
+            .map(|selection| selection.connection.clone())
+            .unwrap_or_else(|| "deepseek".to_owned());
         let config = agent::AgentConfig {
             instruction_roots: Vec::new(),
             skill_roots: Vec::new(),
             bundled_skills: Vec::new(),
             memory_context: None,
             pre_compaction: None,
+            model_resolver: Some(self.model_settings.resolver(
+                &self.data_dir,
+                self.identity.as_deref(),
+                &connection,
+            )),
             ..agent::AgentConfig::default()
         };
         let invalid_exhausted = Arc::new(AtomicBool::new(false));

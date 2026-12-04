@@ -33,7 +33,7 @@ async fn begin_turn_takes_the_window_from_resolution() {
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(model, test_credential()).unwrap(),
+            model: model::DeepSeek::with_catalog_resolution(model, test_credential()).unwrap(),
             tools: ToolSet::empty(),
             store,
         },

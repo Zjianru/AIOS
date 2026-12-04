@@ -41,7 +41,7 @@ async fn setup(
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config,
                 crate::common::test_credential(),
             )
@@ -97,7 +97,7 @@ async fn setup_with_model(
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config,
                 crate::common::test_credential(),
             )

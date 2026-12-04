@@ -120,13 +120,15 @@ async fn 学_400_后本轮立即按最低非关档重发且下一轮直接最低
         .mount(&server)
         .await;
     let source = Arc::new(RecordingSource::default());
-    let deepseek = DeepSeek::with_credentials(
+    let deepseek = DeepSeek::with_catalog_resolution(
         config(&server.uri()),
         Arc::clone(&source) as Arc<dyn CredentialSource>,
     )
     .expect("构造");
 
     // 第一轮：想要的档是 none（默认 config 是 high；这里显式用 none 模拟「用户选了不思考」）。
+    let config = deepseek.config().clone();
+    crate::common::start_with_catalog_resolution(&deepseek, &config.provider, &config.model);
     let off = deepseek.with_effort(model::Effort::new("none"));
     drain(&off).await.expect("400 后本轮应按最低非关档重发成功");
     // T012.6 P2：日志侧 effort_state 的 actual 与实际重发的档一致（不是旧 actual）。
@@ -192,11 +194,13 @@ async fn 双头被拒后各试一次并记住通过的头() {
         .mount(&server)
         .await;
     let source = Arc::new(RecordingSource::default());
-    let deepseek = DeepSeek::with_credentials(
+    let deepseek = DeepSeek::with_catalog_resolution(
         config(&server.uri()),
         Arc::clone(&source) as Arc<dyn CredentialSource>,
     )
     .expect("构造");
+    let resolved = deepseek.config().clone();
+    crate::common::start_with_catalog_resolution(&deepseek, &resolved.provider, &resolved.model);
 
     drain(&deepseek).await.expect("单头轮换后本轮应成功");
     assert_eq!(

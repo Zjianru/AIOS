@@ -9,6 +9,7 @@
 
 use chrono::{Datelike, Local, TimeZone};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tools::{Tool, ToolCall, ToolCondition, ToolContext, ToolFailure, ToolFuture, ToolResult};
@@ -56,16 +57,23 @@ pub struct QueryTool {
     data_dir: PathBuf,
     /// Keyring 的钥匙文件位置；None = 用数据目录里的配置/默认位置。
     identity: Option<PathBuf>,
+    /// 根宿主那一份模型设置缓存；读面和每轮解析共用，计数才对得上。
+    model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
     /// 这个装配实际开出的 Kind 工具名单；product 的「能做」逐行跟它走。
     tool_names: Vec<String>,
     parameters: Value,
 }
 
 impl QueryTool {
-    pub fn new(data_dir: impl Into<PathBuf>, identity: Option<PathBuf>) -> Self {
+    pub fn new(
+        data_dir: impl Into<PathBuf>,
+        identity: Option<PathBuf>,
+        model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
+    ) -> Self {
         Self {
             data_dir: data_dir.into(),
             identity,
+            model_settings,
             tool_names: crate::root::KIND_TOOLS
                 .iter()
                 .map(|name| (*name).to_owned())
@@ -521,7 +529,6 @@ impl QueryTool {
     fn models(&self) -> Result<Value, ToolFailure> {
         let view = self.keyring()?.view();
         let disabled = crate::disabled::table(&self.data_dir);
-        let cache = crate::model_settings_cache::ModelSettingsCache::new();
         let rows: Vec<Value> = view
             .connections
             .iter()
@@ -543,7 +550,7 @@ impl QueryTool {
                         .models
                         .as_deref()
                         .and_then(|rows| rows.iter().find(|row| row.id == info.id));
-                    let resolution = cache.resolve_with_row(
+                    let resolution = self.model_settings.resolve_with_row(
                         &connection.id,
                         &provider,
                         &info.id,
@@ -1186,7 +1193,11 @@ mod tests {
         .unwrap();
         assert_eq!(page.wait.len(), 1, "页面会合并日历暂停项");
 
-        let tool = QueryTool::new(data.path(), None);
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
         let context = ToolContext::with_session(
             data.path(),
             Arc::new(tools::ToolSessionState::new(data.path(), "test")),
@@ -1331,7 +1342,11 @@ mod tests {
             )
             .unwrap();
 
-        let tool = QueryTool::new(data.path(), None);
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
         let context = ToolContext::with_session(
             data.path(),
             Arc::new(tools::ToolSessionState::new(data.path(), "test")),
@@ -1387,7 +1402,11 @@ mod tests {
                 1_000,
             )
             .unwrap();
-        let tool = QueryTool::new(data.path(), None);
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
         let list = tool.flow(None).unwrap();
         let rows = list["flows"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
@@ -1441,7 +1460,11 @@ mod tests {
                 1_000,
             )
             .unwrap();
-        let tool = QueryTool::new(data.path(), None);
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
         let list = tool.team(None).unwrap();
         let rows = list["people"].as_array().unwrap();
         assert_eq!(rows.len(), 1);

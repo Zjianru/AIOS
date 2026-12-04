@@ -3,18 +3,8 @@
 //! 类型（effort / budget_tokens / toggle）和档位由每轮解析按目录给出，这里不再按地址或
 //! 模型名猜；适配器只做预算上限和字段形态。
 
-use crate::resolve::{self, ModelOverrides, ReasoningKind, ReasoningValue};
+use crate::resolve::{ReasoningKind, ReasoningValue};
 use crate::{Effort, budget_of, fit_effort};
-
-/// 这个连接的模型这一轮按目录（借来的、缺省值）是什么推理类型和档。
-///
-/// 解析器没有注入时的退路：直接调用同一个解析函数，结果和 begin_turn 一致。
-pub(crate) fn reasoning_for(provider: &str, model: &str) -> ReasoningValue {
-    let catalog = crate::catalog::global().unwrap_or_else(crate::catalog::snapshot);
-    resolve::resolve(&catalog, provider, model, &ModelOverrides::default())
-        .resolution
-        .reasoning
-}
 
 /// 序列化时 thinking 的形态（构造请求体用）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +59,8 @@ pub(crate) fn wire_effort(
     }
 }
 
-/// 这一轮实际会发的档（用于日志；与 wire_effort 的选择一致）。
-pub(crate) fn actual_effort_for(reasoning: &ReasoningValue, effort: &Effort) -> String {
+/// 这一轮实际会发的档（用于日志和读面；与 wire_effort 的选择一致）。
+pub fn actual_effort_for(reasoning: &ReasoningValue, effort: &Effort) -> String {
     if effort.is_off() {
         return "none".to_owned();
     }
@@ -82,18 +72,15 @@ pub(crate) fn lowest_non_off_effort(reasoning: &ReasoningValue) -> String {
     fit_effort("low", &reasoning.efforts)
 }
 
-/// 按连接地址推断厂商，再用目录算实际档（服务读面/日志用；解析器不在这里）。
-pub fn actual_effort(base_url: &str, model: &str, effort: &Effort) -> String {
-    let provider = crate::catalog::provider_id_for_endpoint(base_url);
-    actual_effort_for(&reasoning_for(&provider, model), effort)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn reasoning(provider: &str, model: &str) -> ReasoningValue {
-        reasoning_for(provider, model)
+        let catalog = crate::catalog::global().unwrap_or_else(crate::catalog::snapshot);
+        crate::resolve::resolve(&catalog, provider, model, &Default::default())
+            .resolution
+            .reasoning
     }
 
     #[test]
@@ -126,22 +113,17 @@ mod tests {
     }
 
     #[test]
-    fn off_stays_off_until_a_refusal_is_learned() {
-        assert_eq!(
-            actual_effort(
-                "https://api.minimax.cn/anthropic",
-                "MiniMax-M3.1-Flash",
-                &Effort::new("none"),
-            ),
-            "none"
-        );
-        assert_eq!(
-            actual_effort(
-                "https://api.deepseek.com/anthropic",
-                "deepseek-flash",
-                &Effort::new("high"),
-            ),
-            "high"
-        );
+    fn off_stays_off_and_the_closest_level_is_the_actual_one() {
+        let minimax = reasoning("minimax", "MiniMax-M3.1-Flash");
+        assert_eq!(actual_effort_for(&minimax, &Effort::new("none")), "none");
+        let deepseek = reasoning("deepseek", "deepseek-flash");
+        assert_eq!(actual_effort_for(&deepseek, &Effort::new("high")), "high");
+        // 用户把档位改成 low/max 后，high 的实际档是 max（同一份解析）。
+        let narrowed = ReasoningValue {
+            kind: ReasoningKind::Effort,
+            efforts: vec!["low".to_owned(), "max".to_owned()],
+            source: crate::resolve::Source::User,
+        };
+        assert_eq!(actual_effort_for(&narrowed, &Effort::new("high")), "max");
     }
 }

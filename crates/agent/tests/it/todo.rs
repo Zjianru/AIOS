@@ -103,7 +103,7 @@ async fn resume_restores_todo_list_and_replacement_wins() {
         id.clone(),
         isolated_config(data_dir.path()),
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 crate::common::test_credential(),
             )
@@ -178,7 +178,7 @@ async fn single_active_policy_from_config_rejects_two_active() {
     let agent = Agent::create(
         config,
         agent::Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 crate::common::test_credential(),
             )

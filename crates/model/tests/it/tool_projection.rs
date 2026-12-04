@@ -73,6 +73,8 @@ fn config(uri: &str, model_name: &str, tool_update: Option<ToolUpdate>) -> DeepS
 }
 
 async fn run(deepseek: &DeepSeek, messages: &[Message], tools: &ToolRequest) {
+    let config = deepseek.config().clone();
+    crate::common::start_with_catalog_resolution(deepseek, &config.provider, &config.model);
     let mut stream = deepseek
         .stream(messages, tools, &cancel())
         .await
@@ -111,7 +113,7 @@ async fn undeclared_route_sends_the_complete_tool_table_without_updates() {
         .respond_with(sse(FINAL_TEXT_SSE.to_owned()))
         .mount(&server)
         .await;
-    let deepseek = DeepSeek::with_credentials(
+    let deepseek = DeepSeek::with_catalog_resolution(
         config(&server.uri(), "mystery-model", None),
         test_credential(),
     )
@@ -162,7 +164,7 @@ async fn addition_only_route_defers_loaded_tools_and_keeps_the_prefix() {
         .respond_with(sse(FINAL_TEXT_SSE.to_owned()))
         .mount(&server)
         .await;
-    let deepseek = DeepSeek::with_credentials(
+    let deepseek = DeepSeek::with_catalog_resolution(
         config(
             &server.uri(),
             "deepseek-flash",

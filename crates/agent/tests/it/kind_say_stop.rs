@@ -75,7 +75,7 @@ async fn successful_kind_say_ends_the_turn_without_another_model_call() {
     let agent = Agent::create(
         isolated_config(data.path()),
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )

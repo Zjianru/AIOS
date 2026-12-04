@@ -82,7 +82,7 @@ async fn resume(server: &MockServer, data_dir: &std::path::Path, id: &SessionId)
         skill_roots: vec![data_dir.join("skills-home")],
         ..AgentConfig::default()
     };
-    let model = DeepSeek::with_credentials(
+    let model = DeepSeek::with_catalog_resolution(
         DeepSeekConfig {
             provider: "deepseek".to_owned(),
             base_url: server.uri(),
@@ -119,7 +119,7 @@ async fn setup(server: &MockServer) -> (Agent, tempfile::TempDir, SessionId) {
         skill_roots: vec![data_dir.path().join("skills-home")],
         ..AgentConfig::default()
     };
-    let model = DeepSeek::with_credentials(
+    let model = DeepSeek::with_catalog_resolution(
         DeepSeekConfig {
             provider: "deepseek".to_owned(),
             base_url: server.uri(),

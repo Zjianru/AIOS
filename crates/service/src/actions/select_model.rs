@@ -110,7 +110,7 @@ impl ActionKind for SelectModelAction {
             .iter()
             .find(|connection| connection.id == connection_id)
             .ok_or_else(|| format!("找不到连接 {connection_id}"))?;
-        let models = crate::models::selectable_models(&self.data_dir, connection);
+        let models = crate::models::selectable_models_raw(&self.data_dir, connection);
         if !models.iter().any(|info| info.id == parts.model) {
             return Err(format!("这个连接里没有模型 {}", parts.model));
         }
@@ -122,7 +122,7 @@ impl ActionKind for SelectModelAction {
                 .find(|connection| connection.id == current.connection)
                 .map(|connection| {
                     self.display_name(
-                        &crate::models::selectable_models(&self.data_dir, connection),
+                        &crate::models::selectable_models_raw(&self.data_dir, connection),
                         &current.model,
                     )
                 })
@@ -180,7 +180,7 @@ impl ActionKind for SelectModelAction {
                         .iter()
                         .find(|connection| connection.id == response.connection)?;
                     Some(self.display_name(
-                        &crate::models::selectable_models(&self.data_dir, connection),
+                        &crate::models::selectable_models_raw(&self.data_dir, connection),
                         &response.model,
                     ))
                 })

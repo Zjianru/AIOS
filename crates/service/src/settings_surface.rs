@@ -129,6 +129,7 @@ impl RootHost {
             &self.options.data_dir,
             &view.connections,
             &disabled.models,
+            &self.model_settings,
         );
         let mut resolved_models = Vec::new();
         for connection in &view.connections {
@@ -287,14 +288,16 @@ impl RootHost {
         );
         let selected = if set_selection {
             let model = crate::models::primary_model(&self.options.data_dir, &connection);
-            let provider = model::catalog::provider_id_for_connection(
-                &connection.preset,
-                &connection.endpoint,
+            // 新会话的档按模型自己的默认档，不是写死的 high；和读面同一份解析。
+            let resolution = self.model_settings.resolve_from_keyring(
+                &self.options.data_dir,
+                self.options.identity.as_deref(),
+                &connection.id,
+                &model,
             );
             self.remember_selection(&session::ModelSelection {
                 connection: connection.id.clone(),
-                // 新会话的档按模型自己的默认档，不是写死的 high。
-                effort_wanted: model::default_effort_for(&provider, &connection.endpoint, &model),
+                effort_wanted: model::default_effort(&resolution.reasoning.efforts),
                 model,
             })
         } else {
@@ -668,7 +671,12 @@ impl RootHost {
                         row.connection
                     )));
                 };
-                if !crate::models::supports_images(&self.options.data_dir, connection, &row.model) {
+                if !crate::models::supports_images(
+                    &self.options.data_dir,
+                    connection,
+                    &row.model,
+                    &self.model_settings,
+                ) {
                     return Err(ServiceError::SettingsInvalid(format!(
                         "这个模型看不了图，不能填进看图链：{}/{}",
                         row.connection, row.model

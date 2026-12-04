@@ -54,12 +54,17 @@ async fn agent_turn_records_run_and_turn_in_keyring() {
         })
         .expect("save connection");
 
+    let model = model_config(&server.uri());
+    let resolver = crate::common::fixed_catalog_resolver(&model);
     let agent = Agent::open(AgentOpenOptions {
         data_dir: data_dir.path().to_path_buf(),
         cwd: cwd.path().to_path_buf(),
         resume: None,
-        model: model_config(&server.uri()),
-        config: isolated_config(data_dir.path()),
+        model,
+        config: agent::AgentConfig {
+            model_resolver: Some(resolver),
+            ..isolated_config(data_dir.path())
+        },
         credentials: Some(Arc::new(KeyringSource {
             keyring: Arc::clone(&keyring),
         })),

@@ -54,7 +54,11 @@ async fn aios_query_calendar_returns_appointments_and_runs() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path();
     let (_store, appointment) = create_appointment(data, "读日历");
-    let tool = service::aios_query::QueryTool::new(data.to_path_buf(), None);
+    let tool = service::aios_query::QueryTool::new(
+        data.to_path_buf(),
+        None,
+        std::sync::Arc::new(service::model_settings_cache::ModelSettingsCache::new()),
+    );
     let result = tool
         .execute(
             ToolCall {

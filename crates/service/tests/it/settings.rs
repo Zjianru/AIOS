@@ -2850,10 +2850,14 @@ async fn 保存新连接拉一次厂商列表并写检查结果和默认模型()
         "MiniMax-M3.1-Flash",
         "默认模型取列表里第一个没下线的"
     );
-    let selectable: Vec<String> = service::models::selectable_models(dir.path(), &connection)
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
+    let selectable: Vec<String> = service::models::selectable_models(
+        dir.path(),
+        &connection,
+        &service::model_settings_cache::ModelSettingsCache::new(),
+    )
+    .into_iter()
+    .map(|row| row.id)
+    .collect();
     assert_eq!(
         selectable,
         vec!["MiniMax-M3.1-Flash", "MiniMax-M3"],
@@ -2888,9 +2892,13 @@ async fn 厂商列表里下线的排前面也不当默认() {
     .expect("save");
     let connection = connection_of(&host, "deprecated-first").await;
     assert_eq!(
-        service::models::selectable_models(dir.path(), &connection)
-            .first()
-            .map(|row| row.id.as_str()),
+        service::models::selectable_models(
+            dir.path(),
+            &connection,
+            &service::model_settings_cache::ModelSettingsCache::new(),
+        )
+        .first()
+        .map(|row| row.id.as_str()),
         Some("MiniMax-M3.1-Flash"),
         "已下线的不进可选列表"
     );
@@ -3313,7 +3321,11 @@ async fn 可选列表用目录里的显示名() {
     .await
     .expect("save");
     let connection = connection_of(&host, "named").await;
-    let selectable = service::models::selectable_models(dir.path(), &connection);
+    let selectable = service::models::selectable_models(
+        dir.path(),
+        &connection,
+        &service::model_settings_cache::ModelSettingsCache::new(),
+    );
     assert_eq!(
         selectable.first().map(|row| row.name.as_str()),
         Some("DeepSeek V4.1 Flash 1017"),
@@ -3372,10 +3384,14 @@ async fn listed_去掉目录标了下线的模型() {
         "listed 只留目录没标下线的；厂商顺序和目录没收录的照旧"
     );
     let connection = connection_of(&host, "listed-filtered").await;
-    let selectable: Vec<String> = service::models::selectable_models(dir.path(), &connection)
-        .into_iter()
-        .map(|row| row.id)
-        .collect();
+    let selectable: Vec<String> = service::models::selectable_models(
+        dir.path(),
+        &connection,
+        &service::model_settings_cache::ModelSettingsCache::new(),
+    )
+    .into_iter()
+    .map(|row| row.id)
+    .collect();
     assert_eq!(listed, selectable, "listed 和默认模型那一路共用同一份过滤");
 }
 

@@ -742,6 +742,7 @@ impl TaskRuntime {
 
     pub(crate) fn new(
         options: &RootSessionOptions,
+        model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
         selection: Arc<Mutex<Option<session::ModelSelection>>>,
         inner: Weak<tokio::sync::Mutex<Option<ServiceHost>>>,
         calendar_events: Option<broadcast::Sender<ServiceEvent>>,
@@ -763,7 +764,7 @@ impl TaskRuntime {
             data_dir: options.data_dir.clone(),
             store: Arc::new(store),
             options: options.clone(),
-            model_settings: Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+            model_settings,
             selection,
             inner,
             notify: Arc::new(tokio::sync::Notify::new()),
@@ -1279,8 +1280,15 @@ impl TaskRuntime {
             &self.data_dir,
             self.options.identity.as_deref(),
             &selection,
+            &self.model_settings,
         )
         .unwrap_or(0);
+        let resolution = self.model_settings.resolve_from_keyring(
+            &self.data_dir,
+            self.options.identity.as_deref(),
+            &selection.connection,
+            &selection.model,
+        );
         let context_used = Self::context_used_of(&all);
         let stats = match credentials::Keyring::open_read_only(
             self.data_dir.clone(),
@@ -1298,12 +1306,8 @@ impl TaskRuntime {
                     context_used,
                     context_window,
                 );
-                stats.effort_actual = view
-                    .connections
-                    .iter()
-                    .find(|connection| connection.id == selection.connection)
-                    .map(|connection| crate::stats::actual_effort_of(connection, &selection))
-                    .unwrap_or_else(|| selection.effort_wanted.clone());
+                stats.effort_actual =
+                    crate::stats::actual_effort_of(&resolution.reasoning, &selection.effort_wanted);
                 stats
             }
             None => crate::stats::SessionStats {
@@ -1658,6 +1662,7 @@ impl TaskRuntime {
                             &self.data_dir,
                             &connection,
                             &task.model.model,
+                            &self.model_settings,
                         )
                     })
                 },
@@ -1856,6 +1861,7 @@ impl TaskRuntime {
             &self.running_request_times(),
             self.exec_seats.load(Ordering::SeqCst) as u64,
             kind_events,
+            &self.model_settings,
         )
     }
 
@@ -4459,9 +4465,10 @@ impl TaskRuntime {
         extra_tools.extend(
             crate::vision_tools::VisionTools::new(
                 self.data_dir.clone(),
-                Arc::new(crate::vision_runtime::VisionRuntime::new(
+                Arc::new(crate::vision_runtime::VisionRuntime::with_model_settings(
                     self.data_dir.clone(),
                     self.options.identity.clone(),
+                    Arc::clone(&self.model_settings),
                 )),
                 Arc::new(crate::vision_tools::SystemScreenPermission),
             )
@@ -6771,8 +6778,14 @@ mod trigger_tool_tests {
             web_listen: None,
             task_runtime: None,
         };
-        let runtime =
-            TaskRuntime::new(&options, Arc::new(Mutex::new(None)), Weak::new(), None).unwrap();
+        let runtime = TaskRuntime::new(
+            &options,
+            Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+            Arc::new(Mutex::new(None)),
+            Weak::new(),
+            None,
+        )
+        .unwrap();
         (directory, Arc::new(runtime))
     }
 

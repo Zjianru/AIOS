@@ -190,8 +190,14 @@ mod tests {
             web_listen: None,
             task_runtime: None,
         };
-        let runtime =
-            TaskRuntime::new(&options, Arc::new(Mutex::new(None)), Weak::new(), None).unwrap();
+        let runtime = TaskRuntime::new(
+            &options,
+            Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+            Arc::new(Mutex::new(None)),
+            Weak::new(),
+            None,
+        )
+        .unwrap();
         (directory, Arc::new(runtime), projects)
     }
 

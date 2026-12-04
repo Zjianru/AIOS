@@ -468,16 +468,24 @@ fn model_with_keyring(
         })?;
     let mut resolved_common = common.clone();
     resolved_common.effort = Some(effort);
-    let (mut deepseek_config, agent_config) =
+    let (mut deepseek_config, mut agent_config) =
         config_from_args(&resolved_common, connection.endpoint.clone())?;
+    let model_settings =
+        std::sync::Arc::new(service::model_settings_cache::ModelSettingsCache::new());
+    agent_config.model_resolver =
+        Some(model_settings.resolver(data_dir, common.identity.as_deref(), &connection.id));
     deepseek_config.model = model;
     deepseek_config.provider =
         model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);
     // 路由能力跟着模型信息走（厂商声明优先，其次目录写死的 deepseek-flash）。
     deepseek_config.tool_update =
         service::models::tool_update_for(data_dir, &connection, &deepseek_config.model);
-    deepseek_config.supports_images =
-        service::models::supports_images(data_dir, &connection, &deepseek_config.model);
+    deepseek_config.supports_images = service::models::supports_images(
+        data_dir,
+        &connection,
+        &deepseek_config.model,
+        &model_settings,
+    );
     let source = KeyringCredentialSource {
         keyring,
         connection: connection.id.clone(),

@@ -51,7 +51,7 @@ async fn request_body_with(session_events: Vec<EventKind>) -> String {
         id,
         isolated_config(data.path()),
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )

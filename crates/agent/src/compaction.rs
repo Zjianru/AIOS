@@ -1215,7 +1215,7 @@ mod tests {
         let cwd = tempfile::tempdir().unwrap();
         let store = session::SessionStore::create(data.path(), cwd.path()).unwrap();
         let (events, _receiver) = broadcast::channel(16);
-        let model = model::DeepSeek::with_credentials(
+        let model = model::DeepSeek::with_catalog_resolution(
             model::DeepSeekConfig {
                 provider: "deepseek".to_owned(),
                 base_url: "http://127.0.0.1:1".to_owned(),

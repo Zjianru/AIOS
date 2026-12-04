@@ -74,10 +74,14 @@ impl RootHost {
             },
         };
         let mut stats = stats;
-        stats.effort_actual = connection
-            .as_ref()
-            .map(|connection| stats::actual_effort_of(connection, &current))
-            .unwrap_or_else(|| current.effort_wanted.clone());
+        let resolution = self.model_settings.resolve_from_keyring(
+            &self.options.data_dir,
+            self.options.identity.as_deref(),
+            &current.connection,
+            &current.model,
+        );
+        stats.effort_actual =
+            stats::actual_effort_of(&resolution.reasoning, &current.effort_wanted);
         Ok(StatusResponse {
             object,
             running,

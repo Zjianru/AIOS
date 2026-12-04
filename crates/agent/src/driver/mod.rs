@@ -1111,6 +1111,18 @@ impl Inner {
         self.model.begin_turn();
     }
 
+    /// 下一步请求前重读设置解析；换模型/换档仍等下一轮（D26）。
+    pub(crate) fn refresh_step_resolution(&self) {
+        let Some(resolver) = self.model_resolver.as_ref() else {
+            return;
+        };
+        let resolution = resolver(&self.model.current_model());
+        self.model.refresh_step_resolution(resolution.clone());
+        if let Ok(mut current) = self.turn_resolution.lock() {
+            *current = Some(resolution);
+        }
+    }
+
     /// 本轮冻结的解析；输出上限按它算（没有注入解析时为空）。
     pub(crate) fn turn_resolution(&self) -> Option<model::resolve::ModelResolution> {
         self.turn_resolution

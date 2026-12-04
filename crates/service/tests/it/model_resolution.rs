@@ -292,23 +292,33 @@ async fn kind_window_and_compact_point_come_from_resolution() {
     assert_eq!(row["resolution"]["contextWindow"]["source"], "borrowed");
 
     // Kind 读面（aios_query models）和设置读面同一份：逐字段 JSON 相等。
-    let tool =
-        service::aios_query::QueryTool::new(dir.path(), Some(dir.path().join("identity.txt")));
+    let cache = Arc::new(service::model_settings_cache::ModelSettingsCache::new());
+    let tool = service::aios_query::QueryTool::new(
+        dir.path(),
+        Some(dir.path().join("identity.txt")),
+        Arc::clone(&cache),
+    );
     let context = ToolContext::with_session(
         dir.path(),
         Arc::new(ToolSessionState::new(dir.path(), "resolution")),
     );
-    let result = tool
-        .execute(
-            ToolCall {
-                id: "call-models".to_owned(),
-                name: "aios_query".to_owned(),
-                arguments: serde_json::json!({"topic": "models"}).to_string(),
-            },
-            &context,
-        )
-        .await;
+    let call = ToolCall {
+        id: "call-models".to_owned(),
+        name: "aios_query".to_owned(),
+        arguments: serde_json::json!({"topic": "models"}).to_string(),
+    };
+    let result = tool.execute(call.clone(), &context).await;
     assert!(!result.is_error, "{}", result.content);
+    // 再读一次：走的是注入的同一份缓存，没有另建一份从头解析。
+    let again = tool.execute(call, &context).await;
+    assert!(!again.is_error, "{}", again.content);
+    let stats = cache.stats();
+    assert!(stats.reused >= 1, "第二次读同一模型要复用：{stats:?}");
+    assert_eq!(
+        stats.reads,
+        stats.resolved + stats.reused,
+        "每次读只落 resolved 或 reused 之一：{stats:?}"
+    );
     let query: serde_json::Value = serde_json::from_str(&result.content).expect("query json");
     let kind_row = query["connections"]
         .as_array()

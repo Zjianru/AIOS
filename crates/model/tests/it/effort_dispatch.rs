@@ -193,7 +193,7 @@ async fn effort_budget_and_toggle_send_their_own_fields() {
         .await;
 
     let effort_model =
-        DeepSeek::with_credentials(config(&server.uri(), "model-a"), test_credential())
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-a"), test_credential())
             .expect("构造");
     effort_model.set_turn_resolution(Some(reasoning(
         ReasoningKind::Effort,
@@ -204,7 +204,7 @@ async fn effort_budget_and_toggle_send_their_own_fields() {
     drain(&effort_model).await.expect("effort 请求");
 
     let budget_model =
-        DeepSeek::with_credentials(config(&server.uri(), "model-b"), test_credential())
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-b"), test_credential())
             .expect("构造");
     budget_model.set_turn_resolution(Some(reasoning(
         ReasoningKind::BudgetTokens,
@@ -215,7 +215,7 @@ async fn effort_budget_and_toggle_send_their_own_fields() {
     drain(&budget_model).await.expect("budget 请求");
 
     let toggle_model =
-        DeepSeek::with_credentials(config(&server.uri(), "model-c"), test_credential())
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-c"), test_credential())
             .expect("构造");
     toggle_model.set_turn_resolution(Some(reasoning(ReasoningKind::Toggle, &[], toggle_table())));
     toggle_model.begin_turn();
@@ -237,7 +237,7 @@ async fn effort_budget_and_toggle_send_their_own_fields() {
 async fn catalog_type_beats_a_model_name_that_says_otherwise() {
     let server = MockServer::start().await;
     mount(&server, vec![ok()]).await;
-    let deepseek = DeepSeek::with_credentials(
+    let deepseek = DeepSeek::with_catalog_resolution(
         config(&server.uri(), "MiniMax-M3.1-Flash"),
         test_credential(),
     )
@@ -280,8 +280,9 @@ async fn a_refused_output_config_is_dropped_once_and_remembered_per_connection()
     };
     model::request_log::set_log_sink(Some(sink));
 
-    let deepseek = DeepSeek::with_credentials(config(&server.uri(), "model-a"), test_credential())
-        .expect("构造");
+    let deepseek =
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-a"), test_credential())
+            .expect("构造");
     deepseek.set_turn_resolution(Some(reasoning(
         ReasoningKind::Effort,
         &["low", "medium", "high", "max"],
@@ -343,8 +344,9 @@ async fn an_invalid_value_is_reported_as_is_and_sent_again_next_time() {
     };
     model::request_log::set_log_sink(Some(sink));
 
-    let deepseek = DeepSeek::with_credentials(config(&server.uri(), "model-a"), test_credential())
-        .expect("构造");
+    let deepseek =
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-a"), test_credential())
+            .expect("构造");
     deepseek.set_turn_resolution(Some(reasoning(
         ReasoningKind::Effort,
         &["low", "high", "max"],
@@ -390,8 +392,9 @@ async fn a_sixteen_k_output_limit_caps_the_max_budget() {
         value: 16_000,
         source: Source::User,
     };
-    let deepseek = DeepSeek::with_credentials(config(&server.uri(), "model-a"), test_credential())
-        .expect("构造");
+    let deepseek =
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-a"), test_credential())
+            .expect("构造");
     deepseek.set_turn_resolution(Some(resolution));
     deepseek.begin_turn();
     drain(&deepseek).await.expect("不 400");
@@ -405,6 +408,99 @@ async fn a_sixteen_k_output_limit_caps_the_max_budget() {
             < body["max_tokens"].as_u64().expect("max"),
         "预算小于 max_tokens：{body}"
     );
+}
+
+#[tokio::test]
+async fn a_user_written_budget_is_sent_as_written() {
+    let server = MockServer::start().await;
+    mount(&server, vec![ok()]).await;
+    let mut table = effort_table(&["low", "high", "max"]);
+    table
+        .iter_mut()
+        .find(|variant| variant.name == "high")
+        .expect("high")
+        .body["thinking"]["budget_tokens"] = json!(2_000);
+    let mut resolution = reasoning(ReasoningKind::Effort, &["low", "high", "max"], table);
+    resolution.effort_table.source = Source::User;
+    resolution.effort_table.edited = 1;
+    resolution.max_tokens = NumberValue {
+        value: 64_000,
+        source: Source::Catalog,
+    };
+
+    let deepseek =
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-a"), test_credential())
+            .expect("构造");
+    deepseek.set_turn_resolution(Some(resolution));
+    deepseek.begin_turn();
+    drain(&deepseek).await.expect("用户写的预算照发");
+
+    let requests = server.received_requests().await.expect("请求记录");
+    let body = body_of(&requests[0]);
+    assert_eq!(body["max_tokens"], 64_000);
+    assert_eq!(
+        thinking(&body),
+        Some(("enabled", Some(2_000))),
+        "用户档写的 2000 不被内核按 上限−1024 换掉：{body}"
+    );
+    assert_eq!(output_effort(&body), Some("high"));
+}
+
+#[tokio::test]
+async fn a_user_written_budget_over_the_limit_is_sent_and_the_vendor_400_is_reported_raw() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(SequenceResponder::new(vec![
+            bad(
+                400,
+                "thinking.budget_tokens: 100000 must be less than max_tokens",
+            ),
+            ok(),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut table = effort_table(&["low", "high", "max"]);
+    table
+        .iter_mut()
+        .find(|variant| variant.name == "high")
+        .expect("high")
+        .body["thinking"]["budget_tokens"] = json!(100_000);
+    let mut resolution = reasoning(ReasoningKind::Effort, &["low", "high", "max"], table);
+    resolution.effort_table.source = Source::User;
+    resolution.effort_table.edited = 1;
+    resolution.max_tokens = NumberValue {
+        value: 64_000,
+        source: Source::Catalog,
+    };
+
+    let deepseek =
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-a"), test_credential())
+            .expect("构造");
+    deepseek.set_turn_resolution(Some(resolution));
+    deepseek.begin_turn();
+    let error = drain(&deepseek)
+        .await
+        .expect_err("预算超过上限时厂商 400 照原文报");
+    assert!(
+        error.message.contains("thinking.budget_tokens: 100000"),
+        "厂商原文：{}",
+        error.message
+    );
+    deepseek.begin_turn();
+    drain(&deepseek).await.expect("下一次照发");
+
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 2, "400 不触发自动改预算重发");
+    for request in &requests {
+        let body = body_of(request);
+        assert_eq!(
+            thinking(&body),
+            Some(("enabled", Some(100_000))),
+            "用户写的超上限预算照发，不自动收：{body}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -431,8 +527,9 @@ async fn a_user_variant_is_layered_and_a_refused_user_field_stays() {
     let mut resolution = reasoning(ReasoningKind::Effort, &["low", "high", "max"], table);
     resolution.effort_table.source = Source::User;
 
-    let deepseek = DeepSeek::with_credentials(config(&server.uri(), "model-a"), test_credential())
-        .expect("构造");
+    let deepseek =
+        DeepSeek::with_catalog_resolution(config(&server.uri(), "model-a"), test_credential())
+            .expect("构造");
     deepseek.set_turn_resolution(Some(resolution));
     deepseek.begin_turn();
     let error = drain(&deepseek).await.expect_err("用户字段被拒要原文");

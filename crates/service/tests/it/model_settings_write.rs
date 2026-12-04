@@ -331,8 +331,11 @@ async fn write_read_restore_each_item_and_idempotent_request_id() {
     }));
 
     // Kind 读面（aios_query models）用同一句、同一份来源。
-    let tool =
-        service::aios_query::QueryTool::new(dir.path(), Some(dir.path().join("identity.txt")));
+    let tool = service::aios_query::QueryTool::new(
+        dir.path(),
+        Some(dir.path().join("identity.txt")),
+        std::sync::Arc::new(service::model_settings_cache::ModelSettingsCache::new()),
+    );
     let context = ToolContext::with_session(
         dir.path(),
         Arc::new(ToolSessionState::new(dir.path(), "settings-write")),
@@ -967,4 +970,44 @@ async fn a_touched_field_that_changed_after_open_is_reported_and_others_still_wr
     assert_eq!(duplicate.conflicts, saved.conflicts);
     assert_eq!(duplicate.resolution.max_tokens.value, 30_000);
     assert_eq!(duplicate.resolution.name.value, "新名字");
+}
+
+/// 换档回应里的「实际档」读的是每轮解析（用户改过的档位列表），不是目录/地址另算一份。
+#[tokio::test]
+async fn the_reported_actual_effort_reads_the_same_resolution_as_the_request() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    assert!(
+        matches!(host.info().root, service::RootState::Ok),
+        "{:?}",
+        host.info().root
+    );
+
+    let written = update(
+        &host,
+        "only-low-max",
+        &[("efforts", serde_json::json!(["low", "max"]))],
+    )
+    .await;
+    assert_eq!(written.applied, vec!["efforts"]);
+
+    let selected = match host
+        .dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+            connection: Some("custom".to_owned()),
+            model: Some("MiniMax-M3.1-Flash".to_owned()),
+            effort_wanted: Some("high".to_owned()),
+        }))
+        .await
+        .expect("选模型")
+    {
+        service::Response::SessionModelSelect(selected) => selected,
+        other => panic!("期望 SessionModelSelect，实际 {other:?}"),
+    };
+    assert_eq!(selected.effort_wanted, "high");
+    assert_eq!(
+        selected.effort_actual, "max",
+        "目录那五档里 high 会被照发；用户档位只有 low/max 时实际是 max"
+    );
 }

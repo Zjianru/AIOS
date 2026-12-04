@@ -12,7 +12,9 @@ use crate::protocol::{
     ContextUsage, HostInfo, HostLocation, PROTOCOL_VERSION, RootState, RootUnavailableKind,
     ServiceEvent,
 };
-use crate::root::{RootError, RootSessionOptions, open_root_session_with, session_model_selection};
+use crate::root::{
+    RootError, RootSessionOptions, open_root_session_with_settings, session_model_selection,
+};
 use crate::session_host::ServiceHost;
 use crate::vision_tools::ScreenPermissionProbe;
 
@@ -205,6 +207,7 @@ impl RootHost {
         options.projects = projects.clone();
         let task_runtime = match crate::executor::TaskRuntime::new(
             &options,
+            Arc::clone(&model_settings),
             Arc::clone(&selection),
             Arc::downgrade(&inner),
             Some(events.clone()),
@@ -222,8 +225,10 @@ impl RootHost {
         let dream = memory.as_ref().map(|memory| {
             Arc::new(crate::memory::DreamRuntime::new(
                 &options.data_dir,
+                options.identity.clone(),
                 &options.cwd,
                 Arc::clone(memory),
+                Arc::clone(&model_settings),
                 Arc::clone(&inner),
                 Arc::clone(&selection),
                 options.model_factory.clone(),
@@ -232,10 +237,12 @@ impl RootHost {
                 task_runtime.clone(),
             ))
         });
-        let vision_runtime = std::sync::Arc::new(crate::vision_runtime::VisionRuntime::new(
-            options.data_dir.clone(),
-            options.identity.clone(),
-        ));
+        let vision_runtime =
+            std::sync::Arc::new(crate::vision_runtime::VisionRuntime::with_model_settings(
+                options.data_dir.clone(),
+                options.identity.clone(),
+                Arc::clone(&model_settings),
+            ));
         let host = Self {
             local_paths: Mutex::new(std::collections::BTreeSet::new()),
             inner,
@@ -291,8 +298,9 @@ impl RootHost {
                 message,
             };
         } else {
-            match open_root_session_with(
+            match open_root_session_with_settings(
                 host.options.clone(),
+                Some(Arc::clone(&host.model_settings)),
                 host.memory.clone(),
                 host.dream.clone(),
             )
@@ -1183,7 +1191,14 @@ impl RootHost {
         let mut slot = self.inner.lock().await;
         let old = slot.take();
         drop(old);
-        match open_root_session_with(options, self.memory.clone(), self.dream.clone()).await {
+        match open_root_session_with_settings(
+            options,
+            Some(Arc::clone(&self.model_settings)),
+            self.memory.clone(),
+            self.dream.clone(),
+        )
+        .await
+        {
             Ok(root) => {
                 // 重开后的第一轮也要按新窗口算压缩阈值，不能等 agent 撞一次溢出。
                 root.agent.set_context_window(window);

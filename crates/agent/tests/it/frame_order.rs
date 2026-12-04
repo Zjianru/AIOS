@@ -69,7 +69,7 @@ async fn capture_config_with_cwd(config: AgentConfig, cwd: &std::path::Path) -> 
     let agent = Agent::create(
         config,
         Deps {
-            model: model::DeepSeek::with_credentials(
+            model: model::DeepSeek::with_catalog_resolution(
                 model_config(&server.uri()),
                 test_credential(),
             )

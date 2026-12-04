@@ -23,7 +23,8 @@ async fn create_agent(data_dir: &Path, cwd: &Path, base_url: &str) -> (Agent, Se
     let agent = Agent::create(
         isolated_config(data_dir),
         Deps {
-            model: DeepSeek::with_credentials(model_config(base_url), test_credential()).unwrap(),
+            model: DeepSeek::with_catalog_resolution(model_config(base_url), test_credential())
+                .unwrap(),
             tools: ToolSet::builtin(),
             store,
         },
@@ -39,7 +40,8 @@ async fn resume_agent(data_dir: &Path, id: &SessionId, base_url: &str) -> Agent 
         id.clone(),
         isolated_config(data_dir),
         Deps {
-            model: DeepSeek::with_credentials(model_config(base_url), test_credential()).unwrap(),
+            model: DeepSeek::with_catalog_resolution(model_config(base_url), test_credential())
+                .unwrap(),
             tools: ToolSet::builtin(),
             store,
         },
@@ -312,7 +314,7 @@ async fn run_compaction_scenario() -> CompactionScenario {
     let agent = Agent::create(
         compaction_config(data_dir.path()),
         Deps {
-            model: DeepSeek::with_credentials(
+            model: DeepSeek::with_catalog_resolution(
                 compaction_model_config(&server.uri()),
                 test_credential(),
             )
@@ -699,8 +701,11 @@ async fn resume_agent_with(data_dir: &Path, id: &SessionId, base_url: &str) -> A
         id.clone(),
         compaction_config(data_dir),
         Deps {
-            model: DeepSeek::with_credentials(compaction_model_config(base_url), test_credential())
-                .unwrap(),
+            model: DeepSeek::with_catalog_resolution(
+                compaction_model_config(base_url),
+                test_credential(),
+            )
+            .unwrap(),
             tools: ToolSet::new(vec![
                 Box::new(CanvasTool::new()) as Box<dyn Tool>,
                 Box::new(BigTool::new()),
@@ -747,8 +752,11 @@ async fn without_compaction_consecutive_requests_keep_the_full_canvas_history() 
     let agent = Agent::create(
         isolated_config(data_dir.path()),
         Deps {
-            model: DeepSeek::with_credentials(model_config(&scripts.base_url()), test_credential())
-                .unwrap(),
+            model: DeepSeek::with_catalog_resolution(
+                model_config(&scripts.base_url()),
+                test_credential(),
+            )
+            .unwrap(),
             tools: ToolSet::new(vec![Box::new(CanvasTool::new())]),
             store,
         },
@@ -852,7 +860,7 @@ async fn old_canvas_batch_prunes_an_oversized_sibling_result() {
     let agent = Agent::create(
         compaction_config(data_dir.path()),
         Deps {
-            model: DeepSeek::with_credentials(
+            model: DeepSeek::with_catalog_resolution(
                 compaction_model_config(&server.uri()),
                 test_credential(),
             )
