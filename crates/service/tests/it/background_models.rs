@@ -606,6 +606,15 @@ async fn a_specified_dream_model_runs_and_a_deleted_one_fails_with_the_reason() 
     assert_eq!(report["purpose"], "dream");
     assert_eq!(report["model"], "MiniMax-M2.7");
     assert_eq!(report["effort"], "high");
+    // 这一次做梦的请求按指定的模型/档发（M2.7 只开关：预算 24000，不发 output_config）。
+    let requests = server.received_requests().await.expect("请求记录");
+    let dream = bodies(&requests)
+        .into_iter()
+        .find(|body| body["model"] == "MiniMax-M2.7")
+        .expect("做梦请求用指定模型");
+    assert_eq!(dream["thinking"]["type"], "enabled");
+    assert_eq!(dream["thinking"]["budget_tokens"], 24_000);
+    assert!(dream.get("output_config").is_none(), "{dream}");
 
     // 指定的连接被删掉：下一次失败卡写原因，不换回 Kind 的模型。
     host.dispatch(Call::ConnectionDelete(ConnectionDeleteRequest {
