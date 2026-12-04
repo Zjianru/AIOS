@@ -473,11 +473,14 @@ impl Agg {
                     self.add_day_usage(tz, event.time, usage, cost, group);
                 }
                 EventKind::CompactionSummary {
+                    connection,
                     model: compaction_model,
                     usage: Some(usage),
                     ..
                 } => {
-                    let cost = self.price(&round_connection, compaction_model, usage);
+                    // 压缩指定了别的连接时按事件里的连接；旧事件退回这一轮对话连接。
+                    let connection = connection.as_deref().unwrap_or(round_connection.as_str());
+                    let cost = self.price(connection, compaction_model, usage);
                     self.add_usage(compaction_model, usage, cost, group, false);
                     self.add_day_usage(tz, event.time, usage, cost, group);
                 }
@@ -2851,5 +2854,75 @@ mod t075_price_tests {
             .expect("个人组");
         assert_eq!(group.unpriced, 1);
         assert!(group.cost_usd.is_none());
+    }
+
+    /// 压缩指定了别的连接时，监控也按事件里的连接取价；旧事件退回这一轮对话连接。
+    #[test]
+    fn compaction_uses_the_connection_recorded_on_the_event() {
+        let time = 1_700_000_000_000;
+        let event = |connection: Option<&str>| {
+            session::Event::new(
+                1,
+                time,
+                EventKind::CompactionSummary {
+                    compaction_id: "c-1".to_owned(),
+                    source_command_id: None,
+                    summary: Vec::new(),
+                    raw_output: Vec::new(),
+                    llm_stream_call: false,
+                    shadowed_range: session::ShadowedRange { start: 0, end: 1 },
+                    shadowed_seqs: Vec::new(),
+                    shadowed_token_count: 0,
+                    provider: "example".to_owned(),
+                    model: "priced-model".to_owned(),
+                    connection: connection.map(str::to_owned),
+                    max_tokens: None,
+                    usage: Some(model::Usage {
+                        input_tokens: Some(1_000_000),
+                        output_tokens: Some(0),
+                        cache_read_input_tokens: Some(0),
+                        cache_creation_input_tokens: Some(0),
+                    }),
+                    context: None,
+                },
+            )
+        };
+        let selection = session::ModelSelection {
+            connection: "cheap".to_owned(),
+            model: "priced-model".to_owned(),
+            effort_wanted: "high".to_owned(),
+        };
+        let mut specified = agg();
+        let mut rings = MonitorRings::default();
+        specified.add_events(
+            &[event(Some("expensive"))],
+            None,
+            &CostGroup::Kind,
+            &selection,
+            "UTC".parse().unwrap(),
+            &mut rings,
+        );
+        assert_eq!(
+            specified.models[0].cost_usd,
+            Some(100.0),
+            "按事件里 expensive 连接价，不是对话的 cheap 价"
+        );
+        assert!(!rings.unpriced);
+
+        let mut legacy = agg();
+        let mut legacy_rings = MonitorRings::default();
+        legacy.add_events(
+            &[event(None)],
+            None,
+            &CostGroup::Kind,
+            &selection,
+            "UTC".parse().unwrap(),
+            &mut legacy_rings,
+        );
+        assert_eq!(
+            legacy.models[0].cost_usd,
+            Some(1.0),
+            "旧事件没有连接就退回这一轮对话连接"
+        );
     }
 }

@@ -58,10 +58,13 @@ use crate::SessionId;
 /// v21：conversation/rewound 进日志。
 /// v22：新增 background/usage（看图自动描述的实际连接/模型/档/用量，D220）；
 /// 旧日志原样读，旧版本读不了新事件，按 spec 升版本、旧版本仍拒绝（不迁移）。
-pub const FORMAT_VERSION: u64 = 22;
+/// v23：compaction/summary 新增可选 connection（压缩实际用的连接 id，指定压缩模型时记；
+/// 旧日志没有，算价退回这一轮对话连接）；旧日志原样读，旧版本读不了带新字段的日志，
+/// 按 spec 升版本、旧版本仍拒绝（不迁移）。
+pub const FORMAT_VERSION: u64 = 23;
 
-/// 读取器最早能读的版本。14–22 版日志原样读、续写时 header 留原版本；
-/// 13 及以下、23 及以上拒绝（文件一字不改）。
+/// 读取器最早能读的版本。14–23 版日志原样读、续写时 header 留原版本；
+/// 13 及以下、24 及以上拒绝（文件一字不改）。
 pub const MIN_READ_VERSION: u64 = 14;
 
 /// JSONL 第一行的会话 header。
@@ -614,6 +617,10 @@ pub enum EventKind {
         shadowed_token_count: u64,
         provider: String,
         model: String,
+        /// 这次摘要实际用的连接 id（压缩指定了别的连接时）；旧日志/跟对话没有，
+        /// 算价退回这一轮对话的连接。只增可选字段。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connection: Option<String>,
         #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
         max_tokens: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]

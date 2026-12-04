@@ -137,7 +137,7 @@ pub(crate) trait LoopAccess: Send + Sync {
         Vec::new()
     }
     /// 压缩请求用的模型；默认跟这段对话（None）。指定的用不了返回 Err 和原因。
-    fn compaction_model(&self) -> Result<Option<DeepSeek>, String> {
+    fn compaction_model(&self) -> Result<Option<crate::CompactionModel>, String> {
         Ok(None)
     }
     /// 压缩请求发出去前报实际模型/档；默认不报（服务装配时覆盖）。

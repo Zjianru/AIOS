@@ -211,13 +211,15 @@ pub(crate) fn select_split(messages: &[Message], retain_tokens: u64) -> Option<u
     if split > 1 { Some(split) } else { None }
 }
 
-/// 摘要请求的产物：安全文本摘要、模型原始输出块、用量。
+/// 摘要请求的产物：安全文本摘要、模型原始输出块、用量；
+/// connection 是压缩指定了别的连接时的实际连接（跟对话为 None）。
 struct SummaryOutcome {
     raw_output: Vec<ContentBlock>,
     summary: Vec<ContentBlock>,
     usage: Option<Usage>,
     provider: String,
     model: String,
+    connection: Option<String>,
 }
 
 /// 请求前的自动压缩：越过阈值（force=false）或溢出恢复（force=true）。
@@ -490,9 +492,10 @@ async fn compact_transaction(
                 ));
             }
         };
-    // 摘要事件记实际发请求的 provider/model：指定了别的压缩模型时不能记成对话模型。
+    // 摘要事件记实际发请求的 provider/model/连接：指定了别的压缩模型时不能记成对话模型。
     let provider = summary.provider.clone();
     let model = summary.model.clone();
+    let connection = summary.connection.clone();
     let raw_output = summary.raw_output.clone();
     let summary_blocks = summary.summary.clone();
     let usage = summary.usage.clone();
@@ -528,6 +531,7 @@ async fn compact_transaction(
             shadowed_token_count,
             provider,
             model,
+            connection,
             max_tokens: Some(policy.summary_max_tokens),
             usage,
             context: Some(post_context),
@@ -971,7 +975,7 @@ fn compaction_tool_request(host: &dyn LoopAccess) -> model::ToolRequest {
 /// 这次压缩请求用哪个模型：设置指定了别的连接/模型/档就用它，否则 None = 跟这段对话。
 ///
 /// 指定的用不了时停下并报原因，不悄悄换回对话模型。
-fn compaction_model(host: &dyn LoopAccess) -> Result<Option<model::DeepSeek>, AgentError> {
+fn compaction_model(host: &dyn LoopAccess) -> Result<Option<crate::CompactionModel>, AgentError> {
     host.compaction_model()
         .map_err(|reason| AgentError::Compaction(format!("压缩指定的模型用不了：{reason}")))
 }
@@ -991,7 +995,9 @@ async fn pre_compaction_diary(
         std::sync::Arc::new(tokio::sync::Notify::new()),
     );
     let specified = compaction_model(host)?;
-    let diary_model = specified.as_ref().unwrap_or(host.model());
+    let diary_model = specified
+        .as_ref()
+        .map_or_else(|| host.model(), |specified| &specified.client);
     let mut stream = diary_model.stream(&input, &tool_request, &cancel).await?;
     let mut text = String::new();
     while let Some(chunk) = stream.next().await {
@@ -1025,7 +1031,10 @@ async fn summarize(
     );
     // 摘要请求跟这段对话当前的模型/档（同一前缀、共用缓存）；设置指定了别的就用它。
     let specified = compaction_model(host)?;
-    let summary_model = specified.as_ref().unwrap_or(host.model());
+    let (summary_model, connection) = match &specified {
+        Some(specified) => (&specified.client, Some(specified.connection.clone())),
+        None => (host.model(), None),
+    };
     let (_, actual_effort) = summary_model.effort_state();
     host.compaction_request_started(&summary_model.current_model(), &actual_effort);
     let mut stream = summary_model
@@ -1072,6 +1081,7 @@ async fn summarize(
         usage,
         provider: summary_model.provider().to_owned(),
         model: summary_model.current_model(),
+        connection,
     })
 }
 

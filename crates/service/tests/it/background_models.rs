@@ -336,7 +336,16 @@ async fn a_specified_compaction_model_runs_and_the_read_side_says_no_conversatio
     crate::common::wait_turns(&host, dir.path(), 1).await;
     shrink_window(&host).await;
     send(&host, "after", "AFTER-SHRINK").await;
-    crate::common::wait_turns(&host, dir.path(), 2).await;
+    let events = crate::common::wait_turns(&host, dir.path(), 2).await;
+    let summary_connection = events.iter().find_map(|event| match &event.kind {
+        session::EventKind::CompactionSummary { connection, .. } => Some(connection.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        summary_connection,
+        Some(Some("other".to_owned())),
+        "压缩事件要记实际用的连接，算价不能借对话连接"
+    );
 
     let requests = server.received_requests().await.expect("请求记录");
     let bodies = bodies(&requests);
