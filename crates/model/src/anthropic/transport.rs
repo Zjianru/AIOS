@@ -140,6 +140,44 @@ pub(super) fn both_auth_refused(status: u16, raw: &Value) -> bool {
     PHRASES.iter().any(|phrase| text.contains(phrase))
 }
 
+/// 400 是不是厂商点名 `output_config` 是它不认识的字段（不是值不对）。
+///
+/// 只认明确的字段拒收措辞；`invalid value for output_config.effort` 这类值错误
+/// 必须原样回到调用方，不去掉字段，也不记住以后不发。
+pub(super) fn refuses_output_config(raw: &Value) -> bool {
+    let text = raw.to_string().to_ascii_lowercase();
+    if !text.contains("output_config") {
+        return false;
+    }
+    const VALUE_ERRORS: &[&str] = &[
+        "invalid value",
+        "unsupported value",
+        "must be one of",
+        "not one of",
+        "invalid effort",
+        "无效的值",
+        "非法值",
+    ];
+    if VALUE_ERRORS.iter().any(|phrase| text.contains(phrase)) {
+        return false;
+    }
+    const FIELD_ERRORS: &[&str] = &[
+        "unsupported",
+        "not supported",
+        "unknown",
+        "unrecognized",
+        "extra input",
+        "extra field",
+        "not permitted",
+        "unexpected",
+        "未知",
+        "不支持",
+        "不允许",
+        "多余",
+    ];
+    FIELD_ERRORS.iter().any(|phrase| text.contains(phrase))
+}
+
 /// 上下文溢出识别（照 DSH 的 provider 错误归一）：状态 400/413 且错误类型/文案符合时
 /// 归到 `CONTEXT_WINDOW_EXCEEDED`，驱动层据此先压缩再重试一次。
 fn is_context_overflow(message: &str, error_type: &str) -> bool {
@@ -468,6 +506,37 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    /// 字段拒收和值错误要分开：前者去掉重发，后者原样报错。
+    #[test]
+    fn output_config_refusal_needs_a_field_not_a_value_error() {
+        let field = serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "output_config: Extra inputs are not permitted"
+            }
+        });
+        assert!(refuses_output_config(&field));
+        let unknown = serde_json::json!({
+            "error": {"message": "Unknown parameter: output_config"}
+        });
+        assert!(refuses_output_config(&unknown));
+        let value = serde_json::json!({
+            "error": {
+                "message": "invalid value for output_config.effort: 'max' must be one of ['low','high']"
+            }
+        });
+        assert!(!refuses_output_config(&value));
+        let value_only = serde_json::json!({
+            "error": {"message": "output_config.effort: unsupported value 'ultra'"}
+        });
+        assert!(!refuses_output_config(&value_only));
+        let other = serde_json::json!({
+            "error": {"message": "Unsupported parameter: 'temperature'"}
+        });
+        assert!(!refuses_output_config(&other));
+    }
 
     /// 传输超时归 TIMEOUT（K10 点名项）。
     #[tokio::test]

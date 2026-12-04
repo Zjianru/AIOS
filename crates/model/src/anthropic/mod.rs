@@ -17,10 +17,10 @@ pub use serialize::file_handle_text;
 /// F2：这一轮实际会发的档（内核规则；页面不另抄表）。
 pub use vendors::actual_effort;
 
-use crate::Effort;
+use crate::resolve::ModelResolution;
 use crate::{
-    CancelToken, CredentialContext, CredentialSource, ErrorCode, Message, ModelError, StreamChunk,
-    ToolRequest, ToolUpdate,
+    CancelToken, CredentialContext, CredentialSource, Effort, ErrorCode, Message, ModelError,
+    StreamChunk, ToolRequest, ToolUpdate,
 };
 use learned::{AuthChoice, Learned};
 use sse::SseParser;
@@ -31,16 +31,10 @@ use config::STREAM_IDLE_TIMEOUT;
 /// 对话中途加工具（`tool_addition`）要求的 beta 头（照 DSH `deepseek-messages-api.ts:7`）。
 pub const MESSAGES_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
 
-/// 模型自己的默认档：先按连接的真实厂商 id 查目录，查不到再用地址/模型名的内置表。
+/// 模型自己的默认档：按目录（借来的、缺省值）算；不再看地址或模型名。
 /// 新连接没有用户选择时用它（不是写死 high）。
-pub fn default_effort_for(provider: &str, base_url: &str, model: &str) -> String {
-    if let Some((_thinks, efforts)) = crate::catalog::global()
-        .as_ref()
-        .and_then(|catalog| catalog.reasoning_for(provider, model))
-    {
-        return crate::default_effort(&efforts);
-    }
-    crate::default_effort(&vendors::reasoning(base_url, model).efforts)
+pub fn default_effort_for(provider: &str, _base_url: &str, model: &str) -> String {
+    crate::default_effort(&vendors::reasoning_for(provider, model).efforts)
 }
 
 /// DeepSeek 的 Messages 适配器。
@@ -65,7 +59,13 @@ pub struct DeepSeek {
     turn_context_window: Arc<Mutex<Option<u64>>>,
     /// 运行时刷新过的看图能力（设置页改输入模态后，下一轮按它覆盖装配值）。
     runtime_supports_images: Arc<Mutex<Option<bool>>>,
-    /// 学到的连接事实（关不掉思考、通过的鉴权头），同实例的 clone 共享。
+    /// 下一轮要用的解析（begin_turn 时冻结；None = 没有注入，按目录退路算）。
+    next_resolution: Arc<Mutex<Option<ModelResolution>>>,
+    /// 本轮冻结的解析；stream 只读这里。
+    turn_resolution: Arc<Mutex<Option<ModelResolution>>>,
+    /// 这一 step 的输出上限（按窗口剩余收过）；begin_turn 清空，每 step 重设。
+    step_output_limit: Arc<Mutex<Option<u32>>>,
+    /// 学到的连接事实（关不掉思考、被拒的 output_config、通过的鉴权头），同实例的 clone 共享。
     learned: Arc<Learned>,
 }
 
@@ -101,6 +101,9 @@ impl DeepSeek {
             next_context_window: Arc::new(Mutex::new(None)),
             turn_context_window: Arc::new(Mutex::new(None)),
             runtime_supports_images: Arc::new(Mutex::new(None)),
+            next_resolution: Arc::new(Mutex::new(None)),
+            turn_resolution: Arc::new(Mutex::new(None)),
+            step_output_limit: Arc::new(Mutex::new(None)),
             learned: Arc::new(Learned::default()),
         })
     }
@@ -143,14 +146,18 @@ impl DeepSeek {
             .and_then(|current| current.clone())
             .unwrap_or_else(|| self.config.effort.as_str().to_owned());
         let effort = Effort::new(wanted.clone());
+        let reasoning = match self.resolution() {
+            Some(resolution) => resolution.reasoning,
+            None => vendors::reasoning_for(&self.config.provider, &model),
+        };
         let actual = if effort.is_off()
             && self
                 .learned
                 .thinking_required(&self.config.base_url, &model)
         {
-            vendors::lowest_non_off_effort(&self.config.base_url, &model)
+            vendors::lowest_non_off_effort(&reasoning)
         } else {
-            vendors::actual_effort(&self.config.base_url, &model, &effort)
+            vendors::actual_effort_for(&reasoning, &effort)
         };
         (wanted, actual)
     }
@@ -224,6 +231,20 @@ impl DeepSeek {
         }
     }
 
+    /// 下一轮要用的每轮解析（窗口、输出上限、推理类型、档位表）；begin_turn 冻结。
+    pub fn set_turn_resolution(&self, resolution: Option<ModelResolution>) {
+        if let Ok(mut current) = self.next_resolution.lock() {
+            *current = resolution;
+        }
+    }
+
+    /// 这一 step 的输出上限（agent 按窗口剩余算好后传进来）；只作用下一次 stream。
+    pub fn set_step_output_limit(&self, limit: u32) {
+        if let Ok(mut current) = self.step_output_limit.lock() {
+            *current = Some(limit);
+        }
+    }
+
     /// 当前实际生效的看图能力：运行时覆盖优先，否则用装配值。
     pub fn supports_images(&self) -> bool {
         self.runtime_supports_images
@@ -286,6 +307,31 @@ impl DeepSeek {
         if let Ok(mut current) = self.turn_context_window.lock() {
             *current = next;
         }
+        let next = self
+            .next_resolution
+            .lock()
+            .map(|resolution| resolution.clone())
+            .unwrap_or(None);
+        if let Ok(mut current) = self.turn_resolution.lock() {
+            *current = next;
+        }
+        if let Ok(mut current) = self.step_output_limit.lock() {
+            *current = None;
+        }
+    }
+
+    fn resolution(&self) -> Option<ModelResolution> {
+        self.turn_resolution
+            .lock()
+            .ok()
+            .and_then(|current| current.clone())
+    }
+
+    fn step_output_limit(&self) -> Option<u32> {
+        self.step_output_limit
+            .lock()
+            .ok()
+            .and_then(|current| *current)
     }
 
     /// 厂商路由 id（DSH 的 provider 名）：日志、统计和压缩策略都按它匹配。
@@ -355,26 +401,50 @@ impl DeepSeek {
         self.credentials.admit(&effective.model)?;
         let api_key = self.credentials.issue("model-request", &context)?;
         let base_url = effective.base_url.clone();
-        // 学到的「关不掉思考」：要 none 也按最低非关档发（与内置 always_thinks 同行为）。
+        let resolution = self.resolution();
+        let reasoning = match &resolution {
+            Some(resolution) => resolution.reasoning.clone(),
+            None => vendors::reasoning_for(&effective.provider, &effective.model),
+        };
+        // 学到的「关不掉思考」：要 none 也按最低非关档发。
         if self.learned.thinking_required(&base_url, &effective.model) && effective.effort.is_off()
         {
-            effective.effort =
-                crate::Effort::new(vendors::lowest_non_off_effort(&base_url, &effective.model));
+            effective.effort = crate::Effort::new(vendors::lowest_non_off_effort(&reasoning));
         }
         let choice = self.auth_choice(&base_url);
         let tool_update = self.route_tool_update(&effective.model);
-        let prepared = serialize::request_body(
+        let output_config = if self.learned.output_config_refused(&base_url) {
+            serialize::OutputConfigPolicy::Omit
+        } else {
+            serialize::OutputConfigPolicy::Send
+        };
+        // 这一轮先定输出上限：显式摘要 > 这一 step 按窗口算好的 > 解析的模型上限 > 装配值。
+        let limit = max_tokens
+            .or_else(|| self.step_output_limit())
+            .or_else(|| {
+                resolution
+                    .as_ref()
+                    .and_then(|resolution| u32::try_from(resolution.max_tokens.value).ok())
+            })
+            .unwrap_or(effective.max_tokens);
+        let prepared = serialize::request_body_with(
             &effective,
             messages,
             tools,
             tool_update,
-            max_tokens,
-            validate_pairing,
+            serialize::RequestOptions {
+                max_tokens: Some(limit),
+                validate_pairing,
+                resolution: resolution.as_ref(),
+                output_config,
+            },
         )?;
+        let has_output_config = prepared.has_output_config;
         let attempt = self
             .post_messages(
                 prepared.body,
                 prepared.tool_changes,
+                prepared.headers,
                 &api_key,
                 choice,
                 cancel,
@@ -383,26 +453,38 @@ impl DeepSeek {
         if let Some(response) = attempt.response {
             return Ok(ChunkStream::new(response, cancel.clone()));
         }
-        // -A：400 拒绝关掉思考 → 学到 + 本轮立即按最低非关档重发一次。
+        // 厂商 400 点名 output_config 是它不认识的字段：去掉它重发一次，按连接记住，预算照发。
         if attempt.status == reqwest::StatusCode::BAD_REQUEST
-            && transport::refuses_thinking_off(&attempt.raw)
+            && has_output_config
+            && transport::refuses_output_config(&attempt.raw)
         {
-            self.learned
-                .learn_thinking_required(&base_url, &effective.model);
-            effective.effort =
-                crate::Effort::new(vendors::lowest_non_off_effort(&base_url, &effective.model));
-            let prepared = serialize::request_body(
+            if self.learned.learn_output_config_refused(&base_url) {
+                crate::request_log::emit(crate::request_log::RequestEvent::OutputConfigRefused(
+                    crate::request_log::OutputConfigRefused {
+                        provider: effective.provider.clone(),
+                        model: effective.model.clone(),
+                        base_url: base_url.clone(),
+                        status: attempt.status.as_u16(),
+                    },
+                ));
+            }
+            let prepared = serialize::request_body_with(
                 &effective,
                 messages,
                 tools,
                 tool_update,
-                max_tokens,
-                validate_pairing,
+                serialize::RequestOptions {
+                    max_tokens: Some(limit),
+                    validate_pairing,
+                    resolution: resolution.as_ref(),
+                    output_config: serialize::OutputConfigPolicy::Omit,
+                },
             )?;
             let retry = self
                 .post_messages(
                     prepared.body,
                     prepared.tool_changes,
+                    prepared.headers,
                     &api_key,
                     choice,
                     cancel,
@@ -417,23 +499,72 @@ impl DeepSeek {
                 )),
             };
         }
-        // -B：401 拒绝双头 → 各试一次单头（x-api-key 先、Authorization 后），记住通过的。
+        // 400 拒绝关掉思考 → 学到 + 本轮立即按最低非关档重发一次。
+        if attempt.status == reqwest::StatusCode::BAD_REQUEST
+            && transport::refuses_thinking_off(&attempt.raw)
+        {
+            self.learned
+                .learn_thinking_required(&base_url, &effective.model);
+            effective.effort = crate::Effort::new(vendors::lowest_non_off_effort(&reasoning));
+            let prepared = serialize::request_body_with(
+                &effective,
+                messages,
+                tools,
+                tool_update,
+                serialize::RequestOptions {
+                    max_tokens: Some(limit),
+                    validate_pairing,
+                    resolution: resolution.as_ref(),
+                    output_config,
+                },
+            )?;
+            let retry = self
+                .post_messages(
+                    prepared.body,
+                    prepared.tool_changes,
+                    prepared.headers,
+                    &api_key,
+                    choice,
+                    cancel,
+                )
+                .await?;
+            return match retry.response {
+                Some(response) => Ok(ChunkStream::new(response, cancel.clone())),
+                None => Err(transport::provider_error(
+                    &retry.raw,
+                    Some(retry.status.as_u16()),
+                    Some(&retry.headers),
+                )),
+            };
+        }
+        // 401 拒绝双头 → 各试一次单头（x-api-key 先、Authorization 后），记住通过的。
         if attempt.status == reqwest::StatusCode::UNAUTHORIZED
             && choice == AuthChoice::Both
             && transport::both_auth_refused(401, &attempt.raw)
         {
             let mut last = (attempt.raw, attempt.headers, 401_u16);
             for only in [AuthChoice::XApiKey, AuthChoice::Authorization] {
-                let prepared = serialize::request_body(
+                let prepared = serialize::request_body_with(
                     &effective,
                     messages,
                     tools,
                     tool_update,
-                    max_tokens,
-                    validate_pairing,
+                    serialize::RequestOptions {
+                        max_tokens: Some(limit),
+                        validate_pairing,
+                        resolution: resolution.as_ref(),
+                        output_config,
+                    },
                 )?;
                 let retry = self
-                    .post_messages(prepared.body, prepared.tool_changes, &api_key, only, cancel)
+                    .post_messages(
+                        prepared.body,
+                        prepared.tool_changes,
+                        prepared.headers,
+                        &api_key,
+                        only,
+                        cancel,
+                    )
                     .await?;
                 if let Some(response) = retry.response {
                     if let Some(name) = only.learned_name() {
@@ -493,6 +624,7 @@ impl DeepSeek {
         &self,
         body: Vec<u8>,
         tool_changes: bool,
+        variant_headers: std::collections::BTreeMap<String, String>,
         api_key: &str,
         choice: AuthChoice,
         cancel: &CancelToken,
@@ -505,6 +637,16 @@ impl DeepSeek {
             .header("anthropic-version", "2023-06-01");
         if tool_changes {
             request = request.header("anthropic-beta", MESSAGES_TOOL_CHANGES_BETA);
+        }
+        for (name, value) in &variant_headers {
+            // 鉴权和长度头由适配器自己管；档位表只能加其他头。
+            if ["authorization", "x-api-key", "content-length", "host"]
+                .iter()
+                .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            {
+                continue;
+            }
+            request = request.header(name.as_str(), value.as_str());
         }
         let request = match choice {
             AuthChoice::Both => request

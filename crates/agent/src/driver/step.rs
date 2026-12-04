@@ -253,6 +253,20 @@ pub(super) async fn prepare_step(
         inner.identity_prompt.as_deref(),
         budget,
     );
+    // 这一轮先定输出上限：模型解析的上限，再按窗口里剩下的空间收（opencode outputLimit）。
+    // 传进适配器后，思考预算不会超过它减 1024。
+    let requested = inner
+        .turn_resolution()
+        .map(|resolution| resolution.max_tokens.value)
+        .unwrap_or(u64::from(inner.model.config().max_tokens));
+    let limit = model::resolve::output_limit_for_turn(
+        requested,
+        budget.window,
+        context_parts.estimated.unwrap_or(0),
+    );
+    inner
+        .model
+        .set_step_output_limit(u32::try_from(limit).unwrap_or(u32::MAX));
     // 取消令牌共用 agent 的 abort 标志 + Notify：等响应头阶段也能被打断。
     let cancel = CancelToken::new(Arc::clone(abort), Arc::clone(&inner.cancel_notify));
     Ok(Some(StepContext {

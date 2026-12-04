@@ -186,7 +186,14 @@ pub fn resolve(
     let borrowed = borrowed_models(catalog, provider, model);
     let window = resolve_window(own, &borrowed, overrides, &mut problems);
     let max_tokens = resolve_output(own, &borrowed, overrides, &mut problems);
-    let reasoning = resolve_reasoning(own, &borrowed, overrides);
+    let mut reasoning = resolve_reasoning(own, &borrowed, overrides);
+    // 用户删/加档也改档位列表本身，不只改表；否则发送时还会按目录旧档发。
+    if let Some(efforts) = &overrides.efforts
+        && reasoning.kind == ReasoningKind::Effort
+    {
+        reasoning.efforts = efforts.clone();
+        reasoning.source = Source::User;
+    }
     let images = resolve_images(own, &borrowed, overrides, &mut problems);
     let effort_table = resolve_table(&reasoning, overrides, &mut problems);
     Outcome {
@@ -551,44 +558,65 @@ fn resolve_table(
     overrides: &ModelOverrides,
     problems: &mut Vec<Problem>,
 ) -> EffortTable {
-    if let Some(variants) = &overrides.effort_table {
-        let invalid = variants.iter().find_map(|variant| {
+    let levels: &[String] = if reasoning.kind == ReasoningKind::Effort {
+        overrides.efforts.as_deref().unwrap_or(&reasoning.efforts)
+    } else {
+        &reasoning.efforts
+    };
+    let mut variants = table_for(reasoning.kind, levels);
+    let mut source = if overrides.efforts.is_some() && reasoning.kind == ReasoningKind::Effort {
+        Source::User
+    } else {
+        reasoning.source
+    };
+    if let Some(user_variants) = &overrides.effort_table {
+        for variant in user_variants {
             if variant.name.trim().is_empty() {
-                return Some("档名为空");
+                problems.push(Problem {
+                    field: "effortTable".to_owned(),
+                    reason: "档名为空".to_owned(),
+                });
+                continue;
             }
             if !variant.body.is_object() {
-                return Some("请求体字段不是对象");
+                problems.push(Problem {
+                    field: "effortTable".to_owned(),
+                    reason: "请求体字段不是对象".to_owned(),
+                });
+                continue;
             }
-            None
-        });
-        if let Some(reason) = invalid {
-            problems.push(Problem {
-                field: "effortTable".to_owned(),
-                reason: reason.to_owned(),
-            });
-        } else {
-            return EffortTable {
-                variants: variants.clone(),
-                source: Source::User,
-            };
+            if let Some(field) = cache_field(&variant.body) {
+                problems.push(Problem {
+                    field: "effortTable".to_owned(),
+                    reason: format!("缓存相关字段不能改：{field}"),
+                });
+                continue;
+            }
+            if let Some(header) = cache_header(&variant.headers) {
+                problems.push(Problem {
+                    field: "effortTable".to_owned(),
+                    reason: format!("缓存相关请求头不能改：{header}"),
+                });
+                continue;
+            }
+            match variants.iter_mut().find(|base| base.name == variant.name) {
+                Some(base) => {
+                    merge_value(&mut base.body, &variant.body);
+                    for (name, value) in &variant.headers {
+                        base.headers.insert(name.clone(), value.clone());
+                    }
+                }
+                None => variants.push(variant.clone()),
+            }
+            source = Source::User;
         }
     }
-    if overrides.efforts.is_some() && reasoning.kind == ReasoningKind::Effort {
-        return EffortTable {
-            variants: table_for(reasoning),
-            source: Source::User,
-        };
-    }
-    EffortTable {
-        variants: table_for(reasoning),
-        source: reasoning.source,
-    }
+    EffortTable { variants, source }
 }
 
-fn table_for(reasoning: &ReasoningValue) -> Vec<EffortVariant> {
-    match reasoning.kind {
-        ReasoningKind::Effort => reasoning
-            .efforts
+fn table_for(kind: ReasoningKind, levels: &[String]) -> Vec<EffortVariant> {
+    match kind {
+        ReasoningKind::Effort => levels
             .iter()
             .map(|level| EffortVariant {
                 name: level.clone(),
@@ -596,26 +624,32 @@ fn table_for(reasoning: &ReasoningValue) -> Vec<EffortVariant> {
                 headers: BTreeMap::new(),
             })
             .collect(),
-        ReasoningKind::Toggle => {
-            vec![
-                EffortVariant {
-                    name: "none".to_owned(),
-                    body: json!({"thinking": {"type": "disabled"}}),
-                    headers: BTreeMap::new(),
-                },
-                EffortVariant {
-                    name: "thinking".to_owned(),
-                    body: json!({
-                        "thinking": {
-                            "type": "enabled",
-                            "budget_tokens": crate::budget_of("high")
-                        }
-                    }),
-                    headers: BTreeMap::new(),
-                },
-            ]
-        }
-        ReasoningKind::BudgetTokens | ReasoningKind::None => Vec::new(),
+        ReasoningKind::BudgetTokens => ["high", "max"]
+            .iter()
+            .map(|level| EffortVariant {
+                name: (*level).to_owned(),
+                body: budget_body(level),
+                headers: BTreeMap::new(),
+            })
+            .collect(),
+        ReasoningKind::Toggle => vec![
+            EffortVariant {
+                name: "none".to_owned(),
+                body: json!({"thinking": {"type": "disabled"}}),
+                headers: BTreeMap::new(),
+            },
+            EffortVariant {
+                name: "thinking".to_owned(),
+                body: json!({
+                    "thinking": {
+                        "type": "enabled",
+                        "budget_tokens": crate::budget_of("high")
+                    }
+                }),
+                headers: BTreeMap::new(),
+            },
+        ],
+        ReasoningKind::None => Vec::new(),
     }
 }
 
@@ -632,10 +666,76 @@ fn effort_body(level: &str) -> Value {
     })
 }
 
-fn default_table(reasoning: &ReasoningValue) -> Vec<EffortVariant> {
-    table_for(reasoning)
+fn budget_body(level: &str) -> Value {
+    json!({
+        "thinking": {
+            "type": "enabled",
+            "budget_tokens": crate::budget_of(level)
+        }
+    })
 }
 
+/// 逐层合并请求体字段；同名档的新字段叠上去，数组和标量整个替换。
+fn merge_value(base: &mut Value, overlay: &Value) {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            for (name, value) in overlay {
+                match base.get_mut(name) {
+                    Some(current) if current.is_object() && value.is_object() => {
+                        merge_value(current, value);
+                    }
+                    _ => {
+                        base.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (base, overlay) => *base = overlay.clone(),
+    }
+}
+
+const CACHE_FIELDS: &[&str] = &[
+    "cache_control",
+    "cache",
+    "prompt_cache_key",
+    "prompt_cache_retention",
+    "prompt_cache_options",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+];
+
+fn cache_field(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Object(map) => {
+            for (name, nested) in map {
+                if let Some(field) = CACHE_FIELDS
+                    .iter()
+                    .find(|field| name.eq_ignore_ascii_case(field))
+                {
+                    return Some(field);
+                }
+                if let Some(field) = cache_field(nested) {
+                    return Some(field);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(cache_field),
+        _ => None,
+    }
+}
+
+fn cache_header(headers: &BTreeMap<String, String>) -> Option<&'static str> {
+    headers.iter().find_map(|(name, value)| {
+        (name.eq_ignore_ascii_case("anthropic-beta")
+            && value.to_ascii_lowercase().contains("cache"))
+        .then_some("anthropic-beta")
+    })
+}
+
+fn default_table(reasoning: &ReasoningValue) -> Vec<EffortVariant> {
+    table_for(reasoning.kind, &reasoning.efforts)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -932,9 +1032,111 @@ mod tests {
         let budget = resolved(&catalog, "modelis", "qwen/qwen3.7-plus");
         assert_eq!(budget.reasoning.kind, ReasoningKind::BudgetTokens);
         assert!(budget.reasoning.efforts.is_empty());
-        assert!(budget.effort_table.variants.is_empty());
+        assert_eq!(
+            budget
+                .effort_table
+                .variants
+                .iter()
+                .map(|variant| variant.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["high", "max"],
+            "budget_tokens 默认表出 high、max 两档"
+        );
+        assert!(
+            budget.effort_table.variants.iter().all(|variant| {
+                variant.body.get("output_config").is_none()
+                    && variant.body["thinking"]["budget_tokens"].is_u64()
+            }),
+            "只发预算，没有 output_config：{:?}",
+            budget.effort_table.variants
+        );
         let no_thinking = resolved(&catalog, "xai", "grok-4.20-0309-non-reasoning");
         assert_eq!(no_thinking.reasoning.kind, ReasoningKind::None);
+    }
+
+    #[test]
+    fn user_table_merges_same_names_adds_new_ones_and_drops_levels() {
+        let catalog = sample();
+        let overrides = ModelOverrides {
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            effort_table: Some(vec![
+                EffortVariant {
+                    name: "high".to_owned(),
+                    body: json!({
+                        "temperature": 0.3,
+                        "thinking": {"display": "summarized"}
+                    }),
+                    headers: BTreeMap::from([("x-aios-variant".to_owned(), "high".to_owned())]),
+                },
+                EffortVariant {
+                    name: "turbo".to_owned(),
+                    body: json!({"output_config": {"effort": "max"}}),
+                    headers: BTreeMap::new(),
+                },
+            ]),
+            ..ModelOverrides::default()
+        };
+        let outcome = resolve(&catalog, "minimax-cn", "MiniMax-M4", &overrides);
+        let plan = outcome.resolution;
+        assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
+        assert_eq!(plan.effort_table.source, Source::User);
+        assert_eq!(
+            plan.effort_table
+                .variants
+                .iter()
+                .map(|variant| variant.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "high", "turbo"],
+            "删掉 medium/xhigh/max，同名 high 叠上去，新名 turbo 加一档"
+        );
+        let high = plan
+            .effort_table
+            .variants
+            .iter()
+            .find(|variant| variant.name == "high")
+            .expect("high");
+        assert_eq!(high.body["temperature"], 0.3);
+        assert_eq!(high.body["thinking"]["display"], "summarized");
+        assert_eq!(high.body["thinking"]["budget_tokens"], 24_000);
+        assert_eq!(high.body["output_config"]["effort"], "high");
+        assert_eq!(high.headers["x-aios-variant"], "high");
+        let turbo = plan
+            .effort_table
+            .variants
+            .iter()
+            .find(|variant| variant.name == "turbo")
+            .expect("turbo");
+        assert_eq!(turbo.body["output_config"]["effort"], "max");
+    }
+
+    #[test]
+    fn cache_fields_are_locked_out_of_the_table() {
+        let catalog = sample();
+        let overrides = ModelOverrides {
+            effort_table: Some(vec![EffortVariant {
+                name: "high".to_owned(),
+                body: json!({"cache_control": {"type": "ephemeral"}}),
+                headers: BTreeMap::new(),
+            }]),
+            ..ModelOverrides::default()
+        };
+        let outcome = resolve(&catalog, "minimax-cn", "MiniMax-M4", &overrides);
+        assert_eq!(outcome.resolution.effort_table.source, Source::Catalog);
+        assert!(
+            outcome
+                .resolution
+                .effort_table
+                .variants
+                .iter()
+                .all(|variant| variant.body.get("cache_control").is_none())
+        );
+        assert_eq!(outcome.problems.len(), 1);
+        assert_eq!(outcome.problems[0].field, "effortTable");
+        assert!(
+            outcome.problems[0].reason.contains("cache_control"),
+            "{:?}",
+            outcome.problems
+        );
     }
 
     #[test]
@@ -1030,5 +1232,26 @@ mod tests {
         assert_eq!(outcome.resolution.reasoning.efforts, vec!["low", "high"]);
         assert_eq!(outcome.resolution.effort_table.source, Source::User);
         assert_eq!(outcome.resolution.effort_table.variants.len(), 2);
+    }
+
+    #[test]
+    fn deleting_a_level_changes_the_reasoning_levels_too() {
+        let custom = ModelOverrides {
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            ..ModelOverrides::default()
+        };
+        let plan = resolve(&sample(), "minimax-cn", "MiniMax-M4", &custom).resolution;
+        assert_eq!(plan.reasoning.source, Source::User);
+        assert_eq!(plan.reasoning.efforts, vec!["low", "high"]);
+        assert_eq!(
+            plan.effort_table
+                .variants
+                .iter()
+                .map(|variant| variant.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["low", "high"],
+            "删掉的档不能留在发送用的档位里"
+        );
+        assert_eq!(plan.effort_table.source, Source::User);
     }
 }

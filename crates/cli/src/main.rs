@@ -606,6 +606,8 @@ async fn serve(args: ServeArgs) -> Result<u8, CliError> {
             record_catalog_event(&monitor_for_catalog, event);
         })));
     }
+    // 模型请求的运维日志（厂商 400 点名 output_config 时一条）。
+    service::model_events::install(&monitor);
     model::catalog::bootstrap_global(&data_dir);
     tokio::spawn(model::catalog::keep_fresh(data_dir.clone()));
     record_ops(

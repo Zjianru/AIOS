@@ -5,6 +5,7 @@ mod catalog_status;
 mod common;
 mod credential_source;
 mod disabled_admit;
+mod effort_dispatch;
 mod http_proxy;
 mod image_projection;
 mod learning;

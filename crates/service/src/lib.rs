@@ -104,6 +104,7 @@ mod input;
 pub mod installer;
 pub(crate) mod kind_output;
 mod ledger;
+pub mod model_events;
 mod office_preview;
 mod ops_state;
 mod plugins;

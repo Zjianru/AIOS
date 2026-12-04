@@ -50,19 +50,27 @@ fn assistant_efforts(data_dir: &std::path::Path) -> Option<(String, String)> {
 }
 
 #[tokio::test]
-async fn m31_flash_logs_actual_low_for_wanted_none() {
+async fn m31_flash_none_is_retried_at_low_after_the_vendor_refuses() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let server = MockServer::start().await;
+    let refused = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": "MiniMax-M3.1-Flash requires adaptive thinking (2013)"
+        }
+    }));
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
-        .respond_with(
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            refused,
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(SSE),
-        )
-        .expect(1)
+        ]))
+        .expect(2)
         .mount(&server)
         .await;
     let (agent, data_dir, _cwd, _id) = setup_agent_with_model(
@@ -78,6 +86,6 @@ async fn m31_flash_logs_actual_low_for_wanted_none() {
     agent.idle().await;
     drop(agent);
     let (actual, wanted) = assistant_efforts(data_dir.path()).expect("assistant/message 日志");
-    assert_eq!(actual, "low", "关不掉思考的模型 wanted none 实际发 low");
+    assert_eq!(actual, "low", "厂商拒绝关思考后，实际发的档是重发时的 low");
     assert_eq!(wanted, "none", "日志保留用户要的档");
 }
