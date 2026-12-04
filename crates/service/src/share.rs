@@ -48,13 +48,13 @@ static TEMPLATES: &[Template] = &[
     Template {
         key: TEMPLATE_CONTENT,
         title: "内容运营",
-        description: "内置 能做成 2 件事：攒素材；每天一篇，发到三个平台",
+        description: "内置 原型完整图，能做成 2 件事：攒素材；每天一篇，发到三个平台",
         bytes: include_bytes!("../assets/templates/内容运营.aios"),
     },
     Template {
         key: TEMPLATE_WRITING,
         title: "写作与审校",
-        description: "内置 写 → 审读门 → 改，循环到过",
+        description: "内置  写 → 审读门 → 改，循环到过",
         bytes: include_bytes!("../assets/templates/写作与审校.aios"),
     },
 ];
@@ -136,13 +136,19 @@ fn label_segment(raw: &str) -> String {
     }
 }
 
-/// 导出；同一 requestId 重试覆盖同一文件名，不另生成。
-pub(crate) fn export(
+/// 导出清单和文件；只读，不写盘。卡片的预览和真正导出用同一份。
+pub(crate) struct ExportPlan {
+    pub manifest: Manifest,
+    pub files: BTreeMap<String, Vec<u8>>,
+    pub file_name: String,
+}
+
+/// 组装这次导出（只读）；不建 Downloads，也不写文件。
+pub(crate) fn export_plan(
     data_dir: &Path,
-    home: &Path,
     request: &ShareExportRequest,
     now: i64,
-) -> Result<ShareExportResponse, ServiceError> {
+) -> Result<ExportPlan, ServiceError> {
     if request.items.is_empty() {
         return Err(share_error("先选要导出的流程、角色或技能"));
     }
@@ -473,16 +479,6 @@ pub(crate) fn export(
         items: manifest_items,
         needs: global_needs.into_values().collect(),
     };
-    let bytes = share::write_archive(&manifest, &files).map_err(share_error)?;
-
-    let downloads = home.join("Downloads");
-    fs::create_dir_all(&downloads)
-        .map_err(|error| share_error(format!("建不了 ~/Downloads：{error}")))?;
-    let stamp = if request.request_id.trim().is_empty() {
-        (now / 1_000).to_string()
-    } else {
-        hash_suffix(request.request_id.trim())
-    };
     let label_source = selected_flows
         .first()
         .map(|flow| flow.name.clone())
@@ -497,8 +493,36 @@ pub(crate) fn export(
         })
         .or_else(|| selected_skills.first().map(|origin| origin.id.clone()))
         .unwrap_or_else(|| "分享".to_owned());
-    let label = label_segment(&label_source);
-    let file_name = format!("aios-{label}-{stamp}.aios");
+    let stamp = if request.request_id.trim().is_empty() {
+        (now / 1_000).to_string()
+    } else {
+        hash_suffix(request.request_id.trim())
+    };
+    let file_name = format!("aios-{}-{stamp}.aios", label_segment(&label_source));
+    Ok(ExportPlan {
+        manifest,
+        files,
+        file_name,
+    })
+}
+
+/// 导出到 ~/Downloads；页面按钮和 Kind 卡都走这里。同一 requestId 重试覆盖同一文件名。
+pub(crate) fn export(
+    data_dir: &Path,
+    home: &Path,
+    request: &ShareExportRequest,
+    now: i64,
+) -> Result<ShareExportResponse, ServiceError> {
+    let ExportPlan {
+        manifest,
+        files,
+        file_name,
+    } = export_plan(data_dir, request, now)?;
+    let bytes = share::write_archive(&manifest, &files).map_err(share_error)?;
+
+    let downloads = home.join("Downloads");
+    fs::create_dir_all(&downloads)
+        .map_err(|error| share_error(format!("建不了 ~/Downloads：{error}")))?;
     let path = downloads.join(&file_name);
     fs::write(&path, &bytes).map_err(|error| share_error(format!("文件没写出来：{error}")))?;
     Ok(ShareExportResponse {

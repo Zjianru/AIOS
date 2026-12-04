@@ -19,6 +19,7 @@ mod resume_task;
 mod select_model;
 mod set_paused;
 mod settings_actions;
+mod share_actions;
 mod skill_actions;
 mod start_task_graph;
 mod start_task_graph_without_gates;
@@ -195,6 +196,17 @@ impl ActionRegistry {
         )));
         registry.register(Arc::new(flow_actions::FlowApplyFixesAction::new(
             data_dir.clone(),
+        )));
+        registry.register(Arc::new(share_actions::ShareExportAction::new(
+            data_dir.clone(),
+        )));
+        registry.register(Arc::new(share_actions::ShareImportAction::new(
+            data_dir.clone(),
+            identity.clone(),
+        )));
+        registry.register(Arc::new(share_actions::ShareDeleteAction::new(
+            data_dir.clone(),
+            identity.clone(),
         )));
         registry.register(Arc::new(install_package::InstallPackageAction::new(
             data_dir.clone(),

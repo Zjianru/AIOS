@@ -135,7 +135,7 @@ test('在跑时打开：新工具调用和回答不用刷新出现，各只一�
     await expect(page.locator('[data-kind="task-footer"]')).toBeVisible();
 
     // 离开再进：任务已经收尾，只补齐快照；内容各只出现一次。
-    await pane.getByRole('button', { name: /回 Kind 对话/ }).click();
+    await page.locator('[data-kind="toolbar-back"]').click();
     await expect(page).toHaveURL(/#kind/);
     await page.goto(fixture.baseUrl + '/#taskchat:' + taskId);
     // 刷新浏览器重开：整页重载后 TaskRead + 新连接各来一次，不靠内存里的旧状态。

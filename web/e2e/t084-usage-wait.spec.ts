@@ -50,7 +50,7 @@ test('长 429：卡和任务页同一句等待行，刷新仍在，新 Attempt �
     await expect(pane.locator('[data-kind="task-usage-wait"]')).toHaveText(pageLine);
 
     // 回 Kind 刷新，卡上仍在，且和页头同一句。
-    await pane.getByRole('button', { name: /回 Kind 对话/ }).click();
+    await page.locator('[data-kind="toolbar-back"]').click();
     await expect(page).toHaveURL(/#kind/);
     await page.reload();
     await expect(lineOf(cardOf(page))).toBeVisible({ timeout: 30_000 });

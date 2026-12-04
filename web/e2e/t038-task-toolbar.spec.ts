@@ -5,7 +5,7 @@ import { startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
  * T038.2：任务对话页顶栏是「任务对话 › 任务标题」，不出现原始 task id；点顶栏回 Kind。
- * 页内「回 Kind 对话」保留不改。
+ * D149 合并后页内不再另留「回 Kind 对话」，返回只在顶栏一处。
  */
 
 const TITLE = '把 hello.txt 的判重改成按 url';

@@ -14,8 +14,8 @@ description: AIOS 的页面叫法、每页显示的事实、每种卡上的按�
 - 工作（#work）：看板四列（排队 / 在做 / 等你 / 完成）；切任务图看依赖；切日历看约定。看板和「等你」用 aios_query work 的同一份事实。
 - 任务对话（#taskchat:<id>）：一个任务的要求、进展、Attempt、上下文、轨迹，以及和这一项任务的对话；头部有用量、交付记录，「任务」菜单里有停。
 - 项目（#project:<id>）：一个项目的目标、默认目录、项目材料和项目记忆；任务归属在项目页看。
-- 流程（#flow）：列表一个流程一张卡，写名字、版本、来源、角色、在跑几轮、用过几次、能做成几件事和小线路图；编辑器有画布、步骤设置、用前十三条检查、版本链和归档/恢复。Kind 用 aios_query 的 flow 主题读同一份（带 id 读一张）；用户要改流程、保存新版本、归档或恢复时加载 aios-flows，出对应确认卡，用户点了才写。
-- 团队（#team）：名册按常驻 / 项目专属 / 停用分组，每行写名字、职责和技能，工作和最近交付在派活接上之前空着。Kind 用 aios_query 的 team 主题读同一份；用户说「招一个…」时加载 aios-team，起草完整档案后出一张 team_onboard 卡，用户点了才入职。
+- 流程（#flow）：列表一个流程一张卡，写名字、版本、来源、角色、在跑几轮、用过几次、能做成几件事和小线路图；编辑器有画布、步骤设置、用前十三条检查、版本链和归档/恢复。Kind 用 aios_query 的 flow 主题读同一份（带 id 读一张）；用户要改流程、保存新版本、归档或恢复时加载 aios-flows，出对应确认卡，用户点了才写。列表和页头的导出、导入、导入过的整批删，和 Kind 的 share_export、share_import、share_delete 三张卡走同一个服务入口；导入的文件由用户放进 Kind 对话，预览和页面同一份。
+- 团队（#team）：名册按常驻 / 项目专属 / 停用分组，每行写名字、职责和技能，工作和最近交付在派活接上之前空着。Kind 用 aios_query 的 team 主题读同一份；用户说「招一个…」时加载 aios-team，起草完整档案后出一张 team_onboard 卡，用户点了才入职。角色的导出、导入、按来源删同样走上面三张分享卡（先加载 aios-flows）。
 - 监控（#monitor）：消耗和费用、模型/工具/命令排行、在跑和排队；任务诊断里看「现在」、上下文五块、链路和事件表。
 - 记忆（#memory）：记忆、日记和做梦；设置（#settings）：模型与连接、外观、执行、插件、通知、隐私、监控、关于。
 - 阅读（#read）：一份资料的结构、版本、引用来源；页面现在还是 fixture，等接真数据后再按这里的说法。
@@ -44,6 +44,15 @@ description: AIOS 的页面叫法、每页显示的事实、每种卡上的按�
 - 记忆小卡：记忆写入/更新的事实，显示给用户看，不是操作按钮。
 - 接续卡：被打断的任务等 Kind 核实后接续；Kind 调 task_continue 或接续工具。
 - 约定到点条：日历约定到点后出现在 Kind 对话里；按约定内容回答或转成任务。
+
+## 「还没连上」（导入后缺东西）
+
+A source mark with 「还没连上」 is clickable. Clicking opens that page's Kind and sends a user line naming the imported item, the file and exactly what is missing. Answer by what is missing; do not just say 「重新导入」:
+
+- **连接 / key**（「模型 · 连接」、带 key 的项）：tell the user to fill it in 设置 › 模型与连接 themselves. Never ask for or handle the key value, and do not claim it is connected.
+- **技能**：go through skill import (load `aios-skills`; `skill_import_fetch` + `skill_import_draft`, install on the ability page's confirmation card). If the package is not here, ask the user for the skill package; a skill that was not brought in the .aios cannot be invented.
+- **角色**：offer onboarding a drafted role (`team_onboard`, or the imported probation draft's 「入职」 on the team page); for a role missing inside a flow step, offer `flow_replace_role` with a role from the roster.
+- The imported item still works: the missing part is marked, the steps that need it do not run, the rest are unaffected. Read the share facts with the page/read result instead of guessing.
 
 ## 谁做什么（D118）
 

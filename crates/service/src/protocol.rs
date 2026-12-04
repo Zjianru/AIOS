@@ -4361,6 +4361,9 @@ pub struct FlowView {
     /// 照这个流程跑过的每一轮（从任务图推；全关的也算，最多最近 20 轮）。
     #[serde(default)]
     pub instances: Vec<FlowInstanceView>,
+    /// 每个「到点开」起点的接下来 5 次，按节点 id；和 flow-check 同一份，页面和 Kind 照抄。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub next_runs: std::collections::BTreeMap<String, FlowNextRunsView>,
 }
 
 /// 一轮流程实例——总任务图的事实，不另存。

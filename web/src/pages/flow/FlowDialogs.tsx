@@ -3,7 +3,7 @@
  * 对话框只收集用户的选择；真正写入走 flowActions 里的登记动作（和 Kind 卡同一条）。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Download,
@@ -14,7 +14,6 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useKindStore } from '@/pages/kind/kindStore';
-import { useWorkStore } from '@/pages/work/workStore';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { useShareDialogs } from '@/components/share/ShareDialogs';
 import { useShareImportStore } from '@/components/share/shareStore';
@@ -40,7 +39,7 @@ const SOURCES = [
   { id: 'import', title: '导入', description: '别人给你的 .aios 文件，带上用到的角色和技能，不带权限' },
 ] as const;
 
-type Step = 'pick' | 'blank' | 'say' | 'distil' | 'template';
+type Step = 'pick' | 'blank' | 'say' | 'template';
 
 export function NewFlowDialog({
   open,
@@ -58,8 +57,6 @@ export function NewFlowDialog({
   const [error, setError] = useState<string | null>(null);
   const templates = useShareImportStore((state) => state.templates);
   const refreshTemplates = useShareImportStore((state) => state.refresh);
-  const work = useWorkStore((state) => state.work);
-  const refreshWork = useWorkStore((state) => state.refresh);
   const openImport = useShareDialogs((state) => state.openImport);
 
   useEffect(() => {
@@ -70,23 +67,7 @@ export function NewFlowDialog({
     setBusy(false);
     setError(null);
     void refreshTemplates();
-    void refreshWork();
-  }, [open, refreshTemplates, refreshWork]);
-
-  const candidates = useMemo(() => {
-    const counts = new Map<string, { title: string; count: number; lastAt: number }>();
-    for (const task of work?.tasks ?? []) {
-      if (!task.closedAt) continue;
-      const current = counts.get(task.title) ?? { title: task.title, count: 0, lastAt: 0 };
-      current.count += 1;
-      current.lastAt = Math.max(current.lastAt, task.closedAt);
-      counts.set(task.title, current);
-    }
-    return [...counts.values()]
-      .filter((item) => item.count >= 2)
-      .sort((a, b) => b.count - a.count || b.lastAt - a.lastAt)
-      .slice(0, 5);
-  }, [work]);
+  }, [open, refreshTemplates]);
 
   const submitBlank = async () => {
     const value = name.trim();
@@ -125,18 +106,24 @@ export function NewFlowDialog({
       });
   };
 
-  const distil = (title: string) => {
+  const distil = () => {
     void useKindStore
       .getState()
-      .send('把「' + title + '」这件事提炼成流程：看台账里每次的做法，把每次都一样的部分整理出来，拿不准的标出来问我。', {
-        source: { path: 'flow', title: '流程 › 从做过的事提炼', group: 'flow' },
-      })
+      .send(
+        '从做过的事里提炼一个流程：先读台账，把做过不止一次的事列出来让我挑；我点一件以后，你再看每次的做法，把每次都一样的部分整理成流程，拿不准的标出来问我。别按任务标题自己数。',
+        {
+          source: { path: 'flow', title: '流程 › 从做过的事提炼', group: 'flow' },
+        },
+      )
       .then((accepted) => {
         if (!accepted) {
           setError('Kind 对话现在不可用；稍后再试。');
           return;
         }
-        toast('让 Kind 从「' + title + '」起草了：它出卡后你确认。');
+        window.dispatchEvent(
+          new CustomEvent('aios:page-kind-open', { detail: { group: 'flow' } }),
+        );
+        toast('跟 Kind 说了：它先读台账给你挑，你点一件再起草。');
         onOpenChange(false);
       });
   };
@@ -177,6 +164,10 @@ export function NewFlowDialog({
                 if (source.id === 'import') {
                   onOpenChange(false);
                   openImport('flow');
+                  return;
+                }
+                if (source.id === 'distil') {
+                  distil();
                   return;
                 }
                 setStep(source.id);
@@ -241,24 +232,6 @@ export function NewFlowDialog({
             让 Kind 起草
           </button>
         </div>
-      </div>
-    );
-  } else if (step === 'distil') {
-    body = (
-      <div className="mt-4 flex flex-col gap-3">
-        {back}
-        <p className="text-2 text-ink-3">这些事你做过不止一次。挑一件，Kind 把每次都一样的部分整理成流程，拿不准的会标出来让你补。</p>
-        {candidates.length ? (
-          candidates.map((option) => (
-            <button key={option.title} type="button" onClick={() => distil(option.title)} className={optionRow}>
-              <b className="text-3 font-semibold text-ink">{option.title}</b>
-              <span className="text-2 text-ink-3">做过 {option.count} 次</span>
-              <span className="col-start-2 row-span-2 row-start-1 self-center text-2 text-ink-3">提炼 →</span>
-            </button>
-          ))
-        ) : (
-          <p className="text-2 text-ink-3">台账里还没有做过不止一次的事。先做几次，或者用「跟 Kind 说」起一个新流程。</p>
-        )}
       </div>
     );
   } else if (step === 'template') {

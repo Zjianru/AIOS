@@ -13,6 +13,7 @@ import { toast } from 'sonner';
 import { getRead } from '@/data/api';
 import type { ReadDoc, ReadSection } from '@/data/selectors';
 import { go } from '@/app/navigate';
+import { goBack } from '@/app/backNav';
 import { SelectionQuote } from '@/pages/kind/SelectionQuote';
 import { setPendingQuote } from '@/lib/pendingDraft';
 import { readQuoteSource } from './quoteSource';
@@ -295,6 +296,23 @@ function ReadMainPane() {
       alive = false;
     };
   }, [fileName, reset]);
+
+  // Esc 返回（D149，照原型阅读页）：输入框、对话框、选中文字时不算。
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest('input, textarea, select, [contenteditable="true"]')) return;
+      if (document.querySelector('[role="dialog"], [role="menu"]')) return;
+      if (window.getSelection()?.toString()) {
+        window.getSelection()?.removeAllRanges();
+        return;
+      }
+      goBack();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   if (doc === undefined) return <div className="grid h-full place-items-center text-2 text-ink-3">正在取文件…</div>;
   if (!doc) return <div className="grid h-full place-items-center text-2 text-ink-3">没有这个文件：{fileName}</div>;

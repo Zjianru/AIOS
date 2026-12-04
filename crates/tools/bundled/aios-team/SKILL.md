@@ -138,6 +138,16 @@ When the user says 「停用」「重新启用」 for a role, propose one card w
 - Disabling stops new dispatch, but tasks already running finish. Do not dispatch to a disabled role and do not fall back to the default role.
 - Re-enabling does not revive old tasks; the user has to agree again. Propose the card (or the page button) once and then read the role back.
 
+## 分享角色（share_export / share_import / share_delete）
+
+Roles use the same three cards as flows. Load `aios-flows` first (its Share section has the full details), then propose:
+
+- `share_export` with `items: [{"kind":"role","id":"<role id>"}]` after reading the role id and the skills it uses; the card lists the skills brought along and what is not included.
+- `share_import` after the user drops an `.aios` file into this conversation; the card is the same preview as the team page (带了什么 / 同名 / 权限和知识 / 要连什么). Imported roles land as probation drafts and the result offers 「入职」; permissions stay off.
+- `share_delete` with the imported file name or the batch id; the card names every item it will remove.
+
+Never say an import happened before the card receipt. The team page's 导入/导出 buttons and these cards go through the same service functions.
+
 ## What not to do
 
 - Do not create, revise, enable or disable a role without the confirmation card, and do not call any other tool to write the team store.

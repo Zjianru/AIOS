@@ -87,7 +87,7 @@ test('技能导入确认卡：多技能、缺 when、同名、二进制/超大�
     await page.locator('[data-skill-choice="skip"]').click();
     await expect(page.locator('[data-kind="skill-decision-notice"]')).toContainText('这次不更新');
     await expect(page.locator('[data-kind="skill-upstream"]')).toBeHidden({ timeout: 20_000 });
-    await page.locator('[data-action="skill-back"]').click();
+    await page.locator('[data-kind="toolbar-back"]').click();
 
     // 引文核对：一条过、一条核不上；核不上的不显示，页面写「另有 1 条」。
     await page

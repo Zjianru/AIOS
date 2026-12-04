@@ -15,6 +15,10 @@ pub struct Archive {
 
 /// 64 MiB；分享的是流程、档案和技能文件，不是资料原件。
 const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+/// 解压后总量同样是 64 MiB：压缩得很小的包不能靠解压把内存吃满。
+const MAX_UNPACKED_BYTES: usize = 64 * 1024 * 1024;
+/// 条目数上限：一个流程 + 用到的角色和技能远用不到这么多。
+const MAX_ENTRIES: usize = 1024;
 const MANIFEST_FILE: &str = "manifest.json";
 
 /// 读一个包并校验格式；格式不对不返回任何可写的东西。
@@ -27,6 +31,12 @@ pub fn read_archive(bytes: &[u8]) -> Result<Archive, ShareError> {
     }
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes.to_vec()))
         .map_err(|error| ShareError::NotZip(error.to_string()))?;
+    if zip.len() > MAX_ENTRIES {
+        return Err(ShareError::TooManyEntries {
+            count: zip.len(),
+            limit: MAX_ENTRIES,
+        });
+    }
     for index in 0..zip.len() {
         let entry = zip
             .by_index(index)
@@ -44,6 +54,7 @@ pub fn read_archive(bytes: &[u8]) -> Result<Archive, ShareError> {
     manifest.check()?;
 
     let mut files = BTreeMap::new();
+    let mut unpacked = 0usize;
     for index in 0..zip.len() {
         let mut entry = zip
             .by_index(index)
@@ -60,10 +71,21 @@ pub fn read_archive(bytes: &[u8]) -> Result<Archive, ShareError> {
         if name == MANIFEST_FILE {
             continue;
         }
+        // 声明的大小不可信：只读到「还允许的字节数 + 1」，超了立刻整份拒，
+        // 不把压缩得很小的包整份解进内存。
+        let allowed = MAX_UNPACKED_BYTES - unpacked;
         let mut content = Vec::new();
         entry
+            .by_ref()
+            .take(allowed as u64 + 1)
             .read_to_end(&mut content)
             .map_err(|error| ShareError::NotZip(error.to_string()))?;
+        if content.len() > allowed {
+            return Err(ShareError::UnpackedTooLarge {
+                limit: MAX_UNPACKED_BYTES,
+            });
+        }
+        unpacked += content.len();
         if files.insert(name.clone(), content).is_some() {
             return Err(ShareError::DuplicateEntry(name));
         }
@@ -195,5 +217,57 @@ mod tests {
     fn missing_item_file_is_rejected() {
         let bytes = write_archive(&manifest(), &BTreeMap::new()).expect_err("缺文件");
         assert!(matches!(bytes, ShareError::MissingFile(_)));
+    }
+
+    /// 手写一个 zip：清单照要求写，其余条目按名字和字节放。
+    fn zip_with(extra: impl IntoIterator<Item = (String, Vec<u8>)>) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file(MANIFEST_FILE, options).unwrap();
+        let text = serde_json::to_vec(&Manifest {
+            format: crate::model::FORMAT.to_owned(),
+            format_version: crate::model::FORMAT_VERSION,
+            created_at: 1,
+            exported_by: None,
+            items: Vec::new(),
+            needs: Vec::new(),
+        })
+        .unwrap();
+        zip.write_all(&text).unwrap();
+        for (name, content) in extra {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(&content).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn unpacked_total_over_limit_rejects_the_whole_file() {
+        let chunk = vec![0u8; 33 * 1024 * 1024];
+        let bytes = zip_with([
+            ("a.bin".to_owned(), chunk.clone()),
+            ("b.bin".to_owned(), chunk),
+        ]);
+        assert!(
+            bytes.len() < MAX_ARCHIVE_BYTES,
+            "压缩后要小于上限，才是在测解压后的大小"
+        );
+        let error = read_archive(&bytes).expect_err("累计解压超过 64 MiB 要整份拒");
+        assert!(
+            matches!(error, ShareError::UnpackedTooLarge { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("什么都没写"));
+    }
+
+    #[test]
+    fn too_many_entries_rejects_the_whole_file() {
+        let entries = (0..MAX_ENTRIES).map(|index| (format!("f{index}.txt"), vec![b'x']));
+        let error = read_archive(&zip_with(entries)).expect_err("条目数超过上限要拒");
+        assert!(
+            matches!(error, ShareError::TooManyEntries { count, limit } if count == MAX_ENTRIES + 1 && limit == MAX_ENTRIES),
+            "{error}"
+        );
     }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
 import { subscribeRootFrames } from '@/data/liveRoot';
@@ -26,6 +26,7 @@ import type { SkillRowView } from '@/data/generated/SkillRowView';
 import { recentUseTimeOf } from '@/lib/numbers';
 import { cn } from '@/lib/utils';
 import { ImportMark, ShareButtons, ShareDialogs, type ShareItem } from '@/components/share/ShareDialogs';
+import { PageKind } from '@/components/kind/PageKind';
 import { mountShareLive } from '@/components/share/shareStore';
 import { GiveRoleDialog } from './GiveRoleDialog';
 
@@ -249,6 +250,7 @@ function AbilityLibrary() {
         </section>
 
       </div>
+      <PageKind page={{ path: 'ability', where: '能力', group: 'ability' }} />
       <ShareDialogs />
     </div>
   );
@@ -516,12 +518,10 @@ const USE_RESULT: Record<string, { text: string; tone: string }> = {
  * 最近用到的一行：结果词 + 任务标题（回得去）+ 项目 · 角色 + 时间。
  * 第二行照原型是「项目 · 角色 · 每次备注」；每次备注内核没有事实，空着（D124），不拿别的字段顶。
  */
-function RecentUseRow({ used, skillId }: { used: SkillUseView; skillId: string }) {
+function RecentUseRow({ used }: { used: SkillUseView }) {
   const result = USE_RESULT[used.result ?? ''] ?? { text: '', tone: 'text-ink-3' };
   const meta = [used.projectName, used.roleName].filter(Boolean).join(' · ');
-  const task = used.taskId
-    ? 'taskchat:' + used.taskId + '?from=' + encodeURIComponent('ability:' + skillId)
-    : null;
+  const task = used.taskId ? 'taskchat:' + used.taskId : null;
   return (
     <li data-kind="skill-use" data-use-result={used.result ?? ''}>
       <div className="flex w-full items-center gap-3 px-3.5 py-2 text-left">
@@ -704,7 +704,7 @@ function SkillOverview({
         ) : (
           <ul className="mt-1 divide-y divide-line rounded-card border border-line bg-pane/30">
             {skill.recentUses.map((used) => (
-              <RecentUseRow key={used.attemptId} used={used} skillId={skill.id} />
+              <RecentUseRow key={used.attemptId} used={used} />
             ))}
           </ul>
         )}
@@ -1159,15 +1159,6 @@ function SkillDetail({ skillId }: { skillId: string }) {
   return (
     <div className="h-full overflow-y-auto" data-kind="skill-detail">
       <div className="mx-auto w-full max-w-[1100px] px-10 py-8">
-        <button
-          type="button"
-          data-action="skill-back"
-          onClick={() => go('ability')}
-          className="flex items-center gap-1 text-2 text-ink-3 hover:text-ink-2"
-        >
-          <ChevronLeft className="size-3.5" />
-          能力
-        </button>
         {error ? <div className="mt-4 text-2 text-red-600">{error}</div> : null}
         {skill ? (
           <>

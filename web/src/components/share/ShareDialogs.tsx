@@ -19,6 +19,7 @@ import type { ShareImportPreviewResponse } from '@/data/generated/ShareImportPre
 import type { ShareImportResponse } from '@/data/generated/ShareImportResponse';
 import { shareDelete, shareExport, shareImport, shareImportPreview } from '@/data/service';
 import { useTeamStore } from '@/pages/team/teamStore';
+import { importMissingMessage } from './missingNeed';
 import { useShareImportStore } from './shareStore';
 
 export type ShareKind = 'flow' | 'role' | 'skill';
@@ -751,6 +752,13 @@ export function ImportMark({ kind, id }: { kind: ShareKind; id: string }) {
   const item = batch?.items.find((entry) => entry.kind === kind && entry.localId === id);
   if (!batch || !item) return null;
   const missing = item.needs.filter((need) => !need.have);
+  const openPageKind = () => {
+    const group = kind === 'flow' ? 'flow' : kind === 'role' ? 'team' : 'ability';
+    const text = importMissingMessage(item.name, batch.fromName, batch.file, missing);
+    window.dispatchEvent(
+      new CustomEvent('aios:page-kind-send', { detail: { group, text } }),
+    );
+  };
   return (
     <>
       <span
@@ -762,8 +770,21 @@ export function ImportMark({ kind, id }: { kind: ShareKind; id: string }) {
       </span>
       {missing.length ? (
         <span
-          className="inline-flex shrink-0 items-center gap-1 rounded-badge px-1 text-1 leading-[16px] text-wait"
-          title={'缺：' + missing.map((need) => need.what).join('、')}
+          role="button"
+          tabIndex={0}
+          onClick={(event) => {
+            // 来源标常常嵌在整行按钮里：点它只开 Kind，不要顺带打开编辑器。
+            event.stopPropagation();
+            openPageKind();
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            event.stopPropagation();
+            openPageKind();
+          }}
+          className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-badge px-1 text-1 leading-[16px] text-wait hover:bg-hover"
+          title={'缺：' + missing.map((need) => need.what).join('、') + '；点一下让 Kind 带着补'}
           data-kind="import-missing"
         >
           <Link2Off className="size-3" />

@@ -39,7 +39,7 @@ import { TaskStatsDock } from './TaskStatsDock';
 import { cn } from '@/lib/utils';
 
 import { CancelTaskDialog } from './CancelTaskDialog';
-import { BackToKind, TaskMenu } from './parts/menu';
+import { TaskMenu } from './parts/menu';
 import { Brief } from './parts/brief';
 import { Said } from './parts/said';
 import { Ledger } from './parts/ledger';
@@ -61,6 +61,7 @@ import { releaseTaskSocketRefs } from './parts/taskStream';
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
   const setTaskTitle = useTaskChromeStore((state) => state.setTaskTitle);
+  const rememberTitle = useTaskChromeStore((state) => state.rememberTitle);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
   const [task, setTask] = useState<TaskReadHeader | null>(null);
   const [ledger, setLedger] = useState<TaskReadLedger | null>(null);
@@ -284,6 +285,8 @@ export function TaskChatScene() {
         setTask(response.task);
         setLedger(response.ledger);
         setTaskTitle(response.task.title);
+        // 顶栏「← 来处」在切走之后还要写任务名：标题按 id 留一份（D181，还是这份 task-read 事实）。
+        rememberTitle(taskId, response.task.title);
         setAttemptStats(response.stats ?? null);
         setEvents(response.events);
         setHasOlder(response.events.length > 0);
@@ -814,9 +817,6 @@ export function TaskChatScene() {
           <p className="mt-2 break-words text-2 leading-5 text-ink-3" data-kind="task-read-reason">
             原因：{error || '未知原因'}
           </p>
-          <div className="mt-3">
-            <BackToKind />
-          </div>
         </div>
       </div>
     );
@@ -827,7 +827,6 @@ export function TaskChatScene() {
     <div className="flex h-full min-h-0 flex-col bg-content" data-pane="task-conversation">
       <div className="shrink-0 border-b border-line px-6 py-3">
         <div className="mx-auto w-full max-w-[680px]">
-          <BackToKind />
           <div className="mt-2 flex items-start gap-3">
             <h1
               className="min-w-0 flex-1 text-4 font-medium leading-6 text-ink"

@@ -215,8 +215,13 @@ test('任务会话坏了：固定降级文案带原因，不空白不崩溃', as
     await expect(fallback).toContainText('这个任务的对话现在打不开');
     await expect(fallback).toContainText('原因：');
     await expect(fallback).toContainText('会话日志');
-    // 不是空白页，也不是崩溃：头部和回 Kind 的入口还在。
-    await expect(page.getByRole('button', { name: /回 Kind 对话/ })).toBeVisible();
+    // 不是空白页，也不是崩溃：回到来处的入口还在。来处就是上一级（Kind）时不另写
+    // 「← 来处」，点顶栏「任务对话」就是回去（D149）。
+    const back = page.locator('[data-kind="toolbar-back"]');
+    await expect(back).toBeVisible();
+    await back.click();
+    await expect(page).toHaveURL(/#kind/);
+    await expect(page.getByPlaceholder('和 Kind 说…')).toBeVisible();
     expect(errors).toEqual([]);
   } finally {
     await fixture.close();
