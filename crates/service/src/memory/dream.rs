@@ -135,8 +135,9 @@ pub const DREAM_PERMIT_CARD_REF: &str = "dream_permit";
 
 static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
 
-/// 做梦用哪条模型：配置、凭证、显示名（模型选择在触发时快照）。
+/// 做梦用哪条模型：连接、配置、凭证、显示名（模型选择在触发时快照）。
 type DreamModel = (
+    String,
     model::DeepSeekConfig,
     Option<Arc<dyn model::CredentialSource>>,
     String,
@@ -617,11 +618,22 @@ impl DreamRuntime {
     fn resolve_model(&self) -> Result<DreamModel, String> {
         let selection = self.selection.lock().expect("selection 锁被毒化").clone();
         if let Some(factory) = self.model_factory.as_ref() {
-            let (_, config, credentials) = factory(selection.as_ref())?;
+            let (connection, config, credentials) = factory(selection.as_ref())?;
+            if connection.trim().is_empty() {
+                return Err("模型工厂这次没返回连接；做梦不猜一个连接去读设置".to_owned());
+            }
             let name = config.model.clone();
-            return Ok((config, credentials, name));
+            return Ok((connection, config, credentials, name));
+        }
+        // 没有工厂（定制宿主）：只认已经写下的选择，不猜 deepseek。
+        let Some(selection) = selection else {
+            return Err("Kind 还没有选择模型，也没有模型工厂；做梦不猜 deepseek".to_owned());
+        };
+        if selection.connection.trim().is_empty() {
+            return Err("Kind 的选择没有连接；做梦不猜 deepseek".to_owned());
         }
         Ok((
+            selection.connection,
             self.fallback_model.clone(),
             self.fallback_credentials.clone(),
             self.fallback_model.model.clone(),
@@ -630,9 +642,9 @@ impl DreamRuntime {
 
     /// 做梦的 agent 配置：不给记忆注入、不给压缩前日记，只留这份 agent 自己的活。
     ///
-    /// 和根宿主共用同一份解析缓存；没给连接时按主连接的缺省（和根起手一致），
+    /// 和根宿主共用同一份解析缓存，绑的是这次实际发请求的那条连接，
     /// 这样流里一定有解析，不会退回到「按目录另编一份」。
-    fn dream_agent_config(&self, connection: Option<&str>) -> agent::AgentConfig {
+    fn dream_agent_config(&self, connection: &str) -> agent::AgentConfig {
         let mut config = agent::AgentConfig {
             instruction_roots: Vec::new(),
             skill_roots: Vec::new(),
@@ -644,7 +656,7 @@ impl DreamRuntime {
         config.model_resolver = Some(self.model_settings.resolver(
             &self.data_dir,
             self.identity.as_deref(),
-            connection.unwrap_or("deepseek"),
+            connection,
         ));
         config
     }
@@ -659,12 +671,12 @@ impl DreamRuntime {
         // 指定了连接/模型就按指定的构造；任何一步用不了都返回原因（失败卡写它），不换回 Kind。
         let (model_config, credentials, agent_config, actual_connection) = match choice.mode {
             crate::settings::BackgroundMode::Follow => {
-                let (model_config, credentials, _) = self.resolve_model()?;
+                let (connection, model_config, credentials, _) = self.resolve_model()?;
                 (
                     model_config,
                     credentials,
-                    self.dream_agent_config(choice.connection.as_deref()),
-                    choice.connection.clone().unwrap_or_default(),
+                    self.dream_agent_config(&connection),
+                    connection,
                 )
             }
             crate::settings::BackgroundMode::Model => {
@@ -677,7 +689,7 @@ impl DreamRuntime {
                     choice.effort.as_deref(),
                     None,
                 )?;
-                let config = self.dream_agent_config(Some(&resolved.connection));
+                let config = self.dream_agent_config(&resolved.connection);
                 (
                     resolved.config,
                     Some(resolved.credentials),
@@ -1405,6 +1417,55 @@ mod tests {
                 context_parts: None,
             },
         )
+    }
+
+    fn runtime_for(
+        dir: &Path,
+        selection: Option<session::ModelSelection>,
+        factory: Option<ModelFactory>,
+    ) -> DreamRuntime {
+        let memory = Arc::new(MemoryRuntime::open(dir).expect("记忆库"));
+        DreamRuntime::new(
+            dir,
+            Some(dir.join("identity.txt")),
+            dir,
+            memory,
+            Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+            Arc::new(tokio::sync::Mutex::new(None)),
+            Arc::new(Mutex::new(selection)),
+            factory,
+            model::DeepSeekConfig::default(),
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn dream_without_a_choice_or_factory_errors_instead_of_guessing_deepseek() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_for(dir.path(), None, None);
+        let error = match runtime.resolve_model() {
+            Ok(_) => panic!("没有选择要明确报错"),
+            Err(error) => error,
+        };
+        assert!(error.contains("选择"), "{error}");
+        assert!(error.contains("模型工厂"), "{error}");
+    }
+
+    #[test]
+    fn dream_without_a_factory_uses_the_durable_selection_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_for(
+            dir.path(),
+            Some(session::ModelSelection {
+                connection: "custom".to_owned(),
+                model: "MiniMax-M2.7".to_owned(),
+                effort_wanted: "medium".to_owned(),
+            }),
+            None,
+        );
+        let (connection, _, _, _) = runtime.resolve_model().expect("按选择解析");
+        assert_eq!(connection, "custom");
     }
 
     #[test]

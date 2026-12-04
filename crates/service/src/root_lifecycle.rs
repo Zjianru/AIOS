@@ -56,12 +56,14 @@ impl RootState {
                 line: None,
                 message: error.to_string(),
             },
-            RootError::Agent(_) | RootError::Io(_) => RootState::Unavailable {
-                kind: RootUnavailableKind::Other,
-                path: None,
-                line: None,
-                message: error.to_string(),
-            },
+            RootError::Agent(_) | RootError::Io(_) | RootError::MissingModelConnection(_) => {
+                RootState::Unavailable {
+                    kind: RootUnavailableKind::Other,
+                    path: None,
+                    line: None,
+                    message: error.to_string(),
+                }
+            }
         }
     }
 }

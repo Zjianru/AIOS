@@ -15,6 +15,37 @@ use crate::protocol::{
 use crate::root_lifecycle::RootHost;
 use crate::{quota, settings};
 
+/// 看图链一行写进设置时的存储形状：请求没带的 effort/maxTokens 按 (connection, model)
+/// 保留旧行的值；显式写缺省（low / 1024）按「没改」存，来源仍是缺省值。
+pub(crate) fn merged_vision_row(
+    requested: &VisionModelRefView,
+    previous: Option<&vision::VisionModelRef>,
+) -> Result<vision::VisionModelRef, String> {
+    let effort = match requested.effort.as_deref().map(str::trim) {
+        None | Some("") => previous.and_then(|row| row.effort.clone()),
+        Some(effort) if effort == vision::DEFAULT_VISION_EFFORT => None,
+        Some(effort) => Some(effort.to_owned()),
+    };
+    let max_tokens = match requested.max_tokens {
+        None => previous.and_then(|row| row.max_tokens),
+        Some(0) => return Err("看图的输出上限不能是 0".to_owned()),
+        Some(value) if value > model::resolve::MAX_OUTPUT_LIMIT => {
+            return Err(format!(
+                "看图的输出上限最多 {}：{value}",
+                model::resolve::MAX_OUTPUT_LIMIT
+            ));
+        }
+        Some(value) if value == vision::DEFAULT_VISION_MAX_TOKENS => None,
+        Some(value) => Some(value),
+    };
+    Ok(vision::VisionModelRef {
+        connection: requested.connection.clone(),
+        model: requested.model.clone(),
+        effort,
+        max_tokens,
+    })
+}
+
 /// 读面的一个看图链：实际值（缺省也填）和来源；写面填成缺省按没改存。
 fn vision_model_view(row: &vision::VisionModelRef) -> VisionModelRefView {
     VisionModelRefView {
@@ -685,6 +716,8 @@ impl RootHost {
         }
 
         // 看图链先校验：连接存在、模型可选、supports_images 为真（用户 input 覆盖也认）。
+        // 换链时每一项按 (connection, model) 保留旧行的档和输出上限；请求没带才保留。
+        let previous_vision_models = settings::load(&self.options.data_dir).vision.models;
         let vision_models = if let Some(rows) = request.vision_models.as_ref() {
             let keyring = self.keyring()?;
             let view = keyring.view();
@@ -711,42 +744,16 @@ impl RootHost {
                         row.connection, row.model
                     )));
                 }
-                // 填成缺省（low / 1024）按「没改」存，来源仍是缺省值。
-                let effort = row
-                    .effort
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|effort| !effort.is_empty())
-                    .map(str::to_owned)
-                    .filter(|effort| effort != vision::DEFAULT_VISION_EFFORT);
-                let max_tokens = match row.max_tokens {
-                    None => None,
-                    Some(0) => {
-                        return Err(ServiceError::SettingsInvalid(
-                            "看图的输出上限不能是 0".to_owned(),
-                        ));
-                    }
-                    Some(value) if value > model::resolve::MAX_OUTPUT_LIMIT => {
-                        return Err(ServiceError::SettingsInvalid(format!(
-                            "看图的输出上限最多 {}：{value}",
-                            model::resolve::MAX_OUTPUT_LIMIT
-                        )));
-                    }
-                    Some(value) if value == vision::DEFAULT_VISION_MAX_TOKENS => None,
-                    Some(value) => Some(value),
-                };
-                checked.push(vision::VisionModelRef {
-                    connection: row.connection.clone(),
-                    model: row.model.clone(),
-                    effort,
-                    max_tokens,
+                let previous = previous_vision_models.iter().find(|previous| {
+                    previous.connection == row.connection && previous.model == row.model
                 });
+                checked
+                    .push(merged_vision_row(row, previous).map_err(ServiceError::SettingsInvalid)?);
             }
             Some(checked)
         } else {
             None
         };
-        let previous_vision_models = settings::load(&self.options.data_dir).vision.models;
         if request.vision_models.is_some() || request.screen_capture.is_some() {
             settings::update_checked(&self.options.data_dir, |settings| {
                 if let Some(rows) = vision_models {
