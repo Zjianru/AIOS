@@ -128,15 +128,6 @@ impl DeepSeek {
         Ok(adapter)
     }
 
-    /// 这个模型的 DefaultEffort（压缩摘要用）。读本轮解析；没有解析时按内核缺省 high。
-    pub fn default_effort(&self) -> Effort {
-        let efforts = self
-            .resolution()
-            .map(|resolution| resolution.reasoning.efforts)
-            .unwrap_or_default();
-        Effort::new(crate::default_effort(&efforts))
-    }
-
     /// 同一连接/模型换一个要的档（压缩摘要用；不改原实例）。
     /// 克隆不继承运行时冻结的档（压缩摘要用 config.effort）。
     pub fn with_effort(&self, effort: Effort) -> Self {

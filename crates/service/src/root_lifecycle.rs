@@ -177,6 +177,12 @@ impl RootHost {
                 &selection.connection,
             ));
         }
+        // 压缩请求的模型来源：每次压缩前重读后台设置；没指定就是跟着这段对话。
+        options.config.compaction_model = Some(crate::background_models::compaction_model_source(
+            options.data_dir.clone(),
+            options.identity.clone(),
+            Arc::clone(&model_settings),
+        ));
         let window = if options.model_factory.is_some() {
             explicit_context_window(&options.model)
                 .or_else(|| {
@@ -1549,10 +1555,15 @@ impl RootHost {
         &self,
         request: crate::protocol::VisionTestRequest,
     ) -> Result<crate::protocol::VisionTestResponse, crate::error::ServiceError> {
-        let row = vision::VisionModelRef {
-            connection: request.connection,
-            model: request.model,
-        };
+        // 链上这一条的档和输出上限；不在链上（旧页面直接测一个模型）按缺省 low/1024。
+        let row = crate::settings::load(&self.options.data_dir)
+            .vision
+            .models
+            .into_iter()
+            .find(|row| row.connection == request.connection && row.model == request.model)
+            .unwrap_or_else(|| {
+                vision::VisionModelRef::new(request.connection.clone(), request.model.clone())
+            });
         let bytes = vision::ops::test_image()
             .map_err(|error| crate::error::ServiceError::SettingsInvalid(error))?;
         let image = crate::vision_runtime::DescribeImage {

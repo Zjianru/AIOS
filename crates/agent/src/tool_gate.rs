@@ -107,6 +107,38 @@ pub(crate) fn request_tools(
     )
 }
 
+/// 无工作区的 Kind 只收绝对路径：工具定义的 path/file_path 说明要带这条约束。
+/// 主请求和压缩摘要请求共用这一份，否则两边的工具表差几个字、前缀缓存接不上。
+pub(crate) fn absolute_tool_schemas(schemas: &mut [ToolSchema]) {
+    for schema in schemas {
+        match schema.name.as_str() {
+            "read" => {
+                if let Some(properties) = schema.parameters.get_mut("properties") {
+                    properties["file_path"]["description"] =
+                        serde_json::json!("Absolute path or one starting with ~/. Required.");
+                }
+            }
+            "glob" | "grep" => {
+                if let Some(properties) = schema.parameters.get_mut("properties") {
+                    properties["path"]["description"] = serde_json::json!(
+                        "Absolute directory to search, or one starting with ~/. Required."
+                    );
+                }
+                if let Some(required) = schema
+                    .parameters
+                    .get_mut("required")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    if !required.iter().any(|value| value == "path") {
+                        required.push(serde_json::json!("path"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// 从会话日志恢复请求投影要用的加载历史（主请求与压缩摘要请求共用）。
 ///
 /// 第一条 `tool/registry` 是第一次请求的声明（立即可用）；之后每条是某个加载点。

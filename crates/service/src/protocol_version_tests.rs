@@ -4,7 +4,7 @@ use super::*;
 fn protocol_version_is_70() {
     assert_eq!(
         PROTOCOL_VERSION, 70,
-        "协议 70：模型设置每轮取值——model-settings 加 resolvedModels（ResolvedModelRow：connection/model/resolution），available-models 每行加 resolution；ModelResolution 含 contextWindow/maxTokens/reasoning（kind/efforts/source）/effortTable（variants 的 name/body/headers、source）/images，每项带四选一来源 user/catalog/borrowed/default；只增可选，旧页忽略。 70 内再追加用户改设置：model-settings-update 写命令（ModelSettingsUpdateRequest/Response：requestId 幂等、changes 逐项改或 null 恢复、applied/restored/failed、改后的 resolution）；ModelRow 加 reasoningKind/efforts/effortTable（只增可选）；model-settings 和 session-model-select 加 cacheInvalidation（CacheInvalidationView：notice/fields/models），只在改推理类型/档位表/选的档时带；只增可选，旧页忽略。 70 内再追加读面补齐：ModelResolution 加 name（用户/目录/模型 id）、price（四格各带 user/catalog 来源，不借不默认）和 by（字段→you/kind，只列 user 来源），effortTable 加 edited（和按类型生成的默认表比改过几档）；ResolvedModelRow 加 restore（每项恢复后的值和来源，和写命令 null 恢复同一解析）；model-settings-update 加 expected（逐项打开时的值，对不上回 conflicts「已经变了」）和 by（you/kind，默认 you），回执加 conflicts；ModelRow 加 overridesBy（只增可选，没写按 you 读）。 69 是团队页首次接内核——team-read、team-action、team/changed（只带改了的 roleId）；69 还含后续角色/流程/能力命令（同一 69 里只追加，不重复升号）。 在 69 内只增字段：TaskReadHeader.role（TaskRoleView）、TaskReadHeader.missing（待安排原因）、TaskFact.assignee、TeamPersonView.workingTask/recent（TeamRecentView）、TeamActionRequest.action/roleId、TeamActionResponse.status、TeamRoleView 的 joinedAt/works/active/stats/skillFacts（TeamRoleWorkView/TeamRoleStatsView/TeamSkillFactView）、TeamRecentView.summary、TeamExperienceView.taskTitle、TeamActionRequest.decidedBy，以及 team_revise / team_set_status 两个登记动作的 details；flows/changed 只带 flowId；flow-read/flow-check/flow-action 与 flow_create/flow_save/flow_archive/flow_restore/flow_replace_role/flow_apply_fixes 六个登记动作；SkillRowView/SkillReadView 加 heldBy（只增可选字段）；SkillRowView/SkillReadView 再加 usedBy（SkillUsedByView：roles 的 roleId/roleName/status、steps 的 flowId/flowName/stepId/stepName；只增字段）与 SkillUseView 的 roleId/roleName（最近用到第二行，只增可选字段）；flow-read/flow-check/flow-action 与 flows/changed、abilities/changed 都在 69 内只增；用流程加 TaskReadHeader.flow/flowResult、TaskFact.flow、FlowListView.running/used/projectIds、FlowView.instances、FlowNodeView.lastRun、FlowIssueView/FlowCheckIssueView.action 与 flow_step_result 工具、FlowCheckResponse.nextRuns（FlowNextRunsView：runs 的 at/text 和算不出来的 problem，按起点 id）（同样只增，旧任务按空读）。68 是包状态推送（package/status 事件，PackageStatusView 只增字段），并加 office_preview 七态读命令；67 是压缩后上下文（compaction/summary 加 context，只增可选字段）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff，60 是 RewindRequest.taskId，59 是 RewindApplied.files，58 是 MonitorSnapshotResponse.personalRings，57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源"
+        "协议 70：模型设置每轮取值——model-settings 加 resolvedModels（ResolvedModelRow：connection/model/resolution），available-models 每行加 resolution；ModelResolution 含 contextWindow/maxTokens/reasoning（kind/efforts/source）/effortTable（variants 的 name/body/headers、source）/images，每项带四选一来源 user/catalog/borrowed/default；只增可选，旧页忽略。 70 内再追加用户改设置：model-settings-update 写命令（ModelSettingsUpdateRequest/Response：requestId 幂等、changes 逐项改或 null 恢复、applied/restored/failed、改后的 resolution）；ModelRow 加 reasoningKind/efforts/effortTable（只增可选）；model-settings 和 session-model-select 加 cacheInvalidation（CacheInvalidationView：notice/fields/models），只在改推理类型/档位表/选的档时带；只增可选，旧页忽略。 70 内再追加读面补齐：ModelResolution 加 name（用户/目录/模型 id）、price（四格各带 user/catalog 来源，不借不默认）和 by（字段→you/kind，只列 user 来源），effortTable 加 edited（和按类型生成的默认表比改过几档）；ResolvedModelRow 加 restore（每项恢复后的值和来源，和写命令 null 恢复同一解析）；model-settings-update 加 expected（逐项打开时的值，对不上回 conflicts「已经变了」）和 by（you/kind，默认 you），回执加 conflicts；ModelRow 加 overridesBy（只增可选，没写按 you 读）。 69 是团队页首次接内核——team-read、team-action、team/changed（只带改了的 roleId）；69 还含后续角色/流程/能力命令（同一 69 里只追加，不重复升号）。 在 69 内只增字段：TaskReadHeader.role（TaskRoleView）、TaskReadHeader.missing（待安排原因）、TaskFact.assignee、TeamPersonView.workingTask/recent（TeamRecentView）、TeamActionRequest.action/roleId、TeamActionResponse.status、TeamRoleView 的 joinedAt/works/active/stats/skillFacts（TeamRoleWorkView/TeamRoleStatsView/TeamSkillFactView）、TeamRecentView.summary、TeamExperienceView.taskTitle、TeamActionRequest.decidedBy，以及 team_revise / team_set_status 两个登记动作的 details；flows/changed 只带 flowId；flow-read/flow-check/flow-action 与 flow_create/flow_save/flow_archive/flow_restore/flow_replace_role/flow_apply_fixes 六个登记动作；SkillRowView/SkillReadView 加 heldBy（只增可选字段）；SkillRowView/SkillReadView 再加 usedBy（SkillUsedByView：roles 的 roleId/roleName/status、steps 的 flowId/flowName/stepId/stepName；只增字段）与 SkillUseView 的 roleId/roleName（最近用到第二行，只增可选字段）；flow-read/flow-check/flow-action 与 flows/changed、abilities/changed 都在 69 内只增；用流程加 TaskReadHeader.flow/flowResult、TaskFact.flow、FlowListView.running/used/projectIds、FlowView.instances、FlowNodeView.lastRun、FlowIssueView/FlowCheckIssueView.action 与 flow_step_result 工具、FlowCheckResponse.nextRuns（FlowNextRunsView：runs 的 at/text 和算不出来的 problem，按起点 id）（同样只增，旧任务按空读）。68 是包状态推送（package/status 事件，PackageStatusView 只增字段），并加 office_preview 七态读命令；67 是压缩后上下文（compaction/summary 加 context，只增可选字段）；66 是能力页最近用到（SkillUseView 加 taskTitle/projectName/result，只增可选字段）；65 是上下文事实（ContextUsage 加 compactAt/maxOutput/estimated + 八块逐项 sections）；64 是能力页导入/复制版写命令，63 是上游决定，62 是 skill-list/read/file-read，61 是 TaskDeliveryRequest.includeDiff + TaskDeliveryResponse.diff，60 是 RewindRequest.taskId，59 是 RewindApplied.files，58 是 MonitorSnapshotResponse.personalRings，57 是 file-reveal 请求/响应 + project_rings，56 是里程碑门检查事实（D183/D184），55 是联网搜索调度只留 perProvider，54 是监控排行行，53 是消息来源。 70 内再追加后台用的模型：model-settings 加 backgroundModels（BackgroundModelsView：compaction/dream 各带 mode/connection/model/effort、现在实际会用的 currentConnection/currentModel/currentEffort、cacheNote「这次用不上对话缓存」和 problem）；background-models-update 写命令（只带要改的 compaction/dream，回同一份读面）；看图每条的 VisionModelRefView 加 effort/maxTokens 和来源 effortSource/maxTokensSource。只增可选字段，旧页忽略。"
     );
 }
 
@@ -48,6 +48,69 @@ fn model_settings_update_wire_reads_null_restore_and_old_session_response() {
     }))
     .expect("旧选择回执");
     assert!(old.cache_invalidation.is_none());
+}
+
+/// 后台用的模型是 70 内追加的读/写：跟随时三格都可以不带，指定时要连接/模型。
+#[test]
+fn background_models_update_wire_reads_follow_and_specified() {
+    let follow: Call = serde_json::from_str(
+        r#"{"method":"background-models-update","compaction":{"mode":"follow"}}"#,
+    )
+    .expect("跟这段对话");
+    let Call::BackgroundModelsUpdate(request) = follow else {
+        panic!("background-models-update 没解成写命令");
+    };
+    let compaction = request.compaction.expect("带了 compaction");
+    assert_eq!(compaction.mode, "follow");
+    assert!(compaction.connection.is_none());
+    assert!(request.dream.is_none(), "没带的用途不动");
+
+    let specified: Call = serde_json::from_str(
+        r#"{"method":"background-models-update","dream":{"mode":"model","connection":"c","model":"m","effort":"high"}}"#,
+    )
+    .expect("指定一个");
+    let Call::BackgroundModelsUpdate(request) = specified else {
+        panic!("background-models-update 没解成写命令");
+    };
+    let dream = request.dream.expect("带了 dream");
+    assert_eq!(dream.mode, "model");
+    assert_eq!(dream.connection.as_deref(), Some("c"));
+    assert_eq!(dream.model.as_deref(), Some("m"));
+    assert_eq!(dream.effort.as_deref(), Some("high"));
+
+    let view = BackgroundModelsView {
+        compaction: BackgroundChoiceView {
+            mode: "model".to_owned(),
+            connection: Some("c".to_owned()),
+            model: Some("m".to_owned()),
+            effort: Some("high".to_owned()),
+            current_connection: "c".to_owned(),
+            current_model: "m".to_owned(),
+            current_effort: "high".to_owned(),
+            cache_note: Some("这次用不上对话缓存".to_owned()),
+            problem: None,
+        },
+        dream: BackgroundChoiceView {
+            mode: "follow".to_owned(),
+            connection: None,
+            model: None,
+            effort: None,
+            current_connection: "k".to_owned(),
+            current_model: "kind".to_owned(),
+            current_effort: "medium".to_owned(),
+            cache_note: None,
+            problem: None,
+        },
+    };
+    let wire = serde_json::to_value(Response::BackgroundModelsUpdate(view)).unwrap();
+    assert_eq!(wire["method"], "background-models-update");
+    assert_eq!(wire["compaction"]["currentConnection"], "c");
+    assert_eq!(wire["compaction"]["cacheNote"], "这次用不上对话缓存");
+    assert!(
+        wire["dream"].get("connection").is_none(),
+        "跟随时不写空字段"
+    );
+    assert!(wire["dream"].get("cacheNote").is_none());
 }
 
 /// office_preview 一个读接口，wire 上是 office_preview；请求照附件 id 或路径。

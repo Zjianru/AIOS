@@ -112,6 +112,10 @@ impl RootHost {
             Call::ModelSettingsUpdate(request) => self
                 .model_settings_update(request)
                 .map(Response::ModelSettingsUpdate),
+            Call::BackgroundModelsUpdate(request) => self
+                .background_models_update(request)
+                .await
+                .map(Response::BackgroundModelsUpdate),
             Call::DisabledModelsSet(request) => self
                 .disabled_models_set(request)
                 .await

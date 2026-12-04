@@ -136,6 +136,10 @@ pub(crate) trait LoopAccess: Send + Sync {
     fn compaction_fixed_blocks(&self) -> Vec<crate::CompactionFixedBlock> {
         Vec::new()
     }
+    /// 压缩请求用的模型；默认跟这段对话（None）。指定的用不了返回 Err 和原因。
+    fn compaction_model(&self) -> Result<Option<DeepSeek>, String> {
+        Ok(None)
+    }
     /// 压缩前记一笔的钩子；默认没有。
     fn pre_compaction(&self) -> Option<&crate::PreCompactionHook> {
         None

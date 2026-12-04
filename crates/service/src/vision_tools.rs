@@ -1252,6 +1252,7 @@ mod tests {
         settings.vision.models = vec![vision::VisionModelRef {
             connection: "v".to_owned(),
             model: "m".to_owned(),
+            ..Default::default()
         }];
         crate::settings::save(dir, &settings).unwrap();
     }
