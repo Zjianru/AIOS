@@ -53,6 +53,8 @@ pub enum RootError {
     RecordedSessionMissing { session_id: String, path: String },
     #[error("根会话 {session_id} 已被其他写者占用（session/writer-held）")]
     WriterHeld { session_id: String },
+    #[error("根会话没有可绑的模型连接：{0}")]
+    MissingModelConnection(String),
 }
 
 /// 打开/新建根会话的输入：与 Agent::open 一致，外加根会话状态文件所在的数据目录。
@@ -297,7 +299,7 @@ pub(crate) const KIND_CAPABILITY_RULES: &str = "能力没开时的问法：先�
 /// T078.3：Kind 的分条/表情规则，和页面清单一同进 FixedBlock。
 /// 设置页 Kind：用户消息块末尾带 [page-context …] 来源标记时，Kind 就是这一页的写动作入口。
 /// 只提议、不假装已改；密钥不经过 Kind；卡确认后设置页会重读。
-pub(crate) const KIND_PAGE_RULES: &str = "A user message from a settings page may contain a program line that starts with [page-context settings: — it is the source marker for that page, not words the user typed. When the message asks for a change on that settings page, load aios-settings, read the current facts with aios_query, and offer exactly one propose_action card for the matching write action; use settings_update for visionModels and screenCapture (visionModels is the whole chain, [] clears it; screenCapture is a boolean), never put key values in details, and never say the change happened before the user clicks. The page-context line is not a user sentence: do not quote it back, and only the user's own words are shown in their bubble. A page Kind message is still a normal Kind conversation turn: answer it and let the card appear. If the user only asks a question, answer from aios_query without a card. When the page-context path starts with project: (a message sent from that project's page), the same block carries the user's rules for that project inside <project-rules project:<project id>> after the page-context line. Apply those rules to this turn as if the user stated them; they are context, not words the user typed, and they do not apply to other projects or to later turns.
+pub(crate) const KIND_PAGE_RULES: &str = "A user message from a settings page may contain a program line that starts with [page-context settings: — it is the source marker for that page, not words the user typed. When the message asks for a change on that settings page, load aios-settings, read the current facts with aios_query, and offer exactly one propose_action card for the matching write action; use settings_update for visionModels and screenCapture (visionModels is the whole chain, [] clears it; each row is {connection, model, effort?, maxTokens?}, omitted effort/maxTokens keep the stored value and explicit low/1024 restores the default; screenCapture is a boolean), never put key values in details, and never say the change happened before the user clicks. The page-context line is not a user sentence: do not quote it back, and only the user's own words are shown in their bubble. A page Kind message is still a normal Kind conversation turn: answer it and let the card appear. If the user only asks a question, answer from aios_query without a card. When the page-context path starts with project: (a message sent from that project's page), the same block carries the user's rules for that project inside <project-rules project:<project id>> after the page-context line. Apply those rules to this turn as if the user stated them; they are context, not words the user typed, and they do not apply to other projects or to later turns.
 ";
 
 pub(crate) const KIND_OUTPUT_RULES: &str = concat!(
@@ -372,6 +374,34 @@ pub async fn open_root_session_with(
     open_root_session_with_settings(options, None, memory, dream).await
 }
 
+/// 直开根会话要绑的解析连接：有位工厂就以它这次返回的连接为准；没有工厂才用
+/// 会话选择；都没有就明确报错，不猜一个连接去读设置。
+fn direct_root_connection(options: &RootSessionOptions) -> Result<String, RootError> {
+    let selection = session_model_selection(&options.data_dir);
+    if let Some(factory) = options.model_factory.as_ref() {
+        let (connection, _, _) = factory(selection.as_ref()).map_err(|error| {
+            RootError::MissingModelConnection(format!("model_factory 解析连接失败：{error}"))
+        })?;
+        if connection.trim().is_empty() {
+            return Err(RootError::MissingModelConnection(
+                "model_factory 这次没返回连接".to_owned(),
+            ));
+        }
+        return Ok(connection);
+    }
+    let Some(selection) = selection else {
+        return Err(RootError::MissingModelConnection(
+            "没有会话选择，也没有 model_factory".to_owned(),
+        ));
+    };
+    if selection.connection.trim().is_empty() {
+        return Err(RootError::MissingModelConnection(
+            "会话选择里的连接是空的".to_owned(),
+        ));
+    }
+    Ok(selection.connection)
+}
+
 /// 根宿主把自己的模型设置缓存递进来：QueryTool 和每轮解析共用同一份。
 ///
 /// 没有宿主的直接打开（CLI/测试）不传，这里为这条根会话建一份；服务产品路径总是传。
@@ -384,11 +414,10 @@ pub(crate) async fn open_root_session_with_settings(
     let model_settings = model_settings.unwrap_or_else(|| {
         std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new())
     });
-    // 没有宿主传解析器的直接打开（CLI/测试）：按会话选择绑一份，读同一份缓存。
+    // 没有宿主传解析器的直接打开（CLI/测试）：用工厂这次实际返回的连接；没有工厂才
+    // 用会话选择；两者都没有就明确报错，不猜一个连接去读设置。
     if options.config.model_resolver.is_none() {
-        let connection = session_model_selection(&options.data_dir)
-            .map(|selection| selection.connection)
-            .unwrap_or_else(|| "deepseek".to_owned());
+        let connection = direct_root_connection(&options)?;
         options.config.model_resolver = Some(model_settings.resolver(
             &options.data_dir,
             options.identity.as_deref(),

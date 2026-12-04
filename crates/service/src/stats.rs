@@ -222,6 +222,14 @@ pub(crate) fn vision_usage_entries(meta: &Value) -> Vec<(String, String, Usage)>
         .collect()
 }
 
+/// 一条后台用量：实际用的连接 id、模型和用量。压缩指定了别的连接时，
+/// 连接不是对话那一轮，不能借对话连接取价。
+struct UsageRow<'a> {
+    connection: &'a str,
+    model: &'a str,
+    usage: &'a Usage,
+}
+
 /// 把一条后台用量加进会话合计：token 照加；价格按这一条自己的连接/模型算，
 /// 没价格只标 unpriced，不写 0。
 fn add_usage_to_stats(
@@ -230,10 +238,13 @@ fn add_usage_to_stats(
     priced: &mut u64,
     connections: &[ConnectionInfo],
     catalog: &CatalogSnapshot,
-    connection_id: &str,
-    model: &str,
-    usage: &Usage,
+    row: UsageRow<'_>,
 ) {
+    let UsageRow {
+        connection: connection_id,
+        model,
+        usage,
+    } = row;
     stats.input_tokens += usage.input_tokens.unwrap_or(0);
     stats.output_tokens += usage.output_tokens.unwrap_or(0);
     stats.cache_read_tokens += usage.cache_read_input_tokens.unwrap_or(0);
@@ -289,6 +300,7 @@ pub fn session_stats(
             }
             EventKind::StepStart { .. } => stats.steps += 1,
             EventKind::CompactionSummary {
+                connection,
                 model: compaction_model,
                 usage,
                 ..
@@ -300,9 +312,12 @@ pub fn session_stats(
                     &mut priced,
                     connections,
                     catalog,
-                    &round_connection,
-                    compaction_model,
-                    usage,
+                    UsageRow {
+                        // 旧事件没有 connection，按这一轮对话连接算。
+                        connection: connection.as_deref().unwrap_or(round_connection.as_str()),
+                        model: compaction_model,
+                        usage,
+                    },
                 );
             }
             EventKind::BackgroundUsage {
@@ -317,9 +332,11 @@ pub fn session_stats(
                     &mut priced,
                     connections,
                     catalog,
-                    connection,
-                    model,
-                    usage,
+                    UsageRow {
+                        connection,
+                        model,
+                        usage,
+                    },
                 );
             }
             EventKind::SessionModel {
@@ -337,9 +354,11 @@ pub fn session_stats(
                         &mut priced,
                         connections,
                         catalog,
-                        &connection,
-                        &model,
-                        &usage,
+                        UsageRow {
+                            connection: &connection,
+                            model: &model,
+                            usage: &usage,
+                        },
                     );
                 }
                 let Some(usage) = meta.get("webSearchUsage") else {
@@ -962,6 +981,7 @@ mod tests {
                 shadowed_token_count: 0,
                 provider: "deepseek".to_owned(),
                 model: "deepseek-flash".to_owned(),
+                connection: None,
                 max_tokens: None,
                 usage: Some(Usage {
                     input_tokens: Some(1_000_000),
@@ -983,6 +1003,99 @@ mod tests {
         assert_eq!(stats.input_tokens, 1_000_000, "压缩用量进合计");
         assert_eq!(stats.output_tokens, 1_000_000);
         assert!((stats.cost_usd.unwrap() - 4.0).abs() < 1e-9, "{stats:?}");
+    }
+
+    /// 一个连接 + 一行显式模型价；用来区分「这条用量按哪个连接取价」。
+    fn connection_with_model(id: &str, model: &str, price: Option<f64>) -> ConnectionInfo {
+        let mut connection = connection(price);
+        connection.id = id.to_owned();
+        connection.model = model.to_owned();
+        let row = &mut connection.models.as_mut().expect("显式模型行")[0];
+        row.id = model.to_owned();
+        connection
+    }
+
+    fn compaction_event(connection: Option<&str>, model: &str, usage: Usage) -> session::Event {
+        session::Event::new(
+            1,
+            1_000,
+            session::EventKind::CompactionSummary {
+                compaction_id: "c-1".to_owned(),
+                source_command_id: None,
+                summary: Vec::new(),
+                raw_output: Vec::new(),
+                llm_stream_call: false,
+                shadowed_range: session::ShadowedRange { start: 0, end: 1 },
+                shadowed_seqs: Vec::new(),
+                shadowed_token_count: 0,
+                provider: "custom".to_owned(),
+                model: model.to_owned(),
+                connection: connection.map(str::to_owned),
+                max_tokens: None,
+                usage: Some(usage),
+                context: None,
+            },
+        )
+    }
+
+    /// 压缩按实际连接算价：对话走 A，压缩指定到只有 B 有价的模型，按 B 价算。
+    #[test]
+    fn compaction_usage_is_priced_with_the_connection_it_actually_used() {
+        let usage = Usage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(1_000_000),
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: Some(0),
+        };
+        let stats = session_stats(
+            &[compaction_event(Some("compact-b"), "compact-model", usage)],
+            &[
+                connection_with_model("conversation-a", "deepseek-flash", Some(2.0)),
+                connection_with_model("compact-b", "compact-model", Some(3.0)),
+            ],
+            &catalog(),
+            &session::ModelSelection {
+                connection: "conversation-a".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                effort_wanted: "high".to_owned(),
+            },
+            0,
+            0,
+        );
+        // B 的输入/输出各 3 美元/百万；借对话连接 A 会没价（A 没有这个模型）。
+        assert!(
+            (stats.cost_usd.expect("B 有价") - 6.0).abs() < 1e-9,
+            "{stats:?}"
+        );
+        assert!(!stats.unpriced);
+    }
+
+    /// B 没价是 unknown，不是 0；也不能借对话连接 A 上同名的价。
+    #[test]
+    fn compaction_without_a_price_on_the_actual_connection_is_unpriced_not_zero() {
+        let usage = Usage {
+            input_tokens: Some(1_000_000),
+            ..Usage::default()
+        };
+        let stats = session_stats(
+            &[compaction_event(Some("compact-b"), "compact-model", usage)],
+            &[
+                connection_with_model("conversation-a", "compact-model", Some(2.0)),
+                connection_with_model("compact-b", "compact-model", None),
+            ],
+            &catalog(),
+            &session::ModelSelection {
+                connection: "conversation-a".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                effort_wanted: "high".to_owned(),
+            },
+            0,
+            0,
+        );
+        // 对话连接 A 上同名模型有价（2 美元/百万）；借它会成为已知价，不能这么做。
+        assert_eq!(stats.cost_usd, None, "缺价不按 0 算");
+        assert!(stats.unpriced, "缺价要标 unknown");
+        assert_eq!(stats.input_tokens, 1_000_000, "用量照记");
     }
 
     fn vision_connection(price: Option<f64>) -> ConnectionInfo {
@@ -1018,6 +1131,7 @@ mod tests {
                     shadowed_token_count: 0,
                     provider: "deepseek".to_owned(),
                     model: "deepseek-flash".to_owned(),
+                    connection: None,
                     max_tokens: None,
                     usage: Some(million.clone()),
                     context: None,

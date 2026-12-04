@@ -152,12 +152,18 @@ pub type PreCompactionFuture =
 pub type PreCompactionHook =
     std::sync::Arc<dyn Fn(PreCompactionDiary) -> PreCompactionFuture + Send + Sync>;
 
+/// 压缩指定的模型客户端和它的连接 id：算价要按实际用的连接查，不能借对话连接。
+pub struct CompactionModel {
+    pub client: model::DeepSeek,
+    pub connection: String,
+}
+
 /// 压缩请求用的模型来源：装着后台设置时每次压缩前调一次。
 ///
 /// `Ok(None)` = 跟这段对话（默认）；`Ok(Some)` = 设置指定了别的连接/模型/档；
 /// `Err(reason)` = 指定的用不了，压缩停下并照实报原因，不悄悄换回对话模型。
 pub type CompactionModelFactory =
-    std::sync::Arc<dyn Fn() -> Result<Option<model::DeepSeek>, String> + Send + Sync>;
+    std::sync::Arc<dyn Fn() -> Result<Option<CompactionModel>, String> + Send + Sync>;
 
 /// 压缩请求实际发出去之前报一次（模型、档）：服务用它写用途=compaction 的运维日志。
 pub type CompactionRequestObserver = std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>;

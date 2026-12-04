@@ -549,6 +549,7 @@ async fn a_root_session_without_a_task_runtime_has_no_task_policy() {
         skill_roots: vec![data.path().join("skills-home")],
         ..AgentConfig::default()
     };
+    options.config.model_resolver = Some(crate::common::directory_only_resolver());
     let root = service::open_root_session(options).await.expect("根会话");
     let host = service::ServiceHost::new(root.agent.clone());
     router.push_kind(crate::common::text_sse("好"));

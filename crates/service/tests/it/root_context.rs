@@ -79,6 +79,7 @@ fn append_logged_compaction(
                 shadowed_token_count: 10,
                 provider: "deepseek".to_owned(),
                 model: "deepseek-flash".to_owned(),
+                connection: None,
                 max_tokens: None,
                 usage: None,
                 context: Some(parts),

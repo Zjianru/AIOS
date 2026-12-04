@@ -318,7 +318,7 @@ impl LoopAccess for Inner {
         })
     }
 
-    fn compaction_model(&self) -> Result<Option<DeepSeek>, String> {
+    fn compaction_model(&self) -> Result<Option<crate::CompactionModel>, String> {
         match self.compaction_model.as_ref() {
             Some(source) => source(),
             None => Ok(None),

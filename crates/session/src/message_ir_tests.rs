@@ -145,6 +145,7 @@ fn compaction_checkpoint_message_id_comes_from_log() {
                 shadowed_token_count: 3,
                 provider: "deepseek".to_owned(),
                 model: "deepseek-flash".to_owned(),
+                connection: None,
                 max_tokens: None,
                 usage: None,
                 context: None,

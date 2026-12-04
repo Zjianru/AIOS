@@ -63,6 +63,7 @@ async fn kind_root_request_contains_about_you_and_index() {
         skill_roots: vec![data.path().join("skills-home")],
         ..agent::AgentConfig::default()
     };
+    options.config.model_resolver = Some(crate::common::directory_only_resolver());
     let root = service::open_root_session(options).await.expect("根会话");
     let host = service::ServiceHost::new(root.agent.clone());
     host.send(SendRequest {
@@ -142,6 +143,7 @@ async fn root_with_next_seq() -> (
         skill_roots: vec![data.path().join("skills-home")],
         ..agent::AgentConfig::default()
     };
+    options.config.model_resolver = Some(crate::common::directory_only_resolver());
     let root = service::open_root_session(options).await.expect("根会话");
     let log = std::fs::read_to_string(root.agent.log_path()).unwrap_or_default();
     let max = log

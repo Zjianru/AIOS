@@ -633,6 +633,7 @@ fn all_event_kinds() -> Vec<EventKind> {
             shadowed_token_count: 3,
             provider: "deepseek".to_owned(),
             model: "deepseek-flash".to_owned(),
+            connection: Some("other".to_owned()),
             max_tokens: None,
             usage: None,
             context: None,
@@ -838,6 +839,7 @@ fn compaction_events_match_dsh() {
                 shadowed_token_count: 5,
                 provider: "deepseek".to_owned(),
                 model: "deepseek-flash".to_owned(),
+                connection: None,
                 max_tokens: Some(321),
                 usage: Some(Usage {
                     input_tokens: Some(7),
@@ -922,6 +924,32 @@ fn compaction_events_match_dsh() {
     );
 }
 
+/// v23：旧日志的 compaction/summary 没有 connection；读成 None，算价退回这一轮对话连接。
+#[test]
+fn old_compaction_summary_without_connection_reads_as_none() {
+    let json = json!({
+        "type": "compaction/summary",
+        "seq": 1,
+        "time": 1,
+        "data": {
+            "compactionId": "c1",
+            "summary": [],
+            "rawOutput": [],
+            "llmStreamCall": true,
+            "shadowedRange": {"start": 1, "end": 2},
+            "shadowedSeqs": [1],
+            "shadowedTokenCount": 3,
+            "provider": "deepseek",
+            "model": "deepseek-flash"
+        }
+    });
+    let event: crate::Event = serde_json::from_value(json).expect("旧事件要能读");
+    match event.kind {
+        EventKind::CompactionSummary { connection, .. } => assert_eq!(connection, None),
+        other => panic!("不是 compaction/summary：{other:?}"),
+    }
+}
+
 /// 压缩替换写成日志里的 user/message + envelope 的 surfaceOp/sourceEventSeqs（DSH
 /// compaction/region.ts:491-509）：派生视图读这条消息，不再自己合成 checkpoint。
 #[test]
@@ -961,6 +989,7 @@ fn compaction_replacement_is_logged_message_with_surface_op() {
                 shadowed_token_count: 3,
                 provider: "deepseek".to_owned(),
                 model: "deepseek-flash".to_owned(),
+                connection: None,
                 max_tokens: None,
                 usage: None,
                 context: None,
@@ -1305,7 +1334,7 @@ fn conversation_rewound_roundtrips_and_is_the_only_range_source() {
     let wire = serde_json::to_value(rewound).unwrap();
     assert_eq!(wire["type"], "conversation/rewound");
     assert_eq!(wire["surfaceOp"]["op"], "replace");
-    assert_eq!(crate::FORMAT_VERSION, 22);
+    assert_eq!(crate::FORMAT_VERSION, 23);
 }
 
 /// 旧日志的上下文只有八块总数；新日志多带逐项和预算字段，两边都能读回。

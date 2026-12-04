@@ -270,7 +270,11 @@ pub(crate) fn compaction_model_source(
                     choice.effort.as_deref(),
                     None,
                 )?;
-                resolved.client().map(Some)
+                let client = resolved.client()?;
+                Ok(Some(agent::CompactionModel {
+                    client,
+                    connection: resolved.connection,
+                }))
             }
         }
     })

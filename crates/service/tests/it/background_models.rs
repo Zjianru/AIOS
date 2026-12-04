@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use credentials::{Keyring, ModelRow, NewConnection};
 use memory::types::DreamSettingsPatch;
@@ -335,7 +336,16 @@ async fn a_specified_compaction_model_runs_and_the_read_side_says_no_conversatio
     crate::common::wait_turns(&host, dir.path(), 1).await;
     shrink_window(&host).await;
     send(&host, "after", "AFTER-SHRINK").await;
-    crate::common::wait_turns(&host, dir.path(), 2).await;
+    let events = crate::common::wait_turns(&host, dir.path(), 2).await;
+    let summary_connection = events.iter().find_map(|event| match &event.kind {
+        session::EventKind::CompactionSummary { connection, .. } => Some(connection.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        summary_connection,
+        Some(Some("other".to_owned())),
+        "压缩事件要记实际用的连接，算价不能借对话连接"
+    );
 
     let requests = server.received_requests().await.expect("请求记录");
     let bodies = bodies(&requests);
@@ -515,6 +525,148 @@ async fn dream_follows_kind_and_rereads_the_choice_every_run() {
     assert_eq!(dream["thinking"]["type"], "enabled");
     assert_eq!(dream["thinking"]["budget_tokens"], 24_000);
     assert!(dream.get("output_config").is_none(), "{dream}");
+    host.shutdown().await;
+}
+
+/// 工厂按调用次数换连接：第一次是 Kind 打开时的选择，之后是这次实际解析到的连接。
+fn switching_model_factory(dir: &Path, endpoint: &str, first: &str, later: &str) -> ModelFactory {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let data_dir = dir.to_path_buf();
+    let base_url = endpoint.to_owned();
+    let first = first.to_owned();
+    let later = later.to_owned();
+    Arc::new(move |_selection| {
+        let connection = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            first.clone()
+        } else {
+            later.clone()
+        };
+        Ok((
+            connection.clone(),
+            DeepSeekConfig {
+                provider: "custom".to_owned(),
+                base_url: base_url.clone(),
+                model: "MiniMax-M2.7".to_owned(),
+                max_tokens: 32_000,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                effort: Effort::new("medium"),
+                tool_update: None,
+                supports_images: false,
+            },
+            Some(
+                Arc::new(crate::common::TestCredential::new(&data_dir, &connection))
+                    as Arc<dyn model::CredentialSource>,
+            ),
+        ))
+    })
+}
+
+/// 做梦解析设置用的是工厂这次返回的连接，不是打开时存下的选择快照。
+#[tokio::test]
+async fn dream_reads_settings_from_the_connection_the_factory_returns() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse(&crate::common::text_sse("整理完了")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "c1",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![ModelRow {
+            max_tokens: Some(1111),
+            ..row("MiniMax-M2.7")
+        }],
+    );
+    save_connection(
+        dir.path(),
+        "c2",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![ModelRow {
+            max_tokens: Some(2222),
+            ..row("MiniMax-M2.7")
+        }],
+    );
+    seed_dream(dir.path(), true, 1);
+    let mut options = options(dir.path(), &server.uri());
+    options.model_factory = Some(switching_model_factory(
+        dir.path(),
+        &server.uri(),
+        "c1",
+        "c2",
+    ));
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+
+    assert_eq!(host.dream_now().expect("马上整理"), "开始整理");
+    crate::common::wait_for("做梦检查收尾", || host.dream_checks_settled()).await;
+    let runs = wait_runs(dir.path(), 1).await;
+    let run = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("一次做梦");
+    assert_eq!(run.outcome, "done", "{}", run.error);
+
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 1, "Kind 没发消息，只有做梦这一条");
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("请求体");
+    assert_eq!(
+        body["max_tokens"], 2222,
+        "解析读的是工厂这次返回的连接 c2，不是选择快照里的 c1"
+    );
+    host.shutdown().await;
+}
+
+/// 工厂这次没返回连接：做梦明确失败，不静默猜一个连接去发。
+#[tokio::test]
+async fn dream_fails_when_the_factory_returns_no_connection() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse(&crate::common::text_sse("不该发出去")))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "c1",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![row("MiniMax-M2.7")],
+    );
+    seed_dream(dir.path(), true, 1);
+    let mut options = options(dir.path(), &server.uri());
+    options.model_factory = Some(switching_model_factory(dir.path(), &server.uri(), "c1", ""));
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+
+    assert_eq!(host.dream_now().expect("马上整理"), "开始整理");
+    crate::common::wait_for("做梦检查收尾", || host.dream_checks_settled()).await;
+    let runs = wait_runs(dir.path(), 1).await;
+    let run = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("一次做梦");
+    assert_eq!(run.outcome, "failed", "{}", run.error);
+    assert!(
+        run.error.contains("连接"),
+        "要明确说没有连接，不静默跑：{}",
+        run.error
+    );
+    let requests = server.received_requests().await.expect("请求记录");
+    assert!(requests.is_empty(), "没有连接就不能拿默认连接去发");
     host.shutdown().await;
 }
 
