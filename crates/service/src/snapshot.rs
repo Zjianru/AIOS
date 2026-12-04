@@ -269,7 +269,14 @@ fn write_excludes(git_dir: &Path, root: &Path, data_dir: &Path) {
     let data_c = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let mut lines = Vec::new();
     if data_c == root_c {
-        lines.extend(STATE.iter().map(|name| format!("/{name}")));
+        // 原子写用 <名>.tmp（共享）和 <名>.tmp-<pid>-<序号>（私有）落盘：写的那一刻它们在
+        // 数据目录里，但不是任务的产物。从同一份 STATE 生成，免得 config/settings/rules
+        // 再多留一个同类缺口。
+        for name in STATE {
+            lines.push(format!("/{name}"));
+            lines.push(format!("/{name}.tmp"));
+            lines.push(format!("/{name}.tmp-*"));
+        }
     } else if let Ok(relative) = data_c.strip_prefix(&root_c) {
         // 数据目录在世界里面：整个目录都是内核状态。
         if let Some(relative) = relative.to_str().filter(|text| !text.is_empty()) {
