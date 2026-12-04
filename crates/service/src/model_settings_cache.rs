@@ -636,6 +636,7 @@ mod tests {
                     preset: None,
                     models: Some(models),
                     auth_header: None,
+                    models_write: credentials::ModelRowsWrite::Complete,
                 },
             )
             .expect("改坏");

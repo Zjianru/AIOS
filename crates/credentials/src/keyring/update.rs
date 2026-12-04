@@ -8,7 +8,7 @@ use std::path::Path;
 use super::storage::{StoredConnection, create_identity, create_identity_at};
 use super::{
     CheckResult, CheckState, ConnectionInfo, ConnectionUpdate, IssuedSecret, Keyring, KeyringError,
-    ModelRow, NewConnection, now_seconds,
+    ModelRow, ModelRowsWrite, NewConnection, now_seconds,
 };
 
 impl Keyring {
@@ -31,23 +31,19 @@ impl Keyring {
         }
         let _lock = self.lock()?;
         let mut store = self.load_store()?;
-        let models = connection.models.unwrap_or_else(|| {
-            vec![ModelRow {
-                id: connection.model.clone(),
-                name: None,
-                context_window: None,
-                max_tokens: None,
-                price_input: None,
-                price_output: None,
-                price_cache_read: None,
-                price_cache_write: None,
-                input: None,
-                reasoning_kind: None,
-                efforts: None,
-                effort_table: None,
-                overrides_by: Default::default(),
-            }]
-        });
+        let mut models = connection
+            .models
+            .unwrap_or_else(|| vec![bare_model_row(connection.model.clone())]);
+        // 存连接不清模型设置：同 id 的行请求里没带的思考类型/档位表/档位列表/作者
+        // 沿用存着的；恢复只走 model-settings-update（D218）。
+        if let Some(previous) = store
+            .connections
+            .iter()
+            .find(|item| item.info.id == connection.id)
+            .and_then(|item| item.info.models.clone())
+        {
+            keep_model_settings(&previous, &mut models);
+        }
         let model = models
             .first()
             .map(|row| row.id.clone())
@@ -255,7 +251,12 @@ impl Keyring {
         if let Some(preset) = update.preset {
             stored.info.preset = preset;
         }
-        if let Some(models) = update.models {
+        if let Some(mut models) = update.models {
+            if update.models_write == ModelRowsWrite::Page
+                && let Some(previous) = stored.info.models.as_deref()
+            {
+                keep_model_settings(previous, &mut models);
+            }
             if let Some(first) = models.first() {
                 stored.info.model = first.id.clone();
             }
@@ -266,7 +267,10 @@ impl Keyring {
             .as_mut()
             .and_then(|models| models.first_mut())
         {
-            row.id = update.model;
+            // Kind 换主模型：旧行的覆盖和作者跟着旧模型走，不能跟到新模型上（D218）。
+            if row.id != update.model {
+                *row = bare_model_row(update.model.clone());
+            }
         }
         if update.auth_header.is_some() {
             stored.info.auth_header = update.auth_header;
@@ -293,6 +297,46 @@ impl Keyring {
         self.save_store(&store)?;
         self.notify();
         Ok(info)
+    }
+}
+
+/// 只留 id 的一行：换主模型时旧的覆盖和作者一个都不带。
+fn bare_model_row(id: String) -> ModelRow {
+    ModelRow {
+        id,
+        name: None,
+        context_window: None,
+        max_tokens: None,
+        price_input: None,
+        price_output: None,
+        price_cache_read: None,
+        price_cache_write: None,
+        input: None,
+        reasoning_kind: None,
+        efforts: None,
+        effort_table: None,
+        overrides_by: Default::default(),
+    }
+}
+
+/// 页面存的模型行只带看得见的列；同 id 的行里请求没带的四项沿用存着的。
+fn keep_model_settings(previous: &[ModelRow], rows: &mut [ModelRow]) {
+    for row in rows {
+        let Some(previous) = previous.iter().find(|previous| previous.id == row.id) else {
+            continue;
+        };
+        if row.reasoning_kind.is_none() {
+            row.reasoning_kind.clone_from(&previous.reasoning_kind);
+        }
+        if row.efforts.is_none() {
+            row.efforts.clone_from(&previous.efforts);
+        }
+        if row.effort_table.is_none() {
+            row.effort_table.clone_from(&previous.effort_table);
+        }
+        if row.overrides_by.is_empty() {
+            row.overrides_by.clone_from(&previous.overrides_by);
+        }
     }
 }
 

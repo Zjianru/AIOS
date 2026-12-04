@@ -154,6 +154,19 @@ pub struct ConnectionUpdate {
     pub preset: Option<String>,
     pub models: Option<Vec<ModelRow>>,
     pub auth_header: Option<String>,
+    /// 这次带的 models 是怎么写的；见 [`ModelRowsWrite`]。
+    pub models_write: ModelRowsWrite,
+}
+
+/// 连接更新里 `models` 的写法。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelRowsWrite {
+    /// 页面表单：行里只带看得见的列。同 id 的行里请求没带的思考类型/档位表/
+    /// 档位列表/作者沿用存着的，存一次连接不会冲掉模型设置（D218）。
+    #[default]
+    Page,
+    /// 写命令：行是整表，照传的写；恢复（null）也要落盘。
+    Complete,
 }
 
 /// 新建/覆盖一个连接时传入的内容（key 只在这一步进来）。

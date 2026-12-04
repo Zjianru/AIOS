@@ -348,6 +348,8 @@ impl RootHost {
                 preset: request.preset,
                 models: request.models,
                 auth_header: request.auth_header,
+                // 页面表单只带看得见的列：同 id 行没带的模型设置沿用存着的。
+                models_write: credentials::ModelRowsWrite::Page,
             },
         )?;
         if let Some(before) = before {
