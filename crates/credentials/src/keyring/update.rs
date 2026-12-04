@@ -261,16 +261,10 @@ impl Keyring {
                 stored.info.model = first.id.clone();
             }
             stored.info.models = Some(models);
-        } else if let Some(row) = stored
-            .info
-            .models
-            .as_mut()
-            .and_then(|models| models.first_mut())
-        {
-            // Kind 换主模型：旧行的覆盖和作者跟着旧模型走，不能跟到新模型上（D218）。
-            if row.id != update.model {
-                *row = bare_model_row(update.model.clone());
-            }
+        } else if let Some(models) = stored.info.models.as_mut() {
+            // Kind 换主模型：新模型连同它自己的覆盖挪到第一行；旧主模型行留在表里，
+            // 它的覆盖和作者不跟着主模型走（D218）。显式空表是「跟厂商走」，不插行。
+            move_primary_model_row(models, &update.model);
         }
         if update.auth_header.is_some() {
             stored.info.auth_header = update.auth_header;
@@ -319,7 +313,8 @@ fn bare_model_row(id: String) -> ModelRow {
     }
 }
 
-/// 页面存的模型行只带看得见的列；同 id 的行里请求没带的四项沿用存着的。
+/// 页面存的模型行只带看得见的列：四项目页面不带，值和作者都沿用存着的；
+/// 其余项按值变没变重算作者——值变了或清空算你，值没变保留旧作者（D218）。
 fn keep_model_settings(previous: &[ModelRow], rows: &mut [ModelRow]) {
     for row in rows {
         let Some(previous) = previous.iter().find(|previous| previous.id == row.id) else {
@@ -334,10 +329,50 @@ fn keep_model_settings(previous: &[ModelRow], rows: &mut [ModelRow]) {
         if row.effort_table.is_none() {
             row.effort_table.clone_from(&previous.effort_table);
         }
-        if row.overrides_by.is_empty() {
-            row.overrides_by.clone_from(&previous.overrides_by);
+        let mut by = previous.overrides_by.clone();
+        for (field, changed) in [
+            ("name", row.name != previous.name),
+            (
+                "contextWindow",
+                row.context_window != previous.context_window,
+            ),
+            ("maxTokens", row.max_tokens != previous.max_tokens),
+            ("priceInput", row.price_input != previous.price_input),
+            ("priceOutput", row.price_output != previous.price_output),
+            (
+                "priceCacheRead",
+                row.price_cache_read != previous.price_cache_read,
+            ),
+            (
+                "priceCacheWrite",
+                row.price_cache_write != previous.price_cache_write,
+            ),
+            ("images", row.input != previous.input),
+        ] {
+            if changed {
+                by.remove(field);
+            }
         }
+        row.overrides_by = by;
     }
+}
+
+/// 把主模型那行挪到第一行；表里没有就在前面插一行只带 id 的，旧主模型行留着。
+fn move_primary_model_row(rows: &mut Vec<ModelRow>, model: &str) {
+    // 显式空表 = 跟厂商走：主模型只记在 info.model，不在这里插行。
+    if rows.is_empty() {
+        return;
+    }
+    if let Some(index) = rows.iter().position(|row| row.id == model) {
+        let row = rows.remove(index);
+        rows.retain(|row| row.id != model);
+        rows.insert(0, row);
+    } else {
+        rows.insert(0, bare_model_row(model.to_owned()));
+    }
+    // 同 id 只留一行：旧数据或旧写入可能留下重复。
+    let mut seen = std::collections::BTreeSet::new();
+    rows.retain(|row| seen.insert(row.id.clone()));
 }
 
 /// T008.F11：cookie 签名钥匙的 hex 编码（存进 age 密文里的 Store）。

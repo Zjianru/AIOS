@@ -87,7 +87,7 @@ impl SettingsUpdateAction {
             None | Some(Value::Null) => None,
             Some(value) => Some(
                 serde_json::from_value::<Vec<VisionModelRefView>>(value.clone()).map_err(|_| {
-                    "details.visionModels 必须是 {connection, model} 数组".to_owned()
+                    "details.visionModels 必须是 {connection, model, effort?, maxTokens?} 数组；没带的 effort/maxTokens 保留旧值，显式 low/1024 恢复缺省".to_owned()
                 })?,
             ),
         };
@@ -146,18 +146,30 @@ impl ActionKind for SettingsUpdateAction {
             });
         }
         if let Some(models) = vision_models {
-            let before = current
-                .vision
-                .models
-                .iter()
-                .map(|row| format!("{}/{}", row.connection, row.model))
-                .collect::<Vec<_>>()
-                .join("、");
-            let after = models
-                .iter()
-                .map(|row| format!("{}/{}", row.connection, row.model))
-                .collect::<Vec<_>>()
-                .join("、");
+            let before_rows = &current.vision.models;
+            let mut merged = Vec::with_capacity(models.len());
+            for row in &models {
+                let previous = before_rows.iter().find(|previous| {
+                    previous.connection == row.connection && previous.model == row.model
+                });
+                merged.push(crate::settings_surface::merged_vision_row(row, previous)?);
+            }
+            let render = |rows: &[vision::VisionModelRef]| {
+                rows.iter()
+                    .map(|row| {
+                        format!(
+                            "{}/{}（档 {}，上限 {}）",
+                            row.connection,
+                            row.model,
+                            row.effort_or_default(),
+                            row.max_tokens_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("、")
+            };
+            let before = render(before_rows);
+            let after = render(&merged);
             facts.push(CardFact {
                 name: "看图模型".to_owned(),
                 value: format!(
@@ -166,6 +178,31 @@ impl ActionKind for SettingsUpdateAction {
                     if after.is_empty() { "清空" } else { &after }
                 ),
             });
+            // 只列已有行真正变的档和上限；新加的行走上面整链的前后对照。
+            for (requested, new) in models.iter().zip(&merged) {
+                let Some(old) = before_rows.iter().find(|old| {
+                    old.connection == requested.connection && old.model == requested.model
+                }) else {
+                    continue;
+                };
+                if old.effort_or_default() == new.effort_or_default()
+                    && old.max_tokens_or_default() == new.max_tokens_or_default()
+                {
+                    continue;
+                }
+                facts.push(CardFact {
+                    name: "看图档和上限".to_owned(),
+                    value: format!(
+                        "{}/{}：档 {} → {}，输出上限 {} → {}",
+                        new.connection,
+                        new.model,
+                        old.effort_or_default(),
+                        new.effort_or_default(),
+                        old.max_tokens_or_default(),
+                        new.max_tokens_or_default()
+                    ),
+                });
+            }
         }
         if let Some(screen_capture) = screen_capture {
             facts.push(CardFact {

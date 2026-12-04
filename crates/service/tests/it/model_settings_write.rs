@@ -1177,9 +1177,9 @@ async fn saving_a_connection_keeps_the_model_settings_the_page_does_not_carry() 
     assert!(restored.by.contains_key("efforts"), "恢复一项不影响别的项");
 }
 
-/// Kind 改主模型：旧模型行上的覆盖和作者跟着旧模型走，不跟到新模型上（D218）。
+/// Kind 换主模型到表里没有的模型：前面插一行只带 id 的，旧主模型行和它的覆盖都留着。
 #[tokio::test]
-async fn kind_switching_the_primary_model_drops_the_old_rows_overrides() {
+async fn kind_switching_to_a_new_model_inserts_a_bare_row_and_keeps_the_old_row() {
     let server = MockServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
@@ -1214,7 +1214,7 @@ async fn kind_switching_the_primary_model_drops_the_old_rows_overrides() {
     assert!(written.failed.is_empty(), "{:?}", written.failed);
     assert_eq!(written.resolution.name.value, "旧模型的手改名");
 
-    // Kind 走 connection_update 动作换主模型：models 是 None，改的是第一行 id。
+    // Kind 走 connection_update 动作换主模型：models 是 None。
     host.dispatch(Call::ActionAct(service::ActionActRequest {
         action: "connection_update".to_owned(),
         details: serde_json::json!({
@@ -1226,14 +1226,272 @@ async fn kind_switching_the_primary_model_drops_the_old_rows_overrides() {
     .await
     .expect("Kind 改主模型");
 
-    // 新模型没有旧模型的任何覆盖。
+    // 表里两行：新模型在前、只带 id，旧主模型在后、覆盖还在。
+    let keyring =
+        Keyring::open(dir.path(), Some(&dir.path().join("identity.txt"))).expect("keyring");
+    let view = keyring.view();
+    let models = view
+        .connections
+        .iter()
+        .find(|connection| connection.id == "custom")
+        .and_then(|connection| connection.models.as_deref())
+        .expect("模型表");
+    let ids: Vec<&str> = models.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["MiniMax-M2.7", "MiniMax-M3.1-Flash"],
+        "新行在前，旧行留着"
+    );
+    let new_row = &models[0];
+    assert!(new_row.name.is_none(), "新行只带 id");
+    assert!(new_row.reasoning_kind.is_none(), "新行没有旧思考类型");
+    assert!(new_row.efforts.is_none(), "新行没有旧档位列表");
+    assert!(new_row.effort_table.is_none(), "新行没有旧档位表");
+    assert!(new_row.overrides_by.is_empty(), "新行没有旧作者标记");
+    let old_row = &models[1];
+    assert_eq!(
+        old_row.name.as_deref(),
+        Some("旧模型的手改名"),
+        "旧行覆盖留着"
+    );
+    assert_eq!(old_row.reasoning_kind.as_deref(), Some("toggle"));
+    assert_eq!(
+        old_row.efforts.as_deref(),
+        Some(["low".to_owned(), "high".to_owned()].as_slice())
+    );
+    assert_eq!(old_row.effort_table.as_ref().map(Vec::len), Some(1));
+    assert_eq!(
+        old_row.overrides_by.get("name").map(String::as_str),
+        Some(model::resolve::By::Kind.as_str())
+    );
+
+    // 读面：新模型没有旧覆盖；旧模型仍按用户覆盖解析。
     let after = resolved(&host, "custom", "MiniMax-M2.7").await;
     assert!(after.by.is_empty(), "作者标记不跟过去：{:?}", after.by);
     assert_ne!(after.name.source, Source::User, "名字不跟过去");
     assert_ne!(after.reasoning.source, Source::User, "思考类型不跟过去");
     assert_ne!(after.effort_table.source, Source::User, "档位表不跟过去");
+    let old = resolved(&host, "custom", "MiniMax-M3.1-Flash").await;
+    assert_eq!(old.name.value, "旧模型的手改名", "旧模型的名字覆盖还在");
+    assert_eq!(old.name.source, Source::User);
+}
 
-    // 存着的第一行也只留 id。
+/// Kind 换到表里已有的另一行：那一行连同覆盖挪到第一行，旧主模型行留着。
+#[tokio::test]
+async fn kind_switching_to_an_existing_row_moves_its_overrides_to_the_front() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let identity = dir.path().join("identity.txt");
+    Keyring::open(dir.path(), Some(&identity))
+        .expect("keyring")
+        .save_connection(NewConnection {
+            id: "custom".to_owned(),
+            name: "custom".to_owned(),
+            model: "MiniMax-M3.1-Flash".to_owned(),
+            endpoint: server.uri(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("custom".to_owned()),
+            models: Some(vec![row("MiniMax-M3.1-Flash"), row("MiniMax-M2.7")]),
+            auth_header: None,
+        })
+        .expect("保存连接");
+    let mut options = options(dir.path(), &server.uri());
+    options.actions = Arc::new(service::ActionRegistry::settings(
+        dir.path().to_path_buf(),
+        Some(identity.clone()),
+    ));
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+
+    // 两行各写一项（作者记成 Kind），换主模型后各自的覆盖要跟着自己走。
+    let old_written = update_full(
+        &host,
+        "write-old-primary",
+        model::resolve::By::Kind,
+        &[],
+        &[("contextWindow", serde_json::json!(90_000))],
+    )
+    .await;
+    assert!(old_written.failed.is_empty(), "{:?}", old_written.failed);
+    let new_written = match host
+        .dispatch(Call::ModelSettingsUpdate(ModelSettingsUpdateRequest {
+            connection: "custom".to_owned(),
+            model: "MiniMax-M2.7".to_owned(),
+            request_id: "write-new-primary".to_owned(),
+            changes: changes(&[("name", serde_json::json!("B 的手改名"))]),
+            expected: changes(&[]),
+            by: Some(model::resolve::By::Kind),
+        }))
+        .await
+        .expect("写 B")
+    {
+        service::Response::ModelSettingsUpdate(response) => response,
+        other => panic!("不是改模型设置的回执：{other:?}"),
+    };
+    assert!(new_written.failed.is_empty(), "{:?}", new_written.failed);
+
+    host.dispatch(Call::ActionAct(service::ActionActRequest {
+        action: "connection_update".to_owned(),
+        details: serde_json::json!({
+            "id": "custom",
+            "endpoint": server.uri(),
+            "model": "MiniMax-M2.7",
+        }),
+    }))
+    .await
+    .expect("Kind 改主模型");
+
+    let keyring = Keyring::open(dir.path(), Some(&identity)).expect("keyring");
+    let view = keyring.view();
+    let models = view
+        .connections
+        .iter()
+        .find(|connection| connection.id == "custom")
+        .and_then(|connection| connection.models.as_deref())
+        .expect("模型表");
+    let ids: Vec<&str> = models.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["MiniMax-M2.7", "MiniMax-M3.1-Flash"],
+        "已有行挪到第一行"
+    );
+    assert_eq!(
+        models[0].name.as_deref(),
+        Some("B 的手改名"),
+        "B 的覆盖跟到第一行"
+    );
+    assert_eq!(
+        models[1].context_window,
+        Some(90_000),
+        "旧主模型行的覆盖留着"
+    );
+    let id_set: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+    assert_eq!(id_set.len(), 2, "同 id 只有一行：{ids:?}");
+
+    let b = resolved(&host, "custom", "MiniMax-M2.7").await;
+    assert_eq!(b.name.value, "B 的手改名");
+    assert_eq!(b.by.get("name"), Some(&model::resolve::By::Kind));
+    let a = resolved(&host, "custom", "MiniMax-M3.1-Flash").await;
+    assert_eq!(a.context_window.value, 90_000);
+    assert_eq!(a.by.get("contextWindow"), Some(&model::resolve::By::Kind));
+}
+
+/// 页面改了一个值以后，作者按值重算：值变了算你，没变保留旧作者，清空去掉键。
+#[tokio::test]
+async fn a_page_save_recomputes_the_author_from_the_value() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(crate::common::options(dir.path()), DEFAULT_CONTEXT_WINDOW).await;
+
+    // Kind 先把窗口改成 150000，作者记成 Kind。
+    let written = update_full(
+        &host,
+        "kind-window",
+        model::resolve::By::Kind,
+        &[],
+        &[("contextWindow", serde_json::json!(150_000))],
+    )
+    .await;
+    assert!(written.failed.is_empty(), "{:?}", written.failed);
+
+    // 页面改成 90000：值变了，作者应变成你。
+    let mut page = row("MiniMax-M3.1-Flash");
+    page.context_window = Some(90_000);
+    host.dispatch(Call::ConnectionUpdate(service::ConnectionUpdateRequest {
+        id: "custom".to_owned(),
+        endpoint: server.uri(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        models: Some(vec![page]),
+        ..Default::default()
+    }))
+    .await
+    .expect("页面存连接");
+    let changed = resolved(&host, "custom", "MiniMax-M3.1-Flash").await;
+    assert_eq!(changed.context_window.value, 90_000);
+    assert_eq!(
+        changed.by.get("contextWindow"),
+        Some(&model::resolve::By::You),
+        "页面改的值算你改的"
+    );
+}
+
+/// 页面把值原样存回来：作者保留原来的 Kind，不算你改的。
+#[tokio::test]
+async fn a_page_save_with_the_same_value_keeps_the_old_author() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(crate::common::options(dir.path()), DEFAULT_CONTEXT_WINDOW).await;
+
+    let written = update_full(
+        &host,
+        "kind-window-same",
+        model::resolve::By::Kind,
+        &[],
+        &[("contextWindow", serde_json::json!(150_000))],
+    )
+    .await;
+    assert!(written.failed.is_empty(), "{:?}", written.failed);
+
+    let mut page = row("MiniMax-M3.1-Flash");
+    page.context_window = Some(150_000);
+    host.dispatch(Call::ConnectionUpdate(service::ConnectionUpdateRequest {
+        id: "custom".to_owned(),
+        endpoint: server.uri(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        models: Some(vec![page]),
+        ..Default::default()
+    }))
+    .await
+    .expect("页面存连接");
+
+    let same = resolved(&host, "custom", "MiniMax-M3.1-Flash").await;
+    assert_eq!(same.context_window.value, 150_000);
+    assert_eq!(
+        same.by.get("contextWindow"),
+        Some(&model::resolve::By::Kind),
+        "值没变，作者还是 Kind"
+    );
+}
+
+/// 页面把这一项清空：作者的键也去掉，读面回到目录/借来的。
+#[tokio::test]
+async fn a_page_save_that_clears_a_field_drops_its_author() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(crate::common::options(dir.path()), DEFAULT_CONTEXT_WINDOW).await;
+
+    let written = update_full(
+        &host,
+        "kind-window-clear",
+        model::resolve::By::Kind,
+        &[],
+        &[("contextWindow", serde_json::json!(150_000))],
+    )
+    .await;
+    assert!(written.failed.is_empty(), "{:?}", written.failed);
+
+    // 页面形状：这一项是空的。
+    let page = row("MiniMax-M3.1-Flash");
+    host.dispatch(Call::ConnectionUpdate(service::ConnectionUpdateRequest {
+        id: "custom".to_owned(),
+        endpoint: server.uri(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        models: Some(vec![page]),
+        ..Default::default()
+    }))
+    .await
+    .expect("页面存连接");
+
+    let cleared = resolved(&host, "custom", "MiniMax-M3.1-Flash").await;
+    assert_ne!(cleared.context_window.value, 150_000, "清空后不再用旧窗口");
+    assert_ne!(cleared.context_window.source, Source::User);
+    assert!(
+        !cleared.by.contains_key("contextWindow"),
+        "清空的项没有作者：{:?}",
+        cleared.by
+    );
     let keyring =
         Keyring::open(dir.path(), Some(&dir.path().join("identity.txt"))).expect("keyring");
     let view = keyring.view();
@@ -1244,10 +1502,9 @@ async fn kind_switching_the_primary_model_drops_the_old_rows_overrides() {
         .and_then(|connection| connection.models.as_deref())
         .and_then(|models| models.first())
         .expect("第一行");
-    assert_eq!(row.id, "MiniMax-M2.7");
-    assert!(row.name.is_none(), "旧名字清掉");
-    assert!(row.reasoning_kind.is_none(), "旧思考类型清掉");
-    assert!(row.efforts.is_none(), "旧档位列表清掉");
-    assert!(row.effort_table.is_none(), "旧档位表清掉");
-    assert!(row.overrides_by.is_empty(), "旧作者标记清掉");
+    assert!(row.context_window.is_none(), "存储里也清掉了");
+    assert!(
+        !row.overrides_by.contains_key("contextWindow"),
+        "作者标记跟着清掉"
+    );
 }
