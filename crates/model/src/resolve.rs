@@ -241,17 +241,23 @@ fn borrowed_models<'a>(
         if provider_id == provider {
             continue;
         }
+        // 一家厂商只投一票：同一家把同一个模型列成两个前缀不同的 id 时，不重复计票。
+        let mut exact = None;
+        let mut bare = None;
         for candidate in candidate_provider.models.values() {
-            if exact_or_bare(candidate, model, &wanted) {
-                found.push((candidate_provider, candidate));
+            if candidate.id == model {
+                exact = Some(candidate);
+                break;
             }
+            if bare.is_none() && bare_id(&candidate.id) == wanted {
+                bare = Some(candidate);
+            }
+        }
+        if let Some(candidate) = exact.or(bare) {
+            found.push((candidate_provider, candidate));
         }
     }
     found
-}
-
-fn exact_or_bare(candidate: &CatalogModel, model: &str, wanted: &str) -> bool {
-    candidate.id == model || bare_id(&candidate.id) == wanted
 }
 
 fn majority_number(values: impl Iterator<Item = u64>) -> Option<u64> {
@@ -748,6 +754,36 @@ mod tests {
         assert_eq!(
             m4.reasoning.efforts,
             vec!["low", "medium", "high", "xhigh", "max"]
+        );
+    }
+
+    #[test]
+    fn one_provider_lists_two_spellings_but_votes_once() {
+        let raw = br#"{
+            "a":{"id":"a","models":{
+                "X":{"id":"X","limit":{"context":300000,"output":90000}},
+                "a/X":{"id":"a/X","limit":{"context":300000,"output":90000}}
+            }},
+            "b":{"id":"b","models":{
+                "X":{"id":"X","limit":{"context":100000,"output":60000}}
+            }}
+        }"#;
+        let catalog = crate::catalog::parse_snapshot(raw).expect("小目录");
+        let plan = resolved(&catalog, "custom", "X");
+        assert_eq!(
+            plan.context_window,
+            NumberValue {
+                value: 100_000,
+                source: Source::Borrowed
+            },
+            "a 列两次也只投一票，1:1 平票取小"
+        );
+        assert_eq!(
+            plan.max_tokens,
+            NumberValue {
+                value: 60_000,
+                source: Source::Borrowed
+            }
         );
     }
 
