@@ -165,6 +165,8 @@ pub type ToolResultHook =
 pub struct AgentConfig {
     /// 插件开关；None = 按 data-dir 取共享开关（产品装配显式传入，低层测试可注入隔离）。
     pub plugin_switches: Option<tools::PluginSwitches>,
+    /// 每轮 begin_turn 的模型解析（服务注入）；None = 沿用装配时的窗口。
+    pub model_resolver: Option<model::resolve::ModelResolver>,
     /// 一次 step 里并行安全工具调用的并发上限；设成 1 就是串行。DSH 默认 10。
     pub max_parallel_tool_calls: usize,
     /// 上下文占用到窗口的这个比例时触发自动压缩；DSH 默认 0.8（compaction-basic: thresholdRatio）。
@@ -273,6 +275,10 @@ impl std::fmt::Debug for AgentConfig {
             .debug_struct("AgentConfig")
             .field("max_parallel_tool_calls", &self.max_parallel_tool_calls)
             .field(
+                "model_resolver",
+                &self.model_resolver.as_ref().map(|_| "<resolver>"),
+            )
+            .field(
                 "compaction_threshold_ratio",
                 &self.compaction_threshold_ratio,
             )
@@ -296,6 +302,7 @@ impl Default for AgentConfig {
         let home = home_dir().map(|home| home.join(".agents"));
         Self {
             plugin_switches: None,
+            model_resolver: None,
             max_parallel_tool_calls: 10,
             compaction_threshold_ratio: 0.8,
             compaction_retain_ratio: 0.16,

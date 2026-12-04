@@ -87,6 +87,8 @@ pub(crate) struct Inner {
     workspace_context: bool,
 
     pub(crate) model: DeepSeek,
+    /// 服务注入的每轮解析；None = 沿用装配配置的窗口。
+    model_resolver: Option<model::resolve::ModelResolver>,
     pub(crate) tools: ToolSet,
     /// 本轮图片投影用的会话旁注（attachmentId → 冻结文字）；None = 不投影。
     pub(crate) image_notes: Mutex<Option<std::collections::BTreeMap<String, String>>>,
@@ -522,6 +524,7 @@ impl Inner {
             tool_result_hook: config.tool_result_hook.clone(),
             stop_after_report: AtomicBool::new(false),
             model,
+            model_resolver: config.model_resolver.clone(),
             tools,
             image_notes: Mutex::new(None),
             tool_gate,
@@ -1083,6 +1086,24 @@ impl Inner {
     pub(crate) fn wake(self: &Arc<Self>) {
         self.wake_driver();
     }
+    /// 这一轮开始前按当前目录+覆盖解析；读 Keyring 在拿状态锁之前做。
+    ///
+    /// 输出上限和思考类型留到发送侧；这里只接窗口，压缩阈值跟着窗口走。
+    pub(crate) fn resolve_turn_resolution(&self) -> Option<model::resolve::ModelResolution> {
+        self.model_resolver
+            .as_ref()
+            .map(|resolver| resolver(&self.model.planned_model()))
+    }
+
+    /// 冻结本轮模型/档/窗口；调用方先 resolve_turn_resolution，再在状态锁里调它。
+    pub(crate) fn freeze_turn(&self, resolution: Option<model::resolve::ModelResolution>) {
+        if let Some(resolution) = resolution {
+            self.model
+                .set_context_window(resolution.context_window.value);
+        }
+        self.model.begin_turn();
+    }
+
     /// 起驱动或在 Running 时置 latch。
     ///
     /// 审计 known-weakness 3：收尾检查与 settle 快照之间来的 FollowUp/Steer
@@ -1092,8 +1113,8 @@ impl Inner {
         match &state.phase {
             Phase::Idle => {
                 let turn = state.last_turn;
-                // 和 running 同一步冻结本轮模型（见 restart_kick 的同款顺序）。
-                self.model.begin_turn();
+                // 先冻结模型让外面看到 running 时有值；真正的窗口解析在 run_turn 里做一次。
+                self.freeze_turn(None);
                 state.phase = Phase::Running {
                     abort: Arc::new(AtomicBool::new(false)),
                     cause: Arc::new(Mutex::new(None)),

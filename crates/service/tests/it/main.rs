@@ -19,6 +19,7 @@ mod host;
 mod legacy_root_session;
 mod memory;
 mod memory_index;
+mod model_resolution;
 mod notifications;
 mod office_create;
 mod package_installer;

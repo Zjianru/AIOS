@@ -166,6 +166,15 @@ impl DeepSeek {
         }
     }
 
+    /// 下一轮会用的模型（set_model 之后、begin_turn 之前以它为准）。
+    pub fn planned_model(&self) -> String {
+        self.next_model
+            .lock()
+            .ok()
+            .and_then(|current| current.clone())
+            .unwrap_or_else(|| self.config.model.clone())
+    }
+
     /// 本轮冻结的模型（begin_turn 之后的实际请求模型；没有冻结时用 config）。
     pub fn current_model(&self) -> String {
         self.turn_model

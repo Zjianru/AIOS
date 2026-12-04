@@ -12,6 +12,7 @@ mod error;
 pub mod http;
 mod image_projection;
 mod ir;
+pub mod resolve;
 mod tool_updates;
 
 pub use anthropic::actual_effort;

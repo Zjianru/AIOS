@@ -106,6 +106,8 @@ pub struct RootHost {
     local_paths: Mutex<std::collections::BTreeSet<String>>,
     /// 会话旁注/自动描述；每个根宿主一份。
     vision_runtime: std::sync::Arc<crate::vision_runtime::VisionRuntime>,
+    /// 每轮模型解析缓存；设置读面和 begin_turn 共用。
+    pub(crate) model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
 }
 
 impl RootHost {
@@ -159,18 +161,30 @@ impl RootHost {
             });
         }
         // 窗口跟当前选中的模型走：工厂配置里的 context_window 是 CLI 的值，等于产品
-        // 默认值就表示「没显式指定」，按 Keyring 的模型信息解析真实窗口；解析不出来
-        // 才退回装配配置。非默认值是显式覆盖（开发/DoD 的 --context-window），保留它
+        // 默认值就表示「没显式指定」，按「目录+覆盖+借来的+缺省值」解析；解析器总会
+        // 给值（缺省 200k）。非默认值是显式覆盖（开发/DoD 的 --context-window），保留它
         // （e2e 靠它压小窗口）。无工厂的定制宿主沿用 fallback_window。
+        let model_settings = Arc::new(crate::model_settings_cache::ModelSettingsCache::new());
+        if let Some(selection) = &selection {
+            options.config.model_resolver = Some(model_settings.resolver(
+                &options.data_dir,
+                options.identity.as_deref(),
+                &selection.connection,
+            ));
+        }
         let window = if options.model_factory.is_some() {
             explicit_context_window(&options.model)
                 .or_else(|| {
-                    selection.as_ref().and_then(|selection| {
-                        crate::session_select::model_context_window(
-                            &options.data_dir,
-                            options.identity.as_deref(),
-                            selection,
-                        )
+                    selection.as_ref().map(|selection| {
+                        model_settings
+                            .resolve_from_keyring(
+                                &options.data_dir,
+                                options.identity.as_deref(),
+                                &selection.connection,
+                                &selection.model,
+                            )
+                            .context_window
+                            .value
                     })
                 })
                 .unwrap_or(options.model.context_window)
@@ -247,6 +261,7 @@ impl RootHost {
             memory,
             dream,
             vision_runtime,
+            model_settings,
         };
         // 做梦开始/结束时推 memory/changed，记忆页收到就重读（不靠轮询）。
         if let (Some(dream), Some(memory)) = (&host.dream, &host.memory) {
@@ -1119,21 +1134,29 @@ impl RootHost {
             }
         }
         // 新连接可能换模型/窗口；恢复时窗口和占用一起重置，热切换只换窗口。
-        // 和 open 同口径：先看显式覆盖，再按 Keyring 里当前选择解析模型窗口。
+        // 和 open 同口径：先看显式覆盖，再按「目录+覆盖+借来的+缺省值」解析模型窗口。
+        let current_selection = self.selection.lock().expect("selection 锁被毒化").clone();
+        if let Some(selection) = &current_selection {
+            options.config.model_resolver = Some(self.model_settings.resolver(
+                &options.data_dir,
+                options.identity.as_deref(),
+                &selection.connection,
+            ));
+        }
         let window = if options.model_factory.is_some() {
             explicit_context_window(&options.model)
                 .or_else(|| {
-                    self.selection
-                        .lock()
-                        .expect("selection 锁被毒化")
-                        .as_ref()
-                        .and_then(|selection| {
-                            crate::session_select::model_context_window(
+                    current_selection.as_ref().map(|selection| {
+                        self.model_settings
+                            .resolve_from_keyring(
                                 &options.data_dir,
                                 options.identity.as_deref(),
-                                selection,
+                                &selection.connection,
+                                &selection.model,
                             )
-                        })
+                            .context_window
+                            .value
+                    })
                 })
                 .unwrap_or(options.model.context_window)
         } else {

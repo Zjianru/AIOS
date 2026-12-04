@@ -1520,6 +1520,22 @@ pub struct ModelSettingsResponse {
     /// 截桌面隐私开关；默认关。
     #[serde(rename = "screenCapture", default)]
     pub screen_capture: bool,
+    /// 每个连接每个可选模型的取值和来源（只增可选；旧页忽略）。
+    #[serde(
+        rename = "resolvedModels",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub resolved_models: Vec<ResolvedModelRow>,
+}
+
+/// 一个 (连接, 模型) 的这一轮取值；读面和 begin_turn 用同一个解析函数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedModelRow {
+    pub connection: String,
+    pub model: String,
+    pub resolution: model::resolve::ModelResolution,
 }
 
 /// 设置页的一个看图后端；只带页面需要的连接 id + 模型 id。
@@ -1743,6 +1759,9 @@ pub struct AvailableModelRow {
     /// 厂商这次给的模型里，上一次存下的列表没见过的那个（从没存过时：内置提供方
     /// 和目录比，自定义地址一条都不标）。
     pub fresh: bool,
+    /// 这一行的取值和来源（只增可选；旧页忽略）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<model::resolve::ModelResolution>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -3272,9 +3291,15 @@ pub struct SkillFileReadView {
 ///   share-delete 五个命令和 share/changed 事件（只带 batchId），Share*View 全是新类型；
 ///   TeamPersonView 加 knowledge（角色当前版资料 id，只增字段）；导入记录写 share.sqlite。
 ///
+/// - 70：模型设置每轮取值——model-settings 加 resolvedModels（ResolvedModelRow：
+///   connection/model/resolution）；available-models 每行加 resolution；ModelResolution 含
+///   contextWindow/maxTokens/reasoning（kind/efforts/source）/effortTable（variants 的
+///   name/body/headers、source）/images，每项带四选一来源 user/catalog/borrowed/default。
+///   只增可选字段，旧页忽略。
+///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 69;
+pub const PROTOCOL_VERSION: u64 = 70;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

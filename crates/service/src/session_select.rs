@@ -64,8 +64,9 @@ impl RootHost {
             .expect("selection 锁被毒化")
             .clone()
             .unwrap_or(target);
-        // 窗口跟实际生效的模型：同一连接换模型不重建根 agent，重开时 factory 才会换窗口。
-        if let Some(window) = self.model_context_window(&actual) {
+        // 窗口跟实际生效的模型：同一连接换模型不重建根 agent，这里先换窗口；
+        // 跨连接热切换由 reopen 按新 factory 配置/解析结果换，不能再用旧连接的重算盖回去。
+        if !cross_connection && let Some(window) = self.model_context_window(&actual) {
             self.context.lock().expect("context 锁被毒化").window = window;
             let guard = self.inner.lock().await;
             if let Some(host) = guard.as_ref() {
@@ -123,13 +124,18 @@ impl RootHost {
         })
     }
 
-    /// 这个 (连接, 模型) 在 Keyring 当前视图里的上下文窗口；显式模型行优先，
-    /// 其次厂商存下的列表/内置目录。解析不出来时保留现有窗口。
+    /// 这个 (连接, 模型) 的这一轮窗口：和 begin_turn 同一个解析（目录→借来的→缺省 200k）。
     fn model_context_window(&self, selection: &session::ModelSelection) -> Option<u64> {
-        model_context_window(
-            &self.options.data_dir,
-            self.options.identity.as_deref(),
-            selection,
+        Some(
+            self.model_settings
+                .resolve_from_keyring(
+                    &self.options.data_dir,
+                    self.options.identity.as_deref(),
+                    &selection.connection,
+                    &selection.model,
+                )
+                .context_window
+                .value,
         )
     }
 }
@@ -144,14 +150,12 @@ pub(crate) fn model_context_window(
     identity: Option<&std::path::Path>,
     selection: &session::ModelSelection,
 ) -> Option<u64> {
-    let keyring = credentials::Keyring::open(data_dir, identity).ok()?;
-    let view = keyring.view();
-    let connection = view
-        .connections
-        .iter()
-        .find(|connection| connection.id == selection.connection)?;
-    crate::models::selectable_models(data_dir, connection)
-        .into_iter()
-        .find(|info| info.id == selection.model)
-        .and_then(|info| info.context_window)
+    // 和每轮解析同一个函数：目录没有这个模型时借同名/缺省 200k，不再返回 None 留着旧窗口。
+    let cache = crate::model_settings_cache::ModelSettingsCache::new();
+    Some(
+        cache
+            .resolve_from_keyring(data_dir, identity, &selection.connection, &selection.model)
+            .context_window
+            .value,
+    )
 }

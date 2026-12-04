@@ -100,11 +100,26 @@ impl RootHost {
                     &connection.preset,
                     &connection.endpoint,
                 );
+                let mut models = catalog.enrich_live(&provider, live.models);
+                for model in &mut models {
+                    let row = connection
+                        .models
+                        .as_deref()
+                        .and_then(|rows| rows.iter().find(|row| row.id == model.id));
+                    let resolution = self.model_settings.resolve_with_row(
+                        &connection.id,
+                        &provider,
+                        &model.id,
+                        row,
+                        Some(&*model),
+                    );
+                    crate::models::apply_resolution(model, &resolution);
+                }
                 listed.insert(
                     connection.id.clone(),
                     crate::protocol::ListedModels {
                         fetched_at: live.fetched_at,
-                        models: catalog.enrich_live(&provider, live.models),
+                        models,
                     },
                 );
             }
@@ -115,6 +130,20 @@ impl RootHost {
             &view.connections,
             &disabled.models,
         );
+        let mut resolved_models = Vec::new();
+        for connection in &view.connections {
+            for (info, resolution) in crate::models::selectable_models_with_resolution(
+                &self.options.data_dir,
+                connection,
+                &self.model_settings,
+            ) {
+                resolved_models.push(crate::protocol::ResolvedModelRow {
+                    connection: connection.id.clone(),
+                    model: info.id,
+                    resolution,
+                });
+            }
+        }
         let settings = settings::load(&self.options.data_dir);
         Ok(ModelSettingsResponse {
             settings: view,
@@ -132,6 +161,7 @@ impl RootHost {
                 })
                 .collect(),
             screen_capture: settings.vision.screen_capture,
+            resolved_models,
         })
     }
 
@@ -448,7 +478,7 @@ impl RootHost {
         }
         let models = models
             .into_iter()
-            .map(|model| {
+            .map(|mut model| {
                 // 只有厂商这次给的、上一次 fetch 存下的列表里没有的才算「新」；
                 // 目录独有项、用户行、第一次获取都不算。
                 let fresh = live
@@ -456,7 +486,23 @@ impl RootHost {
                     && baseline
                         .as_ref()
                         .is_some_and(|baseline| !baseline.contains(&model.id));
-                crate::protocol::AvailableModelRow { model, fresh }
+                let row = connection
+                    .models
+                    .as_deref()
+                    .and_then(|rows| rows.iter().find(|row| row.id == model.id));
+                let resolution = self.model_settings.resolve_with_row(
+                    &connection.id,
+                    &provider_id,
+                    &model.id,
+                    row,
+                    Some(&model),
+                );
+                crate::models::apply_resolution(&mut model, &resolution);
+                crate::protocol::AvailableModelRow {
+                    model,
+                    fresh,
+                    resolution: Some(resolution),
+                }
             })
             .collect();
         Ok(AvailableModelsResponse { models, live })

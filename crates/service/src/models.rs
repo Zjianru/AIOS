@@ -9,7 +9,59 @@ use credentials::ConnectionInfo;
 use model::catalog::ModelInfo;
 
 /// 连接现在可选的模型：显式勾的，或者跟厂商走时的存下列表/内置目录。
+///
+/// 每行的窗口/输出/思考/档/看图都过每轮解析（目录→借来的→缺省值），页面选择器
+/// 和设置读面拿到的就是这一轮的取值；价格等展示字段原样保留。
 pub fn selectable_models(data_dir: &Path, connection: &ConnectionInfo) -> Vec<ModelInfo> {
+    let cache = crate::model_settings_cache::ModelSettingsCache::new();
+    selectable_models_with_resolution(data_dir, connection, &cache)
+        .into_iter()
+        .map(|(info, _)| info)
+        .collect()
+}
+
+/// 同上，但把每行的解析结果一起交出去；设置读面用它取来源。
+pub(crate) fn selectable_models_with_resolution(
+    data_dir: &Path,
+    connection: &ConnectionInfo,
+    cache: &crate::model_settings_cache::ModelSettingsCache,
+) -> Vec<(ModelInfo, model::resolve::ModelResolution)> {
+    let provider =
+        model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);
+    selectable_models_raw(data_dir, connection)
+        .into_iter()
+        .map(|mut info| {
+            let row = connection
+                .models
+                .as_deref()
+                .and_then(|rows| rows.iter().find(|row| row.id == info.id));
+            let resolution =
+                cache.resolve_with_row(&connection.id, &provider, &info.id, row, Some(&info));
+            apply_resolution(&mut info, &resolution);
+            (info, resolution)
+        })
+        .collect()
+}
+
+/// 把解析结果写进展示行：选择器只读 thinks/efforts，页面窗口/输出也只读这几个字段。
+pub(crate) fn apply_resolution(info: &mut ModelInfo, resolution: &model::resolve::ModelResolution) {
+    info.context_window = Some(resolution.context_window.value);
+    info.max_tokens = u32::try_from(resolution.max_tokens.value).ok();
+    info.thinks = resolution.reasoning.kind != model::resolve::ReasoningKind::None;
+    info.efforts = resolution.reasoning.efforts.clone();
+    if resolution.images.value {
+        if !info.input.iter().any(|item| item == "image") {
+            info.input.push("image".to_owned());
+        }
+    } else {
+        info.input.retain(|item| item != "image");
+    }
+}
+
+pub(crate) fn selectable_models_raw(
+    data_dir: &Path,
+    connection: &ConnectionInfo,
+) -> Vec<ModelInfo> {
     if let Some(rows) = connection.models.as_deref()
         && !rows.is_empty()
     {
@@ -104,5 +156,48 @@ fn info_from_row(row: &credentials::ModelRow) -> ModelInfo {
         efforts: Vec::new(),
         tool_update: None,
         input: row.input.clone().unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use credentials::{CheckState, ConnectionInfo, ModelRow};
+
+    fn connection(id: &str, model: &str) -> ConnectionInfo {
+        ConnectionInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            model: model.to_owned(),
+            endpoint: "https://example.invalid/anthropic".to_owned(),
+            saved_at: 0,
+            check: CheckState::Never,
+            key_saved: true,
+            preset: "custom".to_owned(),
+            models: Some(vec![ModelRow {
+                id: model.to_owned(),
+                name: None,
+                context_window: None,
+                max_tokens: None,
+                price_input: None,
+                price_output: None,
+                price_cache_read: None,
+                price_cache_write: None,
+                input: None,
+            }]),
+            auth_header: None,
+        }
+    }
+
+    #[test]
+    fn hand_added_unknown_model_gets_the_three_effort_defaults() {
+        let dir = tempfile::tempdir().expect("数据目录");
+        let models = selectable_models(dir.path(), &connection("custom", "made-up"));
+        let model = &models[0];
+        assert!(model.thinks, "什么都不知道也要给低中高三档，不能当成不思考");
+        assert_eq!(model.efforts, vec!["low", "medium", "high"]);
+        assert_eq!(model.context_window, Some(200_000));
+        assert_eq!(model.max_tokens, Some(32_000));
+        assert!(model.input.is_empty());
     }
 }

@@ -989,6 +989,8 @@ pub async fn load(data_dir: &Path, now: SystemTime) -> (CatalogSnapshot, Catalog
 /// 进程内的当前目录（适配器和获取可用模型都读它）。
 static GLOBAL: OnceLock<RwLock<Option<Arc<CatalogSnapshot>>>> = OnceLock::new();
 static LAST_SOURCE: RwLock<Option<CatalogSource>> = RwLock::new(None);
+/// 目录换一份就加一；每轮解析的缓存指纹用它判断要不要重新解析。
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn current_source() -> CatalogSource {
     LAST_SOURCE
@@ -1006,6 +1008,12 @@ fn set_global_with_source(snapshot: Arc<CatalogSnapshot>, source: CatalogSource)
     if let Ok(mut last) = LAST_SOURCE.write() {
         *last = Some(source);
     }
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 当前目录代次；内容和上一份一样时 refresh 不换 Arc，代次也不动。
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
 }
 
 pub fn set_global(snapshot: Arc<CatalogSnapshot>) {
