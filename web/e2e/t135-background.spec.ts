@@ -208,6 +208,14 @@ test('Kind 卡 2：把压缩换成 X 写改前/改后和缓存，点确认与设
     await waitBackground(fixture, request, 'compaction', (choice) =>
       choice.mode === 'model' && choice.model === 'deepseek-v4-pro' && choice.effort === 'high');
 
+    // 与设置页同结果：设置页这一行显示同一个选择。
+    await openModelSettings(page, fixture);
+    const compactRow = page.locator('[data-settings="background-compact"]');
+    await expect(compactRow.locator('[data-settings="background-model"]')).toHaveValue('deepseek/deepseek-v4-pro');
+    await expect(compactRow.locator('[data-settings="background-effort"]')).toHaveValue('high');
+    await page.goto(urlOf(fixture, '#kind'));
+    await expect(page.locator('[data-kind="model-picker"]')).toContainText(/DeepSeek V4/, { timeout: 30_000 });
+
     // 第二轮：卡后页面（这里用同一条写命令）先改成 follow，再点卡回「已经变了」。
     await page.getByPlaceholder('和 Kind 说…').fill('再出一张卡');
     await page.getByRole('button', { name: '发送', exact: true }).click();
