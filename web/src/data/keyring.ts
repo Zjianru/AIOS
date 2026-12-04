@@ -20,10 +20,13 @@ import {
   type ModelSettingsResponse as ServiceModelSettingsResponse,
   type ToolKeyView as ServiceToolKeyView,
 } from '@/data/service';
+import type { BackgroundModelsView } from '@/data/generated/BackgroundModelsView';
 import type { CacheInvalidationView } from '@/data/generated/CacheInvalidationView';
 import type { ModelEffortVariant } from '@/data/generated/ModelEffortVariant';
 import type { ModelResolution } from '@/data/generated/ModelResolution';
 import type { RestoreView } from '@/data/generated/RestoreView';
+import type { Source } from '@/data/generated/Source';
+import type { VisionModelRefView as VisionModelRefWire } from '@/data/generated/VisionModelRefView';
 /* ───────────── T017.1：设置/首次使用页的视图类型（原 fixtures/settings 的真类型） ───────────── */
 
 export type CheckState =
@@ -110,10 +113,28 @@ export interface ToolKeyView {
   check: CheckState;
 }
 
-/** 看图链一项：连接 id + 模型 id（顺序就是尝试顺序）。 */
+/** 看图链一项：连接 id + 模型 id（顺序就是尝试顺序），以及这一条的档和输出上限。 */
 export interface VisionModelRefView {
   connection: string;
   model: string;
+  /** 实际档（缺省也填）；没有档就是 undefined。 */
+  effort?: string;
+  /** 实际输出上限（缺省 1024 也填）。 */
+  maxTokens?: number;
+  /** 读面：档/上限的来源；写面忽略。 */
+  effortSource?: Source;
+  maxTokensSource?: Source;
+}
+
+function mapVisionModel(link: VisionModelRefWire): VisionModelRefView {
+  return {
+    connection: link.connection,
+    model: link.model,
+    effort: link.effort ?? undefined,
+    maxTokens: link.maxTokens ?? undefined,
+    effortSource: link.effortSource ?? undefined,
+    maxTokensSource: link.maxTokensSource ?? undefined,
+  };
 }
 
 /** 一个 (连接, 模型) 这一轮的取值，和每项覆盖去掉以后的值（读面同一份）。 */
@@ -147,6 +168,8 @@ export interface ModelSettingsView {
   resolvedModels?: ResolvedModelView[];
   /** 会断下一轮消息缓存的项和现在受影响的模型（读面事实）。 */
   cacheInvalidation?: CacheInvalidationView | null;
+  /** 后台用的模型（压缩、做梦）：跟着谁或指定谁、现在实际用谁。读面没有就不显示。 */
+  backgroundModels?: BackgroundModelsView | null;
 }
 
 /** T012.9：接上内核的提供方（D36 的 DeepSeek + T012 的 MiniMax 两家国内/国际站）。 */
@@ -267,6 +290,7 @@ function mapView(
   screenCapture = false,
   resolvedModels: ResolvedModelView[] = [],
   cacheInvalidation: CacheInvalidationView | null = null,
+  backgroundModels: BackgroundModelsView | null = null,
 ): ModelSettingsView {
   const mappedListed: Record<string, { fetchedAt: string; models: ModelRow[] }> = {};
   for (const [id, entry] of Object.entries(listed)) {
@@ -296,6 +320,7 @@ function mapView(
     })),
     resolvedModels,
     cacheInvalidation,
+    backgroundModels,
   };
 }
 
@@ -307,10 +332,11 @@ function mapResponse(response: ServiceModelSettingsResponse): ModelSettingsView 
     response.listed ?? {},
     response.disabledHits ?? [],
     response.disabledUnknown ?? false,
-    response.visionModels ?? [],
+    (response.visionModels ?? []).map(mapVisionModel),
     response.screenCapture ?? false,
     response.resolvedModels ?? [],
     response.cacheInvalidation ?? null,
+    response.backgroundModels ?? null,
   );
 }
 

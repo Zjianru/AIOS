@@ -125,6 +125,10 @@ export interface FixtureOptions {
   t135TestBad?: boolean;
   /// 测试按钮的假厂商在回包里单列思考数；页面要报「思考 N token」。
   t135TestReasoning?: boolean;
+  /// 预置两条做梦记录（成功带用量、失败带厂商原文），验监控/记忆两页的做梦展示。
+  t135DreamSeed?: boolean;
+  /// 两轮各出一张「改后台用的模型」卡（压缩换模型），验卡事实/确认/冲突。
+  t135BackgroundCard?: boolean;
  /// ：一张只有一个选项的屏蔽卡，回放只给模型流。
   t014Mask?: boolean;
  /// ：先加载 skill web，再收尾一句回答（联网搜索的目录/工具表用）。

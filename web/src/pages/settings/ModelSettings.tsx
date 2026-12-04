@@ -29,6 +29,7 @@ import { cachedQuota, loadQuota } from '@/data/quota';
 import { compactPrice, formatModelTokens } from '@/lib/numbers';
 import { formatLocalDateTime } from '@/lib/time';
 import { useSettingsState } from '@/lib/settingsState';
+import { BackgroundModelsSection } from './BackgroundModelsSection';
 import { VisionSection } from './VisionSection';
 import { PROTOCOL_LABEL } from '@/data/keyring';
 import type {
@@ -1945,6 +1946,8 @@ export function ModelSettings() {
           )}
         </div>
       </section>
+
+      <BackgroundModelsSection view={view} onChanged={() => void load()} />
 
       <VisionSection view={view} onChanged={() => void load()} />
 
