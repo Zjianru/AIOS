@@ -48,6 +48,7 @@ async fn add_vision_connection(host: &RootHost, id: &str, model: &str, endpoint:
             reasoning_kind: None,
             efforts: None,
             effort_table: None,
+            overrides_by: Default::default(),
         }]),
         auth_header: None,
     }))
@@ -76,6 +77,7 @@ async fn add_text_connection(host: &RootHost, id: &str, model: &str, endpoint: &
             reasoning_kind: None,
             efforts: None,
             effort_table: None,
+            overrides_by: Default::default(),
         }]),
         auth_header: None,
     }))

@@ -29,6 +29,7 @@ fn row(id: &str) -> ModelRow {
         reasoning_kind: None,
         efforts: None,
         effort_table: None,
+        overrides_by: Default::default(),
     }
 }
 
@@ -98,6 +99,8 @@ fn update_request(
         model: "MiniMax-M3.1-Flash".to_owned(),
         request_id: request_id.to_owned(),
         changes: changes(pairs),
+        expected: Default::default(),
+        by: None,
     }
 }
 
@@ -108,6 +111,32 @@ async fn update(
 ) -> service::ModelSettingsUpdateResponse {
     match host
         .dispatch(Call::ModelSettingsUpdate(update_request(request_id, pairs)))
+        .await
+        .expect("改模型设置")
+    {
+        service::Response::ModelSettingsUpdate(response) => response,
+        other => panic!("不是改模型设置的回执：{other:?}"),
+    }
+}
+
+/// 带作者和「打开时看到的值」的写请求（连接卡保存用）。
+async fn update_full(
+    host: &RootHost,
+    request_id: &str,
+    by: model::resolve::By,
+    expected: &[(&str, serde_json::Value)],
+    pairs: &[(&str, serde_json::Value)],
+) -> service::ModelSettingsUpdateResponse {
+    let request = ModelSettingsUpdateRequest {
+        connection: "custom".to_owned(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        request_id: request_id.to_owned(),
+        changes: changes(pairs),
+        expected: changes(expected),
+        by: Some(by),
+    };
+    match host
+        .dispatch(Call::ModelSettingsUpdate(request))
         .await
         .expect("改模型设置")
     {
@@ -252,6 +281,36 @@ async fn write_read_restore_each_item_and_idempotent_request_id() {
         resolved["resolution"],
         serde_json::to_value(&response.resolution).unwrap()
     );
+    // 读面补齐：名字/价格带来源、覆盖带作者、档位表 edited、每项恢复后的值。
+    assert_eq!(resolved["resolution"]["name"]["value"], "M4 自定义");
+    assert_eq!(resolved["resolution"]["name"]["source"], "user");
+    assert_eq!(resolved["resolution"]["price"]["input"]["value"], 1.2);
+    assert_eq!(resolved["resolution"]["price"]["input"]["source"], "user");
+    assert_eq!(resolved["resolution"]["price"]["output"]["value"], 2.4);
+    assert_eq!(resolved["resolution"]["price"]["cacheRead"]["value"], 0.1);
+    assert_eq!(resolved["resolution"]["price"]["cacheWrite"]["value"], 0.2);
+    assert_eq!(resolved["resolution"]["effortTable"]["edited"], 1);
+    assert_eq!(resolved["resolution"]["by"]["name"], "you");
+    assert_eq!(resolved["resolution"]["by"]["contextWindow"], "you");
+    assert_eq!(resolved["resolution"]["by"]["effortTable"], "you");
+    assert_eq!(stored["overridesBy"]["name"], "you");
+    assert_eq!(stored["overridesBy"]["priceInput"], "you");
+    let restore = &resolved["restore"];
+    assert_eq!(restore["contextWindow"]["value"], 1_000_000);
+    assert_eq!(restore["contextWindow"]["source"], "borrowed");
+    assert_eq!(restore["maxTokens"]["value"], 256_000);
+    assert_eq!(restore["maxTokens"]["source"], "borrowed");
+    assert_eq!(restore["name"]["value"], "MiniMax-M3.1-Flash");
+    assert_eq!(restore["name"]["source"], "default");
+    assert_eq!(restore["price"]["input"]["value"], serde_json::Value::Null);
+    assert_eq!(restore["images"]["value"], true);
+    assert_eq!(restore["images"]["source"], "borrowed");
+    assert_eq!(restore["effortTable"]["edited"], 0);
+    assert_eq!(
+        restore["effortTable"]["source"], "user",
+        "只恢复档位表，你改的档位列表还在"
+    );
+    let restore_json = restore.clone();
     let fact = &settings_json["cacheInvalidation"];
     assert_eq!(fact["notice"], model::resolve::CACHE_BREAK_NOTICE);
     assert!(
@@ -321,6 +380,11 @@ async fn write_read_restore_each_item_and_idempotent_request_id() {
     .await;
     assert_eq!(restored.resolution.context_window.value, 1_000_000);
     assert_eq!(restored.resolution.context_window.source, Source::Borrowed);
+    assert_eq!(
+        serde_json::to_value(restored.resolution.context_window).unwrap(),
+        restore_json["contextWindow"],
+        "读面的「恢复以后」和写命令的 null 恢复是同一份"
+    );
     let restored = update(
         &host,
         "restore-output",
@@ -419,6 +483,10 @@ async fn write_read_restore_each_item_and_idempotent_request_id() {
     ] {
         assert!(stored.get(key).is_none(), "{key} 应该已恢复：{stored}");
     }
+    assert!(
+        stored.get("overridesBy").is_none(),
+        "每项恢复以后作者标记也清掉：{stored}"
+    );
 }
 
 #[tokio::test]
@@ -800,4 +868,103 @@ async fn a_refused_user_field_is_reported_raw_and_sent_again() {
         "用户字段被拒后下一次照样发，不自动去掉"
     );
     assert_eq!(second["max_tokens"], 20_000);
+}
+#[tokio::test]
+async fn a_touched_field_that_changed_after_open_is_reported_and_others_still_write() {
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        "https://example.invalid/anthropic",
+    );
+    let host = RootHost::open(
+        options(dir.path(), "https://example.invalid/anthropic"),
+        DEFAULT_CONTEXT_WINDOW,
+    )
+    .await;
+
+    // 用户第一次保存：连接卡草稿里写名字、窗口、输出上限。
+    let opened = update_full(
+        &host,
+        "open-save",
+        model::resolve::By::You,
+        &[],
+        &[
+            ("name", serde_json::json!("草稿名")),
+            ("contextWindow", serde_json::json!(300_000)),
+            ("maxTokens", serde_json::json!(20_000)),
+        ],
+    )
+    .await;
+    assert!(opened.conflicts.is_empty(), "{:?}", opened.conflicts);
+    assert_eq!(opened.resolution.by["name"], model::resolve::By::You);
+    assert_eq!(opened.resolution.by["maxTokens"], model::resolve::By::You);
+
+    // 卡片开着时 Kind 改了输出上限：只写这一项，作者记成 Kind。
+    let kind = update_full(
+        &host,
+        "kind-save",
+        model::resolve::By::Kind,
+        &[],
+        &[("maxTokens", serde_json::json!(30_000))],
+    )
+    .await;
+    assert_eq!(kind.resolution.max_tokens.value, 30_000);
+    assert_eq!(kind.resolution.by["maxTokens"], model::resolve::By::Kind);
+    assert_eq!(
+        kind.resolution.by["name"],
+        model::resolve::By::You,
+        "没写到的项作者不变"
+    );
+
+    // 用户点保存：expected 是打开时看到的 name/maxTokens；maxTokens 对不上 → 那一项不写。
+    let saved = update_full(
+        &host,
+        "page-save",
+        model::resolve::By::You,
+        &[
+            ("name", serde_json::json!("草稿名")),
+            ("maxTokens", serde_json::json!(20_000)),
+        ],
+        &[
+            ("name", serde_json::json!("新名字")),
+            ("maxTokens", serde_json::json!(40_000)),
+        ],
+    )
+    .await;
+    assert_eq!(saved.applied, vec!["name"]);
+    assert_eq!(saved.conflicts.len(), 1);
+    assert_eq!(saved.conflicts[0].field, "maxTokens");
+    assert!(
+        saved.conflicts[0].reason.contains("已经变了"),
+        "{}",
+        saved.conflicts[0].reason
+    );
+    assert_eq!(
+        saved.resolution.max_tokens.value, 30_000,
+        "Kind 改的值还在，没被草稿覆盖"
+    );
+    assert_eq!(saved.resolution.by["maxTokens"], model::resolve::By::Kind);
+    assert_eq!(saved.resolution.name.value, "新名字");
+    assert_eq!(saved.resolution.by["name"], model::resolve::By::You);
+    assert_eq!(
+        saved.resolution.context_window.value, 300_000,
+        "没出现在 changes 的项照现在存着的"
+    );
+
+    // 同一 requestId 重发（换了内容）：回第一次回执，冲突记录也一样，不再写。
+    let duplicate = update_full(
+        &host,
+        "page-save",
+        model::resolve::By::You,
+        &[],
+        &[("maxTokens", serde_json::json!(999))],
+    )
+    .await;
+    assert!(duplicate.duplicate);
+    assert_eq!(duplicate.applied, saved.applied);
+    assert_eq!(duplicate.conflicts, saved.conflicts);
+    assert_eq!(duplicate.resolution.max_tokens.value, 30_000);
+    assert_eq!(duplicate.resolution.name.value, "新名字");
 }

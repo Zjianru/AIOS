@@ -115,6 +115,52 @@ pub(crate) fn cache_invalidation_of(
     CacheInvalidationView::new(fields, cache_invalidation_models(connections))
 }
 
+/// 打开以后被改过时的回执原因（页面写「没有存：…已经变了」）。
+const CONFLICT_REASON: &str = "已经变了：这项在你打开之后被改过，没有存";
+
+/// 现在这一项的显示值；形状和读面 `ModelResolution` 一致，页面用它当 expected。
+fn current_field_value(resolution: &model::resolve::ModelResolution, field: Field) -> Value {
+    match field {
+        Field::Name => json!(resolution.name.value),
+        Field::ContextWindow => json!(resolution.context_window.value),
+        Field::MaxTokens => json!(resolution.max_tokens.value),
+        Field::PriceInput => json!(resolution.price.input.value),
+        Field::PriceOutput => json!(resolution.price.output.value),
+        Field::PriceCacheRead => json!(resolution.price.cache_read.value),
+        Field::PriceCacheWrite => json!(resolution.price.cache_write.value),
+        Field::Images => json!(resolution.images.value),
+        Field::ReasoningKind => json!(resolution.reasoning.kind.as_str()),
+        Field::Efforts => json!(resolution.reasoning.efforts),
+        Field::EffortTable => {
+            serde_json::to_value(&resolution.effort_table.variants).unwrap_or(Value::Null)
+        }
+    }
+}
+
+/// 期望值和现在值是不是同一个值。数字按值比（JS 会把 1.0 发成 1），
+/// 数组和对象逐层比；其余按 JSON 相等。
+fn same_value(expected: &Value, current: &Value) -> bool {
+    match (expected, current) {
+        (Value::Number(expected), Value::Number(current)) => expected.as_f64() == current.as_f64(),
+        (Value::Array(expected), Value::Array(current)) => {
+            expected.len() == current.len()
+                && expected
+                    .iter()
+                    .zip(current)
+                    .all(|(expected, current)| same_value(expected, current))
+        }
+        (Value::Object(expected), Value::Object(current)) => {
+            expected.len() == current.len()
+                && expected.iter().all(|(name, value)| {
+                    current
+                        .get(name)
+                        .is_some_and(|other| same_value(value, other))
+                })
+        }
+        (expected, current) => expected == current,
+    }
+}
+
 impl RootHost {
     /// 改一个模型的设置。同步写 Keyring（短），不重开会话。
     pub(crate) fn model_settings_update(
@@ -167,20 +213,56 @@ impl RootHost {
             })?;
         let mut row = models[index].clone();
 
+        // 打开以后有没有被改过：expected 是打开时看到的值；只对 changes 里的项比较。
+        // 先按现在存着的行解析一次（和读面/begin_turn 同一个解析），再逐项核对。
+        let provider =
+            model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);
+        let current = if request.expected.is_empty() {
+            None
+        } else {
+            let vendor = model::catalog::read_live(&self.options.data_dir, &connection_id)
+                .and_then(|list| list.models.into_iter().find(|model| model.id == model_id));
+            Some(self.model_settings.resolve_with_row(
+                &connection_id,
+                &provider,
+                &model_id,
+                Some(&row),
+                vendor.as_ref(),
+            ))
+        };
+
+        let by = request.by.unwrap_or_default();
         let mut applied = Vec::new();
         let mut restored = Vec::new();
         let mut failed = Vec::new();
+        let mut conflicts = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         for field in APPLY_ORDER {
             let Some(value) = request.changes.get(field.name()) else {
                 continue;
             };
             seen.insert((*field).name());
+            let name = (*field).name().to_owned();
+            if let (Some(expected), Some(current)) = (request.expected.get(&name), current.as_ref())
+                && !same_value(expected, &current_field_value(current, *field))
+            {
+                conflicts.push(ModelSettingFailure {
+                    field: name,
+                    reason: CONFLICT_REASON.to_owned(),
+                });
+                continue;
+            }
             match apply_field(&mut row, *field, value) {
-                Ok(true) => restored.push((*field).name().to_owned()),
-                Ok(false) => applied.push((*field).name().to_owned()),
+                Ok(true) => {
+                    row.overrides_by.remove(&name);
+                    restored.push(name);
+                }
+                Ok(false) => {
+                    row.overrides_by
+                        .insert(name.clone(), by.as_str().to_owned());
+                    applied.push(name);
+                }
                 Err(reason) => {
-                    let name = (*field).name().to_owned();
                     report_bad_field(&connection_id, &model_id, &name, &reason);
                     failed.push(ModelSettingFailure {
                         field: name,
@@ -244,6 +326,7 @@ impl RootHost {
             applied,
             restored,
             failed,
+            conflicts,
             resolution,
             cache_invalidation,
         };
@@ -440,6 +523,7 @@ mod tests {
             reasoning_kind: None,
             efforts: None,
             effort_table: None,
+            overrides_by: Default::default(),
         }
     }
 
@@ -494,6 +578,17 @@ mod tests {
         let table = row.effort_table.expect("表还在");
         assert_eq!(table.len(), 1);
         assert_eq!(table[0].name, "low");
+    }
+
+    #[test]
+    fn expected_values_compare_numbers_by_value() {
+        assert!(same_value(&json!(20_000), &json!(20_000.0)));
+        assert!(same_value(
+            &json!({"variants": [{"budget_tokens": 4096}]}),
+            &json!({"variants": [{"budget_tokens": 4096.0}]})
+        ));
+        assert!(!same_value(&json!(20_000), &json!(30_000)));
+        assert!(!same_value(&json!([1, 2]), &json!([1])));
     }
 
     #[test]

@@ -134,7 +134,7 @@ async fn summary_uses_model_default_effort_not_wanted() {
         64_000,
         24_000,
         0.16,
-        "MiniMax-M3",
+        "MiniMax-M3.1-Flash",
         model::Effort::new("none"),
     )
     .await;
@@ -160,8 +160,8 @@ async fn summary_uses_model_default_effort_not_wanted() {
         .find(|body| body.contains("compaction engine"))
         .expect("应有一次摘要请求");
     let value: serde_json::Value = serde_json::from_str(&summary).expect("摘要请求 JSON");
-    // 借来的 M3 在目录里是 effort 三档，默认 medium；用户要 none，摘要必须按默认 medium
-    // 发 enabled + budget 10000，不是用户要的 none。
+    // 借来的 M3.1-Flash 在目录里是 effort 五档，默认 medium；用户要 none，摘要必须按
+    // 默认 medium 发 enabled + budget 10000，不是用户要的 none。
     assert_eq!(
         value["thinking"]["type"], "enabled",
         "摘要请求用模型 DefaultEffort（medium），不是用户要的 none：{summary}"

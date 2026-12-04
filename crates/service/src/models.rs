@@ -16,7 +16,7 @@ pub fn selectable_models(data_dir: &Path, connection: &ConnectionInfo) -> Vec<Mo
     let cache = crate::model_settings_cache::ModelSettingsCache::new();
     selectable_models_with_resolution(data_dir, connection, &cache)
         .into_iter()
-        .map(|(info, _)| info)
+        .map(|(info, _, _)| info)
         .collect()
 }
 
@@ -25,9 +25,16 @@ pub(crate) fn selectable_models_with_resolution(
     data_dir: &Path,
     connection: &ConnectionInfo,
     cache: &crate::model_settings_cache::ModelSettingsCache,
-) -> Vec<(ModelInfo, model::resolve::ModelResolution)> {
+) -> Vec<(
+    ModelInfo,
+    model::resolve::ModelResolution,
+    model::resolve::RestoreView,
+)> {
     let provider =
         model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);
+    // 显式模型行的展示字段里带着用户的覆盖，不能整行当「厂商列表」再喂回解析；
+    // 只有这个连接真的存过厂商列表时才拿那一份当目录层（否则恢复会回到用户值）。
+    let live = model::catalog::read_live(data_dir, &connection.id);
     selectable_models_raw(data_dir, connection)
         .into_iter()
         .map(|mut info| {
@@ -35,10 +42,22 @@ pub(crate) fn selectable_models_with_resolution(
                 .models
                 .as_deref()
                 .and_then(|rows| rows.iter().find(|row| row.id == info.id));
-            let resolution =
-                cache.resolve_with_row(&connection.id, &provider, &info.id, row, Some(&info));
+            let vendor = if row.is_some() {
+                live.as_ref()
+                    .and_then(|list| list.models.iter().find(|model| model.id == info.id))
+                    .cloned()
+            } else {
+                Some(info.clone())
+            };
+            let (resolution, restore) = cache.resolve_with_restore(
+                &connection.id,
+                &provider,
+                &info.id,
+                row,
+                vendor.as_ref(),
+            );
             apply_resolution(&mut info, &resolution);
-            (info, resolution)
+            (info, resolution, restore)
         })
         .collect()
 }
@@ -187,6 +206,7 @@ mod tests {
                 reasoning_kind: None,
                 efforts: None,
                 effort_table: None,
+                overrides_by: Default::default(),
             }]),
             auth_header: None,
         }

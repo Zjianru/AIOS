@@ -2425,6 +2425,7 @@ mod t075_usage_tests {
                     reasoning_kind: None,
                     efforts: None,
                     effort_table: None,
+                    overrides_by: Default::default(),
                 }]),
                 auth_header: None,
             })
@@ -2493,6 +2494,7 @@ mod t075_price_tests {
                 reasoning_kind: None,
                 efforts: None,
                 effort_table: None,
+                overrides_by: Default::default(),
             }]),
             auth_header: None,
         }

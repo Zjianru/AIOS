@@ -26,7 +26,7 @@ pub struct ResolutionStats {
     pub reused: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Entry {
     fingerprint: u64,
     resolution: ModelResolution,
@@ -198,11 +198,7 @@ impl ModelSettingsCache {
     ) -> ModelResolution {
         self.counters.reads.fetch_add(1, Ordering::Relaxed);
         let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
-        let (mut overrides, mut problems) = row.map(overrides_from_row).unwrap_or_default();
-        if let Some(vendor) = vendor {
-            overrides.vendor_context_window = vendor.context_window;
-            overrides.vendor_max_tokens = vendor.max_tokens.map(u64::from);
-        }
+        let (overrides, mut problems) = overrides_with_row(row, vendor);
         self.apply(
             connection_id,
             provider,
@@ -212,6 +208,33 @@ impl ModelSettingsCache {
             &catalog,
             &mut problems,
         )
+    }
+
+    /// 同上，另带每项恢复以后的值和来源（设置页的「恢复成目录的 …」用）。
+    ///
+    /// 恢复视图只在读面要的时候算：每轮解析（begin_turn、窗口查询）不背这 11 次重算。
+    pub fn resolve_with_restore(
+        &self,
+        connection_id: &str,
+        provider: &str,
+        model_id: &str,
+        row: Option<&ModelRow>,
+        vendor: Option<&model::catalog::ModelInfo>,
+    ) -> (ModelResolution, model::resolve::RestoreView) {
+        self.counters.reads.fetch_add(1, Ordering::Relaxed);
+        let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+        let (overrides, mut problems) = overrides_with_row(row, vendor);
+        let resolution = self.apply(
+            connection_id,
+            provider,
+            model_id,
+            model::catalog::generation(),
+            &overrides,
+            &catalog,
+            &mut problems,
+        );
+        let restore = model::resolve::restore(&catalog, provider, model_id, &overrides);
+        (resolution, restore)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -250,6 +273,19 @@ impl ModelSettingsCache {
         );
         outcome.resolution
     }
+}
+
+/// Keyring 行加厂商列表字段 → 解析覆盖；读面两条路共用同一份。
+fn overrides_with_row(
+    row: Option<&ModelRow>,
+    vendor: Option<&model::catalog::ModelInfo>,
+) -> (ModelOverrides, Vec<Problem>) {
+    let (mut overrides, problems) = row.map(overrides_from_row).unwrap_or_default();
+    if let Some(vendor) = vendor {
+        overrides.vendor_context_window = vendor.context_window;
+        overrides.vendor_max_tokens = vendor.max_tokens.map(u64::from);
+    }
+    (overrides, problems)
 }
 
 /// Keyring 的模型行到解析覆盖的唯一转换点；后续加字段也加在这里。
@@ -299,16 +335,28 @@ pub(crate) fn overrides_from_row(row: &ModelRow) -> (ModelOverrides, Vec<Problem
             })
             .collect()
     });
+    // 作者只影响读面的「你改的 / Kind 改的」，不认识的作者按 you 读，不丢覆盖值。
+    let authors = row
+        .overrides_by
+        .iter()
+        .filter_map(|(field, raw)| model::resolve::By::parse(raw).map(|by| (field.clone(), by)))
+        .collect();
     (
         ModelOverrides {
+            name: row.name.clone(),
             context_window: row.context_window,
             max_tokens: row.max_tokens.map(u64::from),
             vendor_context_window: None,
             vendor_max_tokens: None,
+            price_input: row.price_input,
+            price_output: row.price_output,
+            price_cache_read: row.price_cache_read,
+            price_cache_write: row.price_cache_write,
             input: row.input.clone(),
             reasoning_kind,
             efforts,
             effort_table,
+            authors,
         },
         problems,
     )
@@ -319,10 +367,21 @@ fn fingerprint(provider: &str, model_id: &str, generation: u64, overrides: &Mode
     provider.hash(&mut hasher);
     model_id.hash(&mut hasher);
     generation.hash(&mut hasher);
+    overrides.name.hash(&mut hasher);
     overrides.context_window.hash(&mut hasher);
     overrides.max_tokens.hash(&mut hasher);
     overrides.vendor_context_window.hash(&mut hasher);
     overrides.vendor_max_tokens.hash(&mut hasher);
+    overrides.price_input.map(f64::to_bits).hash(&mut hasher);
+    overrides.price_output.map(f64::to_bits).hash(&mut hasher);
+    overrides
+        .price_cache_read
+        .map(f64::to_bits)
+        .hash(&mut hasher);
+    overrides
+        .price_cache_write
+        .map(f64::to_bits)
+        .hash(&mut hasher);
     overrides.input.hash(&mut hasher);
     if let Some(kind) = overrides.reasoning_kind {
         (kind as u8).hash(&mut hasher);
@@ -331,6 +390,10 @@ fn fingerprint(provider: &str, model_id: &str, generation: u64, overrides: &Mode
     serde_json::to_string(&overrides.effort_table)
         .unwrap_or_default()
         .hash(&mut hasher);
+    for (field, by) in &overrides.authors {
+        field.hash(&mut hasher);
+        by.as_str().hash(&mut hasher);
+    }
     hasher.finish()
 }
 
@@ -371,6 +434,7 @@ mod tests {
             reasoning_kind: None,
             efforts: None,
             effort_table: None,
+            overrides_by: Default::default(),
         }
     }
 
@@ -507,6 +571,25 @@ mod tests {
         );
         assert_eq!(resolution.max_tokens.value, 40_000);
         assert_eq!(resolution.max_tokens.source, model::resolve::Source::User);
+        assert_eq!(
+            resolution.by["contextWindow"],
+            model::resolve::By::You,
+            "旧数据没有作者标记，按你改的读"
+        );
+    }
+
+    #[test]
+    fn an_authors_mark_reaches_the_read_side() {
+        let dir = tempfile::tempdir().expect("数据目录");
+        let mut model = row(Some(123_456), None);
+        model.overrides_by.insert(
+            "contextWindow".to_owned(),
+            model::resolve::By::Kind.as_str().to_owned(),
+        );
+        keyring(dir.path(), vec![model]);
+        let cache = ModelSettingsCache::with_sink(Arc::new(|_, _| {}));
+        let resolution = cache.resolve_from_keyring(dir.path(), None, "conn", "made-up");
+        assert_eq!(resolution.by["contextWindow"], model::resolve::By::Kind);
     }
 
     #[test]

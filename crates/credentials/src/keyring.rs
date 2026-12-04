@@ -140,6 +140,10 @@ pub struct ModelRow {
     /// 用户改的档位表（按档名叠到默认表上）；None = 没改。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_table: Option<Vec<ModelEffortVariant>>,
+    /// 每项覆盖是谁改的（键和写命令字段名一致：name/contextWindow/priceInput/...）；
+    /// 没写 = 你改的（旧数据没有 Kind 写入）。只增可选，旧数据照读。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub overrides_by: std::collections::BTreeMap<String, String>,
 }
 
 /// T012.4：编辑连接时一次传的新形状字段（endpoint/model 必填，其余可选）。
@@ -226,6 +230,7 @@ fn normalize_info(info: &mut ConnectionInfo) {
             reasoning_kind: None,
             efforts: None,
             effort_table: None,
+            overrides_by: Default::default(),
         });
     }
     if info.preset.is_empty() {
@@ -477,6 +482,7 @@ mod shape_tests {
                 reasoning_kind: None,
                 efforts: None,
                 effort_table: None,
+                overrides_by: Default::default(),
             })
         );
         assert_eq!(info.preset, "deepseek");
@@ -584,6 +590,7 @@ mod shape_tests {
             reasoning_kind: None,
             efforts: None,
             effort_table: None,
+            overrides_by: Default::default(),
         };
         let json = serde_json::to_value(&row).expect("json");
         assert_eq!(json["contextWindow"], 128_000);
@@ -628,6 +635,7 @@ mod shape_tests {
                     reasoning_kind: None,
                     efforts: None,
                     effort_table: None,
+                    overrides_by: Default::default(),
                 }]),
                 auth_header: None,
             })

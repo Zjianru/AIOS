@@ -210,6 +210,7 @@ async fn configured_vision_chain_replaces_the_image_with_a_described_note() {
             reasoning_kind: None,
             efforts: None,
             effort_table: None,
+            overrides_by: Default::default(),
         }]),
         auth_header: None,
     }))

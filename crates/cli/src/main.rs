@@ -1768,6 +1768,7 @@ mod tests {
                 reasoning_kind: None,
                 efforts: None,
                 effort_table: None,
+                overrides_by: Default::default(),
             }]),
             auth_header: None,
         }

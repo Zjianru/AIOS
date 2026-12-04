@@ -29,4 +29,9 @@ efforts?: Array<string> | null,
 /**
  * 用户改的档位表（按档名叠到默认表上）；None = 没改。
  */
-effortTable?: Array<ModelEffortVariant> | null, };
+effortTable?: Array<ModelEffortVariant> | null,
+/**
+ * 每项覆盖是谁改的（键和写命令字段名一致：name/contextWindow/priceInput/...）；
+ * 没写 = 你改的（旧数据没有 Kind 写入）。只增可选，旧数据照读。
+ */
+overridesBy?: { [key in string]: string }, };

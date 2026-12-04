@@ -38,6 +38,40 @@ pub enum Source {
     Default,
 }
 
+/// 一项覆盖是谁改的（D118）：设置页据此分「你改的」「Kind 改的」，来源仍是 user。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    You,
+    Kind,
+}
+
+impl Default for By {
+    /// 旧数据没有作者标记，都是用户改的。
+    fn default() -> Self {
+        Self::You
+    }
+}
+
+impl By {
+    /// 存储/写命令里的规范字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::You => "you",
+            Self::Kind => "kind",
+        }
+    }
+
+    /// 只认规范字符串；不认识的作者按「你」算，不丢覆盖值。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "you" => Some(Self::You),
+            "kind" => Some(Self::Kind),
+            _ => None,
+        }
+    }
+}
+
 /// 带来源的数字（窗口、输出上限）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct NumberValue {
@@ -50,6 +84,68 @@ pub struct NumberValue {
 pub struct BoolValue {
     pub value: bool,
     pub source: Source,
+}
+
+/// 带来源的显示名（用户改的名字 → 目录名 → 模型 id）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NameValue {
+    pub value: String,
+    pub source: Source,
+}
+
+/// 价格的一格（美元/百万 token）：没有价格就是 None，没有缺省也不借（D77）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+pub struct PriceCell {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// 这一格的来源只有 user / catalog；两边都没有时是 None（没有价格）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Source>,
+}
+
+impl PriceCell {
+    const EMPTY: Self = Self {
+        value: None,
+        source: None,
+    };
+}
+
+/// 四类价格：输入、输出、缓存读、缓存写。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct PriceValue {
+    pub input: PriceCell,
+    pub output: PriceCell,
+    pub cache_read: PriceCell,
+    pub cache_write: PriceCell,
+}
+
+impl PriceValue {
+    pub const EMPTY: Self = Self {
+        input: PriceCell::EMPTY,
+        output: PriceCell::EMPTY,
+        cache_read: PriceCell::EMPTY,
+        cache_write: PriceCell::EMPTY,
+    };
+}
+
+/// 每项覆盖去掉以后会是什么（值和来源）；页面用这份写「恢复成目录的 …」。
+///
+/// 和写命令的 null 恢复走同一条解析：恢复只去掉这一项的覆盖，其他覆盖照旧。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreView {
+    pub name: NameValue,
+    pub context_window: NumberValue,
+    pub max_tokens: NumberValue,
+    pub price_input: PriceCell,
+    pub price_output: PriceCell,
+    pub price_cache_read: PriceCell,
+    pub price_cache_write: PriceCell,
+    pub images: BoolValue,
+    pub reasoning_kind: ReasoningValue,
+    pub efforts: ReasoningValue,
+    pub effort_table: EffortTable,
 }
 
 /// 思考类型（目录 reasoning_options 的类型；什么都不知道时按 effort 给三档）。
@@ -116,20 +212,29 @@ pub struct EffortVariant {
 pub struct EffortTable {
     pub variants: Vec<EffortVariant>,
     pub source: Source,
+    /// 和按当前类型/档位生成的默认表比，改过、加过、删过几档（页面确认横条用它）。
+    pub edited: u32,
 }
 
 /// 服务注入给 begin_turn 的解析函数：传模型 id，返回这一轮的取值。
 pub type ModelResolver = Arc<dyn Fn(&str) -> ModelResolution + Send + Sync>;
 
 /// 一轮的模型取值结果；每项都带来源。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelResolution {
+    pub name: NameValue,
     pub context_window: NumberValue,
     pub max_tokens: NumberValue,
+    pub price: PriceValue,
     pub reasoning: ReasoningValue,
     pub effort_table: EffortTable,
     pub images: BoolValue,
+    /// 哪些项的覆盖是谁改的（只列 source == user 的项，键是写命令字段名）。
+    /// 旧数据没有作者标记时按 you 读；页面用 source 决定「你改的/目录/…」，用这里分
+    /// 「你改的」和「Kind 改的」。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by: BTreeMap<String, By>,
 }
 
 impl Default for ModelResolution {
@@ -140,6 +245,10 @@ impl Default for ModelResolution {
             source: Source::Default,
         };
         Self {
+            name: NameValue {
+                value: String::new(),
+                source: Source::Default,
+            },
             context_window: NumberValue {
                 value: DEFAULT_CONTEXT_WINDOW,
                 source: Source::Default,
@@ -148,15 +257,18 @@ impl Default for ModelResolution {
                 value: DEFAULT_OUTPUT_LIMIT,
                 source: Source::Default,
             },
+            price: PriceValue::EMPTY,
             effort_table: EffortTable {
                 variants: default_table(&reasoning),
                 source: Source::Default,
+                edited: 0,
             },
             reasoning,
             images: BoolValue {
                 value: false,
                 source: Source::Default,
             },
+            by: BTreeMap::new(),
         }
     }
 }
@@ -164,6 +276,7 @@ impl Default for ModelResolution {
 /// 用户/调用方给的覆盖；None = 没改，落到目录/借来的/缺省值。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelOverrides {
+    pub name: Option<String>,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
     /// 厂商 /v1/models 列表给的窗口；连接存下的列表比 models.dev 更贴近这家服务，
@@ -171,11 +284,18 @@ pub struct ModelOverrides {
     pub vendor_context_window: Option<u64>,
     /// 厂商列表给的输出上限；同样记目录层。
     pub vendor_max_tokens: Option<u64>,
+    /// 用户写的四类价格（美元/百万 token）；不借、没有缺省（D77）。
+    pub price_input: Option<f64>,
+    pub price_output: Option<f64>,
+    pub price_cache_read: Option<f64>,
+    pub price_cache_write: Option<f64>,
     /// 用户写的输入模态；Some(空表) = 明确看不了图。
     pub input: Option<Vec<String>>,
     pub reasoning_kind: Option<ReasoningKind>,
     pub efforts: Option<Vec<String>>,
     pub effort_table: Option<Vec<EffortVariant>>,
+    /// 每项覆盖是谁改的（写命令字段名）；缺省 = you（旧数据都是用户改的）。
+    pub authors: BTreeMap<String, By>,
 }
 
 /// 某一项坏掉时记下的事实；由服务写进运维日志，其他项照常解析。
@@ -186,7 +306,7 @@ pub struct Problem {
 }
 
 /// 解析结果和坏项。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Outcome {
     pub resolution: ModelResolution,
     pub problems: Vec<Problem>,
@@ -215,8 +335,10 @@ pub fn resolve(
     let mut problems = Vec::new();
     let own = own_model(catalog, provider, model);
     let borrowed = borrowed_models(catalog, provider, model);
+    let name = resolve_name(own, overrides, model);
     let window = resolve_window(own, &borrowed, overrides, &mut problems);
     let max_tokens = resolve_output(own, &borrowed, overrides, &mut problems);
+    let price = resolve_price(own, overrides);
     let mut reasoning = resolve_reasoning(own, &borrowed, overrides);
     // 用户删/加档也改档位列表本身，不只改表；否则发送时还会按目录旧档发。
     if let Some(efforts) = &overrides.efforts
@@ -227,15 +349,267 @@ pub fn resolve(
     }
     let images = resolve_images(own, &borrowed, overrides, &mut problems);
     let effort_table = resolve_table(&reasoning, overrides, &mut problems);
+    let by = authors_of(
+        overrides,
+        &name,
+        &window,
+        &max_tokens,
+        &price,
+        &reasoning,
+        &effort_table,
+        &images,
+    );
     Outcome {
         resolution: ModelResolution {
+            name,
             context_window: window,
             max_tokens,
+            price,
             reasoning,
             effort_table,
             images,
+            by,
         },
         problems,
+    }
+}
+
+/// 某一项覆盖的作者；旧数据没写作者时按 you。
+fn author(overrides: &ModelOverrides, field: &str) -> By {
+    overrides.authors.get(field).copied().unwrap_or(By::You)
+}
+
+/// 只给 source == user 的项记作者，键和写命令字段名一致。
+#[allow(clippy::too_many_arguments)]
+fn authors_of(
+    overrides: &ModelOverrides,
+    name: &NameValue,
+    window: &NumberValue,
+    max_tokens: &NumberValue,
+    price: &PriceValue,
+    reasoning: &ReasoningValue,
+    effort_table: &EffortTable,
+    images: &BoolValue,
+) -> BTreeMap<String, By> {
+    let mut by = BTreeMap::new();
+    if overrides.name.is_some() && name.source == Source::User {
+        by.insert("name".to_owned(), author(overrides, "name"));
+    }
+    if overrides.context_window.is_some() && window.source == Source::User {
+        by.insert(
+            "contextWindow".to_owned(),
+            author(overrides, "contextWindow"),
+        );
+    }
+    if overrides.max_tokens.is_some() && max_tokens.source == Source::User {
+        by.insert("maxTokens".to_owned(), author(overrides, "maxTokens"));
+    }
+    if overrides.input.is_some() && images.source == Source::User {
+        by.insert("images".to_owned(), author(overrides, "images"));
+    }
+    if reasoning.source == Source::User {
+        if overrides.reasoning_kind.is_some() {
+            by.insert(
+                "reasoningKind".to_owned(),
+                author(overrides, "reasoningKind"),
+            );
+        }
+        if overrides.efforts.is_some() && reasoning.kind == ReasoningKind::Effort {
+            by.insert("efforts".to_owned(), author(overrides, "efforts"));
+        }
+    }
+    if effort_table.source == Source::User {
+        // 档位表的来源可能是表本身改过，也可能是跟着档位列表/思考类型变；作者取真正
+        // 驱动它的那一项，页面才知道该说「你改的」还是「Kind 改的」。
+        let table_written = overrides.effort_table.as_ref().is_some_and(|variants| {
+            variants
+                .iter()
+                .any(|variant| variant_problem(variant).is_none())
+        });
+        let field = if table_written {
+            "effortTable"
+        } else if overrides.efforts.is_some() && reasoning.kind == ReasoningKind::Effort {
+            "efforts"
+        } else {
+            "reasoningKind"
+        };
+        by.insert("effortTable".to_owned(), author(overrides, field));
+    }
+    let price_fields = [
+        ("priceInput", price.input, overrides.price_input.is_some()),
+        (
+            "priceOutput",
+            price.output,
+            overrides.price_output.is_some(),
+        ),
+        (
+            "priceCacheRead",
+            price.cache_read,
+            overrides.price_cache_read.is_some(),
+        ),
+        (
+            "priceCacheWrite",
+            price.cache_write,
+            overrides.price_cache_write.is_some(),
+        ),
+    ];
+    let mut price_by = None;
+    for (field, cell, overridden) in price_fields {
+        if overridden && cell.source == Some(Source::User) {
+            let who = author(overrides, field);
+            by.insert(field.to_owned(), who);
+            price_by.get_or_insert(who);
+        }
+    }
+    if let Some(who) = price_by {
+        // 价格一行只显示一个作者标记；取第一格改过的作者（输入 > 输出 > 缓存读 > 缓存写）。
+        by.insert("price".to_owned(), who);
+    }
+    by
+}
+
+fn resolve_name(
+    own: Option<(&CatalogProvider, &CatalogModel)>,
+    overrides: &ModelOverrides,
+    model: &str,
+) -> NameValue {
+    if let Some(name) = overrides
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        return NameValue {
+            value: name.to_owned(),
+            source: Source::User,
+        };
+    }
+    if let Some((_, catalog_model)) = own
+        && !catalog_model.name.trim().is_empty()
+    {
+        return NameValue {
+            value: catalog_model.name.clone(),
+            source: Source::Catalog,
+        };
+    }
+    NameValue {
+        value: model.to_owned(),
+        source: Source::Default,
+    }
+}
+
+/// 四类价格逐格取：你改的格用你的，没改的格用目录标价；不借、没有缺省（D77）。
+///
+/// 和 `stats::effective_price` 同一条规则：输入价是前提，输出价缺了按输入价，
+/// 缓存两格各自可选。
+fn resolve_price(
+    own: Option<(&CatalogProvider, &CatalogModel)>,
+    overrides: &ModelOverrides,
+) -> PriceValue {
+    let cost = own.and_then(|(_, model)| model.cost.as_ref());
+    let catalog_input = cost.map(|cost| cost.input);
+    let catalog_output = cost.map(|cost| cost.output).or(catalog_input);
+    let catalog_cache_read = cost.and_then(|cost| cost.cache_read);
+    let catalog_cache_write = cost.and_then(|cost| cost.cache_write);
+    let user_input = overrides.price_input;
+    // 旧连接只有一个价格时当作输入价，输出价跟着它（和 stats 的旧字段规则一致）。
+    let user_output = overrides.price_output.or(user_input);
+    let Some(input) = user_input.or(catalog_input) else {
+        return PriceValue::EMPTY;
+    };
+    let output = user_output.or(catalog_output).unwrap_or(input);
+    let input_source = if user_input.is_some() {
+        Some(Source::User)
+    } else {
+        Some(Source::Catalog)
+    };
+    let output_source = if user_output.is_some() {
+        Some(Source::User)
+    } else {
+        Some(Source::Catalog)
+    };
+    let cache_cell = |user: Option<f64>, catalog: Option<f64>| match (user, catalog) {
+        (Some(value), _) => PriceCell {
+            value: Some(value),
+            source: Some(Source::User),
+        },
+        (None, Some(value)) => PriceCell {
+            value: Some(value),
+            source: Some(Source::Catalog),
+        },
+        (None, None) => PriceCell::EMPTY,
+    };
+    PriceValue {
+        input: PriceCell {
+            value: Some(input),
+            source: input_source,
+        },
+        output: PriceCell {
+            value: Some(output),
+            source: output_source,
+        },
+        cache_read: cache_cell(overrides.price_cache_read, catalog_cache_read),
+        cache_write: cache_cell(overrides.price_cache_write, catalog_cache_write),
+    }
+}
+
+/// 每一项单独恢复成下一层以后的值和来源。
+///
+/// 恢复某一项只去掉这一项的覆盖，其他覆盖（包括和它互相影响的思考类型/档位列表/
+/// 档位表）照旧；所以这里的值和 `model-settings-update` 写 null 之后再解析的值一致。
+pub fn restore(
+    catalog: &CatalogSnapshot,
+    provider: &str,
+    model: &str,
+    overrides: &ModelOverrides,
+) -> RestoreView {
+    let resolved =
+        |overrides: &ModelOverrides| resolve(catalog, provider, model, overrides).resolution;
+    let mut without = overrides.clone();
+    without.name = None;
+    let name = resolved(&without).name;
+    without = overrides.clone();
+    without.context_window = None;
+    let context_window = resolved(&without).context_window;
+    without = overrides.clone();
+    without.max_tokens = None;
+    let max_tokens = resolved(&without).max_tokens;
+    without = overrides.clone();
+    without.price_input = None;
+    let price_input = resolved(&without).price.input;
+    without = overrides.clone();
+    without.price_output = None;
+    let price_output = resolved(&without).price.output;
+    without = overrides.clone();
+    without.price_cache_read = None;
+    let price_cache_read = resolved(&without).price.cache_read;
+    without = overrides.clone();
+    without.price_cache_write = None;
+    let price_cache_write = resolved(&without).price.cache_write;
+    without = overrides.clone();
+    without.input = None;
+    let images = resolved(&without).images;
+    without = overrides.clone();
+    without.reasoning_kind = None;
+    let reasoning_kind = resolved(&without).reasoning;
+    without = overrides.clone();
+    without.efforts = None;
+    let efforts = resolved(&without).reasoning;
+    without = overrides.clone();
+    without.effort_table = None;
+    let effort_table = resolved(&without).effort_table;
+    RestoreView {
+        name,
+        context_window,
+        max_tokens,
+        price_input,
+        price_output,
+        price_cache_read,
+        price_cache_write,
+        images,
+        reasoning_kind,
+        efforts,
+        effort_table,
     }
 }
 
@@ -481,7 +855,7 @@ fn resolve_reasoning(
         return ModelResolution::default().reasoning;
     }
     let mut thinks = 0i64;
-    let mut levels: Vec<Vec<String>> = Vec::new();
+    let mut effort_lists: Vec<Vec<String>> = Vec::new();
     let mut budget_votes = 0usize;
     let mut toggle_votes = 0usize;
     for (provider, model) in borrowed {
@@ -495,7 +869,7 @@ fn resolve_reasoning(
             ReasoningKind::Effort => {
                 let listed = crate::catalog::levels(provider, model);
                 if !listed.is_empty() {
-                    levels.push(listed);
+                    effort_lists.push(listed);
                 } else {
                     toggle_votes += 1;
                 }
@@ -512,22 +886,24 @@ fn resolve_reasoning(
             source: Source::Borrowed,
         };
     }
-    if !levels.is_empty() {
-        return ReasoningValue {
-            kind: ReasoningKind::Effort,
-            efforts: majority_list(levels),
-            source: Source::Borrowed,
-        };
-    }
-    // 没有命名档时按多数厂商的推理类型；平票按 toggle（只开关，不替厂商编预算）。
-    let kind = if budget_votes > toggle_votes {
+    // 借来的推理类型按多数（spec v1.1）：列了档的、只有预算的、只开关的各算一票，
+    // 谁严格多取谁；平票按 toggle（只开关，不替厂商编预算）。
+    let effort_votes = effort_lists.len();
+    let kind = if effort_votes > budget_votes && effort_votes > toggle_votes {
+        ReasoningKind::Effort
+    } else if budget_votes > effort_votes && budget_votes > toggle_votes {
         ReasoningKind::BudgetTokens
     } else {
         ReasoningKind::Toggle
     };
+    let efforts = if kind == ReasoningKind::Effort {
+        majority_list(effort_lists)
+    } else {
+        Vec::new()
+    };
     ReasoningValue {
         kind,
-        efforts: Vec::new(),
+        efforts,
         source: Source::Borrowed,
     }
 }
@@ -605,7 +981,8 @@ fn resolve_table(
     } else {
         &reasoning.efforts
     };
-    let mut variants = table_for(reasoning.kind, levels);
+    let generated = table_for(reasoning.kind, levels);
+    let mut variants = generated.clone();
     let mut source = if overrides.efforts.is_some() && reasoning.kind == ReasoningKind::Effort {
         Source::User
     } else {
@@ -632,7 +1009,31 @@ fn resolve_table(
             source = Source::User;
         }
     }
-    EffortTable { variants, source }
+    let edited = edited_count(&variants, &generated);
+    EffortTable {
+        variants,
+        source,
+        edited,
+    }
+}
+
+/// 和默认表比改过几档：同名不同体算改，多出来的算加，少掉的算删。
+fn edited_count(variants: &[EffortVariant], generated: &[EffortVariant]) -> u32 {
+    let changed = variants
+        .iter()
+        .filter(|variant| {
+            !generated.iter().any(|default| {
+                default.name == variant.name
+                    && default.body == variant.body
+                    && default.headers == variant.headers
+            })
+        })
+        .count();
+    let removed = generated
+        .iter()
+        .filter(|default| !variants.iter().any(|variant| variant.name == default.name))
+        .count();
+    u32::try_from(changed + removed).unwrap_or(u32::MAX)
 }
 
 fn table_for(kind: ReasoningKind, levels: &[String]) -> Vec<EffortVariant> {
@@ -1315,5 +1716,272 @@ mod tests {
             "删掉的档不能留在发送用的档位里"
         );
         assert_eq!(plan.effort_table.source, Source::User);
+    }
+
+    /// 33 家里 28 家只开关、5 家列了档：借来的推理类型按多数是只开关（spec v1.1）。
+    fn borrowed_27_catalog(toggles: usize, efforts: usize, budgets: usize) -> CatalogSnapshot {
+        let mut providers = serde_json::Map::new();
+        for index in 0..toggles {
+            providers.insert(
+                format!("toggle-{index}"),
+                json!({
+                    "id": format!("toggle-{index}"),
+                    "models": {"MiniMax-M2.7": {
+                        "id": "MiniMax-M2.7",
+                        "reasoning": true,
+                        "limit": {"context": 204800, "output": 131072},
+                        "modalities": {"input": ["text"]}
+                    }}
+                }),
+            );
+        }
+        for index in 0..efforts {
+            providers.insert(
+                format!("effort-{index}"),
+                json!({
+                    "id": format!("effort-{index}"),
+                    "models": {"MiniMax-M2.7": {
+                        "id": "MiniMax-M2.7",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}],
+                        "limit": {"context": 204800, "output": 131072},
+                        "modalities": {"input": ["text"]}
+                    }}
+                }),
+            );
+        }
+        for index in 0..budgets {
+            providers.insert(
+                format!("budget-{index}"),
+                json!({
+                    "id": format!("budget-{index}"),
+                    "models": {"MiniMax-M2.7": {
+                        "id": "MiniMax-M2.7",
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "budget_tokens"}],
+                        "limit": {"context": 204800, "output": 131072},
+                        "modalities": {"input": ["text"]}
+                    }}
+                }),
+            );
+        }
+        let raw = serde_json::to_vec(&Value::Object(providers)).expect("33 家目录");
+        crate::catalog::parse_snapshot(&raw).expect("33 家目录")
+    }
+
+    #[test]
+    fn borrowed_reasoning_type_takes_the_majority_not_any_listed_levels() {
+        let catalog = borrowed_27_catalog(28, 5, 0);
+        let plan = resolved(&catalog, "custom", "MiniMax-M2.7");
+        assert_eq!(plan.reasoning.kind, ReasoningKind::Toggle);
+        assert!(plan.reasoning.efforts.is_empty(), "只开关没有命名档");
+        assert_eq!(plan.reasoning.source, Source::Borrowed);
+    }
+
+    #[test]
+    fn borrowed_reasoning_ties_take_toggle() {
+        // 2 家列档、2 家只开关、1 家只有预算：最高票并列，取只开关。
+        let plan = resolved(&borrowed_27_catalog(2, 2, 1), "custom", "MiniMax-M2.7");
+        assert_eq!(plan.reasoning.kind, ReasoningKind::Toggle);
+        assert!(plan.reasoning.efforts.is_empty());
+    }
+
+    #[test]
+    fn borrowed_budget_majority_still_wins() {
+        let plan = resolved(&borrowed_27_catalog(1, 1, 3), "custom", "MiniMax-M2.7");
+        assert_eq!(plan.reasoning.kind, ReasoningKind::BudgetTokens);
+        assert!(plan.reasoning.efforts.is_empty());
+    }
+
+    #[test]
+    fn name_and_price_use_the_catalog_layer_and_never_borrow() {
+        let catalog = sample();
+        let m4 = resolved(&catalog, "minimax-cn", "MiniMax-M4");
+        assert_eq!(
+            m4.name,
+            NameValue {
+                value: "MiniMax-M4".to_owned(),
+                source: Source::Catalog
+            }
+        );
+        assert_eq!(
+            m4.price.input,
+            PriceCell {
+                value: Some(0.7491),
+                source: Some(Source::Catalog)
+            }
+        );
+        assert_eq!(
+            m4.price.output,
+            PriceCell {
+                value: Some(2.9963),
+                source: Some(Source::Catalog)
+            }
+        );
+        assert_eq!(
+            m4.price.cache_write,
+            PriceCell::EMPTY,
+            "目录没给的缓存写价就是没有"
+        );
+
+        // 自定义连接里没有 M2.7：名字回模型 id，价格不借（D77）。
+        let borrowed = resolved(&catalog, "custom", "MiniMax-M2.7");
+        assert_eq!(
+            borrowed.name,
+            NameValue {
+                value: "MiniMax-M2.7".to_owned(),
+                source: Source::Default
+            }
+        );
+        assert_eq!(borrowed.price, PriceValue::EMPTY);
+
+        // 你改的名字/价格优先；没改的输出按输入价，缓存读价仍走目录；作者分开记。
+        let overrides = ModelOverrides {
+            name: Some("我的 M4".to_owned()),
+            price_input: Some(1.5),
+            price_cache_read: Some(0.1),
+            authors: BTreeMap::from([
+                ("name".to_owned(), By::Kind),
+                ("priceInput".to_owned(), By::Kind),
+            ]),
+            ..ModelOverrides::default()
+        };
+        let plan = resolve(&catalog, "minimax-cn", "MiniMax-M4", &overrides).resolution;
+        assert_eq!(
+            plan.name,
+            NameValue {
+                value: "我的 M4".to_owned(),
+                source: Source::User
+            }
+        );
+        assert_eq!(
+            plan.price.input,
+            PriceCell {
+                value: Some(1.5),
+                source: Some(Source::User)
+            }
+        );
+        assert_eq!(
+            plan.price.output,
+            PriceCell {
+                value: Some(1.5),
+                source: Some(Source::User)
+            },
+            "没改输出按输入价的旧字段规则"
+        );
+        assert_eq!(
+            plan.price.cache_read,
+            PriceCell {
+                value: Some(0.1),
+                source: Some(Source::User)
+            }
+        );
+        assert_eq!(plan.by["name"], By::Kind);
+        assert_eq!(plan.by["priceInput"], By::Kind);
+        assert_eq!(plan.by["price"], By::Kind);
+        assert!(!plan.by.contains_key("maxTokens"), "没改的项不记作者");
+    }
+
+    #[test]
+    fn effort_table_edited_counts_what_differs_from_the_generated_table() {
+        let catalog = sample();
+        let plain = resolved(&catalog, "minimax-cn", "MiniMax-M4");
+        assert_eq!(plain.effort_table.edited, 0, "目录给的默认表没改过");
+
+        let overrides = ModelOverrides {
+            efforts: Some(vec![
+                "low".to_owned(),
+                "high".to_owned(),
+                "turbo".to_owned(),
+            ]),
+            effort_table: Some(vec![
+                EffortVariant {
+                    name: "high".to_owned(),
+                    body: json!({"temperature": 0.3}),
+                    headers: BTreeMap::new(),
+                },
+                EffortVariant {
+                    name: "turbo".to_owned(),
+                    body: json!({"output_config": {"effort": "max"}}),
+                    headers: BTreeMap::new(),
+                },
+            ]),
+            ..ModelOverrides::default()
+        };
+        let plan = resolve(&catalog, "minimax-cn", "MiniMax-M4", &overrides).resolution;
+        assert_eq!(plan.effort_table.edited, 2, "改 high + 加 turbo，各算一档");
+        assert_eq!(plan.effort_table.source, Source::User);
+
+        // 只动档位列表、不动表：默认表照着新列表重新生成，不算改过。
+        let only_levels = ModelOverrides {
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            ..ModelOverrides::default()
+        };
+        let plan = resolve(&catalog, "minimax-cn", "MiniMax-M4", &only_levels).resolution;
+        assert_eq!(plan.effort_table.edited, 0);
+    }
+
+    #[test]
+    fn restore_reports_the_next_layer_for_each_item() {
+        let catalog = sample();
+        let overrides = ModelOverrides {
+            name: Some("我的 M4".to_owned()),
+            context_window: Some(300_000),
+            max_tokens: Some(50_000),
+            price_input: Some(9.9),
+            price_output: Some(8.8),
+            input: Some(vec!["text".to_owned()]),
+            reasoning_kind: Some(ReasoningKind::Effort),
+            efforts: Some(vec!["low".to_owned(), "high".to_owned()]),
+            effort_table: Some(vec![EffortVariant {
+                name: "high".to_owned(),
+                body: json!({"temperature": 0.3}),
+                headers: BTreeMap::new(),
+            }]),
+            ..ModelOverrides::default()
+        };
+        let restored = restore(&catalog, "minimax-cn", "MiniMax-M4", &overrides);
+        assert_eq!(
+            restored.name,
+            NameValue {
+                value: "MiniMax-M4".to_owned(),
+                source: Source::Catalog
+            }
+        );
+        assert_eq!(restored.context_window.value, 1_000_000);
+        assert_eq!(restored.context_window.source, Source::Catalog);
+        assert_eq!(restored.max_tokens.value, 256_000);
+        assert_eq!(restored.max_tokens.source, Source::Catalog);
+        assert_eq!(
+            restored.price_input,
+            PriceCell {
+                value: Some(0.7491),
+                source: Some(Source::Catalog)
+            }
+        );
+        assert_eq!(
+            restored.price_output,
+            PriceCell {
+                value: Some(9.9),
+                source: Some(Source::User)
+            },
+            "只恢复输出价，还在你改的输入价照着旧字段规则当输出价"
+        );
+        assert!(restored.images.value);
+        assert_eq!(restored.images.source, Source::Catalog);
+        assert_eq!(restored.reasoning_kind.kind, ReasoningKind::Effort);
+        assert_eq!(
+            restored.reasoning_kind.efforts,
+            vec!["low".to_owned(), "high".to_owned()],
+            "只恢复类型，档位列表的覆盖还在"
+        );
+        assert_eq!(
+            restored.efforts.efforts,
+            vec!["low", "medium", "high", "xhigh", "max"],
+            "恢复档位列表回目录的五档"
+        );
+        assert_eq!(restored.effort_table.variants.len(), 2);
+        assert_eq!(restored.effort_table.source, Source::User);
+        assert_eq!(restored.effort_table.edited, 0);
     }
 }

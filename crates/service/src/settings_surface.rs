@@ -132,7 +132,7 @@ impl RootHost {
         );
         let mut resolved_models = Vec::new();
         for connection in &view.connections {
-            for (info, resolution) in crate::models::selectable_models_with_resolution(
+            for (info, resolution, restore) in crate::models::selectable_models_with_resolution(
                 &self.options.data_dir,
                 connection,
                 &self.model_settings,
@@ -141,6 +141,7 @@ impl RootHost {
                     connection: connection.id.clone(),
                     model: info.id,
                     resolution,
+                    restore: Some(restore),
                 });
             }
         }

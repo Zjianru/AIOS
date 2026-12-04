@@ -51,6 +51,7 @@ fn save_connection(dir: &std::path::Path, id: &str, model: &str, endpoint: &str)
                 reasoning_kind: None,
                 efforts: None,
                 effort_table: None,
+                overrides_by: Default::default(),
             }]),
             auth_header: None,
         })
@@ -88,6 +89,7 @@ fn save_connection_with_limits(
                 reasoning_kind: None,
                 efforts: None,
                 effort_table: None,
+                overrides_by: Default::default(),
             }]),
             auth_header: None,
         })
@@ -146,6 +148,7 @@ fn save_connection_with_context(
                 reasoning_kind: None,
                 efforts: None,
                 effort_table: None,
+                overrides_by: Default::default(),
             }]),
             auth_header: None,
         })
@@ -269,9 +272,9 @@ async fn kind_window_and_compact_point_come_from_resolution() {
         "会思考的模型带开关和预算"
     );
     assert_eq!(body["thinking"]["budget_tokens"], 24_000);
-    assert_eq!(
-        body["output_config"]["effort"], "high",
-        "目录多数厂商给 effort 时带 output_config"
+    assert!(
+        body.get("output_config").is_none(),
+        "M2.7 借来的推理类型按多数是只开关，不发 output_config"
     );
 
     let settings = host

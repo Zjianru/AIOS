@@ -1576,6 +1576,10 @@ pub struct CacheInvalidationModel {
 /// 字段名：name/contextWindow/maxTokens/priceInput/priceOutput/priceCacheRead/
 /// priceCacheWrite/images/reasoningKind/efforts/effortTable。一次可以改多项；
 /// 某一项写坏只退回该项，其他项照写。
+///
+/// 只写草稿里动过的项：没出现在 changes 的项原样保留（包括打开以后 Kind 改的）。
+/// expected 是打开时看到的值（键和 changes 一样），只对 changes 里出现的项比较；
+/// 对不上说明打开后被改过，该项不写，回 conflicts。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSettingsUpdateRequest {
@@ -1585,6 +1589,13 @@ pub struct ModelSettingsUpdateRequest {
     pub request_id: String,
     #[ts(type = "Record<string, unknown>")]
     pub changes: std::collections::BTreeMap<String, serde_json::Value>,
+    /// 打开时看到的值（键和 changes 一样）；只比较 changes 里出现的项。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(type = "Record<string, unknown>")]
+    pub expected: std::collections::BTreeMap<String, serde_json::Value>,
+    /// 这次是谁改的：you（用户/设置页）或 kind（Kind 卡）；没带 = you。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<model::resolve::By>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1601,6 +1612,9 @@ pub struct ModelSettingsUpdateResponse {
     /// 写坏、没有应用的项和原因；其他项不受影响。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<ModelSettingFailure>,
+    /// 打开后被改过、这次没写的项和原因（「已经变了」）；其他项照写。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<ModelSettingFailure>,
     /// 写完之后这一轮会用的取值（读面和 begin_turn 同一个解析）。
     pub resolution: model::resolve::ModelResolution,
     /// 改的是会断消息缓存的项时带同一句事实。
@@ -1626,6 +1640,9 @@ pub struct ResolvedModelRow {
     pub connection: String,
     pub model: String,
     pub resolution: model::resolve::ModelResolution,
+    /// 每项去掉覆盖以后的值和来源；单项恢复的写命令（null）走同一条解析。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<model::resolve::RestoreView>,
 }
 
 /// 设置页的一个看图后端；只带页面需要的连接 id + 模型 id。
@@ -3398,6 +3415,12 @@ pub struct SkillFileReadView {
 ///   resolution）；ModelRow 加 reasoningKind/efforts/effortTable（只增可选）；model-settings
 ///   和 session-model-select 加 cacheInvalidation（CacheInvalidationView：notice/fields/models），
 ///   只在改推理类型/档位表/选的档时带。只增可选，旧页忽略。
+///   70 内再追加读面补齐：ModelResolution 加 name（用户/目录/模型 id）、price
+///   （四格各带 user/catalog 来源，不借不默认）和 by（字段→you/kind，只列 user 来源），
+///   effortTable 加 edited（和按类型生成的默认表比改过几档）；ResolvedModelRow 加 restore
+///   （每项恢复后的值和来源，和写命令 null 恢复同一解析）；model-settings-update 加
+///   expected（逐项打开时的值，对不上回 conflicts「已经变了」）和 by（you/kind，默认
+///   you），回执加 conflicts；ModelRow 加 overridesBy（只增可选，没写按 you 读）。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。

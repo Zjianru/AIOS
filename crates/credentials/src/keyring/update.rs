@@ -45,6 +45,7 @@ impl Keyring {
                 reasoning_kind: None,
                 efforts: None,
                 effort_table: None,
+                overrides_by: Default::default(),
             }]
         });
         let model = models

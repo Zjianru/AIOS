@@ -21,6 +21,10 @@ restored: Array<string>,
  */
 failed?: Array<ModelSettingFailure>,
 /**
+ * 打开后被改过、这次没写的项和原因（「已经变了」）；其他项照写。
+ */
+conflicts?: Array<ModelSettingFailure>,
+/**
  * 写完之后这一轮会用的取值（读面和 begin_turn 同一个解析）。
  */
 resolution: ModelResolution,
