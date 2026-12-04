@@ -103,10 +103,12 @@ async fn vision_chain_round_trips_order_and_rejects_unimage_models() {
                 VisionModelRefView {
                     connection: "v2".to_owned(),
                     model: "vision-b".to_owned(),
+                    ..Default::default()
                 },
                 VisionModelRefView {
                     connection: "v1".to_owned(),
                     model: "vision-a".to_owned(),
+                    ..Default::default()
                 },
             ]),
             screen_capture: Some(true),
@@ -136,6 +138,7 @@ async fn vision_chain_round_trips_order_and_rejects_unimage_models() {
             vision_models: Some(vec![VisionModelRefView {
                 connection: "vtext".to_owned(),
                 model: "text-only".to_owned(),
+                ..Default::default()
             }]),
             screen_capture: None,
             ..Default::default()
@@ -148,10 +151,12 @@ async fn vision_chain_round_trips_order_and_rejects_unimage_models() {
                 VisionModelRefView {
                     connection: "v1".to_owned(),
                     model: "vision-a".to_owned(),
+                    ..Default::default()
                 },
                 VisionModelRefView {
                     connection: "vtext".to_owned(),
                     model: "text-only".to_owned(),
+                    ..Default::default()
                 },
             ]),
             screen_capture: None,
@@ -226,6 +231,7 @@ async fn g1_filling_the_chain_appends_one_static_notice() {
         vision_models: Some(vec![VisionModelRefView {
             connection: "v1".to_owned(),
             model: "vision-a".to_owned(),
+            ..Default::default()
         }]),
         screen_capture: None,
         ..Default::default()

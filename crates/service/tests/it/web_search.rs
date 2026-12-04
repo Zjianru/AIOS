@@ -375,8 +375,14 @@ async fn old_settings_file_with_a_schedule_mode_still_loads_and_drops_it() {
     assert_eq!(settings.web_search.schedule.per_provider, 3);
     service::settings::save(&data, &settings).expect("save");
     let written = std::fs::read_to_string(data.join("settings.json")).unwrap();
+    // 只认 web_search.schedule 下的旧 mode；settings.json 别处现在也有 mode 键（后台用的模型）。
+    let parsed: serde_json::Value = serde_json::from_str(&written).expect("设置 JSON");
     assert!(
-        !written.contains("\"mode\""),
-        "写回时不再带 mode：{written}"
+        parsed["web_search"]["schedule"].get("mode").is_none(),
+        "写回时不再带 web_search.schedule.mode：{written}"
+    );
+    assert!(
+        !written.contains("\"mode\":\"cheap\""),
+        "旧的 cheap mode 不再写回：{written}"
     );
 }

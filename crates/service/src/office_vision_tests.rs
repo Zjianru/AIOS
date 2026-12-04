@@ -222,6 +222,7 @@ async fn office_create_image_id_round_trips_through_vision_describe() {
     settings.vision.models = vec![vision::VisionModelRef {
         connection: "fixture".to_owned(),
         model: "fixture-describer".to_owned(),
+        ..Default::default()
     }];
     crate::settings::save(data_dir, &settings).unwrap();
 

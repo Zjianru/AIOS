@@ -66,6 +66,8 @@ pub enum Call {
     ModelSettings(ModelSettingsRequest),
     /// 改一个模型的设置（逐项改/恢复；下一轮生效，requestId 幂等）。
     ModelSettingsUpdate(ModelSettingsUpdateRequest),
+    /// 改后台用的模型：压缩跟这段对话或指定一个，做梦跟 Kind 或指定一个。
+    BackgroundModelsUpdate(BackgroundModelsUpdateRequest),
     /// 整表替换屏蔽的模型规则（立即保存、立即生效）。
     DisabledModelsSet(DisabledModelsSetRequest),
     /// 一条屏蔽规则现在匹配哪些模型、谁在用（确认框）。
@@ -267,6 +269,7 @@ pub enum Response {
     Recheck(RecheckResponse),
     ModelSettings(ModelSettingsResponse),
     ModelSettingsUpdate(ModelSettingsUpdateResponse),
+    BackgroundModelsUpdate(BackgroundModelsView),
     DisabledModelsSet(DisabledModelsSetResponse),
     DisabledModelsCheck(DisabledModelsCheckResponse),
     ConnectionSave(ConnectionSaveResponse),
@@ -1537,6 +1540,68 @@ pub struct ModelSettingsResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub cache_invalidation: Option<CacheInvalidationView>,
+    /// 后台用的模型：压缩、做梦各是跟对话/Kind 还是指定一个（只增可选；旧页忽略）。
+    #[serde(
+        rename = "backgroundModels",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub background_models: Option<BackgroundModelsView>,
+}
+
+/// 后台用的模型（压缩、做梦）的读面：每项是跟着还是指定一个，现在实际用谁。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundModelsView {
+    pub compaction: BackgroundChoiceView,
+    pub dream: BackgroundChoiceView,
+}
+
+/// 一个后台用途：设置本身（mode/connection/model/effort）、现在实际会用的和用不了的原因。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundChoiceView {
+    /// follow（跟这段对话 / Kind）或 model（指定一个）。
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// 现在实际会用的连接/模型/档；follow 时是这段对话（压缩）或 Kind（做梦）的。
+    pub current_connection: String,
+    pub current_model: String,
+    pub current_effort: String,
+    /// 指定的和对话这一轮不一致时：「这次用不上对话缓存」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_note: Option<String>,
+    /// 指定了但现在用不了的原因（连接没了/没密钥/被屏蔽）；能用的不带。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// 改后台用的模型：只带要改的那一项；不带 = 这项不动。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundModelsUpdateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<BackgroundChoiceInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dream: Option<BackgroundChoiceInput>,
+}
+
+/// 一个后台用途的写入值；mode=follow 时三个字段忽略并清掉。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundChoiceInput {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// 会断下一轮消息缓存的几项（推理类型、档位表、选的档）和同一句事实。
@@ -1645,11 +1710,31 @@ pub struct ResolvedModelRow {
     pub restore: Option<model::resolve::RestoreView>,
 }
 
-/// 设置页的一个看图后端；只带页面需要的连接 id + 模型 id。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// 设置页的一个看图后端：连接 id + 模型 id + 这一条的档和输出上限。
+///
+/// 读面给实际值（缺省也填上）和来源；写面只认值，填成缺省按「没改」存。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct VisionModelRefView {
     pub connection: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(rename = "maxTokens", default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+    /// 读面：档的来源（user/default）；写面忽略。
+    #[serde(
+        rename = "effortSource",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub effort_source: Option<model::resolve::Source>,
+    /// 读面：输出上限的来源（user/default）；写面忽略。
+    #[serde(
+        rename = "maxTokensSource",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_tokens_source: Option<model::resolve::Source>,
 }
 
 /// 测试看图：对一个链内模型发一张内置测试图，不走备用（协议 36）。
@@ -3421,6 +3506,12 @@ pub struct SkillFileReadView {
 ///   （每项恢复后的值和来源，和写命令 null 恢复同一解析）；model-settings-update 加
 ///   expected（逐项打开时的值，对不上回 conflicts「已经变了」）和 by（you/kind，默认
 ///   you），回执加 conflicts；ModelRow 加 overridesBy（只增可选，没写按 you 读）。
+///   70 内再追加后台用的模型：model-settings 加 backgroundModels（BackgroundModelsView：
+///   compaction/dream 各带 mode/connection/model/effort、现在实际会用的 currentConnection/
+///   currentModel/currentEffort、cacheNote「这次用不上对话缓存」和 problem）；
+///   background-models-update 写命令（只带要改的 compaction/dream，回同一份读面）；
+///   看图每条的 VisionModelRefView 加 effort/maxTokens 和来源 effortSource/maxTokensSource。
+///   只增可选字段，旧页忽略。
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。

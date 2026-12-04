@@ -1,0 +1,833 @@
+//! 后台用的模型：压缩跟这段对话、做梦单独设、看图每模型档和输出上限。
+//! 真内核 + 假厂商；门禁要求的压缩/做梦/看图各一条端到端都在这里。
+
+use std::path::Path;
+use std::sync::Arc;
+
+use credentials::{Keyring, ModelRow, NewConnection};
+use memory::types::DreamSettingsPatch;
+use model::{DEFAULT_CONTEXT_WINDOW, DeepSeekConfig, Effort};
+use service::{
+    BackgroundChoiceInput, BackgroundModelsUpdateRequest, BackgroundModelsView, Call,
+    ConnectionDeleteRequest, DeliveryMode, ModelFactory, ModelSettingsRequest,
+    ModelSettingsUpdateRequest, RootHost, RootSessionOptions, SendRequest,
+    SessionModelSelectRequest, SettingsUpdateRequest, VisionModelRefView,
+};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn row(id: &str) -> ModelRow {
+    ModelRow {
+        id: id.to_owned(),
+        name: None,
+        context_window: None,
+        max_tokens: None,
+        price_input: None,
+        price_output: None,
+        price_cache_read: None,
+        price_cache_write: None,
+        input: None,
+        reasoning_kind: None,
+        efforts: None,
+        effort_table: None,
+        overrides_by: Default::default(),
+    }
+}
+
+fn vision_row(id: &str, reasoning_kind: Option<&str>) -> ModelRow {
+    ModelRow {
+        input: Some(vec!["text".to_owned(), "image".to_owned()]),
+        reasoning_kind: reasoning_kind.map(str::to_owned),
+        ..row(id)
+    }
+}
+
+fn save_connection(dir: &Path, id: &str, model: &str, endpoint: &str, models: Vec<ModelRow>) {
+    let identity = dir.join("identity.txt");
+    let keyring = Keyring::open(dir, Some(&identity)).expect("keyring");
+    keyring
+        .save_connection(NewConnection {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            model: model.to_owned(),
+            endpoint: endpoint.to_owned(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("custom".to_owned()),
+            models: Some(models),
+            auth_header: None,
+        })
+        .expect("保存连接");
+}
+
+fn options(dir: &Path, endpoint: &str) -> RootSessionOptions {
+    let data_dir = dir.to_path_buf();
+    let base_url = endpoint.to_owned();
+    let factory: ModelFactory = Arc::new(move |selection| {
+        let model = selection
+            .map(|selection| selection.model.clone())
+            .unwrap_or_else(|| "MiniMax-M3.1-Flash".to_owned());
+        let effort = selection
+            .map(|selection| selection.effort_wanted.clone())
+            .unwrap_or_else(|| "medium".to_owned());
+        Ok((
+            "custom".to_owned(),
+            DeepSeekConfig {
+                provider: "custom".to_owned(),
+                base_url: base_url.clone(),
+                model,
+                max_tokens: 32_000,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                effort: Effort::new(effort),
+                tool_update: None,
+                supports_images: false,
+            },
+            Some(
+                Arc::new(crate::common::TestCredential::new(&data_dir, "custom"))
+                    as Arc<dyn model::CredentialSource>,
+            ),
+        ))
+    });
+    let mut options = crate::common::options(dir);
+    options.identity = Some(dir.join("identity.txt"));
+    options.model.base_url = endpoint.to_owned();
+    options.credentials = None;
+    options.model_factory = Some(factory);
+    options
+}
+
+fn sse(body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(body.to_owned())
+}
+
+async fn send(host: &RootHost, request_id: &str, content: &str) {
+    host.dispatch(Call::Send(SendRequest {
+        request_id: request_id.to_owned(),
+        content: content.to_owned(),
+        delivery: DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: Vec::new(),
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    }))
+    .await
+    .expect("发消息");
+}
+
+async fn shrink_window(host: &RootHost) {
+    let response = host
+        .dispatch(Call::ModelSettingsUpdate(ModelSettingsUpdateRequest {
+            connection: "custom".to_owned(),
+            model: "MiniMax-M3.1-Flash".to_owned(),
+            request_id: "shrink".to_owned(),
+            changes: [("contextWindow".to_owned(), serde_json::json!(60_000))]
+                .into_iter()
+                .collect(),
+            expected: Default::default(),
+            by: None,
+        }))
+        .await
+        .expect("改窗口");
+    let service::Response::ModelSettingsUpdate(response) = response else {
+        panic!("不是改模型设置");
+    };
+    assert_eq!(response.resolution.context_window.value, 60_000);
+}
+
+async fn set_background(
+    host: &RootHost,
+    compaction: Option<BackgroundChoiceInput>,
+    dream: Option<BackgroundChoiceInput>,
+) -> BackgroundModelsView {
+    let response = host
+        .dispatch(Call::BackgroundModelsUpdate(
+            BackgroundModelsUpdateRequest { compaction, dream },
+        ))
+        .await
+        .expect("改后台用的模型");
+    let service::Response::BackgroundModelsUpdate(view) = response else {
+        panic!("不是后台设置回执");
+    };
+    view
+}
+
+fn choice(mode: &str, connection: &str, model: &str, effort: &str) -> BackgroundChoiceInput {
+    BackgroundChoiceInput {
+        mode: mode.to_owned(),
+        connection: Some(connection.to_owned()),
+        model: Some(model.to_owned()),
+        effort: Some(effort.to_owned()),
+    }
+}
+
+async fn read_background(host: &RootHost) -> BackgroundModelsView {
+    let response = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("读模型设置");
+    let service::Response::ModelSettings(response) = response else {
+        panic!("不是模型设置");
+    };
+    response.background_models.expect("读面要带后台用的模型")
+}
+
+fn bodies(requests: &[wiremock::Request]) -> Vec<serde_json::Value> {
+    requests
+        .iter()
+        .map(|request| {
+            serde_json::from_slice(&request.body).unwrap_or_else(|error| {
+                panic!(
+                    "请求不是 JSON：{error}：{}",
+                    String::from_utf8_lossy(&request.body)
+                )
+            })
+        })
+        .collect()
+}
+
+/// 两轮：第一轮短消息；把窗口改到比已用小，第二轮先压缩再发。
+async fn two_turns_with_compaction(server: &MockServer, dir: &Path) -> RootHost {
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("第一轮")),
+            sse(&crate::common::text_sse("日记：先给结论")),
+            sse(&crate::common::text_sse("压缩摘要")),
+            sse(&crate::common::text_sse("第二轮")),
+        ]))
+        .expect(4)
+        .mount(server)
+        .await;
+    save_connection(
+        dir,
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![row("MiniMax-M3.1-Flash")],
+    );
+    let mut options = options(dir, &server.uri());
+    options.config.compaction_retain_ratio = 0.05;
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    send(
+        &host,
+        "early",
+        &format!("EARLY-BIG {}", "x".repeat(200_000)),
+    )
+    .await;
+    crate::common::wait_turns(&host, dir, 1).await;
+    shrink_window(&host).await;
+    send(&host, "after", "AFTER-SHRINK").await;
+    crate::common::wait_turns(&host, dir, 2).await;
+    host
+}
+
+#[tokio::test]
+async fn the_compaction_request_matches_the_conversation_model_effort_prefix_and_tools() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = two_turns_with_compaction(&server, dir.path()).await;
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 4, "第一轮 + 日记 + 摘要 + 第二轮");
+    let bodies = bodies(&requests);
+    assert!(
+        bodies[1].to_string().contains("整理成一条简短日记"),
+        "压缩前先记一笔：{}",
+        bodies[1]
+    );
+    assert!(
+        bodies[2].to_string().contains("compaction engine"),
+        "第二轮先发摘要请求：{}",
+        bodies[2]
+    );
+    let conversation = &bodies[3];
+    assert_eq!(
+        conversation["model"], "MiniMax-M3.1-Flash",
+        "对话这一轮的模型"
+    );
+    // 日记和摘要都跟对话这一轮同一个模型、同一份系统提示和工具定义；档也相同。
+    for body in [&bodies[1], &bodies[2]] {
+        assert_eq!(
+            body["model"], conversation["model"],
+            "压缩请求跟对话同一模型"
+        );
+        assert_eq!(body["system"], conversation["system"], "系统提示同一份");
+        assert_eq!(body["tools"], conversation["tools"], "工具定义同一份");
+        assert_eq!(body["thinking"], conversation["thinking"], "思考档同一份");
+        assert_eq!(
+            body["output_config"], conversation["output_config"],
+            "推理类型/档同一份"
+        );
+    }
+    assert_eq!(conversation["thinking"]["type"], "enabled");
+    assert_eq!(conversation["output_config"]["effort"], "medium");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_specified_compaction_model_runs_and_the_read_side_says_no_conversation_cache() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("第一轮")),
+            sse(&crate::common::text_sse("日记：先给结论")),
+            sse(&crate::common::text_sse("压缩摘要")),
+            sse(&crate::common::text_sse("第二轮")),
+        ]))
+        .expect(4)
+        .mount(&server)
+        .await;
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![row("MiniMax-M3.1-Flash")],
+    );
+    save_connection(
+        dir.path(),
+        "other",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![row("MiniMax-M2.7")],
+    );
+    let mut options = options(dir.path(), &server.uri());
+    options.config.compaction_retain_ratio = 0.05;
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+
+    // 指定压缩用另一个连接/模型/档；读面写明这次用不上对话缓存。
+    let view = set_background(
+        &host,
+        Some(choice("model", "other", "MiniMax-M2.7", "high")),
+        None,
+    )
+    .await;
+    assert_eq!(view.compaction.mode, "model");
+    assert_eq!(view.compaction.connection.as_deref(), Some("other"));
+    assert_eq!(view.compaction.model.as_deref(), Some("MiniMax-M2.7"));
+    assert_eq!(
+        view.compaction.cache_note.as_deref(),
+        Some("这次用不上对话缓存")
+    );
+    // 现在实际会用指定的那个；跟这段对话不同，所以带「这次用不上对话缓存」。
+    assert_eq!(view.compaction.current_connection.as_str(), "other");
+    assert_eq!(view.compaction.current_model.as_str(), "MiniMax-M2.7");
+    let read = read_background(&host).await;
+    assert_eq!(
+        read.compaction.cache_note.as_deref(),
+        Some("这次用不上对话缓存")
+    );
+
+    send(
+        &host,
+        "early",
+        &format!("EARLY-BIG {}", "x".repeat(200_000)),
+    )
+    .await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    shrink_window(&host).await;
+    send(&host, "after", "AFTER-SHRINK").await;
+    crate::common::wait_turns(&host, dir.path(), 2).await;
+
+    let requests = server.received_requests().await.expect("请求记录");
+    let bodies = bodies(&requests);
+    let summary = bodies
+        .iter()
+        .find(|body| body.to_string().contains("compaction engine"))
+        .expect("摘要请求");
+    // 压缩按指定的模型/档发；对话这一轮仍是原来的模型。
+    assert_eq!(summary["model"], "MiniMax-M2.7");
+    // M2.7 借来是只开关：high 档只发思考预算（24000，medium 会是 10000），不发 output_config。
+    assert_eq!(summary["thinking"]["type"], "enabled");
+    assert_eq!(summary["thinking"]["budget_tokens"], 24_000);
+    assert!(summary.get("output_config").is_none(), "{summary}");
+    assert_eq!(bodies.last().unwrap()["model"], "MiniMax-M3.1-Flash");
+
+    // 改回跟着对话：读面不再带那句事实。
+    let follow = set_background(
+        &host,
+        Some(BackgroundChoiceInput {
+            mode: "follow".to_owned(),
+            connection: None,
+            model: None,
+            effort: None,
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(follow.compaction.mode, "follow");
+    assert!(follow.compaction.cache_note.is_none());
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_deleted_compaction_model_stops_with_the_reason_and_does_not_fall_back() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("第一轮")),
+            sse(&crate::common::text_sse("压缩失败后照常发")),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![row("MiniMax-M3.1-Flash")],
+    );
+    save_connection(
+        dir.path(),
+        "other",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![row("MiniMax-M2.7")],
+    );
+    let mut options = options(dir.path(), &server.uri());
+    options.config.compaction_retain_ratio = 0.05;
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    set_background(
+        &host,
+        Some(choice("model", "other", "MiniMax-M2.7", "high")),
+        None,
+    )
+    .await;
+    host.dispatch(Call::ConnectionDelete(ConnectionDeleteRequest {
+        id: "other".to_owned(),
+    }))
+    .await
+    .expect("删掉指定的连接");
+    send(
+        &host,
+        "early",
+        &format!("EARLY-BIG {}", "x".repeat(200_000)),
+    )
+    .await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    shrink_window(&host).await;
+    send(&host, "after", "AFTER-SHRINK").await;
+    let events = crate::common::wait_turns(&host, dir.path(), 2).await;
+
+    let compaction_error = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::CompactionEnd {
+                turn: Some(2),
+                error: Some(error),
+                ..
+            } => Some(error.clone()),
+            _ => None,
+        })
+        .expect("压缩失败要有 compaction/end 原因");
+    assert!(
+        compaction_error.contains("压缩指定的模型用不了"),
+        "压缩要停下并写原因，不换回对话模型：{compaction_error}"
+    );
+    // 没有悄悄改用对话模型再发一次摘要；自动压缩失败后这一轮照常发（沿用 loop 的语义）。
+    let requests = server.received_requests().await.expect("请求记录");
+    let bodies = bodies(&requests);
+    assert_eq!(requests.len(), 2, "第一轮 + 压缩失败后的对话请求");
+    assert!(
+        bodies
+            .iter()
+            .all(|body| !body.to_string().contains("compaction engine")),
+        "没有悄悄改用对话模型发摘要"
+    );
+    assert_eq!(bodies[1]["model"], "MiniMax-M3.1-Flash");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn dream_follows_kind_and_rereads_the_choice_every_run() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("好")),
+            sse(&crate::common::text_sse("整理完了")),
+            sse(&crate::common::text_sse("整理完了")),
+        ]))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![row("MiniMax-M3.1-Flash"), row("MiniMax-M2.7")],
+    );
+    seed_dream(dir.path(), true, 1);
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    send(&host, "dream-user", "今天先这样").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    let runs = wait_runs(dir.path(), 1).await;
+    let run = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("第一次做梦");
+    assert_eq!(run.model, "MiniMax-M3.1-Flash", "没设就跟 Kind 当前的模型");
+
+    // 换 Kind 的模型和档：下一次做梦重读，不沿用上一次的选择。
+    host.dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+        connection: None,
+        model: Some("MiniMax-M2.7".to_owned()),
+        effort_wanted: Some("high".to_owned()),
+    }))
+    .await
+    .expect("换 Kind 的模型");
+    due_again(dir.path());
+    host.dream_now().expect("马上整理");
+    crate::common::wait_for("第二次做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    let runs = wait_runs(dir.path(), 2).await;
+    let second = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("第二次做梦");
+    assert_eq!(second.model, "MiniMax-M2.7", "每次跑都重读 Kind 的选择");
+    assert_eq!(second.outcome, "done", "{}", second.error);
+    // 第二次做梦的请求按 Kind 现在的 high 档发（M2.7 只开关：预算 24000，不发 output_config）。
+    let requests = server.received_requests().await.expect("请求记录");
+    let bodies = bodies(&requests);
+    assert_eq!(requests.len(), 3, "Kind 一轮 + 两次做梦");
+    let dream = &bodies[2];
+    assert_eq!(dream["model"], "MiniMax-M2.7");
+    assert_eq!(dream["thinking"]["type"], "enabled");
+    assert_eq!(dream["thinking"]["budget_tokens"], 24_000);
+    assert!(dream.get("output_config").is_none(), "{dream}");
+    host.shutdown().await;
+}
+
+fn dream_store(data: &Path) -> memory::MemoryStore {
+    memory::MemoryStore::open(data.join("memory.sqlite")).unwrap()
+}
+
+fn seed_dream(data: &Path, permit: bool, min_events: u64) {
+    dream_store(data)
+        .update_dream_settings(&DreamSettingsPatch {
+            permit: Some(permit),
+            min_events: Some(min_events),
+            last_success_at: Some(0),
+            last_attempt_at: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+fn due_again(data: &Path) {
+    dream_store(data)
+        .update_dream_settings(&DreamSettingsPatch {
+            last_success_at: Some(0),
+            last_attempt_at: Some(0),
+            last_read_seq: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+async fn wait_runs(data: &Path, at_least: usize) -> Vec<memory::types::DreamRun> {
+    let mut runs = Vec::new();
+    crate::common::wait_for("做梦记录收尾", || {
+        runs = dream_store(data).dream_runs(20).unwrap();
+        runs.iter().filter(|run| run.outcome != "running").count() >= at_least
+    })
+    .await;
+    runs
+}
+
+#[tokio::test]
+async fn a_specified_dream_model_runs_and_a_deleted_one_fails_with_the_reason() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("好")),
+            sse(&crate::common::text_sse("整理完了")),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![row("MiniMax-M3.1-Flash")],
+    );
+    save_connection(
+        dir.path(),
+        "dream-conn",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![row("MiniMax-M2.7")],
+    );
+    seed_dream(dir.path(), true, 1);
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    set_background(
+        &host,
+        None,
+        Some(choice("model", "dream-conn", "MiniMax-M2.7", "high")),
+    )
+    .await;
+    send(&host, "dream-user", "今天先这样").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    let runs = wait_runs(dir.path(), 1).await;
+    let run = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("一次做梦");
+    assert_eq!(run.outcome, "done", "指定模型要真跑完：{}", run.error);
+    assert_eq!(run.model, "MiniMax-M2.7", "日志里记指定模型，不是 Kind 的");
+    let report: serde_json::Value = serde_json::from_str(&run.report_json).expect("报告 JSON");
+    assert_eq!(report["purpose"], "dream");
+    assert_eq!(report["model"], "MiniMax-M2.7");
+    assert_eq!(report["effort"], "high");
+    // 这一次做梦的请求按指定的模型/档发（M2.7 只开关：预算 24000，不发 output_config）。
+    let requests = server.received_requests().await.expect("请求记录");
+    let dream = bodies(&requests)
+        .into_iter()
+        .find(|body| body["model"] == "MiniMax-M2.7")
+        .expect("做梦请求用指定模型");
+    assert_eq!(dream["thinking"]["type"], "enabled");
+    assert_eq!(dream["thinking"]["budget_tokens"], 24_000);
+    assert!(dream.get("output_config").is_none(), "{dream}");
+
+    // 指定的连接被删掉：下一次失败卡写原因，不换回 Kind 的模型。
+    host.dispatch(Call::ConnectionDelete(ConnectionDeleteRequest {
+        id: "dream-conn".to_owned(),
+    }))
+    .await
+    .expect("删掉做梦的连接");
+    due_again(dir.path());
+    host.dream_now().expect("马上整理");
+    crate::common::wait_for("第二次做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    let runs = wait_runs(dir.path(), 2).await;
+    let failed = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("失败的那次");
+    assert_eq!(failed.outcome, "failed");
+    assert_eq!(failed.model, "MiniMax-M2.7", "失败也要记指定模型");
+    assert!(
+        failed.error.contains("不在 Keyring 里"),
+        "失败卡要写原因：{}",
+        failed.error
+    );
+    let failed_report: serde_json::Value =
+        serde_json::from_str(&failed.report_json).expect("失败报告 JSON");
+    assert_eq!(failed_report["purpose"], "dream");
+    assert_eq!(failed_report["model"], "MiniMax-M2.7");
+    let card = wait_card(dir.path(), "dream_failed").await;
+    assert!(matches!(card.kind, session::EventKind::MemoryCard { .. }));
+    // 没有回退成 Kind 的模型再跑一次。
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 2, "Kind 一轮 + 指定模型那次做梦");
+    host.shutdown().await;
+}
+
+async fn vision_run(
+    host: &RootHost,
+    server: &MockServer,
+    connection: &str,
+    model: &str,
+) -> serde_json::Value {
+    let response = host
+        .dispatch(Call::VisionTest(service::VisionTestRequest {
+            connection: connection.to_owned(),
+            model: model.to_owned(),
+        }))
+        .await
+        .expect("测试看图");
+    let service::Response::VisionTest(response) = response else {
+        panic!("不是测试看图");
+    };
+    assert_eq!(response.state, "normal", "{response:?}");
+    let requests = server.received_requests().await.expect("请求记录");
+    let last = requests.last().expect("看图请求");
+    serde_json::from_slice(&last.body).expect("看图请求 JSON")
+}
+
+async fn wait_card(data: &Path, kind: &str) -> session::Event {
+    let mut found = None;
+    crate::common::wait_for("记忆卡", || {
+        found = crate::common::read_root_events(data)
+            .into_iter()
+            .find(|event| {
+                matches!(&event.kind, session::EventKind::MemoryCard { kind: got, .. } if got == kind)
+            });
+        found.is_some()
+    })
+    .await;
+    found.expect("等到了卡")
+}
+
+async fn update_chain(host: &RootHost, rows: Vec<VisionModelRefView>) {
+    let response = host
+        .dispatch(Call::SettingsUpdate(SettingsUpdateRequest {
+            vision_models: Some(rows),
+            ..Default::default()
+        }))
+        .await
+        .expect("写看图链");
+    let service::Response::SettingsUpdate(_) = response else {
+        panic!("不是设置回执");
+    };
+}
+
+#[tokio::test]
+async fn vision_links_use_their_own_effort_and_output_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("一张图")),
+            sse(&crate::common::text_sse("一张图")),
+            sse(&crate::common::text_sse("一张图")),
+            sse(&crate::common::text_sse("一张图")),
+        ]))
+        .expect(4)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "v1",
+        "vision-a",
+        &server.uri(),
+        vec![vision_row("vision-a", None)],
+    );
+    save_connection(
+        dir.path(),
+        "v2",
+        "vision-b",
+        &server.uri(),
+        vec![vision_row("vision-b", Some("none"))],
+    );
+    service::set_test_vision_outcomes(Vec::new());
+    let host = RootHost::open(crate::common::options(dir.path()), DEFAULT_CONTEXT_WINDOW).await;
+    // 缺省：low / 1024；实际请求不带思考（上限不超过 2048）。
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "v1".to_owned(),
+            model: "vision-a".to_owned(),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let setting = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("读模型设置");
+    let service::Response::ModelSettings(setting) = setting else {
+        panic!("不是模型设置");
+    };
+    let link = &setting.vision_models[0];
+    assert_eq!(link.effort.as_deref(), Some("low"));
+    assert_eq!(link.effort_source, Some(model::resolve::Source::Default));
+    assert_eq!(link.max_tokens, Some(1024));
+    assert_eq!(
+        link.max_tokens_source,
+        Some(model::resolve::Source::Default)
+    );
+    let body = vision_run(&host, &server, "v1", "vision-a").await;
+    assert_eq!(body["max_tokens"], 1024);
+    assert!(
+        body.get("thinking").is_none(),
+        "缺省 low/1024 不发思考：{body}"
+    );
+
+    // 改 high / 2048：下一次描述用新上限；上限不超过 2048 仍不发思考。
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "v1".to_owned(),
+            model: "vision-a".to_owned(),
+            effort: Some("high".to_owned()),
+            max_tokens: Some(2048),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let body = vision_run(&host, &server, "v1", "vision-a").await;
+    assert_eq!(body["max_tokens"], 2048);
+    assert!(
+        body.get("thinking").is_none(),
+        "2048 还不给思考预算：{body}"
+    );
+
+    // 上限调到 2048 以上，high 档才真发出去（预算不超过上限减 1024）。
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "v1".to_owned(),
+            model: "vision-a".to_owned(),
+            effort: Some("high".to_owned()),
+            max_tokens: Some(4096),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let body = vision_run(&host, &server, "v1", "vision-a").await;
+    assert_eq!(body["max_tokens"], 4096);
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(body["thinking"]["budget_tokens"], 3072);
+    assert_eq!(body["output_config"]["effort"], "high");
+    let setting = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("读模型设置");
+    let service::Response::ModelSettings(setting) = setting else {
+        panic!("不是模型设置");
+    };
+    let link = &setting.vision_models[0];
+    assert_eq!(link.effort.as_deref(), Some("high"));
+    assert_eq!(link.effort_source, Some(model::resolve::Source::User));
+    assert_eq!(link.max_tokens, Some(4096));
+    assert_eq!(link.max_tokens_source, Some(model::resolve::Source::User));
+
+    // 知道不思考的看图模型：不发档，也不发 output_config。
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "v2".to_owned(),
+            model: "vision-b".to_owned(),
+            effort: Some("high".to_owned()),
+            max_tokens: Some(4096),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let body = vision_run(&host, &server, "v2", "vision-b").await;
+    assert_eq!(body["max_tokens"], 4096);
+    assert!(body.get("thinking").is_none(), "不思考的模型不发档：{body}");
+    assert!(body.get("output_config").is_none(), "{body}");
+    host.shutdown().await;
+}

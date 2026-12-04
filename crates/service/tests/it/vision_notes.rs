@@ -220,6 +220,7 @@ async fn configured_vision_chain_replaces_the_image_with_a_described_note() {
         vision_models: Some(vec![service::VisionModelRefView {
             connection: "vision".to_owned(),
             model: "vision-model".to_owned(),
+            ..Default::default()
         }]),
         screen_capture: None,
         ..Default::default()

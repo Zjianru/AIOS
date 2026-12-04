@@ -152,6 +152,13 @@ pub type PreCompactionFuture =
 pub type PreCompactionHook =
     std::sync::Arc<dyn Fn(PreCompactionDiary) -> PreCompactionFuture + Send + Sync>;
 
+/// 压缩请求用的模型来源：装着后台设置时每次压缩前调一次。
+///
+/// `Ok(None)` = 跟这段对话（默认）；`Ok(Some)` = 设置指定了别的连接/模型/档；
+/// `Err(reason)` = 指定的用不了，压缩停下并照实报原因，不悄悄换回对话模型。
+pub type CompactionModelFactory =
+    std::sync::Arc<dyn Fn() -> Result<Option<model::DeepSeek>, String> + Send + Sync>;
+
 /// 每步求值的授权工具名单；`None` = 这个会话不按能力授权收紧。
 pub type AuthorizedTools = Arc<dyn Fn() -> Option<BTreeSet<String>> + Send + Sync>;
 
@@ -263,6 +270,8 @@ pub struct AgentConfig {
     pub compaction_profile: CompactionProfile,
     /// 压缩时要额外重铺的固定块（ThinAgent 的任务书+账本）。
     pub compaction_fixed_block: Option<CompactionFixedBlockSource>,
+    /// 压缩请求用的模型；None = 跟这段对话（默认）。服务装后台设置时注入。
+    pub compaction_model: Option<CompactionModelFactory>,
     /// 压缩前记一笔；None = 不记。只给 Kind 根会话配。
     pub pre_compaction: Option<PreCompactionHook>,
     /// 压缩前记一笔的说明文字；与摘要请求同一前缀。
@@ -287,6 +296,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("write_scope", &self.write_scope)
             .field("authorized_tools", &self.authorized_tools.is_some())
             .field("memory_context", &self.memory_context.is_some())
+            .field("compaction_model", &self.compaction_model.is_some())
             .field("pre_compaction", &self.pre_compaction.is_some())
             .field(
                 "pre_compaction_instruction",
@@ -344,6 +354,7 @@ impl Default for AgentConfig {
             absolute_paths_only: false,
             compaction_profile: CompactionProfile::Thin,
             compaction_fixed_block: None,
+            compaction_model: None,
             pre_compaction: None,
             pre_compaction_instruction: None,
         }

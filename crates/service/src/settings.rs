@@ -41,6 +41,58 @@ pub struct Settings {
     /// 系统通知开关（本轮只做设置/协议，不真发）。
     #[serde(default)]
     pub notifications: NotificationSettings,
+    /// 后台用的模型（压缩跟对话或指定；做梦跟 Kind 或指定）。缺节按「都跟着」读。
+    #[serde(default)]
+    pub background: BackgroundSettings,
+}
+
+/// 后台用的模型：压缩默认跟这段对话，做梦默认跟 Kind；指定时存连接/模型/档。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundSettings {
+    #[serde(default)]
+    pub compaction: BackgroundChoice,
+    #[serde(default)]
+    pub dream: BackgroundChoice,
+}
+
+/// 跟谁：follow = 跟这段对话 / Kind 现在的选择；model = 指定的连接+模型+档。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundMode {
+    #[default]
+    Follow,
+    Model,
+}
+
+impl BackgroundMode {
+    /// 设置/协议里的规范字符串。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Follow => "follow",
+            Self::Model => "model",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "follow" => Some(Self::Follow),
+            "model" => Some(Self::Model),
+            _ => None,
+        }
+    }
+}
+
+/// 一个后台用途的选择；follow 时三个字段都没有。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundChoice {
+    #[serde(default)]
+    pub mode: BackgroundMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// 联网搜索的设置：可开多家、优先顺序、调度；地址/Basic 用户名可覆盖；密码只进 Keyring。
@@ -265,6 +317,7 @@ impl Default for Settings {
             vision: vision::VisionSettings::default(),
             web_search: WebSearchSettings::default(),
             notifications: NotificationSettings::default(),
+            background: BackgroundSettings::default(),
         }
     }
 }

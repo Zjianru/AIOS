@@ -3,6 +3,7 @@
 mod action_cards;
 mod aios_query;
 mod attachments;
+mod background_models;
 mod calendar;
 mod calendar_cycle;
 mod calendar_kind_tools;
