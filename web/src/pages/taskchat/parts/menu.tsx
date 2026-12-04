@@ -1,7 +1,6 @@
-//! 菜单与返回：停止入口、回 Kind。
+//! 菜单：停止入口（D149 的返回在顶栏，页里不再留第二套「回 Kind」）。
 
-import { ArrowLeft, ChevronDown } from 'lucide-react';
-import { go } from '@/app/navigate';
+import { ChevronDown } from 'lucide-react';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 
 export function TaskMenu({
@@ -66,19 +65,5 @@ export function TaskMenu({
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
-  );
-}
-
-
-export function BackToKind() {
-  return (
-    <button
-      type="button"
-      onClick={() => go('kind')}
-      className="-ml-1 flex items-center gap-1 rounded-btn px-1 text-2 text-ink-3 transition-colors hover:text-ink-2"
-    >
-      <ArrowLeft className="size-3.5" />
-      回 Kind 对话
-    </button>
   );
 }

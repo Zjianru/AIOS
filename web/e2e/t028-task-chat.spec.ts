@@ -291,7 +291,8 @@ test('暂停横幅与排队；草稿按任务分开，切走回来还在', async
     const draft = '这句话先排着，等开闸';
     const input = pane.locator('[data-kind="composer-input"]');
     await input.fill(draft);
-    await pane.getByRole('button', { name: /回 Kind 对话/ }).click();
+    // 直接打开的任务没有来处：顶栏上一级「任务对话」就是回 Kind。
+    await page.locator('[data-kind="toolbar-back"]').click();
     await expect(page).toHaveURL(/#kind/);
     const again = await openTaskChat(page, fixture, taskId);
     await expect(again.locator('[data-kind="composer-input"]')).toHaveValue(draft);

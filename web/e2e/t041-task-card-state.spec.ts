@@ -40,7 +40,7 @@ test('派任务→任务对话点「停下这一轮」→回 Kind：卡状态变
     });
     await pane.getByRole('button', { name: '停下这一轮' }).click();
     await expect(pane.getByText(/停下了这一轮/)).toBeVisible({ timeout: 20_000 });
-    await pane.getByRole('button', { name: /回 Kind 对话/ }).click();
+    await page.locator('[data-kind="toolbar-back"]').click();
     await expect(page).toHaveURL(/#kind/);
 
     // 不刷新：Kind 卡状态跟着任务库变「等待中」（红：还停在「进行中」）。
@@ -78,7 +78,7 @@ test('立即停：走任务菜单停，Kind 卡状态变已停止', async ({ pag
     });
 
     // 回 Kind（不刷新页面）：卡状态跟着任务库变「已停止」。
-    await pane.getByRole('button', { name: /回 Kind 对话/ }).click();
+    await page.locator('[data-kind="toolbar-back"]').click();
     await expect(page).toHaveURL(/#kind/);
     await expect(cardOf(page)).toHaveAttribute('data-state', 'stopped', { timeout: 20_000 });
     await expect(taskStateOf(page)).toContainText('已停止');

@@ -17,7 +17,7 @@ import {
   SidebarRail,
 } from '@/components/ui/sidebar';
 import { useAppStore } from '@/app/store';
-import { go } from '@/app/navigate';
+import { goTop } from '@/app/backNav';
 import {
   mountProjectLive,
   useProjectStore,
@@ -72,7 +72,7 @@ function Item({ item, active }: { item: NavItem; active: boolean }) {
         isActive={active}
         tooltip={item.label}
         data-nav={item.id}
-        onClick={() => go(item.route)}
+        onClick={() => goTop(item.route)}
         className={cn(
           'h-8 gap-2.5 rounded-btn px-2 text-3 text-ink-2 transition-colors',
           active && 'bg-active text-ink',
@@ -141,7 +141,7 @@ function SidebarInner({ route }: { route: ParsedRoute }) {
                   <SidebarMenuButton
                     isActive={isActive}
                     tooltip={project.name}
-                    onClick={() => go('project:' + project.id)}
+                    onClick={() => goTop('project:' + project.id)}
                     data-kind="sidebar-project"
                     data-project-id={project.id}
                     className={cn(

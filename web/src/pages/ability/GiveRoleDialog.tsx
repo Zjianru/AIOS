@@ -1,11 +1,12 @@
 /**
- * 能力页「给角色配上…」：就地浮层选一个在职角色，再出改档确认卡。
+ * 能力页「给角色配上…」：就地浮层照原型 PickDialog 选人，上面搜名字或职责，下面常驻/项目专属分组，
+ * 每行写「第 N 版」，已经配着的标灰、不能选；可以多选。选完每个人各出一张改档卡，
+ * 走同一个 team_revise 动作，一个人升一版。
  *
- * 和档案装备页加技能是同一个动作：team_revise 确认卡 → team-action update。
  * 这里不另存一份角色技能，也不直接写库；确认卡上的「为什么」由用户填。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -17,18 +18,18 @@ import type { SkillReadView } from '@/data/generated/SkillReadView';
 import type { TeamPersonView } from '@/data/generated/TeamPersonView';
 import type { TeamRoleView } from '@/data/generated/TeamRoleView';
 import { teamRead } from '@/data/service';
-import { cn } from '@/lib/utils';
+import { PickDialog, type PickGroup } from '@/components/pick/PickDialog';
 import { SaveCard } from '@/pages/team/RoleDialogs';
-import {
-  currentVersion,
-  profileOf,
-  reviseDetails,
-} from '@/pages/team/roleRevise';
-import { PANEL } from '@/pages/team/roleParts';
+import { currentVersion, profileOf, reviseDetails } from '@/pages/team/roleRevise';
 
 function errorText(reason: unknown): string {
   if (reason instanceof Error) return reason.message;
   return String(reason);
+}
+
+interface Draft {
+  role: TeamRoleView;
+  details: Record<string, unknown>;
 }
 
 export function GiveRoleDialog({
@@ -42,13 +43,14 @@ export function GiveRoleDialog({
 }) {
   const [people, setPeople] = useState<TeamPersonView[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [pending, setPending] = useState<string[]>([]);
+  const [total, setTotal] = useState(0);
+  const [done, setDone] = useState(0);
+  const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
-  const [draft, setDraft] = useState<{
-    role: TeamRoleView;
-    details: Record<string, unknown>;
-  } | null>(null);
   const [why, setWhy] = useState('');
+  // SaveCard 保存完会先 onSaved 再 onClose；换下一个人时不能让它把整层关掉。
+  const advancing = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -64,31 +66,83 @@ export function GiveRoleDialog({
     };
   }, []);
 
-  const rows = (people ?? []).filter((person) => person.status === 'active');
-  const taken = (person: TeamPersonView) => person.skills.includes(skill.id);
+  const active = (people ?? []).filter((person) => person.status === 'active');
+  const rowOf = (person: TeamPersonView) => ({
+    id: person.id,
+    title: person.name,
+    sub: '第 ' + person.currentVersion + ' 版',
+    brief: person.summary,
+    taken: person.skills.includes(skill.id),
+  });
+  const groups: PickGroup[] = [
+    { label: '常驻', rows: active.filter((person) => !person.projectId).map(rowOf) },
+    { label: '项目专属', rows: active.filter((person) => person.projectId).map(rowOf) },
+  ];
 
-  const pick = async (person: TeamPersonView) => {
-    if (busy || taken(person)) return;
-    setSelected(person.id);
-    setBusy(true);
+  const draftFor = async (roleId: string): Promise<Draft> => {
+    const response = await teamRead({ roleId });
+    const role = response.role;
+    if (!role) throw new Error('这个角色读不出来，可能刚停用了。');
+    const current = currentVersion(role);
+    if (!current) throw new Error('这个角色还没有正式版本。');
+    const next = profileOf(current, role);
+    next.skills = [...next.skills, skill.id].filter(
+      (id, index, all) => all.indexOf(id) === index,
+    );
+    return { role, details: reviseDetails(role, current, next) };
+  };
+
+  const pick = async (ids: string[]) => {
+    if (!ids.length || busy) return;
+    // PickDialog 提交后马上会调 onClose；这里先接住，等改档卡出来。
+    advancing.current = true;
     setError(null);
+    setTotal(ids.length);
+    setDone(0);
+    setPending(ids.slice(1));
+    setWhy('');
+    setBusy(true);
     try {
-      const response = await teamRead({ roleId: person.id });
-      const role = response.role;
-      if (!role) throw new Error('这个角色读不出来，可能刚停用了。');
-      const current = currentVersion(role);
-      if (!current) throw new Error('这个角色还没有正式版本。');
-      const next = profileOf(current, role);
-      next.skills = [...next.skills, skill.id].filter(
-        (id, index, all) => all.indexOf(id) === index,
-      );
-      setDraft({ role, details: reviseDetails(role, current, next) });
+      setDraft(await draftFor(ids[0]));
     } catch (reason) {
-      setSelected(null);
       setError(errorText(reason));
+      setPending([]);
     } finally {
       setBusy(false);
     }
+  };
+
+  const saved = () => {
+    const [nextId, ...rest] = pending;
+    if (!nextId) {
+      // 最后一个人：SaveCard 随后会调 onClose；这里只把页面刷新。
+      onSaved();
+      return;
+    }
+    advancing.current = true;
+    setPending(rest);
+    setDone((value) => value + 1);
+    setWhy('');
+    setDraft(null);
+    setBusy(true);
+    void draftFor(nextId)
+      .then((next) => {
+        setDraft(next);
+      })
+      .catch((reason) => {
+        setError(errorText(reason));
+      })
+      .finally(() => {
+        setBusy(false);
+      });
+  };
+
+  const close = () => {
+    if (advancing.current) {
+      advancing.current = false;
+      return;
+    }
+    onClose();
   };
 
   if (draft) {
@@ -97,79 +151,58 @@ export function GiveRoleDialog({
       <SaveCard
         open
         action="team_revise"
-        title={'给「' + name + '」配上「' + skill.name + '」'}
+        title={
+          '给「' + name + '」配上「' + skill.name + '」' +
+          (total > 1 ? '（' + (done + 1) + '/' + total + '）' : '')
+        }
         details={draft.details}
         why={why}
         onWhyChange={setWhy}
-        onClose={onClose}
-        onSaved={onSaved}
+        onClose={close}
+        onSaved={saved}
       />
     );
   }
 
+  if (busy) {
+    return (
+      <Dialog open onOpenChange={(next) => !next && close()}>
+        <DialogContent
+          className="max-w-[420px]"
+          showCloseButton={false}
+          data-kind="give-role-loading"
+        >
+          <DialogHeader>
+            <DialogTitle className="text-4 font-medium text-ink">正在准备改档卡…</DialogTitle>
+            <DialogDescription className="text-2 text-ink-3">
+              {total > 1 ? '这是 ' + (done + 1) + ' / ' + total + ' 个人。' : ''}
+              每个人各自出一张 team_revise 卡，点了才写。
+            </DialogDescription>
+          </DialogHeader>
+        </DialogContent>
+      </Dialog>
+    );
+  }
+
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
-      <DialogContent
-        className="max-h-[calc(100vh-2rem)] max-w-[520px] overflow-y-auto"
-        data-kind="give-role-dialog"
-      >
-        <DialogHeader>
-          <DialogTitle className="text-4 font-medium text-ink">
-            给角色配上「{skill.name}」
-          </DialogTitle>
-          <DialogDescription className="text-2 text-ink-3">
-            只列在职的人；配上就是改它的档案、升一版，做事时用到就加载。Kind
-            自己用的、默认角色带的不在这里配。
-          </DialogDescription>
-        </DialogHeader>
-        {error ? <p className="text-2 text-fail">{error}</p> : null}
-        {!people && !error ? <p className="text-2 text-ink-3">正在读团队…</p> : null}
-        {people && rows.length === 0 ? (
-          <p className="text-2 text-ink-3">团队里还没有在职的人。先去团队页招一个。</p>
-        ) : null}
-        <div className={cn(PANEL, 'divide-y divide-line')}>
-          {(rows ?? []).map((person) => {
-            const already = taken(person);
-            return (
-              <button
-                key={person.id}
-                type="button"
-                data-kind="give-role-option"
-                data-role-taken={already ? 'true' : 'false'}
-                disabled={already || busy}
-                onClick={() => void pick(person)}
-                className={cn(
-                  'flex w-full items-center gap-3 px-3.5 py-2 text-left transition-colors',
-                  already || busy
-                    ? 'cursor-not-allowed opacity-60'
-                    : selected === person.id
-                      ? 'bg-hover'
-                      : 'hover:bg-hover/60',
-                )}
-              >
-                <span className="min-w-0 flex-1">
-                  <span className="block text-3 text-ink">{person.name}</span>
-                  <span className="block truncate text-1 text-ink-3">
-                    {already ? '已经配着这个技能' : person.summary || '还没写一句话'}
-                  </span>
-                </span>
-                <span className="shrink-0 text-1 text-ink-3">
-                  {already ? '已配上' : '选它'}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-        <div className="flex justify-end gap-2 pt-1">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-btn border border-line-2 px-3 py-1.5 text-2 text-ink-2 hover:bg-hover"
-          >
-            取消
-          </button>
-        </div>
-      </DialogContent>
-    </Dialog>
+    <PickDialog
+      open
+      onClose={close}
+      title={'给角色配上「' + skill.name + '」'}
+      description="配上就是改它的档案、升一版，做事时用到就加载。Kind 自己用的、默认角色带的不在这里配。"
+      placeholder="搜名字或职责…"
+      groups={groups}
+      unit="个人"
+      onPick={(ids) => void pick(ids)}
+      footer={
+        error ? (
+          <span className="text-fail">{error}</span>
+        ) : people === null ? (
+          '正在读团队…'
+        ) : active.length === 0 ? (
+          '团队里还没有在职的人。先去团队页招一个。'
+        ) : undefined
+      }
+    />
   );
 }

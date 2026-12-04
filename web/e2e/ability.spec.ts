@@ -58,7 +58,7 @@ test('能力页：列表、三标签、文件正文、缺文件和夹外引用',
     await page.locator('[data-skill-tab="files"]').click();
     await expect(page.locator('[data-skill-file="bin.dat"]')).toHaveAttribute('data-selected', 'true');
 
-    await page.locator('[data-action="skill-back"]').click();
+    await page.locator('[data-kind="toolbar-back"]').click();
     await expect(page.locator('[data-kind="skill-row"]').first()).toBeVisible();
     expect(errors).toEqual([]);
   } finally {

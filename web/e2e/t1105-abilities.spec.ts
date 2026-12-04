@@ -299,12 +299,13 @@ test('b 能力页给角色配上技能：就地浮层 → 改档卡 → 升一�
     });
 
     await page.locator('[data-action="skill-give-role"]').click();
-    const dialog = page.locator('[data-kind="give-role-dialog"]');
+    const dialog = page.locator('[data-kind="pick-dialog"]');
     await expect(dialog).toBeVisible();
     await expect(dialog).toContainText('小禾');
     // 只列技能/MCP：Kind/默认角色自己用的不在这里配（heldBy）。
-    await expect(dialog.locator('[data-kind="give-role-option"]')).toHaveCount(1);
-    await dialog.locator('[data-kind="give-role-option"]', { hasText: '小禾' }).click();
+    await expect(dialog.locator('[data-kind="pick-row"]')).toHaveCount(1);
+    await dialog.locator('[data-kind="pick-row"]', { hasText: '小禾' }).click();
+    await dialog.locator('[data-kind="pick-commit"]').click();
 
     const card = page.locator('[data-kind="role-save-card"]');
     await expect(card).toBeVisible({ timeout: 20_000 });
