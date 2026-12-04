@@ -269,7 +269,14 @@ fn write_excludes(git_dir: &Path, root: &Path, data_dir: &Path) {
     let data_c = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let mut lines = Vec::new();
     if data_c == root_c {
-        lines.extend(STATE.iter().map(|name| format!("/{name}")));
+        // 原子写用 <名>.tmp（共享）和 <名>.tmp-<pid>-<序号>（私有）落盘：写的那一刻它们在
+        // 数据目录里，但不是任务的产物。从同一份 STATE 生成，免得 config/settings/rules
+        // 再多留一个同类缺口。
+        for name in STATE {
+            lines.push(format!("/{name}"));
+            lines.push(format!("/{name}.tmp"));
+            lines.push(format!("/{name}.tmp-*"));
+        }
     } else if let Ok(relative) = data_c.strip_prefix(&root_c) {
         // 数据目录在世界里面：整个目录都是内核状态。
         if let Some(relative) = relative.to_str().filter(|text| !text.is_empty()) {
@@ -1559,6 +1566,61 @@ two
             std::fs::read(data.path().join("tasks.sqlite")).unwrap(),
             b"db",
             "任务库不被恢复碰"
+        );
+    }
+
+    #[test]
+    fn snapshot_leaves_kernel_atomic_write_temp_names_out_of_the_data_dir_world() {
+        // 数据目录就是世界的根：内核原子写留下的 <名>.tmp 与 <名>.tmp-<pid>-<seq>
+        // 不是任务产物；用户自己的同名前缀文件照旧进快照。
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("keyring.age.tmp-1-0"), "secret\n").unwrap();
+        std::fs::write(data.path().join("settings.json.tmp"), "{}\n").unwrap();
+        std::fs::write(data.path().join("notes.tmp"), "mine\n").unwrap();
+        let store = tasks::Store::open(data.path().join("tasks.db")).unwrap();
+        let task = store
+            .create_task_with(
+                tasks::NewTask {
+                    title: "临时名不进快照".to_owned(),
+                    requirement: "原子写的临时名不是任务产物".to_owned(),
+                    dod: "差异里只有 notes.tmp".to_owned(),
+                    cwd: data.path().to_path_buf(),
+                    conversation: tasks::ConversationId::new("atomic-temp-test"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    authorized: None,
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    project_id: None,
+                    cwd_source: None,
+                    flow: None,
+                },
+                tasks::TaskPolicy {
+                    write_scope: Some(data.path().to_string_lossy().into_owned()),
+                    worktree: false,
+                    bash: true,
+                },
+                1_700_000_000_000,
+            )
+            .unwrap();
+        begin(data.path(), &task).expect("开始快照");
+        // 原子写的收尾：临时名被 rename 掉；用户的 notes.tmp 照旧算任务的改动。
+        std::fs::remove_file(data.path().join("keyring.age.tmp-1-0")).unwrap();
+        std::fs::remove_file(data.path().join("settings.json.tmp")).unwrap();
+        std::fs::write(data.path().join("notes.tmp"), "mine\nmore\n").unwrap();
+        let diff = delivery_diff(data.path(), &task, None, false).summary;
+        assert_eq!(
+            diff.files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["notes.tmp"],
+            "内核原子写的临时名不算任务改动：{diff:?}"
         );
     }
 }
