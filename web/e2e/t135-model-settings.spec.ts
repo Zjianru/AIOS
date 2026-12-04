@@ -239,6 +239,25 @@ test('保存只发草稿里动过的项；Kind 改过的项不写，其他项照
     expect(body.expected.contextWindow).toBe(1_048_576);
     expect(body.expected.maxTokens).toBe(256_000);
     expect(body.by).toBe('you');
+
+    // 重新打开卡片/设置单：Kind 改的和自己改的标签分开显示。
+    await editor.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    const reopened = await openEditor(page, 'deepseek');
+    await reopened.locator('[data-settings="row-settings"][data-model="deepseek-flash"]').click();
+    const reopenedSheet = page.locator('[data-settings="model-sheet"]');
+    await expect(
+      reopenedSheet
+        .locator('[data-settings="sheet-field"][data-field="maxTokens"] [data-settings="source"]'),
+    ).toHaveText('Kind 改的');
+    await expect(
+      reopenedSheet
+        .locator('[data-settings="sheet-field"][data-field="contextWindow"] [data-settings="source"]'),
+    ).toHaveText('你改的');
+    await expect(
+      reopenedSheet
+        .locator('[data-settings="sheet-field"][data-field="name"] [data-settings="source"]'),
+    ).toHaveText('Kind 改的');
   } finally {
     await fixture.close();
   }
