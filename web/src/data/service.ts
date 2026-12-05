@@ -7,6 +7,8 @@ import { apiErrorReason } from './errors';
 import type { AttachmentGetResponse } from './generated/AttachmentGetResponse';
 import type { AttachmentPutResponse } from './generated/AttachmentPutResponse';
 import type { AvailableModelsResponse } from './generated/AvailableModelsResponse';
+import type { BackgroundModelsUpdateRequest } from './generated/BackgroundModelsUpdateRequest';
+import type { BackgroundModelsView } from './generated/BackgroundModelsView';
 import type { Call } from './generated/Call';
 import type { CardActResponse } from './generated/CardActResponse';
 import type { CardVerb } from './generated/CardVerb';
@@ -494,6 +496,13 @@ export async function modelSettingsUpdate(
   input: ModelSettingsUpdateRequest,
 ): Promise<ModelSettingsUpdateResponse> {
   return post({ method: 'model-settings-update', ...input });
+}
+
+/** 改后台用的模型（压缩/做梦）：只带要改的那一项；回同一份读面。 */
+export async function backgroundModelsUpdate(
+  input: BackgroundModelsUpdateRequest,
+): Promise<BackgroundModelsView> {
+  return post({ method: 'background-models-update', ...input });
 }
 
 /** 整表替换屏蔽规则；返回规范化后的整表（去空白/空规则/不分大小写去重，保持顺序）。 */

@@ -6,24 +6,28 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, Sparkles } from 'lucide-react';
+import { ArrowUpRight, Moon, Sparkles } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { formatCacheHitPercent, formatTokens } from '@/lib/numbers';
 import { cn } from '@/lib/utils';
 import { useRouteStore } from '@/app/routeStore';
 import { useMonitorStore } from './monitorStore';
 import { matchesProject, useProjectName, useProjectStore } from '@/pages/project/projectStore';
-import { monitorSnapshot } from '@/data/service';
+import { memoryRead, monitorSnapshot } from '@/data/service';
 import type { MonitorDay, MonitorTaskSummary, MonitorUsageRow } from '@/data/service';
 import type { MonitorDayGroup } from '@/data/generated/MonitorDayGroup';
 import type { MonitorRings } from '@/data/generated/MonitorRings';
 import { Card, Donut, Kpi, Missing, RankRow, Segmented, fmtClock } from './monitorParts';
 import { commandRankSub, modelRankSub, toolRankSub } from './rankSub';
+import { dreamAmountOf, kindAmountOf } from './dreamFacts';
+import type { Amount } from './dreamFacts';
 
 const MODEL_COLOR = 'var(--kf-c1)';
 const TOOL_COLOR = 'var(--kf-c4)';
 const CMD_COLOR = 'var(--kf-c3)';
 const KIND_COLOR = 'var(--kf-c5)';
+/** 做梦：琥珀，和项目色、Kind 的品红分得开。 */
+const DREAM_COLOR = 'var(--kf-c4)';
 const PROJECT_COLORS = ['var(--kf-c2)', 'var(--kf-c6)', 'var(--kf-c7)', 'var(--kf-c8)', 'var(--kf-c4)'];
 const PERSONAL_COLOR = 'var(--ink-3)';
 
@@ -42,6 +46,12 @@ export function formatUsd(value: number | null | undefined, partial = false): st
   if (value == null) return '没采到';
   const text = value >= 100 ? value.toFixed(0) : value >= 1 ? value.toFixed(2) : value.toFixed(3);
   return '$' + text + (partial ? '+' : '');
+}
+
+/** 一类分项的金额：有价写钱；见过但没价写没采到；一类都没有写没有。 */
+function amountText(amount: Amount): string {
+  if (amount.costUsd != null) return formatUsd(amount.costUsd, amount.unpriced);
+  return amount.seen ? '没采到' : '没有';
 }
 
 function stateLabel(state: string): string {
@@ -114,7 +124,7 @@ function DailyBars({
     );
   }
   const inFilter = (group: MonitorDayGroup) =>
-    !filter || (group.label !== 'Kind 对话' && matchesProject(group.projectId, filter));
+    !filter || (group.label !== 'Kind 对话' && !group.isDream && matchesProject(group.projectId, filter));
   const series = filter
     ? [
         {
@@ -138,7 +148,7 @@ function DailyBars({
           color: PERSONAL_COLOR,
           of: (day: MonitorDay) =>
             day.groups
-              .filter((group) => !group.projectId && group.label !== 'Kind 对话')
+              .filter((group) => !group.isDream && !group.projectId && group.label !== 'Kind 对话')
               .reduce((sum, group) => sum + (group.costUsd ?? 0), 0),
         },
         {
@@ -147,6 +157,13 @@ function DailyBars({
           color: KIND_COLOR,
           of: (day: MonitorDay) =>
             day.groups.filter((group) => group.label === 'Kind 对话').reduce((sum, group) => sum + (group.costUsd ?? 0), 0),
+        },
+        {
+          key: 'dream',
+          name: '做梦',
+          color: DREAM_COLOR,
+          of: (day: MonitorDay) =>
+            day.groups.filter((group) => group.isDream).reduce((sum, group) => sum + (group.costUsd ?? 0), 0),
         },
       ];
   const totalOf = (day: MonitorDay) => day.groups.filter(inFilter).reduce((sum, group) => sum + (group.costUsd ?? 0), 0);
@@ -274,9 +291,26 @@ export function CostTab() {
   const [sort, setSort] = useState<'spend' | 'tokens' | 'busy'>('spend');
   const monthDays = useMonthDays(range);
   const projectsList = projects ?? [];
+  // 做梦卡上的「最近几次」只读记忆页那份 runs[]，不在监控页另算。
+  const [dreamRunCount, setDreamRunCount] = useState<number | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void memoryRead()
+      .then((response) => {
+        if (alive) setDreamRunCount(response.dream.runs.length);
+      })
+      .catch(() => {
+        if (alive) setDreamRunCount(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [snapshot?.generatedAt]);
   const tasks = (snapshot?.tasks ?? []).filter((task) => matchesProject(task.projectId, projectFilter));
   const models = (snapshot?.models ?? []).filter(
-    (row) => matchesProject(row.projectId, projectFilter) && !(projectFilter && row.isKind),
+    (row) =>
+      matchesProject(row.projectId, projectFilter) &&
+      !(projectFilter && (row.isKind || row.isDream)),
   );
   const tools = (snapshot?.tools ?? []).filter(
     (row) => matchesProject(row.projectId, projectFilter) && !(projectFilter && row.isKind),
@@ -297,12 +331,16 @@ export function CostTab() {
     const groups = new Map<string, { key: string; name: string; color: string; value: number }>();
     for (const day of snapshot?.days ?? []) {
       for (const group of day.groups) {
-        if (projectFilter && (group.label === 'Kind 对话' || !matchesProject(group.projectId, projectFilter))) continue;
-        const key = group.projectId ?? (group.label === 'Kind 对话' ? 'kind' : 'personal');
+        if (projectFilter && (group.label === 'Kind 对话' || group.isDream || !matchesProject(group.projectId, projectFilter))) continue;
+        const key = group.isDream ? 'dream' : group.projectId ?? (group.label === 'Kind 对话' ? 'kind' : 'personal');
         const current = groups.get(key) ?? {
           key,
-          name: groupName(group, projectsList),
-          color: group.label === 'Kind 对话' ? KIND_COLOR : groupColor(group.projectId, projectsList),
+          name: group.isDream ? '做梦' : groupName(group, projectsList),
+          color: group.isDream
+            ? DREAM_COLOR
+            : group.label === 'Kind 对话'
+              ? KIND_COLOR
+              : groupColor(group.projectId, projectsList),
           value: 0,
         };
         current.value += group.costUsd ?? 0;
@@ -325,11 +363,12 @@ export function CostTab() {
   }
 
   const rowStats = sumRows(models);
-  // Kind 卡只算 Kind 对话自己的花费：从日 groups 里按当前范围取，不能拿全站合计冒名。
-  const kindGroups = (snapshot.days ?? []).flatMap((day) => day.groups).filter((group) => group.label === 'Kind 对话');
-  const kindPriced = kindGroups.map((group) => group.costUsd).filter((value): value is number => value != null);
-  const kindCost = kindPriced.length ? kindPriced.reduce((sum, value) => sum + value, 0) : null;
-  const kindUnpriced = kindGroups.some((group) => group.unpriced > 0);
+  // Kind/做梦都只从日 groups 里按当前范围取；做梦单列，不混进 Kind，也不再加第二遍。
+  const allGroups = (snapshot.days ?? []).flatMap((day) => day.groups);
+  const kind = kindAmountOf(allGroups);
+  const dream = dreamAmountOf(allGroups);
+  const kindCost = kind.costUsd;
+  const kindUnpriced = kind.unpriced;
   const priced = tasks.map((task) => task.costUsd).filter((value): value is number => value != null);
   const projectCost = projectFilter
     ? (priced.length ? priced.reduce((sum, value) => sum + value, 0) : null)
@@ -363,7 +402,10 @@ export function CostTab() {
         ? (projectsList.find((project) => project.id === row.projectId)?.name ?? row.projectId)
         : '个人';
   const rankKey = (row: MonitorUsageRow) =>
-    (row.projectId ?? (row.isKind ? 'kind' : 'personal')) + ':' + row.key;
+    (row.isDream ? 'dream:' : '') +
+    (row.projectId ?? (row.isKind ? 'kind' : 'personal')) +
+    ':' +
+    row.key;
 
   return (
     <div data-tab="cost" className="space-y-4 pt-4">
@@ -402,7 +444,7 @@ export function CostTab() {
               ? projectFilter === 'personal'
                 ? '个人'
                 : (projectsList.find((project) => project.id === projectFilter)?.name ?? projectFilter)
-              : '其中 Kind 对话 ' + (kindCost == null ? '没采到' : formatUsd(kindCost, kindUnpriced))
+              : '其中 Kind 对话 ' + amountText(kind) + ' · 做梦 ' + amountText(dream)
           }
         />
         <Kpi label="Token" value={formatTokens(tokens)} sub={'输入 ' + formatTokens(rowStats.input) + ' · 输出 ' + formatTokens(rowStats.output)} />
@@ -426,7 +468,7 @@ export function CostTab() {
         />
       </div>
 
-      <Card title="每天的花费" note="按项目堆；今天也显示整月柱，只高亮今天">
+      <Card title="每天的花费" note="按项目堆；压缩、看图算进触发它的对话或任务；今天也显示整月柱，只高亮今天">
         <DailyBars days={daysForBars} filter={projectFilter} range={range} projects={projectsList} />
       </Card>
 
@@ -456,10 +498,10 @@ export function CostTab() {
             models.map((row) => (
               <RankRow
                 key={rankKey(row)}
-                name={(projectFilter ? '' : rankProject(row) + ' · ') + row.label}
+                name={row.isDream ? row.label + ' · 做梦' : (projectFilter ? '' : rankProject(row) + ' · ') + row.label}
                 count={row.requests}
                 max={Math.max(1, ...models.map((item) => item.requests))}
-                color={MODEL_COLOR}
+                color={row.isDream ? DREAM_COLOR : MODEL_COLOR}
                 mono
                 sub={modelRankSub(row)}
                 right={formatUsd(row.costUsd, row.unpriced)}
@@ -537,6 +579,28 @@ export function CostTab() {
               </div>
               <div className="text-1 text-ink-3">不分项目，不做诊断</div>
             </div>
+          ) : null}
+          {!projectFilter ? (
+            <button
+              type="button"
+              onClick={() => go('memory')}
+              data-kind="dream-card"
+              className="group flex min-w-0 flex-col rounded-card border border-dashed border-line p-3 text-left transition-colors hover:border-line-2 hover:bg-hover"
+            >
+              <div className="flex items-center gap-2 text-2 text-ink">
+                <Moon className="size-[18px]" style={{ color: DREAM_COLOR }} />
+                做梦
+                <span className="flex-1" />
+                <ArrowUpRight className="size-3.5 shrink-0 text-ink-3 opacity-0 group-hover:opacity-100" />
+              </div>
+              <div className="brand-type mt-2 text-5 text-ink" data-kind="dream-card-cost">
+                {amountText(dream)}
+              </div>
+              <div className="text-1 text-ink-3">
+                整理笔记，单独记一类
+                {dreamRunCount ? '；记忆里有最近 ' + dreamRunCount + ' 次记录' : ''}；在 记忆 › 做梦 里看每次改了什么
+              </div>
+            </button>
           ) : null}
         </div>
       </div>

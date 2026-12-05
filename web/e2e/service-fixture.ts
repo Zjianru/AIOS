@@ -12,6 +12,7 @@ import { startReplay } from './support/replay';
 import { seedT064Calendar } from './fixtures/t064-seed.mjs';
 import { seedT111ProjectCarries } from './fixtures/t111-seed.mjs';
 import { seedT1106 } from './fixtures/t1106-seed.mjs';
+import { seedT135Dream } from './fixtures/t135-dream-seed.mjs';
 
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
@@ -243,6 +244,9 @@ export async function startKernelFixture(
   }
   if (options.t1106) {
     await seedT1106(dataDir);
+  }
+  if (options.t135DreamSeed) {
+    seedT135Dream(dataDir);
   }
   if (options.skillStore) {
     // 能力页：data-dir/skills 下一个真技能；服务第一次读时登记（不预置 sqlite）。

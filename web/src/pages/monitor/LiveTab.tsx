@@ -4,16 +4,18 @@
  * 页面只本地走 elapsed，不轮询。
  */
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertCircle, ChevronRight, Sparkles, Terminal, Wrench } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
-import { formatPercent, formatTokens } from '@/lib/numbers';
+import { formatCost, formatPercent, formatTokens } from '@/lib/numbers';
 import { cn } from '@/lib/utils';
 import { matchesProject, useProjectName } from '@/pages/project/projectStore';
 import { detailKeyOf, useMonitorStore } from './monitorStore';
-import type { MonitorTaskSummary, ServiceEvent } from '@/data/service';
+import { monitorSnapshot } from '@/data/service';
+import type { MonitorDay, MonitorTaskSummary, ServiceEvent } from '@/data/service';
 import { Card, Kpi, Missing, StackBar, fmtClock, useTick } from './monitorParts';
+import { todayAmountOf } from './dreamFacts';
 
 const MODEL_COLOR = 'var(--kf-c1)';
 const TOOL_COLOR = 'var(--kf-c4)';
@@ -190,13 +192,49 @@ function SimpleTaskRow({ task, state }: { task: MonitorTaskSummary; state: strin
   );
 }
 
+function timezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+/** 在跑页切到别的范围时也单独读一份今天：今天合计只按今天那份说，不拿别的范围的环凑。 */
+function useTodayDays(range: string, fallback: MonitorDay[]): MonitorDay[] {
+  const [days, setDays] = useState<MonitorDay[] | null>(null);
+  useEffect(() => {
+    if (range === 'today') {
+      setDays(null);
+      return;
+    }
+    let alive = true;
+    void monitorSnapshot('today', timezone())
+      .then((snapshot) => {
+        if (alive) setDays(snapshot.days);
+      })
+      .catch(() => {
+        if (alive) setDays([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [range]);
+  return days ?? fallback;
+}
+
 export function LiveTab() {
   const snapshot = useMonitorStore((state) => state.snapshot);
   const route = useRouteStore((state) => state.route);
   const projectFilter = route.query.get('p');
+  const todayDays = useTodayDays(snapshot?.range ?? 'today', snapshot?.days ?? []);
   if (!snapshot) {
     return <div className="grid h-40 place-items-center text-2 text-ink-3">正在取在跑快照…</div>;
   }
+  const today = todayAmountOf(todayDays, new Date().toLocaleDateString('sv-SE'));
+  const todayCostText = today.costUsd == null
+    ? (today.seen ? '没采到' : '没有')
+    : formatCost(today.costUsd, today.unpriced);
   const running = (snapshot.running.tasks ?? []).filter((task) =>
     matchesProject(task.projectId, projectFilter),
   );
@@ -252,6 +290,10 @@ export function LiveTab() {
           {queue.length ? queue.map((task) => <SimpleTaskRow key={task.taskId} task={task} state="等待中" />) : <p className="text-2 text-ink-3">没有排队的任务。</p>}
         </Card>
         <Card title="最近完成" note={finished.length + ' 件'}>
+          <p className="mb-1.5 border-b border-line pb-1.5 text-1 text-ink-3" data-kind="live-today-total">
+            今天花费合计 <span className="brand-type text-ink-2">{todayCostText}</span>
+            <span className="ml-1">（含做梦一次；不按分项再加一遍）</span>
+          </p>
           {finished.length ? finished.map((task) => <SimpleTaskRow key={task.taskId} task={task} state={task.state === 'closed' ? '已关闭' : '完成'} />) : <p className="text-2 text-ink-3">这段时间没有完成的任务。</p>}
         </Card>
       </div>
