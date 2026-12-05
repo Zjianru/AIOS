@@ -180,7 +180,7 @@ function LiveCard({ task }: { task: MonitorTaskSummary }) {
   );
 }
 
-function SimpleTaskRow({ task, state }: { task: MonitorTaskSummary; state: string }) {
+function SimpleTaskRow({ task, state, showCost = false }: { task: MonitorTaskSummary; state: string; showCost?: boolean }) {
   const projectName = useProjectName(task.projectId);
   return (
     <button type="button" data-kind="live-row" onClick={() => go('monitor:task:' + task.taskId)} className="flex w-full items-center gap-2 border-b border-line py-2 text-left last:border-0">
@@ -188,6 +188,11 @@ function SimpleTaskRow({ task, state }: { task: MonitorTaskSummary; state: strin
       <span className="shrink-0 text-1 text-ink-3">{projectName}</span>
       <span className="shrink-0 text-1 text-ink-3">{state}</span>
       <span className="shrink-0 text-1 text-ink-3">{task.attemptId ? '第 ' + task.attemptId + ' 次' : '没开跑'}</span>
+      {showCost ? (
+        <span data-kind="live-row-cost" className="brand-type shrink-0 text-1 text-ink-3">
+          {task.costUsd == null ? <Missing /> : formatCost(task.costUsd, task.unpriced)}
+        </span>
+      ) : null}
     </button>
   );
 }
@@ -198,6 +203,12 @@ function timezone(): string {
   } catch {
     return 'UTC';
   }
+}
+
+/** 本地今天零点：实时「今天跑完的」固定按这条线筛，不跟消耗页所选范围。 */
+function startOfToday(): number {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
 }
 
 /** 在跑页切到别的范围时也单独读一份今天：今天合计只按今天那份说，不拿别的范围的环凑。 */
@@ -239,9 +250,10 @@ export function LiveTab() {
     matchesProject(task.projectId, projectFilter),
   );
   const queue = snapshot.queue.filter((task) => matchesProject(task.projectId, projectFilter));
+  const todayStart = startOfToday();
   const finished = snapshot.tasks
     .filter((task) => matchesProject(task.projectId, projectFilter))
-    .filter((task) => !task.running && (task.state === 'closed' || task.state === 'requirement_met' || task.endedAt))
+    .filter((task) => !task.running && task.endedAt != null && task.endedAt >= todayStart)
     .sort((left, right) => (right.endedAt ?? 0) - (left.endedAt ?? 0))
     .slice(0, 8);
   const anomalous = snapshot.anomalies.length;
@@ -290,7 +302,7 @@ export function LiveTab() {
           {queue.length ? queue.map((task) => <SimpleTaskRow key={task.taskId} task={task} state="等待中" />) : <p className="text-2 text-ink-3">没有排队的任务。</p>}
         </Card>
         <Card title="今天跑完的" note={'今天花费合计 ' + todayCostText} data-kind="live-today-total">
-          {finished.length ? finished.map((task) => <SimpleTaskRow key={task.taskId} task={task} state={task.state === 'closed' ? '已关闭' : '完成'} />) : <p className="text-2 text-ink-3">这段时间没有完成的任务。</p>}
+          {finished.length ? finished.map((task) => <SimpleTaskRow key={task.taskId} task={task} state={task.state === 'closed' ? '已关闭' : '完成'} showCost />) : <p className="text-2 text-ink-3">今天没有完成的任务。</p>}
         </Card>
       </div>
     </div>
