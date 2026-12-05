@@ -2,6 +2,7 @@
 
 mod arbitrary_effort;
 mod common;
+mod data_dir_catalog;
 mod invalid_effort;
 mod keyring_cli;
 mod keyring_wiring;

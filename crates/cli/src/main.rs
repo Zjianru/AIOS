@@ -526,6 +526,9 @@ async fn open_agent(common: &CommonArgs, cwd: PathBuf) -> Result<Agent, CliError
         Some(raw) => Some(SessionId::parse(raw)?),
         None => None,
     };
+    // 目录和 serve 走同一个启动接缝：先读数据目录的缓存，模型解析（含档位表）才能看到
+    // 目录里收录、但内置目录没有的模型。短命 CLI 不挂 keep_fresh，后台刷新仍归 serve。
+    model::catalog::bootstrap_global(&data_dir);
     // T012.7：续接时从会话日志恢复模型选择（重开会话还是它）。
     let session_selection = resume.as_ref().and_then(|id| {
         session::SessionStore::open_read_only(&data_dir, id)
