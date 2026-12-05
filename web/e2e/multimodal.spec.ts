@@ -34,19 +34,21 @@ test('设置单每个模型有「能看图」：能/不能/跟目录', async ({ 
       sheet.locator('[data-settings="sheet-field"][data-field="images"]');
 
     let { editor, sheet } = await openSheet();
-    await imagesOf(sheet).getByRole('radio', { name: '能' }).click();
+    // 目录说能看图；先选「不能」形成一个和目录不同的覆盖。
+    await imagesOf(sheet).getByRole('radio', { name: '不能', exact: true }).click();
     await finish(editor, sheet);
 
     // 保存后重新打开，覆盖值还在。
     ({ editor, sheet } = await openSheet());
-    await expect(imagesOf(sheet).getByRole('radio', { name: '能' })).toHaveAttribute('aria-checked', 'true');
+    await expect(imagesOf(sheet).getByRole('radio', { name: '不能', exact: true })).toHaveAttribute('aria-checked', 'true');
     await expect(imagesOf(sheet).locator('[data-settings="source"]')).toHaveText('你改的');
 
-    // 「不能」覆盖也能存。
-    await imagesOf(sheet).getByRole('radio', { name: '不能' }).click();
+    // 「能」覆盖也能存。
+    await imagesOf(sheet).getByRole('radio', { name: '能', exact: true }).click();
     await finish(editor, sheet);
     ({ editor, sheet } = await openSheet());
-    await expect(imagesOf(sheet).getByRole('radio', { name: '不能' })).toHaveAttribute('aria-checked', 'true');
+    await expect(imagesOf(sheet).getByRole('radio', { name: '能', exact: true })).toHaveAttribute('aria-checked', 'true');
+    await expect(imagesOf(sheet).locator('[data-settings="source"]')).toHaveText('你改的');
 
     // 恢复回目录：覆盖没了，来源回到目录。
     await imagesOf(sheet).locator('[data-settings="restore"]').click();

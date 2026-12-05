@@ -109,8 +109,9 @@ test('换模型后档位跟着变', async ({ page, request }) => {
     await effort.getByRole('button', { name: 'low', exact: true }).click({ force: true });
     await expect(page.locator('[data-kind="effort-now"]')).toContainText('弱', { timeout: 10_000 });
     await page.keyboard.press('Escape');
-    // 上一轮请求已经用了新模型（下一轮生效的语义）。
-    expect(await fixture.lastModel()).toBe('deepseek-v4-pro');
+    // 上一轮请求已经用了新模型（下一轮生效的语义）。第二轮请求是异步到达回放的，
+    // 等它真到了再断言模型，别在第一条回放文本出现时就抢先读 lastModel。
+    await expect.poll(() => fixture.lastModel(), { timeout: 20_000 }).toBe('deepseek-v4-pro');
   } finally {
     await fixture.close();
   }
