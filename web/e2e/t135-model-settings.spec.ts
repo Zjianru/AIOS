@@ -98,9 +98,16 @@ test('连接卡摘要读读面；设置单的来源/恢复/档位表恢复也从
 
     await openModelSettings(page, fixture);
     const editor = await openEditor(page, 'deepseek');
+    // 连接卡只留 ID、摘要和屏蔽：表头照原型，旧五列和价格弹层都不在。
+    await expect(editor.getByText('设置（点开改）')).toBeVisible();
+    await expect(editor.locator('[data-settings="model-price"]')).toHaveCount(0);
+    await expect(editor.locator('[data-settings="model-input"]')).toHaveCount(0);
+    await expect(editor.locator('[data-settings="price-help"]')).toHaveCount(0);
     const summary = editor.locator('[data-settings="row-settings"][data-model="deepseek-flash"]');
     await expect(summary).toContainText('777k 窗口');
     await expect(summary).not.toContainText('123k 窗口');
+    // 读面里 contextWindow 是用户改的：摘要按钮上写「改了 N 项」。
+    await expect(summary).toContainText('改了 1 项');
     await summary.click();
 
     const sheet = page.locator('[data-settings="model-sheet"]');

@@ -26,7 +26,7 @@ import {
   type ConnectionQuotaResponse, type DisabledModelUser,
 } from '@/data/service';
 import { cachedQuota, loadQuota } from '@/data/quota';
-import { compactPrice, formatModelTokens } from '@/lib/numbers';
+import { formatModelTokens } from '@/lib/numbers';
 import { formatLocalDateTime } from '@/lib/time';
 import { useSettingsState } from '@/lib/settingsState';
 import { BackgroundModelsSection } from './BackgroundModelsSection';
@@ -40,7 +40,7 @@ import type { ModelSettingFailure } from '@/data/generated/ModelSettingFailure';
 import type { WebSearchReadResponse } from '@/data/generated/WebSearchReadResponse';
 import { ModelSheet, modelSummary, overriddenFields } from './ModelSheet';
 import {
-  buildUpdate, sameValue, snapshotOf,
+  buildUpdate, snapshotOf,
   type DraftField, type DraftValues, type Snapshot,
 } from './modelSettingsDraft';
 import {
@@ -53,102 +53,9 @@ import type { CardEnvelope } from '@/lib/cardEnvelope';
 
 /* ───────────────────────── 小部件 ───────────────────────── */
 
-/** 用户单价（美元/百万 token）；空串表示继承目录价。 */
-function parsePrice(text: string): number | undefined {
-  const n = Number(text.trim());
-  return text.trim() !== '' && Number.isFinite(n) && n >= 0 ? n : undefined;
-}
-
-function priceLabel(row: ModelRow): string {
-  const pair: string[] = [];
-  if (row.priceInput !== undefined) pair.push(compactPrice(row.priceInput));
-  if (row.priceOutput !== undefined) pair.push(compactPrice(row.priceOutput));
-  if (pair.length) return pair.join(' / ');
-  // 只填了缓存价也让人看出来，不假装是「标价」。
-  const cache: string[] = [];
-  if (row.priceCacheRead !== undefined) cache.push(compactPrice(row.priceCacheRead));
-  if (row.priceCacheWrite !== undefined) cache.push(compactPrice(row.priceCacheWrite));
-  return cache.length ? '缓存 ' + cache.join(' / ') : '标价';
-}
-
-/** 价格按钮的 title：完整四类 + 标价/覆盖价的算法。 */
-function priceTitle(row: ModelRow): string {
-  const show = (value: number | undefined) => (value === undefined ? '未填' : '$' + value);
-  return (
-    '单价（美元/百万 token）：输入 ' +
-    show(row.priceInput) +
-    ' / 输出 ' +
-    show(row.priceOutput) +
-    ' / 缓存读 ' +
-    show(row.priceCacheRead) +
-    ' / 缓存写 ' +
-    show(row.priceCacheWrite) +
-    '。标价 = 目录价（空着就继承）；自己填 = 覆盖价。'
-  );
-}
-
-function formatPrice(value: number | undefined): string {
-  return value === undefined ? '' : String(value);
-}
-
 /** 余量结果的时间，只到分钟。 */
 function formatQuotaTime(at: number): string {
   return new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-}
-
-/**  F1：用户单价四格（照原型 PriceEditor）；空=继承目录标价，「恢复标价」清空四格。 */
-function PriceEditor({ price, onChange }: { price: ModelRow; onChange: (patch: Partial<ModelRow>) => void }) {
-  const fields: { key: 'priceInput' | 'priceCacheRead' | 'priceCacheWrite' | 'priceOutput'; label: string }[] = [
-    { key: 'priceInput', label: '输入' },
-    { key: 'priceCacheRead', label: '缓存读' },
-    { key: 'priceCacheWrite', label: '缓存写' },
-    { key: 'priceOutput', label: '输出' },
-  ];
-  const hasAny =
-    price.priceInput !== undefined ||
-    price.priceOutput !== undefined ||
-    price.priceCacheRead !== undefined ||
-    price.priceCacheWrite !== undefined;
-  return (
-    <div className="mb-1 ml-0.5 rounded-btn bg-content px-2.5 py-2" data-settings="price">
-      <div className="grid grid-cols-4 gap-1.5">
-        {fields.map((field) => (
-          <label key={field.key} className="text-1 text-ink-3">
-            {field.label}
-            <input
-              key={field.key + ':' + String(price[field.key])}
-              className={cn(inputClass, 'mt-0.5 brand-type')}
-              data-settings={'price-' + field.key}
-              defaultValue={formatPrice(price[field.key])}
-              placeholder="继承"
-              inputMode="decimal"
-              onBlur={(event) => onChange({ [field.key]: parsePrice(event.target.value) })}
-            />
-          </label>
-        ))}
-      </div>
-      <div className="mt-1.5 flex items-start gap-2 text-1 leading-5 text-ink-3">
-        <span>美元 / 百万 token。空着按目录标价算。以厂商账单为准。</span>
-        {hasAny ? (
-          <button
-            type="button"
-            className="ml-auto shrink-0 text-ink-2 hover:text-ink"
-            data-settings="price-reset"
-            onClick={() =>
-              onChange({
-                priceInput: undefined,
-                priceOutput: undefined,
-                priceCacheRead: undefined,
-                priceCacheWrite: undefined,
-              })
-            }
-          >
-            恢复标价
-          </button>
-        ) : null}
-      </div>
-    </div>
-  );
 }
 
 const inputClass =
@@ -300,26 +207,6 @@ function KeyInput({ id, value, onChange, card }: {
   );
 }
 
-function parseTokens(text: string): number | undefined {
-  const t = text.trim().toUpperCase();
-  if (!t) return undefined;
-  const m = /^(\d+(?:\.\d+)?)([KM]?)$/.exec(t);
-  if (!m) return undefined;
-  const base = parseFloat(m[1]);
-  return Math.round(m[2] === 'M' ? base * 1000000 : m[2] === 'K' ? base * 1000 : base);
-}
-
-/** token 输入框显示原数（1048576 就是 1048576），不缩写成 M/K。 */
-function tokenInputText(value?: number): string {
-  return value === undefined ? '' : String(value);
-}
-
-/** 失焦时只有数真变了才写回；没改（含空着继承）不碰模型行。null = 不写。 */
-function changedTokens(current: number | undefined, text: string): number | undefined | null {
-  const next = parseTokens(text);
-  return next === current ? null : next;
-}
-
 /* ───────────────────────── 模型目录 ───────────────────────── */
 
 function ModelCatalog({ models, onChange, defaults, discover, required, connectionId, masked, onMask, resolved, onSettings }: {
@@ -342,7 +229,6 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
   onSettings?: (modelId?: string) => void;
 }) {
   const [candidates, setCandidates] = useState<ModelRow[] | null>(null);
-  const [priceOpen, setPriceOpen] = useState<number | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState('');
   const [asking, setAsking] = useState(false);
@@ -468,80 +354,56 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
 
       {models.length ? (
         <div className="mt-2 space-y-1.5">
-          <div className="grid grid-cols-[1fr_1fr_76px_76px_112px_88px_24px] gap-1.5 px-0.5 text-1 text-ink-3">
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.7fr)_52px] gap-1.5 px-0.5 text-1 text-ink-3">
             <span>模型 ID</span>
-            <span>显示名称</span>
-            <span>上下文</span>
-            <span>最大输出</span>
-            <span>单价 $/M</span>
-            <span title="空着跟目录走；目录没写就当看不了图">输入</span>
+            <span title="名字、窗口、输出上限、思考、价格、能不能看图都在模型设置里改">
+              {onSettings ? '设置（点开改）' : '窗口、价格、思考：保存后在「模型设置」里改'}
+            </span>
             <span />
           </div>
-          <div className="px-0.5 text-1 leading-4 text-ink-3" data-settings="price-help">
-            标价 = 目录价（空着就继承）；自己填 = 覆盖价。
-          </div>
-          {models.map((row, index) => (
-            <div key={index}>
-            <div className="grid grid-cols-[1fr_1fr_76px_76px_112px_88px_24px] items-center gap-1.5">
+          {models.map((row, index) => {
+            const resolution = resolvedBy.get(row.id)?.resolution;
+            // 「改了 N 项」只数读面里来源是「你改的」「Kind 改的」的项；旧数据没有作者标记时按 source 读。
+            const changed = resolution
+              ? Object.keys(resolution.by ?? {}).length || overriddenFields(resolution).size
+              : 0;
+            return (
+            <div
+              key={index}
+              className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.7fr)_52px] items-center gap-1.5"
+              data-settings="model-row"
+            >
               <input
                 className={cn(inputClass, 'brand-type', blockedBy(row.id) && 'text-ink-3 line-through')}
                 value={row.id}
                 placeholder="model-id"
                 onChange={(e) => setRow(index, { id: e.target.value })}
               />
-              <input className={inputClass} value={row.name ?? ''} placeholder="可不填" onChange={(e) => setRow(index, { name: e.target.value || undefined })} />
-              <input
-                key={'cw' + index + ':' + row.contextWindow}
-                className={inputClass}
-                defaultValue={tokenInputText(row.contextWindow)}
-                placeholder="继承"
-                onBlur={(e) => {
-                  const next = changedTokens(row.contextWindow, e.target.value);
-                  if (next !== null) setRow(index, { contextWindow: next });
-                }}
-              />
-              <input
-                key={'mt' + index + ':' + row.maxTokens}
-                className={inputClass}
-                defaultValue={tokenInputText(row.maxTokens)}
-                placeholder="继承"
-                onBlur={(e) => {
-                  const next = changedTokens(row.maxTokens, e.target.value);
-                  if (next !== null) setRow(index, { maxTokens: next });
-                }}
-              />
-              <button
-                type="button"
-                data-settings="model-price"
-                title={priceTitle(row)}
-                onClick={() => setPriceOpen(priceOpen === index ? null : index)}
-                className={cn(
-                  'h-7 overflow-hidden text-ellipsis whitespace-nowrap rounded-btn border border-line-2 px-1 text-2 transition-colors hover:bg-hover',
-                  priceOpen === index ? 'text-ink' : 'text-ink-2',
-                )}
-              >
-                {priceLabel(row)}
-              </button>
-              <select
-                data-settings="model-input"
-                title={row.input ? '自己选的输入模态；选「跟目录」回到目录写的' : '跟目录走'}
-                value={row.input ? (row.input.includes('image') ? 'text+image' : 'text') : ''}
-                onChange={(event) =>
-                  setRow(index, {
-                    input:
-                      event.target.value === ''
-                        ? undefined
-                        : event.target.value === 'text+image'
-                          ? ['text', 'image']
-                          : ['text'],
-                  })
-                }
-                className={cn(inputClass, 'px-1 text-1', row.input ? 'text-ink' : 'text-ink-3')}
-              >
-                <option value="">跟目录</option>
-                <option value="text">文字</option>
-                <option value="text+image">文字+图片</option>
-              </select>
+              {onSettings && row.id.trim() ? (
+                resolution ? (
+                  <button
+                    type="button"
+                    className="flex h-7 min-w-0 items-center gap-1.5 rounded-btn px-1.5 text-left text-1 transition-colors hover:bg-hover"
+                    data-settings="row-settings"
+                    data-model={row.id}
+                    title="打开这个模型的设置"
+                    onClick={() => onSettings(row.id)}
+                  >
+                    <span className="truncate text-ink-2">{resolution.name.value}</span>
+                    <span className="truncate text-ink-3">{modelSummary(resolution)}</span>
+                    {changed ? (
+                      <span className="shrink-0 rounded-btn bg-hover px-1 text-ink-2">改了 {changed} 项</span>
+                    ) : null}
+                    <ChevronRight className="ml-auto size-3 shrink-0 text-ink-3" />
+                  </button>
+                ) : (
+                  <div className="truncate px-1.5 text-1 leading-4 text-ink-3" data-settings="row-settings-empty">
+                    这一轮还没有取值；保存连接后再打开设置。
+                  </div>
+                )
+              ) : (
+                <span className="truncate px-1.5 text-1 text-ink-3">{row.name ?? ''}</span>
+              )}
               <div className="flex items-center">
                 {onMask && connectionId && row.id.trim() ? (
                   blockedBy(row.id) ? (
@@ -577,36 +439,8 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
                 </button>
               </div>
             </div>
-            {resolvedBy.get(row.id) ? (
-              <button
-                type="button"
-                className="mt-0.5 flex w-full items-center gap-1.5 rounded-btn px-1.5 py-1 text-left text-1 transition-colors hover:bg-hover"
-                data-settings="row-settings"
-                data-model={row.id}
-                title="打开这个模型的设置"
-                onClick={() => onSettings?.(row.id)}
-              >
-                <span className="truncate text-ink-2">
-                  {resolvedBy.get(row.id)!.resolution.name.value}
-                </span>
-                <span className="truncate text-ink-3">
-                  {modelSummary(resolvedBy.get(row.id)!.resolution)}
-                </span>
-                <ChevronRight className="ml-auto size-3 shrink-0 text-ink-3" />
-              </button>
-            ) : row.id.trim() ? (
-              <div className="mt-0.5 px-1.5 py-1 text-1 leading-4 text-ink-3" data-settings="row-settings-empty">
-                这一轮还没有取值；保存连接后再打开设置。
-              </div>
-            ) : null}
-            {priceOpen === index ? (
-              <PriceEditor
-                price={row}
-                onChange={(patch) => setRow(index, patch)}
-              />
-            ) : null}
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : (
         <div
@@ -731,8 +565,8 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
   const [key, setKey] = useState('');
   const [endpoint, setEndpoint] = useState(conn.endpoint);
   const [models, setModels] = useState<ModelRow[]>(conn.models);
-  // 输入框失焦和点保存可能在同一个事件循环里发生；保存读 ref 里的最新行，
-  // 不读上一次渲染的闭包，免得多打一枪价格/窗口。
+  // 改模型 ID 和点保存可能在同一个事件循环里发生；保存读 ref 里的最新行，
+  // 不读上一次渲染的闭包，免得漏掉刚改的 ID/顺序。
   const modelsRef = useRef(models);
   const updateModels = (next: ModelRow[]) => {
     modelsRef.current = next;
@@ -766,72 +600,10 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
     }
     return {
       ids: conn.models.map((row) => row.id),
-      rows: new Map(conn.models.map((row) => [row.id, row])),
       resolved,
     };
   });
   const currentResolved = (view.resolvedModels ?? []).filter((entry) => entry.connection === conn.id);
-
-  /** 连接卡上那几列沿用旧表单：保存时把它们和设置单草稿合成同一份逐项修改。 */
-  const gridDraft = (
-    modelId: string,
-    rows: ModelRow[] = models,
-  ): { values: DraftValues; forced: Set<DraftField> } => {
-    const base = initial.rows.get(modelId);
-    const resolvedBase = initial.resolved.get(modelId);
-    const row = rows.find((item) => item.id === modelId);
-    if (!base || !resolvedBase || !row) return { values: {}, forced: new Set() };
-    const overridden = resolvedBase.overridden;
-    const values: DraftValues = {};
-    const forced = new Set<DraftField>();
-    const numberField = (field: DraftField, before: number | undefined, after: number | undefined) => {
-      if (before === after) return;
-      if (after === undefined) {
-        if (overridden.has(field)) values[field] = null;
-        return;
-      }
-      values[field] = after;
-      // 旧表单选了和目录相同的值也存成一次明确覆盖；设置单那边仍按「填回原值不算改」。
-      forced.add(field);
-    };
-    if ((base.name ?? undefined) !== (row.name || undefined)) {
-      if (row.name) {
-        values.name = row.name;
-        forced.add('name');
-      } else if (overridden.has('name')) {
-        values.name = null;
-      }
-    }
-    numberField('contextWindow', base.contextWindow, row.contextWindow);
-    numberField('maxTokens', base.maxTokens, row.maxTokens);
-    numberField('priceInput', base.priceInput, row.priceInput);
-    numberField('priceOutput', base.priceOutput, row.priceOutput);
-    numberField('priceCacheRead', base.priceCacheRead, row.priceCacheRead);
-    numberField('priceCacheWrite', base.priceCacheWrite, row.priceCacheWrite);
-    if (!sameValue(base.input ?? null, row.input ?? null)) {
-      if (row.input === undefined) {
-        if (overridden.has('images')) values.images = null;
-      } else {
-        values.images = row.input.includes('image');
-        forced.add('images');
-      }
-    }
-    return { values, forced };
-  };
-  const effectiveDraft = (modelId: string): DraftValues => {
-    const grid = gridDraft(modelId);
-    return { ...grid.values, ...(drafts[modelId] ?? {}) };
-  };
-  const effectiveForced = (modelId: string): Set<DraftField> => {
-    const forced = new Set(gridDraft(modelId).forced);
-    for (const field of Object.keys(drafts[modelId] ?? {}) as DraftField[]) {
-      forced.delete(field);
-    }
-    return forced;
-  };
-  const effectiveDrafts = Object.fromEntries(
-    Array.from(initial.resolved.keys()).map((modelId) => [modelId, effectiveDraft(modelId)]),
-  );
 
   const askQuota = useCallback(async (force = false) => {
     setAskingQuota(true);
@@ -853,12 +625,10 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
     void askQuota(false);
   }, [askQuota, conn.key.saved]);
 
-  const pendingModels = Object.entries(effectiveDrafts).filter(([modelId, draft]) => {
+  const pendingModels = Object.entries(drafts).filter(([modelId, draft]) => {
     const base = initial.resolved.get(modelId);
     if (!base) return false;
-    return Object.keys(
-      buildUpdate(base.snapshot, draft, base.overridden, effectiveForced(modelId)).changes,
-    ).length > 0;
+    return Object.keys(buildUpdate(base.snapshot, draft, base.overridden).changes).length > 0;
   });
 
   const save = async () => {
@@ -882,17 +652,10 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
       for (const modelId of initial.resolved.keys()) {
         const base = initial.resolved.get(modelId);
         if (!base) continue;
-        const grid = gridDraft(modelId, currentModels);
-        const draft = { ...grid.values, ...(drafts[modelId] ?? {}) };
-        const forced = new Set(grid.forced);
-        for (const field of Object.keys(drafts[modelId] ?? {}) as DraftField[]) {
-          forced.delete(field);
-        }
         const { changes, expected } = buildUpdate(
           base.snapshot,
-          draft,
+          drafts[modelId] ?? {},
           base.overridden,
-          forced,
         );
         if (Object.keys(changes).length) {
           updates.push({ modelId, changes, expected });
@@ -1022,7 +785,7 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
         connectionName={conn.name}
         hasKey={conn.key.saved}
         models={Array.from(initial.resolved.values()).map((item) => item.entry)}
-        drafts={effectiveDrafts}
+        drafts={drafts}
         onDraft={(modelId, next) => setDrafts((all) => ({ ...all, [modelId]: next }))}
         onClose={() => setSheet(null)}
         focus={sheet?.focus ?? null}

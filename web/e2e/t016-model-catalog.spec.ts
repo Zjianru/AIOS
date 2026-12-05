@@ -29,20 +29,32 @@ test('设置页获取模型：目录窗口和四类价格都在', async ({ page 
       .check();
     await editor.getByRole('button', { name: '更新列表' }).click();
     await expect(discover).toHaveCount(0);
-    const prices = editor.locator('[data-settings="model-price"]');
-    await expect(prices).toHaveCount(2);
-    // 紧凑：只显示输入/输出两格；四类完整值和「标价=目录价」在 title。
-    await expect(prices.nth(0)).toHaveText('标价');
-    await expect(prices.nth(1)).toHaveText('$0.66 / $1.98');
-    const priceTitle = await prices.nth(1).getAttribute('title');
-    expect(priceTitle).toContain('输入 $0.66');
-    expect(priceTitle).toContain('输出 $1.98');
-    expect(priceTitle).toContain('缓存读 $0.022');
-    expect(priceTitle).toContain('缓存写');
-    expect(priceTitle).toContain('覆盖价');
-    await expect(editor.locator('[data-settings="price-help"]')).toContainText('标价 = 目录价');
-    await expect(editor.locator('[data-settings="price-help"]')).toContainText('覆盖价');
-    await expect(editor.locator('input[value="1048576"]')).toHaveCount(1);
+    // 新模型要保存后才有读面；连接卡只留模型 ID、摘要和屏蔽，窗口和价格在设置单里看。
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    await page.getByRole('button', { name: '编辑', exact: true }).first().click();
+    const reopened = page.locator('[data-settings="editor"]');
+    await expect(reopened).toBeVisible();
+    await reopened.getByText('自定义设置').click();
+    await reopened.getByRole('button', { name: '每个模型的设置', exact: true }).click();
+    const sheet = page.locator('[data-settings="model-sheet"]');
+    await expect(sheet).toBeVisible();
+    const flashRow = sheet.locator('[data-model="deepseek-flash"]');
+    const proRow = sheet.locator('[data-model="deepseek-v4-pro"]');
+    await expect(flashRow).toBeVisible();
+    await expect(proRow).toBeVisible();
+
+    // 勾进来的 deepseek-v4-pro 带着目录的窗口和四类价格。
+    await proRow.getByRole('button').first().click();
+    const windowField = proRow.locator('[data-settings="sheet-field"][data-field="contextWindow"]');
+    await expect(windowField.locator('input')).toHaveValue('1048576');
+    const price = proRow.locator('[data-settings="price"]');
+    await expect(price.locator('[data-settings="price-priceInput"]')).toHaveValue('0.66');
+    await expect(price.locator('[data-settings="price-priceOutput"]')).toHaveValue('1.98');
+    await expect(price.locator('[data-settings="price-priceCacheRead"]')).toHaveValue('0.022');
+    // 缓存写目录没给值：格在、写着「没有价格」；价格不借别家。
+    await expect(price.locator('[data-settings="price-priceCacheWrite"]')).toBeVisible();
+    await expect(proRow).toContainText('价格不借别家');
   } finally {
     await fixture.close();
   }

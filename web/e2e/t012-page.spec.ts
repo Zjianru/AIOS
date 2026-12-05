@@ -109,8 +109,9 @@ test('换模型后档位跟着变', async ({ page, request }) => {
     await effort.getByRole('button', { name: 'low', exact: true }).click({ force: true });
     await expect(page.locator('[data-kind="effort-now"]')).toContainText('弱', { timeout: 10_000 });
     await page.keyboard.press('Escape');
-    // 上一轮请求已经用了新模型（下一轮生效的语义）。
-    expect(await fixture.lastModel()).toBe('deepseek-v4-pro');
+    // 上一轮请求已经用了新模型（下一轮生效的语义）。第二轮请求是异步到达回放的，
+    // 等它真到了再断言模型，别在第一条回放文本出现时就抢先读 lastModel。
+    await expect.poll(() => fixture.lastModel(), { timeout: 20_000 }).toBe('deepseek-v4-pro');
   } finally {
     await fixture.close();
   }
@@ -152,14 +153,18 @@ test('只填缓存读价：合计变了', async ({ page }) => {
     const editor = page.locator('[data-settings="editor"]');
     await expect(editor).toBeVisible();
     await editor.getByText('自定义设置').click();
-    await page.locator('[data-settings="model-price"]').first().click();
-    const priceEditor = page.locator('[data-settings="price"]');
+    await expect(editor.locator('[data-settings="row-settings"]').first()).toBeVisible({ timeout: 20_000 });
+    await editor.locator('[data-settings="row-settings"]').first().click();
+    const sheet = page.locator('[data-settings="model-sheet"]');
+    const priceEditor = sheet.locator('[data-settings="price"]');
     await expect(priceEditor).toBeVisible();
     await expect(priceEditor.locator('[data-settings="price-priceInput"]')).toBeVisible();
     await expect(priceEditor.locator('[data-settings="price-priceCacheRead"]')).toBeVisible();
     await expect(priceEditor.locator('[data-settings="price-priceCacheWrite"]')).toBeVisible();
     await expect(priceEditor.locator('[data-settings="price-priceOutput"]')).toBeVisible();
     await priceEditor.locator('[data-settings="price-priceCacheRead"]').fill('100');
+    await priceEditor.locator('[data-settings="price-priceCacheRead"]').press('Tab');
+    await sheet.locator('[data-settings="sheet-done"]').click();
     await editor.getByRole('button', { name: '保存', exact: true }).click();
     await page.getByRole('button', { name: 'Kind', exact: true }).click();
     await expect(page.getByPlaceholder('和 Kind 说…')).toBeVisible({ timeout: 20_000 });
