@@ -21,33 +21,53 @@ interface ModelSettingsFacts {
 }
 
 let requestSeq = 0;
+/**
+ * 写后失效的代号：读发起时取，回包时比。写（本页写回执或别处的
+ * settings/changed）一来就 +1，在途的旧读即使晚到也只能作废。
+ */
+let writeEpoch = 0;
 let inflight: Promise<ModelSettingsView | null> | null = null;
+let inflightEpoch = 0;
+
+/** 让在途旧读作废；下一次 refresh 会重新发起，不复用旧 Promise。 */
+function invalidate(): void {
+  writeEpoch += 1;
+}
 
 export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => ({
   view: null,
   error: null,
   refresh: () => {
-    if (inflight) return inflight;
+    // 同一次失效期内合并并发读；写后代号变了，必须重新发起，不能复用在途旧读。
+    if (inflight && inflightEpoch === writeEpoch) return inflight;
     const seq = ++requestSeq;
+    const epoch = writeEpoch;
     set({ error: null });
-    inflight = getModelSettings()
-      .then((view) => {
-        if (seq !== requestSeq) return get().view;
+    const request: Promise<ModelSettingsView | null> = getModelSettings()
+      .then((view): ModelSettingsView | null | Promise<ModelSettingsView | null> => {
+        if (seq !== requestSeq || epoch !== writeEpoch) {
+          // 被写或新读作废：等最新那次读的结果，不把旧回包交给等的人。
+          return inflight && inflight !== request ? inflight : get().view;
+        }
         set({ view, error: null });
         return view;
       })
-      .catch((reason: unknown) => {
-        if (seq === requestSeq) {
+      .catch((reason: unknown): ModelSettingsView | null | Promise<ModelSettingsView | null> => {
+        if (seq === requestSeq && epoch === writeEpoch) {
           set({ error: reason instanceof Error ? reason.message : String(reason) });
+          return null;
         }
-        return null;
+        return inflight && inflight !== request ? inflight : get().view;
       })
       .finally(() => {
-        if (seq === requestSeq) inflight = null;
+        if (inflight === request) inflight = null;
       });
-    return inflight;
+    inflight = request;
+    inflightEpoch = epoch;
+    return request;
   },
   replace: (view) => {
+    invalidate();
     requestSeq += 1;
     inflight = null;
     set({ view, error: null });
@@ -68,9 +88,18 @@ function watch(): () => void {
   watchers += 1;
   if (watchers === 1) {
     stopWatching = subscribeRootFrames((frame) => {
+      if (frame.type === 'ready') {
+        // 每次连接就绪都补取一份：重连时服务不重放断线期间的事件；旧连接上的
+        // 读即使还在途也作废，免得它晚到后把恢复后的新事实盖回去。
+        invalidate();
+        void useModelSettingsStore.getState().refresh();
+        return;
+      }
       if (frame.type !== 'event' || frame.event.type !== 'settings/changed') return;
       const keys = (frame.event.data as { keys?: string[] } | undefined)?.keys ?? [];
       if (!changesModelSettings(keys)) return;
+      // 写已发生：让在途旧读作废，再取一份；不能被 refresh 的在途合并吞掉。
+      invalidate();
       void useModelSettingsStore.getState().refresh();
     });
   }
