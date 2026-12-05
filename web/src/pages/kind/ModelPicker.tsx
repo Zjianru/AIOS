@@ -11,7 +11,7 @@
  * 屏蔽（D67）：已屏蔽的模型照样列出、灰掉、标「已屏蔽」、选不了；当前模型被屏蔽时按钮上也标。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { toast } from 'sonner';
 import { Check, ChevronDown } from 'lucide-react';
 import {
@@ -22,21 +22,16 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { getModelSettings } from '@/data/keyring';
 import { selectSessionModel, ServiceHttpError } from '@/data/service';
-import type { ModelSettingsView } from '@/data/keyring';
-import { matchDisabled } from '@/data/disabled';
+import {
+  modelBlocked,
+  modelChoices,
+  useModelSettingsLive,
+  useModelSettingsStore,
+} from '@/data/modelSettingsFacts';
 import { go } from '@/app/navigate';
 import { useKindStore } from './kindStore';
-import { useSettingsState } from '@/lib/settingsState';
 import { effortName } from './effortName';
-
-function usable(view: ModelSettingsView, connectionId: string): { ok: true } | { ok: false; why: string } {
-  if (view.keyFile.problem) return { ok: false, why: '读不到 Keyring' };
-  const conn = view.connections.find((item) => item.id === connectionId);
-  if (!conn || !conn.key.saved) return { ok: false, why: '还没有密钥' };
-  return { ok: true };
-}
 
 export { effortName } from './effortName';
 
@@ -65,25 +60,20 @@ export function EffortIcon({ effort, levels, className }: { effort?: string; lev
 export function ModelPicker() {
   const model = useKindStore((state) => state.model);
   const wantedEffort = useKindStore((state) => state.wantedEffort);
-  const masked = useSettingsState((state) => state.masked);
   const open = useKindStore((state) => state.pickerOpen);
   const setPickerOpen = useKindStore((state) => state.setPickerOpen);
   const setEffort = useKindStore((state) => state.setEffort);
   const hydrateModel = useKindStore((state) => state.hydrateModel);
   const applySelection = useKindStore((state) => state.applySelection);
-  const [view, setView] = useState<ModelSettingsView | null>(null);
-  const [loadError, setLoadError] = useState(false);
+  // 设置事实只有一份：和设置页、角色选择器共用同一份读面和订阅。
+  const view = useModelSettingsStore((state) => state.view);
+  const loadError = useModelSettingsStore((state) => state.error);
+  const refresh = useModelSettingsStore((state) => state.refresh);
+  useModelSettingsLive();
   // 打开时重读设置：点触发器打开和失败块的「换模型」程序化打开都要走到这里。
   useEffect(() => {
     if (!open) return;
-    setLoadError(false);
-    void getModelSettings()
-      .then((nextView) => {
-        setView(nextView);
-        // 同步进 store：选择器按钮和行上的「已屏蔽」立刻是对的。
-        useSettingsState.setState({ masked: nextView.disabledModels });
-      })
-      .catch(() => setLoadError(true));
+    void refresh();
     // 模型目录字段（档位/价格/窗口）还没到就补一次；不阻塞页面加载。
     const current = useKindStore.getState().model;
     if (!current.efforts?.length) {
@@ -94,13 +84,24 @@ export function ModelPicker() {
         effort: current.effort,
       });
     }
-  }, [open, hydrateModel]);
+  }, [open, hydrateModel, refresh]);
   // 用 store 的最新值（闭包里的 wantedEffort 可能还是上一次渲染的旧值）。
   const getWantedEffort = () => {
     const state = useKindStore.getState();
     return state.wantedEffort ?? state.model.effortActual ?? state.model.effort;
   };
-  const nowMasked = Boolean(matchDisabled(masked, model.connectionId, model.modelId));
+  const choices = view ? modelChoices(view) : [];
+  const currentChoice = choices
+    .find((choice) => choice.connection.id === model.connectionId)
+    ?.rows.find((row) => row.model === model.modelId);
+  // 按钮上的名字走读面的解析名（和状态初始化时一样）；菜单行用连接行自己的显示名。
+  const currentEntry = view?.resolvedModels?.find(
+    (entry) => entry.connection === model.connectionId && entry.model === model.modelId,
+  );
+  const nowLabel = currentEntry?.resolution.name.value ?? model.label;
+  // 用户改的档在设置行里；没改过时沿用当前模型的目录档。
+  const nowEfforts = currentChoice?.efforts.length ? currentChoice.efforts : model.efforts ?? [];
+  const nowMasked = view ? modelBlocked(view, model.connectionId, model.modelId) : false;
   // 目标模型没有用户要的档时，按钮显示服务给的实际档，并标「按实际档」。
   const effortFallback = Boolean(
     wantedEffort && model.effortActual && wantedEffort !== model.effortActual,
@@ -118,14 +119,14 @@ export function ModelPicker() {
           data-kind="model-picker"
           title={nowMasked ? '当前模型在设置里屏蔽了；换一个模型，或者去设置解除' : undefined}
         >
-          <span className={nowMasked ? 'truncate text-ink-3 line-through' : 'truncate'}>{model.label}</span>
+          <span className={nowMasked ? 'truncate text-ink-3 line-through' : 'truncate'}>{nowLabel}</span>
           {nowMasked ? (
             <span className="shrink-0 text-1 text-fail" data-kind="model-masked">已屏蔽</span>
           ) : null}
           {model.effortActual ?? model.effort ? (
             <span className="flex shrink-0 items-center gap-1 text-ink-3" data-kind="effort-now">
               <span className="opacity-60">·</span>
-              <EffortIcon effort={model.effortActual ?? model.effort} levels={model.efforts ?? []} />
+              <EffortIcon effort={model.effortActual ?? model.effort} levels={nowEfforts} />
               {effortName(model.effortActual ?? model.effort ?? '')}
               {effortFallback ? (
                 <span
@@ -143,9 +144,9 @@ export function ModelPicker() {
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" side="top" className="w-72">
         <DropdownMenuLabel className="text-1 font-normal text-ink-3">思考强度</DropdownMenuLabel>
-        {model.efforts?.length ? (
+        {nowEfforts.length ? (
           <div className="flex gap-1 px-2 pb-1.5" data-kind="effort">
-            {model.efforts.map((effort) => {
+            {nowEfforts.map((effort) => {
               const on = (model.effortActual ?? model.effort) === effort;
               return (
                 <button
@@ -172,75 +173,76 @@ export function ModelPicker() {
           从下一轮开始用；正在跑的这一轮不换。
         </p>
         <DropdownMenuSeparator />
-        {loadError ? (
-          <div className="px-2 py-1.5 text-2 text-ink-3">读不到模型设置，关掉再开一次。</div>
+        {!view && loadError ? (
+          <div className="px-2 py-1.5 text-2 text-ink-3">读不到模型设置，稍后再试。</div>
         ) : !view ? (
           <div className="px-2 py-1.5 text-2 text-ink-3">正在读取…</div>
-        ) : view.connections.length === 0 ? (
+        ) : choices.length === 0 ? (
           <div className="px-2 py-1.5 text-2 text-ink-3">还没有接任何模型</div>
         ) : (
-          view.connections.map((conn) => {
-            const state = usable(view, conn.id);
-            const rows = conn.models.length
-              ? conn.models
-              : conn.availableModels ?? view.catalog.find((item) => item.id === conn.id)?.defaultModels ?? [];
-            return (
-              <div key={conn.id}>
-                <DropdownMenuLabel className="flex items-center gap-2 text-1 font-normal text-ink-3">
-                  {conn.name}
-                  {state.ok ? null : <span className="ml-auto text-fail">{state.why}</span>}
-                </DropdownMenuLabel>
-                {rows.map((row) => {
-                  const on = model.connectionId === conn.id && model.modelId === row.id;
-                  const blocked = Boolean(matchDisabled(view.disabledModels, conn.id, row.id));
-                  return (
-                    <DropdownMenuItem
-                      key={row.id}
-                      disabled={!state.ok || blocked}
-                      onSelect={() => {
-                        if (on) return;
-                        void selectSessionModel({
-                          connection: conn.id,
-                          model: row.id,
-                          effortWanted: getWantedEffort(),
-                        })
-                          .then((selected) =>
-                            applySelection({
-                              connectionId: selected.connection,
-                              modelId: selected.model,
-                              label: row.name ?? selected.model,
-                              effortWanted: selected.effortWanted,
-                              effortActual: selected.effortActual,
-                            }),
-                          )
-                          .catch((error: unknown) => {
-                            const detail =
-                              error instanceof ServiceHttpError ? error.message : '连不上服务，稍后再试';
-                            toast.error('换模型没成：' + detail);
-                          });
-                      }}
-                      className="gap-2 text-2"
+          choices.map(({ connection, usable, rows }) => (
+            <div key={connection.id}>
+              <DropdownMenuLabel className="flex items-center gap-2 text-1 font-normal text-ink-3">
+                {connection.name}
+                {usable.ok ? null : <span className="ml-auto text-fail">{usable.why}</span>}
+              </DropdownMenuLabel>
+              {rows.map((row) => {
+                const on =
+                  model.connectionId === connection.id && model.modelId === row.model;
+                return (
+                  <DropdownMenuItem
+                    key={row.model}
+                    data-model={connection.id + ':' + row.model}
+                    disabled={!usable.ok || row.blocked}
+                    onSelect={() => {
+                      if (on) return;
+                      void selectSessionModel({
+                        connection: connection.id,
+                        model: row.model,
+                        effortWanted: getWantedEffort(),
+                      })
+                        .then((selected) =>
+                          applySelection({
+                            connectionId: selected.connection,
+                            modelId: selected.model,
+                            label: row.name,
+                            effortWanted: selected.effortWanted,
+                            effortActual: selected.effortActual,
+                          }),
+                        )
+                        .catch((error: unknown) => {
+                          const detail =
+                            error instanceof ServiceHttpError ? error.message : '连不上服务，稍后再试';
+                          toast.error('换模型没成：' + detail);
+                        });
+                    }}
+                    className="gap-2 text-2"
+                  >
+                    <span
+                      className={
+                        row.blocked
+                          ? 'min-w-0 flex-1 truncate text-ink-3 line-through'
+                          : 'min-w-0 flex-1 truncate'
+                      }
                     >
-                      <span className={blocked ? 'min-w-0 flex-1 truncate text-ink-3 line-through' : 'min-w-0 flex-1 truncate'}>
-                        {row.name ?? row.id}
+                      {row.name}
+                    </span>
+                    {row.blocked ? (
+                      <span className="shrink-0 text-1 text-fail" title="在设置里屏蔽了；解除屏蔽才能选">
+                        已屏蔽
                       </span>
-                      {blocked ? (
-                        <span className="shrink-0 text-1 text-fail" title="在设置里屏蔽了；解除屏蔽才能选">
-                          已屏蔽
-                        </span>
-                      ) : null}
-                      {row.contextWindow ? (
-                        <span className="brand-type text-1 text-ink-3">
-                          {Math.round(row.contextWindow / 1000)}k
-                        </span>
-                      ) : null}
-                      {on ? <Check className="size-3.5" /> : <span className="size-3.5" />}
-                    </DropdownMenuItem>
-                  );
-                })}
-              </div>
-            );
-          })
+                    ) : null}
+                    {row.contextWindow ? (
+                      <span className="brand-type text-1 text-ink-3">
+                        {Math.round(row.contextWindow / 1000)}k
+                      </span>
+                    ) : null}
+                    {on ? <Check className="size-3.5" /> : <span className="size-3.5" />}
+                  </DropdownMenuItem>
+                );
+              })}
+            </div>
+          ))
         )}
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={() => go('settings:model')} className="text-2 text-ink-2">
