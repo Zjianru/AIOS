@@ -778,11 +778,12 @@ const decided = confirmEnvelope(
 );
 assert.ok(decided.receipt.summary.includes('暂不'), '已经点过的卡不显示被替换');
 
-// 槽位降级：正文过长折起来；标签过长截断到上限、选项保留；坏的事实行去掉。
+// 槽位降级：正文过长折起来；标题完整保留交给卡片换行；标签过长截断到上限、选项保留；坏的事实行去掉。
+const longConfirmTitle = exactly20 + '多出的标题';
 const degraded = confirmEnvelope(
   confirmFact({
     proposal: {
-      title: exactly20 + '多出的标题',
+      title: longConfirmTitle,
       brief: '字'.repeat(BODY_MAX + 1),
       options: [
         { id: 'long', label: '长'.repeat(LABEL_MAX + 1), facts: [] },
@@ -791,8 +792,8 @@ const degraded = confirmEnvelope(
     },
   }),
 );
-assert.equal(degraded.slots.title, exactly20, '标题超过标签上限截断到 20 字，不退空');
-assert.equal([...degraded.slots.title].length, LABEL_MAX);
+assert.equal(degraded.slots.title, longConfirmTitle, '卡片标题完整保留，不按标签上限截断');
+assert.equal([...degraded.slots.title].length, [...longConfirmTitle].length);
 assert.equal(degraded.slots.brief.folded, true, '长正文折起来');
 assert.equal(degraded.slots.brief.text.length, BODY_MAX + 1, '原文完整保留');
 assert.deepEqual(

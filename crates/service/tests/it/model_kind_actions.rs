@@ -137,10 +137,9 @@ async fn model_settings_card_writes_only_after_click_and_adds_a_level() {
     let facts = action.describe(&prepared, &env).expect("卡事实");
     assert!(fact(&facts, "档位").contains("huge"), "{facts:?}");
     assert_eq!(fact(&facts, "输出上限"), "256000 → 20000");
-    assert!(
-        facts.iter().any(|fact| fact.name == "新档 huge"),
-        "{facts:?}"
-    );
+    let new_level = fact(&facts, "新档 huge");
+    assert_eq!(new_level, "思考预算 10,000，effort 写 huge", "{facts:?}");
+    assert!(!new_level.contains('{'), "卡事实不写请求体原文：{facts:?}");
     assert!(fact(&facts, "消息缓存").contains("下一轮的消息缓存会失效"));
     assert_eq!(stored_row(&fixture, "MiniMax-M3.1-Flash").efforts, None);
 
@@ -173,6 +172,47 @@ async fn model_settings_card_writes_only_after_click_and_adds_a_level() {
         outcome.data["cacheInvalidation"]["notice"]
             .as_str()
             .is_some()
+    );
+}
+
+#[tokio::test]
+async fn model_settings_card_reports_custom_variant_without_raw_json() {
+    let fixture = setup(
+        "minimax-cn",
+        "http://127.0.0.1:1",
+        vec![row("MiniMax-M3.1-Flash")],
+    )
+    .await;
+    let action = action(&fixture, "model_settings_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "changes": {
+                    "effortTable": [{
+                        "name": "high",
+                        "body": {
+                            "thinking": { "type": "enabled", "budget_tokens": 24000 },
+                            "temperature": 0.5
+                        },
+                        "headers": { "x-aios-variant": "high" }
+                    }]
+                }
+            }),
+            &env,
+        )
+        .expect("准备卡");
+    let facts = action.describe(&prepared, &env).expect("卡事实");
+    let high = fact(&facts, "改过的档 high");
+    assert!(high.contains("思考预算 24,000"), "{facts:?}");
+    assert!(high.contains("另有 1 个请求字段"), "{facts:?}");
+    assert!(high.contains("另加 1 个请求头"), "{facts:?}");
+    assert!(
+        !high.contains('{') && !high.contains("temperature") && !high.contains("x-aios-variant"),
+        "卡事实不写请求体/请求头原文：{facts:?}"
     );
 }
 
@@ -261,9 +301,14 @@ async fn background_models_card_matches_the_command_and_reports_a_changed_purpos
         )
         .expect("准备卡");
     let facts = action.describe(&prepared, &env).expect("卡事实");
-    assert!(
-        fact(&facts, "压缩对话").contains("MiniMax-M2.7"),
+    assert_eq!(
+        fact(&facts, "压缩对话"),
+        "跟着对话 → MiniMax-M2.7 · Conn · high",
         "{facts:?}"
+    );
+    assert!(
+        !fact(&facts, "压缩对话").contains("conn/"),
+        "卡事实不写 connection/model 内部键：{facts:?}"
     );
     assert!(facts.iter().any(|fact| fact.name == "缓存"), "{facts:?}");
 
@@ -331,7 +376,12 @@ async fn model_test_uses_the_draft_values_and_returns_usage() {
         }))
         .expect("测试参数");
     let facts = action.describe(&details, &env).expect("测试卡事实");
-    assert_eq!(fact(&facts, "档"), "high，预算 24000 token");
+    assert_eq!(
+        fact(&facts, "模型"),
+        "MiniMax-M3.1-Flash · Conn",
+        "{facts:?}"
+    );
+    assert_eq!(fact(&facts, "档"), "high，预算 24,000 token");
     assert_eq!(fact(&facts, "用草稿值"), "输出上限");
 
     let outcome = action.act(&details, &fixture.host).await.expect("测试");

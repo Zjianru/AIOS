@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 
-use credentials::{Keyring, ModelRow};
+use credentials::{Keyring, KeyringView, ModelRow};
 use model::resolve::{EffortVariant, ModelResolution, ReasoningKind};
 
 use super::{ActionEnv, ActionFuture, ActionKind, ActionOutcome, CardFact};
@@ -162,14 +162,128 @@ fn render_value(field: Field, value: &Value) -> String {
     }
 }
 
-fn variant_text(variant: &EffortVariant) -> String {
-    let body = serde_json::to_string(&variant.body).unwrap_or_else(|_| "{}".to_owned());
-    let headers = if variant.headers.is_empty() {
-        "无".to_owned()
-    } else {
-        serde_json::to_string(&variant.headers).unwrap_or_else(|_| "{}".to_owned())
+/// 三位一段的数字，卡上照原型写 64,000 而不是 64000。
+fn with_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+/// 请求体里没有单独写清楚、只报个数的字段；不把 JSON 原文搬上卡。
+fn extra_request_fields(body: &Value) -> usize {
+    let Some(object) = body.as_object() else {
+        return usize::from(!body.is_null());
     };
-    format!("请求体 {body}；请求头 {headers}")
+    let mut extra = 0;
+    for (key, value) in object {
+        match key.as_str() {
+            "thinking" => {
+                if let Some(thinking) = value.as_object() {
+                    extra += thinking
+                        .keys()
+                        .filter(|key| !matches!(key.as_str(), "type" | "budget_tokens"))
+                        .count();
+                } else {
+                    extra += 1;
+                }
+            }
+            "output_config" => {
+                if let Some(output) = value.as_object() {
+                    extra += output.keys().filter(|key| key.as_str() != "effort").count();
+                } else {
+                    extra += 1;
+                }
+            }
+            _ => extra += 1,
+        }
+    }
+    extra
+}
+
+/// 一档在卡上怎么写：预算/开关/effort 用人话，其余字段只报个数。
+fn variant_text(variant: &EffortVariant) -> String {
+    let mut parts = Vec::new();
+    if let Some(thinking) = variant.body.get("thinking") {
+        match thinking.get("type").and_then(Value::as_str) {
+            Some("disabled") => parts.push("不思考".to_owned()),
+            Some("enabled") => match thinking.get("budget_tokens").and_then(Value::as_u64) {
+                Some(budget) => parts.push(format!("思考预算 {}", with_thousands(budget))),
+                None => parts.push("开思考".to_owned()),
+            },
+            _ => parts.push("开思考".to_owned()),
+        }
+    }
+    if let Some(effort) = variant
+        .body
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)
+    {
+        parts.push(format!("effort 写 {effort}"));
+    }
+    let extra = extra_request_fields(&variant.body);
+    if extra > 0 {
+        parts.push(format!("另有 {extra} 个请求字段"));
+    }
+    if !variant.headers.is_empty() {
+        parts.push(format!("另加 {} 个请求头", variant.headers.len()));
+    }
+    if parts.is_empty() {
+        "不加请求字段".to_owned()
+    } else {
+        parts.join("，")
+    }
+}
+
+/// 模型在卡上的名字：显示名 · 连接名（· 档）。不写 connection/model 这种内部键。
+fn model_label(
+    keyring: Option<&KeyringView>,
+    connection_id: &str,
+    model_id: &str,
+    effort: Option<&str>,
+) -> String {
+    let connection = keyring.and_then(|view| {
+        view.connections
+            .iter()
+            .find(|connection| connection.id == connection_id)
+    });
+    let connection_name = connection
+        .map(|connection| connection.name.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("这个连接");
+    let mut model_name = connection
+        .and_then(|connection| connection.models.as_deref())
+        .and_then(|rows| rows.iter().find(|row| row.id == model_id))
+        .and_then(|row| row.name.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    if model_name.is_none()
+        && let Some(connection) = connection
+    {
+        let provider =
+            model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);
+        let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+        model_name = catalog
+            .model(&provider, model_id)
+            .map(|model| model.name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+    }
+    let mut label = format!(
+        "{} · {connection_name}",
+        model_name.as_deref().unwrap_or(model_id)
+    );
+    if let Some(effort) = effort.map(str::trim).filter(|effort| !effort.is_empty()) {
+        label.push_str(" · ");
+        label.push_str(effort);
+    }
+    label
 }
 
 /// 档位表前后变化里真正新增/改过的档，卡上写清那一档是什么。
@@ -518,19 +632,23 @@ fn same_choice(left: &BackgroundChoice, right: &BackgroundChoice) -> bool {
         && left.effort == right.effort
 }
 
-fn describe_choice(compaction: bool, choice: &crate::protocol::BackgroundChoiceView) -> String {
+fn describe_choice(
+    compaction: bool,
+    choice: &crate::protocol::BackgroundChoiceView,
+    keyring: Option<&KeyringView>,
+) -> String {
     if choice.mode == "follow" {
-        format!(
-            "跟着{}（现在 {}/{} · {}）",
-            if compaction { "对话" } else { "Kind 对话" },
-            choice.current_connection,
-            choice.current_model,
-            choice.current_effort
-        )
+        if compaction {
+            "跟着对话".to_owned()
+        } else {
+            "跟着 Kind 对话".to_owned()
+        }
     } else {
-        format!(
-            "指定 {}/{} · {}",
-            choice.current_connection, choice.current_model, choice.current_effort
+        model_label(
+            keyring,
+            &choice.current_connection,
+            &choice.current_model,
+            Some(choice.current_effort.as_str()),
         )
     }
 }
@@ -688,8 +806,8 @@ impl ActionKind for BackgroundModelsAction {
                 name: purpose_label(compaction).to_owned(),
                 value: format!(
                     "{} → {}",
-                    describe_choice(compaction, old),
-                    describe_choice(compaction, new)
+                    describe_choice(compaction, old, keyring_view.as_ref()),
+                    describe_choice(compaction, new, keyring_view.as_ref())
                 ),
             });
             if let Some(note) = &new.cache_note {
@@ -895,6 +1013,8 @@ struct TestTarget {
     fitted: String,
     budget: Option<u32>,
     resolution: ModelResolution,
+    /// 卡上的模型名：显示名 · 连接名，不写 connection/model。
+    label: String,
     changes: Map<String, Value>,
 }
 
@@ -908,8 +1028,9 @@ fn test_target(
     let view = keyring(env)?.view();
     let connection = view
         .connections
-        .into_iter()
+        .iter()
         .find(|connection| connection.id == connection_id)
+        .cloned()
         .ok_or_else(|| format!("找不到连接 {connection_id}"))?;
     if !connection.key_saved {
         return Err(format!(
@@ -964,11 +1085,13 @@ fn test_target(
         model::fit_effort(&effort, &resolution.reasoning.efforts)
     };
     let budget = model_test_budget(&resolution, &fitted);
+    let label = model_label(Some(&view), connection_id, model_id, None);
     Ok(TestTarget {
         effort,
         fitted,
         budget,
         resolution,
+        label,
         changes: changes.clone(),
     })
 }
@@ -1030,7 +1153,7 @@ impl ActionKind for ModelTestAction {
         let mut facts = vec![
             CardFact {
                 name: "模型".to_owned(),
-                value: format!("{connection} / {model}"),
+                value: target.label.clone(),
             },
             CardFact {
                 name: "档".to_owned(),
@@ -1105,7 +1228,10 @@ fn describe_test_effort(target: &TestTarget) -> String {
         text.push_str(&format!("（表里没有 {}，按最近一档）", target.effort));
     }
     if let Some(budget) = target.budget {
-        text.push_str(&format!("，预算 {budget} token"));
+        text.push_str(&format!(
+            "，预算 {} token",
+            with_thousands(u64::from(budget))
+        ));
     } else {
         text.push_str("，不发思考");
     }

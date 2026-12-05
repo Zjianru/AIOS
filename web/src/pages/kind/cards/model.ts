@@ -30,6 +30,7 @@ import {
   labelSlot,
   optionalBodySlot,
   textSlot,
+  titleSlot,
 } from '../../../lib/cardEnvelope.ts';
 import { connectionCard } from '../../../data/connectionCard.ts';
 import { taskResultCard } from '../../../data/taskResult.ts';
@@ -363,7 +364,7 @@ const confirmOptionSchema = z.object({
 });
 
 export const confirmSlotsSchema = z.object({
-  title: labelSlot(''),
+  title: titleSlot(''),
   brief: bodySlot,
   options: z
     .array(confirmOptionSchema.nullable().catch(null))
