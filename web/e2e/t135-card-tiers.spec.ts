@@ -4,8 +4,9 @@ import path from 'node:path';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
- * 模型确认卡的两类事实：一次改过十档时逐档列出；同名档的普通字段从数组换成
- * 键名 "0" 的对象时，卡上能看出结构变化。长档名放在窄栏里验名称和值都可读。
+ * 模型确认卡的两类事实：一次改过十档时逐档列出；同名档里对象键、数组下标和
+ * 字面键（`payload[0]`、`a → b`）同值时，卡上仍分得清来源，数组换成键名 "0"
+ * 的对象也看得出结构变化。长档名放在窄栏里验名称和值都可读。
  */
 
 const TIERS = Array.from({ length: 10 }, (_, index) => 'tier-' + String(index));
@@ -55,14 +56,25 @@ async function seedTable(fixture: KernelFixture, request: APIRequestContext) {
       efforts: [...TIERS, LONG_NAME],
       effortTable: [
         ...TIERS.map((name) => ({ name, body: { temperature: 0.1 } })),
-        { name: LONG_NAME, body: { temperature: 0.1, payload: [1] } },
+        {
+          name: LONG_NAME,
+          body: {
+            temperature: 0.1,
+            payload: [1],
+            'payload[0]': 1,
+            shape: [1],
+            a: { b: '旧' },
+            'a → b': '旧',
+            api_key: 'sk-old-secret',
+          },
+        },
       ],
     },
   });
   expect(seed.ok()).toBe(true);
 }
 
-test('确认卡逐档列出十档，长档名加数组换对象在窄栏里读得清', async ({ page, request }) => {
+test('确认卡逐档列出十档，字面键与路径语法可辨，长档名在窄栏里读得清', async ({ page, request }) => {
   test.setTimeout(180_000);
   const fixture = await startKernelFixture({ t135CardTiers: true });
   try {
@@ -90,7 +102,8 @@ test('确认卡逐档列出十档，长档名加数组换对象在窄栏里读�
     await tenCard.getByRole('button', { name: '暂不', exact: true }).click();
     await expect(tenCard).toHaveAttribute('data-state', 'done', { timeout: 30_000 });
 
-    // 第二张卡：长档名、数组换成对象；名称和值都要完整可读，窄栏放不下就上下排。
+    // 第二张卡：长档名、字面键与数组/嵌套同值、数组换成对象；名称和值都要完整可读，
+    // 窄栏放不下就上下排。
     await send(page, '把长档名那档的请求字段换一下');
     const longCard = page
       .locator('[data-kind="confirm-card"]')
@@ -105,9 +118,20 @@ test('确认卡逐档列出十档，长档名加数组换对象在窄栏里读�
       '改过的档 ' + LONG_NAME,
     );
     const value = longFact.locator('[data-kind="confirm-fact-value"]');
-    await expect(value).toContainText('请求字段 payload[0]：1 → 没写');
-    await expect(value).toContainText('请求字段 payload → 0：没写 → 1');
+    // 字面键与路径语法同形时，卡上给字面键加引号；同值的两条都单独写出来。
+    await expect(value).toContainText('请求字段 payload[0]：1 → 2');
+    await expect(value).toContainText('请求字段 "payload[0]"：1 → 2');
+    await expect(value).toContainText('请求字段 shape[0]：1 → 没写');
+    await expect(value).toContainText('请求字段 shape → 0：没写 → 2');
+    await expect(value).toContainText('请求字段 a → b：旧 → 新');
+    await expect(value).toContainText('请求字段 "a → b"：旧 → 新');
     await expect(value).toContainText('请求字段 temperature：0.1 → 0.2');
+    const shown = (await value.textContent()) ?? '';
+    expect(shown.split('1 → 2').length - 1).toBe(2);
+    expect(shown.split('旧 → 新').length - 1).toBe(2);
+    await expect(value).toContainText('请求字段 api_key 改了（值不显示）');
+    await expect(value).not.toContainText('sk-old-secret');
+    await expect(value).not.toContainText('sk-new-secret');
     await expect(value).not.toContainText('请求字段或请求头有改动');
     await expect(value).not.toContainText('…');
 
@@ -154,9 +178,10 @@ test('确认卡逐档列出十档，长档名加数组换对象在窄栏里读�
       scroll: row.scrollWidth,
     }));
     expect(wide.scroll).toBeLessThanOrEqual(wide.client + 1);
-    await expect(wideFact.locator('[data-kind="confirm-fact-value"]')).toContainText(
-      '请求字段 payload[0]：1 → 没写',
-    );
+    const wideValue = wideFact.locator('[data-kind="confirm-fact-value"]');
+    await expect(wideValue).toContainText('请求字段 payload[0]：1 → 2');
+    await expect(wideValue).toContainText('请求字段 "payload[0]"：1 → 2');
+    await expect(wideValue).toContainText('请求字段 "a → b"：旧 → 新');
     await d190Shot(page, wideCard, 'd190-long-tier-1440.png');
   } finally {
     await fixture.close();
