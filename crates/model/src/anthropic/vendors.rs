@@ -61,13 +61,13 @@ pub(crate) fn wire_effort(
 
 /// 这一轮的档位表里有没有「关」这一档。
 ///
-/// 开关类模型和本来就不思考的模型天然有这一档；只有目录把档列出来时才认 none 这一项。
+/// 开关类只有开/关；预算类的档位表不是厂商给的档位名单，目录只标 budget_tokens 时
+/// 表是空的，没列档不代表关不掉：要 none 就发 disabled，厂商真拒收再由 400 学重发。
+/// 只有 effort 类模型，目录列出的档位才是「能不能关」的依据；没列 none 的按最近档发。
 fn table_has_off(reasoning: &ReasoningValue) -> bool {
     match reasoning.kind {
-        ReasoningKind::None | ReasoningKind::Toggle => true,
-        ReasoningKind::Effort | ReasoningKind::BudgetTokens => {
-            reasoning.efforts.iter().any(|level| level == "none")
-        }
+        ReasoningKind::None | ReasoningKind::Toggle | ReasoningKind::BudgetTokens => true,
+        ReasoningKind::Effort => reasoning.efforts.iter().any(|level| level == "none"),
     }
 }
 
@@ -143,6 +143,19 @@ mod tests {
             })
         );
         assert_eq!(wire.output_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn budget_tokens_without_a_named_list_turns_thinking_off_for_none() {
+        // 预算型的档位表不是厂商的档位名单：目录没列档不代表关不掉。
+        // 要 none 就发关闭，actual 与请求同口径；预算型仍然不发 output_config。
+        let qwen = reasoning("modelis", "qwen/qwen3.7-plus");
+        assert_eq!(qwen.kind, ReasoningKind::BudgetTokens);
+        assert!(qwen.efforts.is_empty());
+        assert_eq!(actual_effort_for(&qwen, &Effort::new("none")), "none");
+        let wire = wire_effort(&qwen, &Effort::new("none"), 64_000);
+        assert_eq!(wire.thinking, Some(ThinkingWire::Disabled));
+        assert_eq!(wire.output_effort, None);
     }
 
     #[test]
