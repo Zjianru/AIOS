@@ -229,7 +229,8 @@ async fn model_settings_card_says_which_field_changed_in_a_same_named_variant() 
         body: json!({
             "thinking": { "type": "enabled", "budget_tokens": 24000 },
             "temperature": 0.2,
-            "api_key": "sk-old-secret"
+            "api_key": "sk-old-secret",
+            "accessToken": "old-access-secret"
         }),
         headers: [("x-aios-variant".to_owned(), "old-header-secret".to_owned())]
             .into_iter()
@@ -250,7 +251,8 @@ async fn model_settings_card_says_which_field_changed_in_a_same_named_variant() 
                         "body": {
                             "thinking": { "type": "enabled", "budget_tokens": 10000 },
                             "temperature": 0.8,
-                            "api_key": "sk-new-secret"
+                            "api_key": "sk-new-secret",
+                            "accessToken": "new-access-secret"
                         },
                         "headers": { "x-aios-variant": "new-header-secret" }
                     }]
@@ -267,10 +269,16 @@ async fn model_settings_card_says_which_field_changed_in_a_same_named_variant() 
     );
     assert!(changed.contains("temperature：0.2 → 0.8"), "{facts:?}");
     assert!(changed.contains("api_key 改了（值不显示）"), "{facts:?}");
+    assert!(
+        changed.contains("accessToken 改了（值不显示）"),
+        "{facts:?}"
+    );
     assert!(changed.contains("请求头 x-aios-variant 改了"), "{facts:?}");
     for secret in [
         "sk-old-secret",
         "sk-new-secret",
+        "old-access-secret",
+        "new-access-secret",
         "old-header-secret",
         "new-header-secret",
     ] {

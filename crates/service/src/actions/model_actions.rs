@@ -357,32 +357,30 @@ fn collect_body_leaves<'a>(value: &'a Value, prefix: &str, out: &mut BTreeMap<St
 }
 
 /// 像密钥的字段名：卡上只写哪项变了，不回显值。
+/// 比名字时去掉下划线和连字符，accessToken / access_token 都算。
 fn sensitive_field(path: &str) -> bool {
     let name = path.rsplit('.').next().unwrap_or(path).to_ascii_lowercase();
-    if matches!(name.as_str(), "key" | "token" | "password" | "secret") {
+    let compact: String = name.chars().filter(|c| !matches!(c, '_' | '-')).collect();
+    if matches!(compact.as_str(), "key" | "token" | "password" | "secret") {
         return true;
     }
-    if name.ends_with("_key")
-        || name.ends_with("-key")
-        || name.ends_with("_token")
-        || name.ends_with("-token")
-    {
+    if compact.ends_with("key") || compact.ends_with("token") {
         return true;
     }
     [
         "apikey",
-        "api_key",
-        "api-key",
         "authorization",
-        "auth_token",
-        "auth_key",
+        "authtoken",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
         "secret",
         "password",
         "credential",
         "cookie",
     ]
     .iter()
-    .any(|needle| name.contains(needle))
+    .any(|needle| compact.contains(needle))
 }
 
 fn diff_field_line(path: &str, before: Option<&Value>, after: Option<&Value>) -> String {
