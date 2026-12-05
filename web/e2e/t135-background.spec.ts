@@ -107,7 +107,7 @@ async function setupModels(fixture: KernelFixture, request: APIRequestContext) {
 
 test('后台用的模型：压缩默认跟对话、指定当场存、缓存句和不能用原因；做梦失败原话与记忆链接', async ({ page, request }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ t135DreamSeed: true });
+  const fixture = await startKernelFixture({ t135DreamSeed: 'latest-failed' });
   try {
     await setupModels(fixture, request);
     await openModelSettings(page, fixture);
@@ -121,13 +121,9 @@ test('后台用的模型：压缩默认跟对话、指定当场存、缓存句�
     await expect(compact).toContainText('现在是');
     await expect(compact).toContainText('DeepSeek V4.1 Flash');
 
-    // 做梦默认跟着 Kind；失败行写时间、厂商原文、模型和「不会换别的模型顶上」。
+    // 做梦默认跟着 Kind：最新一次虽然失败，跟随时也不显示失败行（只在「指定一个」时显示）。
     await expect(dream.locator('[role="radio"]').filter({ hasText: '跟着 Kind 对话' })).toHaveAttribute('aria-checked', 'true');
-    const problem = dream.locator('[data-settings="background-problem"]');
-    await expect(problem).toContainText('上次做梦没跑成');
-    await expect(problem).toContainText('400 invalid_request_error: thinking budget 24000 is greater than max_tokens 2048');
-    await expect(problem).toContainText('模型 MiniMax-M2.7');
-    await expect(problem).toContainText('不会换别的模型顶上');
+    await expect(dream.locator('[data-settings="background-problem"]')).toHaveCount(0);
 
     // 没 key 的模型也列出来，写原因、不能选。
     const disabledNote = section.locator('[data-settings="background-disabled"]');
@@ -162,6 +158,14 @@ test('后台用的模型：压缩默认跟对话、指定当场存、缓存句�
       .locator('[role="radio"]').filter({ hasText: '指定一个' }).click();
     await waitBackground(fixture, request, 'dream', (choice) => choice.mode === 'model');
 
+    // 指定一个才显示失败行：只写最新一次的时间、厂商原文和模型。
+    const problem = page.locator('[data-settings="background-dream"] [data-settings="background-problem"]');
+    await expect(problem).toContainText('上次做梦没跑成');
+    await expect(problem).toContainText(/上次做梦没跑成（\d{4}-\d{2}-\d{2} \d{2}:\d{2}）/);
+    await expect(problem).toContainText('400 invalid_request_error: thinking budget 24000 is greater than max_tokens 2048');
+    await expect(problem).toContainText('模型 MiniMax-M2.7');
+    await expect(problem).toContainText('不会换别的模型顶上');
+
     // 把压缩指定的模型屏蔽掉：读面写「现在用不了」，下拉里仍写原因、不能选。
     const disabled = await apiPost(request, fixture, {
       method: 'disabled-models-set',
@@ -176,6 +180,33 @@ test('后台用的模型：压缩默认跟对话、指定当场存、缓存句�
     await expect(
       blocked.locator('[data-settings="background-model"] option[value="deepseek/deepseek-v4-pro"]'),
     ).toBeDisabled();
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('做梦失败行：最新一次成功、更早一次失败时不显示；指定一个也不显示', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({ t135DreamSeed: true });
+  try {
+    // 种子确实是「最新成功 + 更早失败」：页面按最新一次判断，不能翻出更早的失败。
+    const response = await apiPost(request, fixture, { method: 'memory-read' });
+    expect(response.ok()).toBe(true);
+    const runs = ((await response.json()) as {
+      dream: { runs: { outcome: string; error: string }[] };
+    }).dream.runs;
+    expect(runs[0]?.outcome).toBe('done');
+    expect(runs.slice(1).some((run) => run.outcome === 'failed' && run.error)).toBe(true);
+
+    await openModelSettings(page, fixture);
+    const dream = page.locator('[data-settings="background-dream"]');
+    await expect(dream.locator('[role="radio"]').filter({ hasText: '跟着 Kind 对话' })).toHaveAttribute('aria-checked', 'true');
+    await expect(dream.locator('[data-settings="background-problem"]')).toHaveCount(0);
+
+    // 指定一个也一样：最新一次成功，更早的失败不显示。
+    await dream.locator('[role="radio"]').filter({ hasText: '指定一个' }).click();
+    await waitBackground(fixture, request, 'dream', (choice) => choice.mode === 'model');
+    await expect(dream.locator('[data-settings="background-problem"]')).toHaveCount(0);
   } finally {
     await fixture.close();
   }
