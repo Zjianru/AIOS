@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
 
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind';
@@ -10,6 +11,7 @@ test('草稿：切到设置再回来，文字/引用/粘贴/文件都在', async
   const fixture = await startKernelFixture();
   try {
     await page.goto(urlOf(fixture));
+    await waitForKindReady(page);
     const box = input(page);
     await box.fill('草稿文字');
     // 引用：选中后点引用——变成输入框上方的引用卡，不写进输入框。
@@ -84,6 +86,7 @@ test('阅读位置：滚到中间切回同一位置', async ({ page }) => {
   const fixture = await startKernelFixture();
   try {
     await page.goto(urlOf(fixture));
+    await waitForKindReady(page);
     // 发几条消息把列表撑长。8 条保证滚得动：4 条时内容高度只比视口多几十像素，
     // 「40% 位置」会等于 0（T015.6 全量 e2e 第 1 次红的就是这个几何边界）。
     for (let index = 0; index < 8; index += 1) {
@@ -92,10 +95,18 @@ test('阅读位置：滚到中间切回同一位置', async ({ page }) => {
       await expect(page.getByText('（T007 e2e 假回放）').last()).toBeVisible({ timeout: 30_000 });
     }
     const scroller = page.locator('[data-virtuoso-scroller]').first();
+    // 先等列表真的可滚：8 条消息落盘后 Virtuoso 可能还没量完高度，
+    // 这时 scrollHeight 约等于视口，40% 位置会算成 0。
+    await expect
+      .poll(async () => scroller.evaluate((element) => element.scrollHeight - element.clientHeight), {
+        timeout: 8_000,
+      })
+      .toBeGreaterThan(0);
     const before = await scroller.evaluate((element) => {
       element.scrollTop = Math.max(0, element.scrollHeight * 0.4);
       return element.scrollTop;
     });
+    expect(before).toBeGreaterThan(0);
 
     await page.waitForTimeout(300);
     // 切设置再回来。
@@ -103,14 +114,19 @@ test('阅读位置：滚到中间切回同一位置', async ({ page }) => {
     await page.getByRole('button', { name: 'Kind', exact: true }).click();
     await expect(page.locator('[data-kind="composer"]')).toBeVisible({ timeout: 15_000 });
     // 恢复在历史布局稳定后做（双 rAF + 400ms 兜底）；并行跑时重新挂载会慢过固定 1200ms 等待，
-    // 这里等条件成立，不放宽后面的 >0 / <260 断言。
+    // 这里等滚动位置 >0 且连续两读不变（布局稳定），不放宽后面的 >0 / <260 断言。
+    const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
     await expect
-      .poll(async () => scroller.evaluate((element) => element.scrollTop), {
-        timeout: 8_000,
-        intervals: [100, 200, 300, 500],
-      })
-      .toBeGreaterThan(0);
-    const after = await scroller.evaluate((element) => element.scrollTop);
+      .poll(
+        async () => {
+          const first = await scrollTop();
+          await page.waitForTimeout(120);
+          return first > 0 && first === (await scrollTop());
+        },
+        { timeout: 8_000, intervals: [100, 200, 300, 500] },
+      )
+      .toBe(true);
+    const after = await scrollTop();
     expect(after).toBeGreaterThan(0);
     // 回到同一行附近（顶行 key+偏移恢复；Virtuoso 重排会有一两行抖动）。
     expect(Math.abs(after - before)).toBeLessThan(260);

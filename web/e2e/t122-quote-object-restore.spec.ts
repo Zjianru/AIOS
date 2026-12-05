@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
 
 /**
  * D181：停止后放回只认用户手打的消息；排队消息只有引用或 @对象时也不能静默丢掉。
@@ -39,6 +40,7 @@ test('排队只有引用和 @对象：停止后放回成卡片，刷新还在', 
   const fixture = await startKernelFixture({ slowMs: 6000 });
   try {
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
+    await waitForKindReady(page);
     await input(page).fill('第一句');
     await page.keyboard.press('Enter');
     await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible({
