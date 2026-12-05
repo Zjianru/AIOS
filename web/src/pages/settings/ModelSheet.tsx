@@ -54,7 +54,7 @@ export function tokensText(value: number): string {
   return Math.round(value / 1_000) + 'k';
 }
 
-/** 连接卡一行和设置单收起一行的同一句摘要。 */
+/** 设置单收起一行的摘要；连接卡在这句后面再补价格和看图。 */
 export function modelSummary(resolution: ModelResolution): string {
   const think =
     resolution.reasoning.kind === 'effort'
@@ -62,6 +62,22 @@ export function modelSummary(resolution: ModelResolution): string {
       : THINK_LABEL[resolution.reasoning.kind];
   return tokensText(resolution.contextWindow.value) + ' 窗口 · ' +
     tokensText(resolution.maxTokens.value) + ' 输出 · ' + think;
+}
+
+/**
+ * 连接卡一行的末段：价格和看图，都读同一份读面。
+ * 没有价格就照读面写「没有价格」，不补 $0，也不借别家。
+ * 单独一段、不参与前面的截断，窄卡片上也看得见。
+ */
+export function connectionCostSummary(resolution: ModelResolution): string {
+  const input = resolution.price.input.value;
+  const output = resolution.price.output.value;
+  const price =
+    input == null && output == null
+      ? ' · 没有价格'
+      : ' · ' + (input == null ? '没有价格' : '$' + input) +
+        ' / ' + (output == null ? '没有价格' : '$' + output);
+  return price + (resolution.images.value ? ' · 看图' : '');
 }
 
 function sourceTag(source: Source | null | undefined, by?: By): { label: string; title?: string } {

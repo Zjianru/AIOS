@@ -84,6 +84,9 @@ test('连接卡摘要读读面；设置单的来源/恢复/档位表恢复也从
     await expect(summary).toContainText('123k 窗口');
     // 读面里 contextWindow 是用户改的：摘要按钮上写「改了 N 项」。
     await expect(summary).toContainText('改了 1 项');
+    // 摘要末段是读面给的价格和看图：目录标价，不是页面自己拼的 $0。
+    await expect(summary).toContainText('$0.15 / $0.6');
+    await expect(summary).toContainText('看图');
     await summary.click();
 
     const sheet = page.locator('[data-settings="model-sheet"]');
@@ -595,6 +598,28 @@ test('Kind 卡 1/3：显示改前改后和缓存；卡后表变了回「没有�
       timeout: 30_000,
     });
     await expect(page.getByText('思考 37 token', { exact: false })).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('设置分区按原型顺序：已屏蔽 → 联网搜索 → 看图 → 后台用的模型 → Keyring', async ({ page }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture();
+  try {
+    await openModelSettings(page, fixture);
+    await expect(page.locator('[data-settings="background-models"]')).toBeVisible({ timeout: 30_000 });
+    // 用文档顺序核相对位置；高度/折叠不同不影响。
+    const order = await page.evaluate(() => {
+      const wanted = ['masked', 'web-search', 'vision', 'background-models', 'keyring'];
+      const seen: string[] = [];
+      for (const node of document.querySelectorAll('[data-settings]')) {
+        const key = node.getAttribute('data-settings');
+        if (key && wanted.includes(key)) seen.push(key);
+      }
+      return seen;
+    });
+    expect(order).toEqual(['masked', 'web-search', 'vision', 'background-models', 'keyring']);
   } finally {
     await fixture.close();
   }

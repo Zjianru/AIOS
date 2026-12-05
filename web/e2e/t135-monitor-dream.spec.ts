@@ -144,8 +144,12 @@ test('在跑的今天合计含做梦且只算一次：等于今天读面合计�
     await page.goto(urlOf(fixture, '#monitor?tab=live'));
     const total = page.locator('[data-kind="live-today-total"]');
     await expect(total).toBeVisible({ timeout: 30_000 });
-    await expect(total).toContainText('今天花费合计');
-    await expect(total).toContainText(formatUsd(day!.costUsd ?? null, day!.unpriced > 0));
+    // 合计在「今天跑完的」卡头，和原型同位置；不写实现口径。
+    const header = total.locator('div').first();
+    await expect(header).toContainText('今天跑完的');
+    await expect(header).toContainText('今天花费合计');
+    await expect(header).toContainText(formatUsd(day!.costUsd ?? null, day!.unpriced > 0));
+    await expect(total).not.toContainText('含做梦一次');
     // 分项只加一次：Kind + 做梦 就是显示的那一个数。
     await expect(total).not.toContainText(formatUsd((kindCost + dreamCost) * 2, false));
   } finally {
