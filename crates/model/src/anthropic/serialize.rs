@@ -1057,7 +1057,7 @@ mod effort_wire_tests {
             "none",
             Some(64_000),
         );
-        // T135.3b：档位表没有 none，要 none 就按最近的一档（low）发，不再发关思考。
+        // 档位表没有 none：要 none 就按最近的一档（low）发，不发关思考。
         assert_eq!(thinking(&value), Some(("enabled", Some(4096))));
         assert_eq!(output_effort(&value), Some("low"));
 

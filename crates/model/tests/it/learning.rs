@@ -70,7 +70,7 @@ impl CredentialSource for RecordingSource {
 fn config(uri: &str) -> DeepSeekConfig {
     DeepSeekConfig {
         base_url: uri.to_owned(),
-        // T135.3b：拒收关思考只发生在档位表有 none 的模型上；用 deepseek-flash（有 none）。
+        // 关思考只在档位表有 none 的模型上发送；deepseek-flash 有这一档。
         model: "deepseek-flash".to_owned(),
         ..DeepSeekConfig::default()
     }

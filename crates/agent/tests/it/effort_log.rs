@@ -75,7 +75,7 @@ async fn deepseek_flash_none_is_retried_at_low_after_the_vendor_refuses() {
         .await;
     let (agent, data_dir, _cwd, _id) = setup_agent_with_model(
         &server.uri(),
-        // T135.3b：拒收关思考只走档位表有 none 的模型；deepseek-flash 有 none。
+        // 要发关思考，模型得先在档位表里有 none；deepseek-flash 有这一档。
         "deepseek-flash",
         model::Effort::new("none"),
     )
