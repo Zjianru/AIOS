@@ -1057,12 +1057,9 @@ mod effort_wire_tests {
             "none",
             Some(64_000),
         );
-        assert_eq!(
-            thinking(&value),
-            Some(("disabled", None)),
-            "目录没拦着关思考；关不掉时由适配器学 400 后重发"
-        );
-        assert_eq!(output_effort(&value), None);
+        // 档位表没有 none：要 none 就按最近的一档（low）发，不发关思考。
+        assert_eq!(thinking(&value), Some(("enabled", Some(4096))));
+        assert_eq!(output_effort(&value), Some("low"));
 
         let value = with_provider(
             "minimax",
@@ -1073,6 +1070,31 @@ mod effort_wire_tests {
         );
         assert_eq!(thinking(&value), Some(("enabled", Some(32_000))));
         assert_eq!(output_effort(&value), Some("xhigh"));
+    }
+
+    #[test]
+    fn budget_tokens_models_send_a_budget_but_no_output_effort() {
+        // 目录把 qwen3.7-plus 标成 budget_tokens：请求只带 thinking 预算，
+        // 不带 output_config；预算按档生成，和 effort 类型的字段形态分开。
+        for (effort, budget) in [("high", 24_000), ("max", 32_000)] {
+            let value = with_provider(
+                "modelis",
+                "https://modelishub.com/v1",
+                "qwen/qwen3.7-plus",
+                effort,
+                Some(64_000),
+            );
+            assert_eq!(
+                thinking(&value),
+                Some(("enabled", Some(budget))),
+                "effort={effort}"
+            );
+            assert_eq!(
+                output_effort(&value),
+                None,
+                "budget_tokens 只发预算，不发 output_config：effort={effort}"
+            );
+        }
     }
 
     #[test]

@@ -70,7 +70,8 @@ impl CredentialSource for RecordingSource {
 fn config(uri: &str) -> DeepSeekConfig {
     DeepSeekConfig {
         base_url: uri.to_owned(),
-        model: "mystery-model".to_owned(),
+        // 关思考只在档位表有 none 的模型上发送；deepseek-flash 有这一档。
+        model: "deepseek-flash".to_owned(),
         ..DeepSeekConfig::default()
     }
 }
