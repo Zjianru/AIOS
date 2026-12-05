@@ -41,10 +41,11 @@ async fn begin_turn_takes_the_window_from_resolution() {
     .await
     .unwrap();
 
+    let before = agent.context_budget();
+    assert_eq!(before.window, 1_000_000, "还没开始一轮时沿用装配值");
     assert_eq!(
-        agent.context_budget().window,
-        1_000_000,
-        "还没开始一轮时沿用装配值"
+        before.max_output, 2_048,
+        "还没开始一轮时输出上限也沿用装配值"
     );
 
     agent
@@ -55,6 +56,13 @@ async fn begin_turn_takes_the_window_from_resolution() {
 
     let budget = agent.context_budget();
     assert_eq!(budget.window, 200_000, "窗口来自 begin_turn 的解析");
-    // 缺省策略：阈值 = min(0.8 * 200000, (200000 - 2048) - 65536) = 132416。
-    assert_eq!(budget.compact_at, 132_416, "压缩阈值跟着解析出的窗口");
+    assert_eq!(
+        budget.max_output, 32_000,
+        "输出上限也来自本轮解析，不是装配的 2048"
+    );
+    // 缺省策略：阈值 = min(0.8 * 200000, (200000 - 32000) - 65536) = 102464。
+    assert_eq!(
+        budget.compact_at, 102_464,
+        "压缩阈值跟着解析出的窗口和输出上限"
+    );
 }
