@@ -1642,7 +1642,13 @@ impl TaskRuntime {
         } else {
             None
         };
-        let line = (is_line_root && task.red_line.has_line()).then(|| {
+        // 已确认且没取消的图在工作页总有一份线事实（没单独设线时给默认值）；
+        // 任务对话头部要和工作页同一份表面，不能因为没设线就少这一项。
+        let graph_has_line = task.is_graph_root()
+            && task.arrangement.as_ref().is_some_and(|arrangement| {
+                arrangement.confirmed.is_some() && arrangement.cancelled.is_none()
+            });
+        let line = (is_line_root && (task.red_line.has_line() || graph_has_line)).then(|| {
             crate::red_line::line_fact(&task, &member_refs, &all, &settings, &usage_source, now)
         });
         let usage_view = crate::red_line::task_usage_view(&task, &member_refs, &all, &usage_source);

@@ -1179,3 +1179,154 @@ async fn header_projection_refuses_before_seq_instead_of_returning_the_full_page
         "错误要能读：{error}"
     );
 }
+
+/// 已确认的图：任务对话头部里的线/进度必须和工作页同一份；没单独设线的图
+/// 也要保留线事实（工作页给默认值），不能因为改读路径少这个字段。
+#[tokio::test]
+async fn graph_head_keeps_the_same_line_and_progress_as_the_work_graph() {
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open_host(data.path()).await;
+    host.task_runtime()
+        .expect("任务执行者")
+        .set_pump_paused(true);
+    let store = Store::open(data.path().join(TASKS_DB_FILE)).expect("任务库");
+    let subtask = |title: &str, after: Vec<usize>| tasks::NewSubtask {
+        task: draft(&ConversationId::new("kind-head-line"), cwd.path(), title),
+        policy: tasks::TaskPolicy {
+            write_scope: None,
+            worktree: false,
+            bash: false,
+        },
+        after,
+        milestone: false,
+        program_gate: Vec::new(),
+    };
+    let line_graph = store
+        .create_graph(
+            tasks::NewGraph {
+                root: draft(
+                    &ConversationId::new("kind-head-line"),
+                    cwd.path(),
+                    "有线的图",
+                ),
+                subtasks: vec![subtask("先查", vec![]), subtask("再写", vec![0])],
+            },
+            1_700_000_000_000,
+        )
+        .expect("建有线图");
+    store
+        .update_red_line(&line_graph.id, |line| {
+            line.cost_limit_cents = Some(500);
+            line.deadline_at = Some(1_700_000_000_000 + 10 * 365 * 86_400_000);
+        })
+        .expect("给图设线");
+    store
+        .confirm_graph(&line_graph.id, 1_700_000_000_001)
+        .expect("确认有线图");
+    let plain_graph = store
+        .create_graph(
+            tasks::NewGraph {
+                root: draft(
+                    &ConversationId::new("kind-head-line"),
+                    cwd.path(),
+                    "没设线的图",
+                ),
+                subtasks: vec![subtask("甲", vec![]), subtask("乙", vec![0])],
+            },
+            1_700_000_001_000,
+        )
+        .expect("建无线图");
+    store
+        .confirm_graph(&plain_graph.id, 1_700_000_001_001)
+        .expect("确认无线图");
+    let single_line = store
+        .create_task(
+            draft(
+                &ConversationId::new("kind-head-line"),
+                cwd.path(),
+                "有线单派",
+            ),
+            1_700_000_002_000,
+        )
+        .expect("建有单派");
+    store
+        .update_red_line(&single_line.id, |line| line.cost_limit_cents = Some(100))
+        .expect("给单派设线");
+    let single_plain = store
+        .create_task(
+            draft(
+                &ConversationId::new("kind-head-line"),
+                cwd.path(),
+                "无线单派",
+            ),
+            1_700_000_003_000,
+        )
+        .expect("建无线单派");
+    let subtask_id = store
+        .children(&line_graph.id)
+        .expect("图的孩子")
+        .first()
+        .expect("第一片叶子")
+        .id
+        .clone();
+
+    let Response::Work(work) = host
+        .dispatch(Call::Work(service::WorkRequest {}))
+        .await
+        .expect("work")
+    else {
+        panic!("work 响应");
+    };
+
+    for (task_id, title) in [
+        (&line_graph.id, "有线的图"),
+        (&plain_graph.id, "没设线的图"),
+    ] {
+        let Response::TaskRead(read) = read_header(&host, task_id).await else {
+            panic!("头部投影响应");
+        };
+        let graph = work
+            .graphs
+            .iter()
+            .find(|graph| graph.id == task_id.as_str())
+            .unwrap_or_else(|| panic!("工作页少了 {title}"));
+        assert_eq!(
+            read.task.line, graph.line,
+            "{title}：任务对话与工作页的线必须同一份"
+        );
+        assert!(graph.line.is_some(), "{title}：已确认的图工作页有线事实");
+        let progress = read.task.progress.expect("两片叶子就有进度");
+        let graph_progress = graph.progress.expect("工作图有进度");
+        assert_eq!(
+            (progress.done, progress.total),
+            (graph_progress.done, graph_progress.total),
+            "{title}：进度一致"
+        );
+    }
+
+    let Response::TaskRead(single_line_read) = read_header(&host, &single_line.id).await else {
+        panic!("头部投影响应");
+    };
+    let line = single_line_read.task.line.expect("有线单派保留线事实");
+    assert_eq!(line.cost_limit_cents, Some(100));
+    assert!(single_line_read.task.progress.is_none(), "单派没有图进度");
+
+    let Response::TaskRead(single_plain_read) = read_header(&host, &single_plain.id).await else {
+        panic!("头部投影响应");
+    };
+    assert!(
+        single_plain_read.task.line.is_none(),
+        "没设线的单派不多造一份默认线"
+    );
+    assert!(single_plain_read.task.progress.is_none());
+
+    let Response::TaskRead(subtask_read) = read_header(&host, &subtask_id).await else {
+        panic!("头部投影响应");
+    };
+    assert!(
+        subtask_read.task.line.is_none(),
+        "子任务不继承总任务的线字段"
+    );
+    assert!(subtask_read.task.progress.is_none(), "子任务不画图进度");
+}
