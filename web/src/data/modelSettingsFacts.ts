@@ -9,6 +9,7 @@ import { useEffect } from 'react';
 import { create } from 'zustand';
 import { getModelSettings } from '@/data/keyring';
 import type { ConnectionView, ModelSettingsView, ResolvedModelView } from '@/data/keyring';
+import type { BackgroundModelsView } from '@/data/generated/BackgroundModelsView';
 import { matchDisabled } from '@/data/disabled';
 import { subscribeRootFrames } from '@/data/liveRoot';
 
@@ -18,6 +19,11 @@ interface ModelSettingsFacts {
   refresh: () => Promise<ModelSettingsView | null>;
   /** 写命令返回了新的读面：直接换成这一份，并让在途的旧读面回包作废。 */
   replace: (view: ModelSettingsView) => void;
+  /**
+   * 后台设置的写回执：只并进这次写的那一项，不整张覆盖设置。
+   * 写已经发生，先让在途旧读作废，晚到的回包不能把这一项盖回去。
+   */
+  applyBackgroundReceipt: (use: 'compaction' | 'dream', receipt: BackgroundModelsView) => void;
 }
 
 let requestSeq = 0;
@@ -71,6 +77,21 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
     requestSeq += 1;
     inflight = null;
     set({ view, error: null });
+  },
+  applyBackgroundReceipt: (use, receipt) => {
+    // 回执带的是整块 backgroundModels，但这次只写了一个用途；另一项可能来自
+    // 更早或并行的写，拿整块覆盖会把别人的新值盖掉。只并自己这一项。
+    const current = get().view;
+    // 写已发生：在途的旧读一律作废，免得它晚到后把刚写下的这一项盖回去。
+    invalidate();
+    requestSeq += 1;
+    inflight = null;
+    if (!current) return;
+    const backgroundModels: BackgroundModelsView = {
+      ...(current.backgroundModels ?? receipt),
+      [use]: receipt[use],
+    };
+    set({ view: { ...current, backgroundModels }, error: null });
   },
 }));
 

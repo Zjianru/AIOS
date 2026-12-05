@@ -187,6 +187,146 @@ test('后台用的模型：压缩默认跟对话、指定当场存、缓存句�
   }
 });
 
+test('后台用的模型：读面回包被拖住时快速改档，不把刚选的模型写回旧值', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture();
+  let releaseRead = () => {};
+  try {
+    await setupModels(fixture, request);
+    await openModelSettings(page, fixture);
+
+    const compact = page.locator(
+      '[data-settings="background-models"] [data-settings="background-compact"]',
+    );
+    const modelSelect = compact.locator('[data-settings="background-model"]');
+    const effortSelect = compact.locator('[data-settings="background-effort"]');
+
+    // 先「指定一个」：等页面自己应用这一笔，再开始拖读面。
+    await compact.locator('[role="radio"]').filter({ hasText: '指定一个' }).click();
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash', { timeout: 20_000 });
+
+    // 拖住页面自己的 model-settings 读：先把回包取回来扣着，由测试决定什么时候
+    // 交给页面；这一段不是固定等待。页面这一期间只能靠写回执更新这一项。
+    let holding = true;
+    let released = false;
+    let openGate = () => {};
+    const gate = new Promise<void>((resolve) => { openGate = resolve; });
+    let pendingFulfills = 0;
+    let fulfilled = 0;
+    const heldCompaction: ChoiceView[] = [];
+    releaseRead = () => {
+      if (released) return;
+      released = true;
+      holding = false;
+      openGate();
+    };
+    await page.route('**/api', async (route) => {
+      let method = '';
+      try {
+        method = (JSON.parse(route.request().postData() ?? '{}') as { method?: string }).method ?? '';
+      } catch {
+        method = '';
+      }
+      if (!holding || method !== 'model-settings') {
+        await route.continue();
+        return;
+      }
+      pendingFulfills += 1;
+      const response = await route.fetch();
+      const text = await response.text();
+      const body = JSON.parse(text) as { backgroundModels?: { compaction?: ChoiceView } };
+      if (body.backgroundModels?.compaction) heldCompaction.push(body.backgroundModels.compaction);
+      await gate;
+      await route.fulfill({ response, body: text }).catch(() => {});
+      fulfilled += 1;
+    });
+
+    // 正常入口：选模型；读面回包还扣着，就接着在同一行改档。
+    await modelSelect.selectOption('deepseek/deepseek-v4-pro');
+    // 等改完模型后的那份真实读面也被扣住（回包里已是 v4-pro），再接着改档。
+    await expect.poll(
+      () => heldCompaction.some((choice) => choice.model === 'deepseek-v4-pro'),
+      { timeout: 20_000 },
+    ).toBe(true);
+    await expect(effortSelect).toBeEnabled();
+    const currentEffort = await effortSelect.inputValue();
+    const efforts = await effortSelect.locator('option').evaluateAll(
+      (options) => options.map((option) => (option as HTMLOptionElement).value),
+    );
+    const nextEffort = efforts.find((effort) => effort !== currentEffort);
+    expect(nextEffort).toBeTruthy();
+
+    const nextWrite = page.waitForRequest((candidate) => {
+      try {
+        const body = JSON.parse(candidate.postData() ?? '{}') as {
+          method?: string;
+          compaction?: { effort?: string | null };
+        };
+        return body.method === 'background-models-update' && body.compaction?.effort === nextEffort;
+      } catch {
+        return false;
+      }
+    });
+    const nextWriteResponse = page.waitForResponse((candidate) => {
+      try {
+        const body = JSON.parse(candidate.request().postData() ?? '{}') as {
+          method?: string;
+          compaction?: { effort?: string | null };
+        };
+        return body.method === 'background-models-update' && body.compaction?.effort === nextEffort;
+      } catch {
+        return false;
+      }
+    });
+    await effortSelect.selectOption(nextEffort!);
+
+    // 这一笔必须带页面刚选的 v4-pro；旧实现会拿读面里还没换掉的 flash 拼整笔。
+    const write = await nextWrite;
+    const writeBody = JSON.parse(write.postData() ?? '{}') as {
+      compaction?: { mode?: string; connection?: string; model?: string; effort?: string };
+    };
+    expect(writeBody.compaction).toMatchObject({
+      mode: 'model',
+      connection: 'deepseek',
+      model: 'deepseek-v4-pro',
+      effort: nextEffort,
+    });
+    expect((await nextWriteResponse).ok()).toBe(true);
+
+    // 读面已经写成 v4-pro / nextEffort，页面同一份事实也是它。
+    await waitBackground(fixture, request, 'compaction', (choice) =>
+      choice.mode === 'model' && choice.model === 'deepseek-v4-pro' && choice.effort === nextEffort);
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-v4-pro');
+    await expect(effortSelect).toHaveValue(nextEffort!);
+    await expect(compact.locator('[data-settings="background-cache-note"]')).toContainText('这次用不上对话缓存');
+
+    // 扣住的回包里有一份是改档之前的旧快照（v4-pro / 上一档）；放行后不能把这一笔盖回去。
+    expect(heldCompaction.some((choice) =>
+      choice.mode === 'model' && choice.model === 'deepseek-v4-pro' && choice.effort === currentEffort)).toBe(true);
+    releaseRead();
+    await expect.poll(() => pendingFulfills - fulfilled, { timeout: 10_000 }).toBe(0);
+    const pageEfforts = await page.evaluate(async (selector) => {
+      const select = document.querySelector(selector) as HTMLSelectElement | null;
+      const seen: string[] = [];
+      for (let frame = 0; frame < 10; frame += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        seen.push(select?.value ?? '');
+      }
+      return seen;
+    }, '[data-settings="background-models"] [data-settings="background-compact"] [data-settings="background-effort"]');
+    expect(pageEfforts).toEqual(new Array(10).fill(nextEffort));
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-v4-pro');
+    await expect(effortSelect).toHaveValue(nextEffort!);
+    await expect(compact.locator('[data-settings="background-cache-note"]')).toContainText('这次用不上对话缓存');
+    await waitBackground(fixture, request, 'compaction', (choice) =>
+      choice.mode === 'model' && choice.model === 'deepseek-v4-pro' && choice.effort === nextEffort);
+  } finally {
+    releaseRead();
+    await page.unroute('**/api').catch(() => {});
+    await fixture.close();
+  }
+});
+
 test('做梦失败行：最新一次成功、更早一次失败时不显示；指定一个也不显示', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ t135DreamSeed: true });
