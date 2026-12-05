@@ -31,6 +31,7 @@
     "test:program-messages": "node --experimental-strip-types scripts/program-messages.test.mjs",
     "test:monitor-ws": "node scripts/monitor-ws.test.mjs",
     "test:monitor-refresh": "node --experimental-strip-types scripts/monitor-refresh.test.mjs",
+    "test:task-header": "node --experimental-strip-types scripts/task-header-cache.test.mjs",
     "test:monitor-rank-sub": "node --experimental-strip-types scripts/monitor-rank-sub.test.mjs",
     "test:background-facts": "node --experimental-strip-types scripts/background-facts.test.mjs"
   },

@@ -1039,6 +1039,7 @@ async fn task_status_and_task_card_carry_effective_tools_and_recent_actions() {
 
     let response = host
         .dispatch(Call::TaskRead(service::TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))

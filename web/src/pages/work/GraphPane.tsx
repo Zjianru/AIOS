@@ -19,8 +19,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { useSystemReducedMotion } from '@/app/useSystemReducedMotion';
 import { go } from '@/app/navigate';
-import { taskRead } from '@/data/service';
-import type { TaskReadResponse } from '@/data/generated/TaskReadResponse';
+import { useTaskHeaderEntry } from '@/data/taskHeaderFacts';
 import { cn } from '@/lib/utils';
 import { LineProgress } from '@/components/LineProgress';
 import { useWorkStore } from './workStore';
@@ -154,23 +153,8 @@ function titleOf(graph: TaskGraph, id: string): string {
 
 function Detail({ graph, id, onClose }: { graph: TaskGraph; id: string; onClose: () => void }) {
   const node = graph.nodes.find((item) => item.task.id === id);
-  const [read, setRead] = useState<TaskReadResponse | null>(null);
-  const [error, setError] = useState('');
-  useEffect(() => {
-    let live = true;
-    setRead(null);
-    setError('');
-    void taskRead(id)
-      .then((response) => {
-        if (live) setRead(response);
-      })
-      .catch((reason: unknown) => {
-        if (live) setError(reason instanceof Error ? reason.message : String(reason));
-      });
-    return () => {
-      live = false;
-    };
-  }, [id]);
+  const entry = useTaskHeaderEntry(id);
+  const requirement = entry?.header?.requirement;
 
   if (!node) return null;
   const { task, tile } = node;
@@ -200,7 +184,7 @@ function Detail({ graph, id, onClose }: { graph: TaskGraph; id: string; onClose:
         <section>
           <h4 className="text-1 text-ink-3">要取得什么</h4>
           <p className="mt-0.5 leading-5 text-ink-2" data-detail="requirement">
-            {read ? read.task.requirement : error ? '读不到要求：' + error : '正在读…'}
+            {requirement ?? (entry?.error ? '读不到要求：' + entry.error : '正在读…')}
           </p>
         </section>
         <section>

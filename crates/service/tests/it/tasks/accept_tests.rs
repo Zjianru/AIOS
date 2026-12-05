@@ -1435,6 +1435,7 @@ async fn task_read_exposes_ledger_constraints_notes_and_history() {
     let response = fixture
         .host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))

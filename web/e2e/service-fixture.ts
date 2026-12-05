@@ -854,6 +854,7 @@ export async function startKernelFixture(
     options.taskResult === 'usageWait' ||
     options.taskResult === 'pretext' ||
     options.t029Restart !== undefined ||
+    options.t135TaskHeader ||
     options.t030 !== undefined ||
     options.t135TaskTurn !== undefined ||
     options.officeGen !== undefined ||

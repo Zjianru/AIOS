@@ -429,6 +429,11 @@ export async function taskRead(taskId: string, beforeSeq?: number) {
   });
 }
 
+/** task-read 的头部投影：同一个命令，只要头部，不传输事件页、统计和账本。 */
+export async function taskReadHeader(taskId: string) {
+  return post({ method: 'task-read', taskId, view: 'header' as const });
+}
+
 /** T058：读一份交付记录（只读；不挂 task-read，页面按需读一次）。 */
 export async function taskDelivery(
   taskId: string,

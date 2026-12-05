@@ -3,6 +3,7 @@ import type { ServiceEvent } from "./ServiceEvent";
 import type { SessionStats } from "./SessionStats";
 import type { TaskReadHeader } from "./TaskReadHeader";
 import type { TaskReadLedger } from "./TaskReadLedger";
+import type { TaskReadView } from "./TaskReadView";
 
 export type TaskReadResponse = { task: TaskReadHeader, events: Array<ServiceEvent>, lastSeq: number,
 /**
@@ -12,4 +13,8 @@ stats?: SessionStats | null,
 /**
  * T056.2：账本（约束、在用叙述条、历史）；旧任务为空数组，页面不显示。
  */
-ledger: TaskReadLedger, };
+ledger: TaskReadLedger,
+/**
+ * 这次回的投影；完整读没有这个字段（旧回包照旧）。
+ */
+view?: TaskReadView | null, };

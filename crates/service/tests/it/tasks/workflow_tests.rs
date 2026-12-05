@@ -1009,6 +1009,7 @@ async fn graph_propose_card_confirm_launches_first_subtask_only() {
     // task-read 读总任务：attempts 0、事件空（的空态）。
     let Response::TaskRead(read) = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: root.id.as_str().to_owned(),
             before_seq: None,
         }))

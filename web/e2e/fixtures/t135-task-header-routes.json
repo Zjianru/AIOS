@@ -1,0 +1,17 @@
+{
+  "routes": [
+    {
+      "contains": "Condense the conversation ABOVE",
+      "file": "t135-summary.jsonl"
+    },
+    {
+      "contains": "\"name\":\"task_accept\"",
+      "file": "t024-kind.jsonl"
+    },
+    {
+      "contains": "\"name\":\"task_report\"",
+      "file": "t135-thin-header.jsonl",
+      "paceMs": 600
+    }
+  ]
+}

@@ -617,3 +617,103 @@ async fn a_refused_summary_reports_the_real_cause_not_the_missing_resolver() {
         "总结失败也不建新 Attempt"
     );
 }
+
+async fn task_usage(fixture: &Fixture, task_id: &str, header: bool) -> service::TaskUsageView {
+    let response = fixture
+        .host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            view: header.then_some(service::TaskReadView::Header),
+            task_id: task_id.to_owned(),
+            before_seq: None,
+        }))
+        .await
+        .expect("task-read");
+    let Response::TaskRead(read) = response else {
+        panic!("task-read 响应");
+    };
+    read.task.usage.expect("任务带用量")
+}
+
+/// 任务结束后做的总结会把摘要请求的用量算进任务头；两种读形态同一份。
+/// 被拒的总结没有写用量，价格不动；不建新 Attempt、不改任务状态。
+#[tokio::test]
+async fn finished_task_summary_adds_its_usage_to_the_task_head() {
+    let fixture = Fixture::new().await;
+    let keyring = credentials::Keyring::open(
+        fixture.data().to_path_buf(),
+        Some(&fixture.data().join("identity.txt")),
+    )
+    .expect("keyring");
+    keyring
+        .save_connection(credentials::NewConnection {
+            id: "deepseek".to_owned(),
+            name: "DeepSeek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            endpoint: fixture._server.uri(),
+            api_key: "test-key".to_owned(),
+            preset: Some("deepseek".to_owned()),
+            models: None,
+            auth_header: None,
+        })
+        .expect("存连接");
+
+    let task = finished_task_with_lines(&fixture, &["这一句之后全部总结"]).await;
+    let attempts_before = attempt_count(&task);
+    let stage_before = tasks_store(fixture.data()).stage(&task.id).unwrap();
+    let before = task_usage(&fixture, task.id.as_str(), false).await;
+    assert!(
+        before.cost_cents.is_some(),
+        "测试起点要是已定价的请求：{before:?}"
+    );
+
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "这一句之后全部总结");
+    // 摘要请求报一份足量用量，让头部金额增量在「分」这一级看得见。
+    let summary = crate::common::text_sse("## 起点总结\n- 这一句之后压好了")
+        .replace("\"input_tokens\":50", "\"input_tokens\":1000000");
+    fixture.router.push_thin(summary);
+    rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    )
+    .await
+    .expect("结束了也能从这里起总结");
+
+    let after_full = task_usage(&fixture, task.id.as_str(), false).await;
+    let after_header = task_usage(&fixture, task.id.as_str(), true).await;
+    assert_eq!(after_full, after_header, "两种形态的头部用量一致");
+    assert!(
+        after_full.cost_cents.unwrap_or_default() > before.cost_cents.unwrap_or_default(),
+        "摘要用量要让价格非零增长：{before:?} -> {after_full:?}"
+    );
+    assert!(after_full.tokens > before.tokens);
+    let after_task = tasks_store(fixture.data()).task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        attempt_count(&after_task),
+        attempts_before,
+        "总结不建新 Attempt"
+    );
+    assert_eq!(
+        tasks_store(fixture.data()).stage(&task.id).unwrap(),
+        stage_before,
+        "任务状态不变"
+    );
+
+    // 被拒的总结在开始前就退：日志里没有新的摘要，价格不动。
+    let rejected = rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(9_999_999),
+    )
+    .await
+    .expect_err("找不到的序号要拒绝");
+    assert!(
+        rejected.to_string().contains("找不到这句"),
+        "拒绝原因要能读：{rejected}"
+    );
+    let after_reject = task_usage(&fixture, task.id.as_str(), false).await;
+    assert_eq!(after_reject, after_full, "没有写用量就不改价");
+}

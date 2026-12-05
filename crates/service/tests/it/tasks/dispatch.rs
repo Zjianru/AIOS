@@ -251,6 +251,7 @@ pub(super) async fn task_read_header(
     task_id: &tasks::TaskId,
 ) -> service::TaskReadHeader {
     let request = TaskReadRequest {
+        view: None,
         task_id: task_id.as_str().to_owned(),
         before_seq: None,
     };

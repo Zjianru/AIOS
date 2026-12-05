@@ -193,6 +193,11 @@ export function t030RouteFile(options: FixtureOptions): string | null {
   return 't030-routes-' + options.t030 + '.json';
 }
 
+/** 任务头部投影：写任务流程 + 结束后总结的摘要回放。 */
+export function t135TaskHeaderRouteFile(options: FixtureOptions): string | null {
+  return options.t135TaskHeader ? 't135-task-header-routes.json' : null;
+}
+
 /** T135.14b F3：Kind 派写任务；ThinAgent 先跑一条等信号的 bash，再读文件、交报告。 */
 export function t135TaskTurnRouteFile(options: FixtureOptions): string | null {
   if (!options.t135TaskTurn) return null;

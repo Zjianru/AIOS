@@ -156,6 +156,7 @@ async fn immediate_stop_reaps_setsid_descendants_of_a_background_job() {
         let response = fixture
             .host
             .dispatch(Call::TaskRead(TaskReadRequest {
+                view: None,
                 task_id: task.id.as_str().to_owned(),
                 before_seq: None,
             }))

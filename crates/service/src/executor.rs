@@ -35,7 +35,7 @@ use crate::protocol::{
     GateJudgeRequest, GateJudgeResponse, GateVerdictView, ServiceEvent, StopMode,
     TaskContinueRequest, TaskContinueResponse, TaskInterruptResponse, TaskReadHeader,
     TaskReadReport, TaskReadReportOrigin, TaskReadReportState, TaskReadRequest, TaskReadResponse,
-    TaskReadUsageWait, TaskSayRequest, TaskSayResponse, TaskStopResponse,
+    TaskReadUsageWait, TaskReadView, TaskSayRequest, TaskSayResponse, TaskStopResponse,
 };
 use crate::root::RootSessionOptions;
 use crate::session_host::ServiceHost;
@@ -69,6 +69,8 @@ mod missing_tool_policy_tests;
 mod program_gate_tests;
 #[cfg(test)]
 mod title_limit_tests;
+#[cfg(test)]
+mod usage_facts_tests;
 #[cfg(test)]
 mod usage_wait_tests;
 
@@ -1279,6 +1281,13 @@ impl TaskRuntime {
         request: TaskReadRequest,
     ) -> Result<TaskReadResponse, ServiceError> {
         let task = self.task(&request.task_id)?;
+        let header_only = request.view == Some(TaskReadView::Header);
+        if header_only && request.before_seq.is_some() {
+            return Err(ServiceError::TaskUnavailable(
+                "头部投影不翻页：beforeSeq 只在完整读里有意义；去掉 beforeSeq 或去掉 view"
+                    .to_owned(),
+            ));
+        }
         // 事件只从有会话的最近 Attempt 取；页头的报告/在跑/用版看真正的最近 Attempt
         // （没开成会话的缺项 Attempt 也要能把「待安排」和原因显示出来）。
         let latest_attempt = task.latest_attempt().cloned();
@@ -1295,66 +1304,79 @@ impl TaskRuntime {
                     .map_err(|error| {
                     ServiceError::TaskUnavailable(format!("任务对话打不开：{error}"))
                 })?;
-                let all = snapshot.events().to_vec();
-                let (selected, _) = page_events(&all, request.before_seq, 500, None, None);
-                let events: Vec<ServiceEvent> =
-                    selected.iter().map(|event| service_event(event)).collect();
-                let last_seq = all.last().map(|event| event.seq).unwrap_or(0);
-                (all, events, last_seq)
+                // 头部投影只取真实末序号；事件页和统计在这一形态不组装/不传输。
+                let last_seq = snapshot.events().last().map(|event| event.seq).unwrap_or(0);
+                if header_only {
+                    (Vec::new(), Vec::new(), last_seq)
+                } else {
+                    let all = snapshot.events().to_vec();
+                    let (selected, _) = page_events(&all, request.before_seq, 500, None, None);
+                    let events: Vec<ServiceEvent> =
+                        selected.iter().map(|event| service_event(event)).collect();
+                    (all, events, last_seq)
+                }
             }
             None => (Vec::new(), Vec::new(), 0),
         };
         // T051：统计由服务端算（和 Kind status 同一个 session_stats），用任务冻结的模型；
         // 对当前 Attempt 会话的全部事件算，不受分页影响。上下文窗口按冻结连接/模型查，
-        // 查不到给 0（页面照旧隐藏占比）。
-        let selection = session::ModelSelection {
-            connection: task.model.connection.clone(),
-            model: task.model.model.clone(),
-            effort_wanted: task.model.effort_wanted.clone(),
-        };
-        let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
-        let context_window = crate::session_select::model_context_window(
-            &self.data_dir,
-            self.options.identity.as_deref(),
-            &selection,
-            &self.model_settings,
-        )
-        .unwrap_or(0);
-        let resolution = self.model_settings.resolve_from_keyring(
-            &self.data_dir,
-            self.options.identity.as_deref(),
-            &selection.connection,
-            &selection.model,
-        );
-        let context_used = Self::context_used_of(&all);
-        let stats = match credentials::Keyring::open_read_only(
-            self.data_dir.clone(),
-            self.options.identity.as_deref(),
-        )
-        .ok()
-        {
-            Some(keyring) => {
-                let view = keyring.view();
-                let mut stats = crate::stats::session_stats(
-                    &all,
-                    &view.connections,
-                    &catalog,
-                    &selection,
-                    context_used,
-                    context_window,
-                );
-                stats.effort_actual =
-                    crate::stats::actual_effort_of(&resolution.reasoning, &selection.effort_wanted);
-                stats
-            }
-            None => crate::stats::SessionStats {
-                context_used,
-                context_window,
-                connection: selection.connection.clone(),
-                model: selection.model.clone(),
-                effort_wanted: selection.effort_wanted.clone(),
-                ..crate::stats::SessionStats::default()
-            },
+        // 查不到给 0（页面照旧隐藏占比）。头部投影不组装这份会话统计。
+        let stats = if header_only {
+            None
+        } else {
+            let selection = session::ModelSelection {
+                connection: task.model.connection.clone(),
+                model: task.model.model.clone(),
+                effort_wanted: task.model.effort_wanted.clone(),
+            };
+            let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+            let context_window = crate::session_select::model_context_window(
+                &self.data_dir,
+                self.options.identity.as_deref(),
+                &selection,
+                &self.model_settings,
+            )
+            .unwrap_or(0);
+            let resolution = self.model_settings.resolve_from_keyring(
+                &self.data_dir,
+                self.options.identity.as_deref(),
+                &selection.connection,
+                &selection.model,
+            );
+            let context_used = Self::context_used_of(&all);
+            Some(
+                match credentials::Keyring::open_read_only(
+                    self.data_dir.clone(),
+                    self.options.identity.as_deref(),
+                )
+                .ok()
+                {
+                    Some(keyring) => {
+                        let view = keyring.view();
+                        let mut stats = crate::stats::session_stats(
+                            &all,
+                            &view.connections,
+                            &catalog,
+                            &selection,
+                            context_used,
+                            context_window,
+                        );
+                        stats.effort_actual = crate::stats::actual_effort_of(
+                            &resolution.reasoning,
+                            &selection.effort_wanted,
+                        );
+                        stats
+                    }
+                    None => crate::stats::SessionStats {
+                        context_used,
+                        context_window,
+                        connection: selection.connection.clone(),
+                        model: selection.model.clone(),
+                        effort_wanted: selection.effort_wanted.clone(),
+                        ..crate::stats::SessionStats::default()
+                    },
+                },
+            )
         };
         let attempt_id = latest_attempt.as_ref().map(|attempt| attempt.id);
         let latest_report = attempt_id.and_then(|attempt_id| {
@@ -1525,46 +1547,51 @@ impl TaskRuntime {
                 )
             })
             .unwrap_or((false, None));
-        let ledger_view =
-            crate::ledger::ledger_for(&self.store, &task).map_err(ServiceError::TaskUnavailable)?;
-        let ledger = crate::protocol::TaskReadLedger {
-            constraints: ledger_view
-                .constraints
-                .iter()
-                .map(|constraint| crate::protocol::TaskReadLedgerConstraint {
-                    text: constraint.text.clone(),
-                    from: constraint.from.clone(),
-                })
-                .collect(),
-            notes: ledger_view
-                .rejected
-                .iter()
-                .chain(ledger_view.next.iter())
-                .map(|note| crate::protocol::TaskReadLedgerNote {
-                    id: note.id.clone(),
-                    kind: match note.kind {
-                        tasks::LedgerNoteKind::Rejected => "rejected".to_owned(),
-                        tasks::LedgerNoteKind::Next => "next".to_owned(),
-                    },
-                    text: note.text.clone(),
-                    attempt: note.attempt,
-                })
-                .collect(),
-            history: ledger_view
-                .history
-                .iter()
-                .map(|note| crate::protocol::TaskReadLedgerHistory {
-                    id: note.id.clone(),
-                    kind: match note.kind {
-                        tasks::LedgerNoteKind::Rejected => "rejected".to_owned(),
-                        tasks::LedgerNoteKind::Next => "next".to_owned(),
-                    },
-                    text: note.text.clone(),
-                    attempt: note.attempt,
-                    closed_at: note.closed_at,
-                    closed_why: note.closed_why.clone(),
-                })
-                .collect(),
+        // 头部投影不读账本：空形状表示「这次没请求」，不是「任务没有账本」。
+        let ledger = if header_only {
+            crate::protocol::TaskReadLedger::default()
+        } else {
+            let ledger_view = crate::ledger::ledger_for(&self.store, &task)
+                .map_err(ServiceError::TaskUnavailable)?;
+            crate::protocol::TaskReadLedger {
+                constraints: ledger_view
+                    .constraints
+                    .iter()
+                    .map(|constraint| crate::protocol::TaskReadLedgerConstraint {
+                        text: constraint.text.clone(),
+                        from: constraint.from.clone(),
+                    })
+                    .collect(),
+                notes: ledger_view
+                    .rejected
+                    .iter()
+                    .chain(ledger_view.next.iter())
+                    .map(|note| crate::protocol::TaskReadLedgerNote {
+                        id: note.id.clone(),
+                        kind: match note.kind {
+                            tasks::LedgerNoteKind::Rejected => "rejected".to_owned(),
+                            tasks::LedgerNoteKind::Next => "next".to_owned(),
+                        },
+                        text: note.text.clone(),
+                        attempt: note.attempt,
+                    })
+                    .collect(),
+                history: ledger_view
+                    .history
+                    .iter()
+                    .map(|note| crate::protocol::TaskReadLedgerHistory {
+                        id: note.id.clone(),
+                        kind: match note.kind {
+                            tasks::LedgerNoteKind::Rejected => "rejected".to_owned(),
+                            tasks::LedgerNoteKind::Next => "next".to_owned(),
+                        },
+                        text: note.text.clone(),
+                        attempt: note.attempt,
+                        closed_at: note.closed_at,
+                        closed_why: note.closed_why.clone(),
+                    })
+                    .collect(),
+            }
         };
         let guarding_gate = if task.is_gate() {
             None
@@ -1742,8 +1769,9 @@ impl TaskRuntime {
             },
             events: selected,
             last_seq,
-            stats: Some(stats),
+            stats,
             ledger,
+            view: request.view,
         })
     }
 
@@ -4919,20 +4947,38 @@ impl TaskRuntime {
                 applied: None,
             });
         }
+        // 总结会多写一次摘要请求的用量；记下写之前的日志末端，落盘后按这条事实
+        // 叫醒头部。恢复不写用量，不用这条。
+        let summarize = matches!(
+            request.action,
+            crate::protocol::RewindAction::SummarizeFrom
+                | crate::protocol::RewindAction::SummarizeUpTo
+        );
+        let (session_id, since_seq) = if summarize {
+            let events = self.attempt_session_events(&attempt)?;
+            let conversation = attempt.conversation.as_ref().expect("上面筛过");
+            let session_id = SessionId::parse(conversation.as_str()).map_err(|error| {
+                ServiceError::TaskUnavailable(format!("任务对话的会话 id 不合法：{error}"))
+            })?;
+            let since_seq = events.last().map(|event| event.seq).unwrap_or(0);
+            (Some(session_id), since_seq)
+        } else {
+            (None, 0)
+        };
         let host = self.open_rewind_host(&task, &attempt).await?;
         // 这个宿主只用来恢复/总结，不走 turn；两种总结都是摘要请求，和普通请求共用
         // 发送路径，要读本轮解析。开好就按任务连接/模型冻结一份（模型和档仍是任务
         // 冻结的选择，不恢复按目录猜），请求、运维日志和回执才用同一份。
         // 恢复不动模型，不必读设置。
-        if matches!(
-            request.action,
-            crate::protocol::RewindAction::SummarizeFrom
-                | crate::protocol::RewindAction::SummarizeUpTo
-        ) {
+        if summarize {
             host.agent().freeze_oneshot_resolution();
         }
         let response = host.rewind(request).await;
         host.shutdown().await;
+        // 被拒也要看一眼：摘要已经落盘、随后替换被拒时，用量事实已经变了。
+        if let Some(conversation) = session_id.as_ref() {
+            self.notify_usage_since(&task.id, conversation, since_seq);
+        }
         response
     }
 
@@ -5093,6 +5139,65 @@ impl TaskRuntime {
         drop(self.changed.send(task_id.as_str().to_owned()));
     }
 
+    /// 压缩摘要已落盘时让头部重读：只认这次压缩、且带用量的摘要事件。
+    /// 摘要失败（没有用量事件）不动已显示的价格。
+    fn notify_compaction_usage(
+        &self,
+        task_id: &TaskId,
+        conversation: &SessionId,
+        compaction_id: &str,
+    ) {
+        let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
+            return;
+        };
+        let persisted = store.events().iter().any(|event| {
+            matches!(
+                &event.kind,
+                session::EventKind::CompactionSummary {
+                    compaction_id: id,
+                    usage: Some(_),
+                    ..
+                } if id == compaction_id
+            )
+        });
+        if persisted {
+            self.notify_usage_changed(task_id);
+        }
+    }
+
+    /// 临时宿主的总结没有监视循环：看日志里 since_seq 之后是否真多了一份带用量的摘要。
+    fn notify_usage_since(&self, task_id: &TaskId, conversation: &SessionId, since_seq: u64) {
+        let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
+            return;
+        };
+        let persisted = store.events().iter().any(|event| {
+            event.seq > since_seq
+                && matches!(
+                    &event.kind,
+                    session::EventKind::CompactionSummary { usage: Some(_), .. }
+                )
+        });
+        if persisted {
+            self.notify_usage_changed(task_id);
+        }
+    }
+
+    /// 任务用量变了：叫醒这个任务；计入总任务汇总时再带上总任务的 id。
+    /// 只发受影响的任务，不广播整库。
+    fn notify_usage_changed(&self, task_id: &TaskId) {
+        self.notify_changed(task_id);
+        let Ok(Some(task)) = self.store.task(task_id) else {
+            return;
+        };
+        let Ok(all) = self.store.all_tasks() else {
+            return;
+        };
+        let root = crate::red_line::root_of(&task, &all);
+        if root.id != *task_id {
+            self.notify_changed(&root.id);
+        }
+    }
+
     fn monitor(
         self: &Arc<Self>,
         task_id: TaskId,
@@ -5116,8 +5221,11 @@ impl TaskRuntime {
                         runtime.finish_retained_if_idle(conversation.as_str());
                         crate::notify_test_waiters();
                     }
-                    Ok(AgentEvent::CompactionEnded { .. }) => {
+                    Ok(AgentEvent::CompactionEnded { compaction_id, .. }) => {
                         // 任务书+账本随压缩固定块在同一次 Replace 里重铺，不再单独 Steer。
+                        // 摘要用量已落盘的要让头部重读；历史替换被拒的那条也算，
+                        // 因为用量在替换之前就写进日志了。
+                        runtime.notify_compaction_usage(&task_id, &conversation, &compaction_id);
                         crate::notify_test_waiters();
                     }
                     Ok(_) => {

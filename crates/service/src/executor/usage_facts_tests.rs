@@ -1,0 +1,138 @@
+//! 压缩/总结的用量落盘后如何叫醒任务头部：只按持久事实，不凭回执。
+
+use super::*;
+use model::Usage;
+use session::{SessionStore, ShadowedRange};
+
+fn runtime() -> (tempfile::TempDir, Arc<TaskRuntime>) {
+    let directory = tempfile::tempdir().unwrap();
+    let options = RootSessionOptions {
+        projects: None,
+        data_dir: directory.path().to_path_buf(),
+        cwd: directory.path().to_path_buf(),
+        model: model::DeepSeekConfig {
+            provider: "deepseek".to_owned(),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            max_tokens: 2048,
+            context_window: model::DEFAULT_CONTEXT_WINDOW,
+            effort: model::Effort::new("high"),
+            tool_update: None,
+            supports_images: false,
+        },
+        config: agent::AgentConfig::default(),
+        credentials: None,
+        identity: None,
+        model_factory: None,
+        append_hook_factory: None,
+        keyring_changed: None,
+        actions: Arc::new(crate::actions::ActionRegistry::empty()),
+        exa_base_url: None,
+        web_listen: None,
+        task_runtime: None,
+    };
+    let runtime = TaskRuntime::new(
+        &options,
+        Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        Arc::new(Mutex::new(None)),
+        Weak::new(),
+        None,
+    )
+    .unwrap();
+    (directory, Arc::new(runtime))
+}
+
+fn draft(cwd: PathBuf) -> NewTask {
+    NewTask {
+        quote: None,
+        quote_source: None,
+        kind_note: None,
+        authorized: None,
+        project_id: None,
+        cwd_source: None,
+        title: "压缩用量".to_owned(),
+        requirement: "做".to_owned(),
+        dod: "做完".to_owned(),
+        cwd,
+        conversation: ConversationId::new("kind-usage-notice"),
+        model: ModelChoice {
+            connection: "deepseek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            effort_wanted: "high".to_owned(),
+        },
+        tools: Vec::new(),
+        flow: None,
+    }
+}
+
+fn summary(compaction_id: &str, usage: Option<Usage>) -> session::EventKind {
+    session::EventKind::CompactionSummary {
+        compaction_id: compaction_id.to_owned(),
+        source_command_id: None,
+        summary: vec![ContentBlock::text("摘要")],
+        raw_output: vec![ContentBlock::text("摘要")],
+        llm_stream_call: true,
+        shadowed_range: ShadowedRange { start: 0, end: 0 },
+        shadowed_seqs: Vec::new(),
+        shadowed_token_count: 0,
+        provider: "deepseek".to_owned(),
+        model: "deepseek-flash".to_owned(),
+        connection: None,
+        max_tokens: None,
+        usage,
+        context: None,
+    }
+}
+
+fn usage() -> Usage {
+    Usage {
+        input_tokens: Some(10),
+        output_tokens: Some(2),
+        reasoning_tokens: None,
+        cache_read_input_tokens: None,
+        cache_creation_input_tokens: None,
+    }
+}
+
+/// 带用量的摘要落盘才叫醒；没有用量的（失败/没写）不动已显示的价格。
+#[test]
+fn only_a_persisted_summary_with_usage_wakes_the_task() {
+    let (directory, runtime) = runtime();
+    let task = runtime
+        .store
+        .create_task(draft(directory.path().to_path_buf()), 1_800_000_000_000)
+        .expect("建任务");
+    let mut session = SessionStore::create(directory.path(), directory.path()).expect("建会话");
+    let session_id = session.id().clone();
+    session
+        .append(&[summary("compaction-ok", Some(usage()))])
+        .expect("写摘要");
+    let mut changed = runtime.subscribe_task_changed();
+
+    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-ok");
+    assert_eq!(
+        changed.try_recv().expect("摘要有用量，要叫醒"),
+        task.id.as_str()
+    );
+
+    session
+        .append(&[summary("compaction-failed", None)])
+        .expect("写失败摘要");
+    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-failed");
+    assert!(
+        changed.try_recv().is_err(),
+        "没有用量的摘要不改已显示的价格"
+    );
+
+    let last = session.events().last().expect("日志有事件").seq;
+    runtime.notify_usage_since(&task.id, &session_id, 0);
+    assert_eq!(
+        changed.try_recv().expect("since 之前有用量摘要"),
+        task.id.as_str()
+    );
+    runtime.notify_usage_since(&task.id, &session_id, last);
+    assert!(
+        changed.try_recv().is_err(),
+        "since 之后没有新用量摘要就不叫醒"
+    );
+}

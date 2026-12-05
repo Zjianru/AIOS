@@ -19,6 +19,7 @@ async fn task_read(fixture: &Fixture, task: &Task) -> service::TaskReadHeader {
     let response = fixture
         .host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))
