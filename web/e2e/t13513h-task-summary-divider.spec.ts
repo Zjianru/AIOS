@@ -317,40 +317,120 @@ async function extendTaskConversation(
   for (const line of lines) await sayToTask(request, fixture, taskId, line);
 }
 
-/** 这一批全部落进会话日志，且最后一句所在的轮已收尾、任务不在跑。 */
+interface TaskWireFrame {
+  type?: string;
+  taskId?: string;
+  event?: SessionEvent;
+}
+
+/**
+ * 等这一批续话真的收轮：订阅任务 WS，认最后一句所在轮的 turn/end。
+ *
+ * 任务没在跑时 /ws?task= 只发补齐/任务事实变化，不出 live 帧；收到 task-changed
+ * （新 Attempt 登记在跑后由服务端发出）就重开一条 lastSeq=0 的连接，已经落盘的
+ * 事件从 0 补齐、之后的事件走 live。完成信号只是这一轮结束的帧，不按固定间隔
+ * 重读文件或任务快照。
+ */
+async function waitForBatchTurnEnd(
+  page: Page,
+  taskId: string,
+  lastLine: string,
+): Promise<void> {
+  await page.evaluate(
+    async ({ taskId, lastLine }) => {
+      const textOf = (message: any): string => {
+        const blocks = message?.content;
+        if (!Array.isArray(blocks)) return '';
+        return blocks
+          .filter((block) => block?.type === 'text')
+          .map((block) => String(block.text ?? ''))
+          .join('');
+      };
+      await new Promise<void>((resolve, reject) => {
+        let socket: WebSocket | null = null;
+        let turn: number | null = null;
+        let lastSeq: number | null = null;
+        let done = false;
+        const timer = setTimeout(() => {
+          done = true;
+          socket?.close();
+          reject(new Error('等不到续话批次的收轮帧：' + lastLine));
+        }, 60_000);
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          socket?.close();
+          resolve();
+        };
+        const connect = () => {
+          socket?.close();
+          const ws = new WebSocket(
+            (location.protocol === 'https:' ? 'wss://' : 'ws://') +
+              location.host +
+              '/ws?task=' +
+              encodeURIComponent(taskId) +
+              '&lastSeq=0',
+          );
+          socket = ws;
+          ws.onmessage = (message) => {
+            if (done || socket !== ws) return;
+            let frame: TaskWireFrame;
+            try {
+              frame = JSON.parse(String(message.data)) as TaskWireFrame;
+            } catch {
+              return;
+            }
+            // 没在跑的任务连接只会收到任务事实变化：这一刻新 Attempt 已登记在跑，
+            // 重开一条才能接上 live；如果这一批已经跑完，补齐会带回整段日志。
+            if (frame.type === 'task-changed') {
+              if (turn === null) connect();
+              return;
+            }
+            if (frame.type !== 'event' || !frame.event) return;
+            const event = frame.event;
+            if (
+              event.type === 'user/message' &&
+              textOf(event.data?.message) === lastLine &&
+              typeof event.seq === 'number' &&
+              typeof event.data?.turn === 'number'
+            ) {
+              lastSeq = event.seq;
+              turn = event.data.turn;
+              return;
+            }
+            if (
+              event.type === 'turn/end' &&
+              turn !== null &&
+              lastSeq !== null &&
+              typeof event.seq === 'number' &&
+              event.seq > lastSeq &&
+              event.data?.turn === turn
+            ) {
+              finish();
+            }
+          };
+        };
+        connect();
+      });
+    },
+    { taskId, lastLine },
+  );
+}
+
+/** 收轮后再正式读一次任务页，核这一批每一句都写进了同一份会话。 */
 async function waitForBatchDelivered(
+  page: Page,
   request: APIRequestContext,
   fixture: KernelFixture,
   taskId: string,
   lines: string[],
 ): Promise<void> {
-  const file = await taskSessionPath(fixture);
-  await waitFor('续话批次全部落进会话日志并收轮', async () => {
-    const events = sessionEvents(await readFile(file, 'utf8'));
-    const seqOf = new Map<string, number>();
-    for (const event of events) {
-      if (event.type !== 'user/message' || typeof event.seq !== 'number') continue;
-      seqOf.set(textOfMessage(event.data?.message), event.seq);
-    }
-    if (!lines.every((line) => seqOf.has(line))) return null;
-    const lastSeq = seqOf.get(lines[lines.length - 1]) as number;
-    const last = events.find((event) => event.seq === lastSeq);
-    const turn = typeof last?.data?.turn === 'number' ? last.data.turn : null;
-    if (turn === null) return null;
-    return events.some(
-      (event) =>
-        event.type === 'turn/end' &&
-        typeof event.seq === 'number' &&
-        event.seq > lastSeq &&
-        event.data?.turn === turn,
-    )
-      ? true
-      : null;
-  });
-  await waitFor('续话批次所在轮收尾（任务不在跑）', async () => {
-    const header = await taskHeader(request, fixture, taskId);
-    return header.running ? null : header;
-  });
+  await waitForBatchTurnEnd(page, taskId, lines[lines.length - 1]);
+  const readback = await taskReadPage(request, fixture, taskId);
+  for (const line of lines) {
+    expect(pageHasUserLine(readback, line), '续话没写进任务会话：' + line).toBe(true);
+  }
 }
 
 async function waitSummaryEvent(
@@ -617,9 +697,9 @@ test('任务对话真实翻页：首屏缺目标，beforeSeq 取回更早页后�
     const firstBatch = Array.from({ length: 30 }, (_, index) => extraLine(index + 1));
     const secondBatch = Array.from({ length: 30 }, (_, index) => extraLine(index + 31));
     await extendTaskConversation(request, fixture, taskId, firstBatch);
-    await waitForBatchDelivered(request, fixture, taskId, firstBatch);
+    await waitForBatchDelivered(page, request, fixture, taskId, firstBatch);
     await extendTaskConversation(request, fixture, taskId, secondBatch);
-    await waitForBatchDelivered(request, fixture, taskId, secondBatch);
+    await waitForBatchDelivered(page, request, fixture, taskId, secondBatch);
 
     // 正式 task-read 证明首屏缺目标：>=50 条消息的一页里没有 A、B，也没有分隔。
     const firstPage = await taskReadPage(request, fixture, taskId);
