@@ -5,6 +5,7 @@
 //! background-models-update）；卡上带打开时的 expected，点卡时被页面改过的那一项
 //! 不写、其他项照写，回执写「已经变了」。后两个动作只读/只发一次测试请求。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -286,6 +287,189 @@ fn model_label(
     label
 }
 
+/// 一档思考在卡上的说法。
+fn thinking_text(thinking: Option<&Value>) -> String {
+    let Some(thinking) = thinking else {
+        return "没写思考".to_owned();
+    };
+    match thinking.get("type").and_then(Value::as_str) {
+        Some("disabled") => "不思考".to_owned(),
+        Some("enabled") => match thinking.get("budget_tokens").and_then(Value::as_u64) {
+            Some(budget) => format!("思考预算 {}", with_thousands(budget)),
+            None => "开思考".to_owned(),
+        },
+        _ => "开思考".to_owned(),
+    }
+}
+
+/// 一个字段值在差异里怎么写：标量直接写，长的截断；单个字段的对象/数组用紧凑写法。
+fn diff_value_text(value: &Value) -> String {
+    let text = match value {
+        Value::Null => "空值".to_owned(),
+        Value::Bool(true) => "true".to_owned(),
+        Value::Bool(false) => "false".to_owned(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    if text.chars().count() <= 48 {
+        return text;
+    }
+    let mut truncated: String = text.chars().take(48).collect();
+    truncated.push('…');
+    truncated
+}
+
+fn diff_value_or_missing(value: Option<&Value>) -> String {
+    value.map_or_else(|| "没写".to_owned(), diff_value_text)
+}
+
+/// 请求体按叶子拆成路径；数组按项拆，空对象/空数组也当一个值，
+/// 别让「加了个空对象」看不见，也别让数组里的敏感值整段上卡。
+fn collect_body_leaves<'a>(value: &'a Value, prefix: &str, out: &mut BTreeMap<String, &'a Value>) {
+    match value {
+        Value::Object(object) if !object.is_empty() => {
+            for (name, child) in object {
+                let path = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                collect_body_leaves(child, &path, out);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for (index, child) in items.iter().enumerate() {
+                let path = if prefix.is_empty() {
+                    index.to_string()
+                } else {
+                    format!("{prefix}.{index}")
+                };
+                collect_body_leaves(child, &path, out);
+            }
+        }
+        other => {
+            if !prefix.is_empty() {
+                out.insert(prefix.to_owned(), other);
+            }
+        }
+    }
+}
+
+/// 像密钥的字段名：卡上只写哪项变了，不回显值。
+fn sensitive_field(path: &str) -> bool {
+    let name = path.rsplit('.').next().unwrap_or(path).to_ascii_lowercase();
+    if matches!(name.as_str(), "key" | "token" | "password" | "secret") {
+        return true;
+    }
+    if name.ends_with("_key")
+        || name.ends_with("-key")
+        || name.ends_with("_token")
+        || name.ends_with("-token")
+    {
+        return true;
+    }
+    [
+        "apikey",
+        "api_key",
+        "api-key",
+        "authorization",
+        "auth_token",
+        "auth_key",
+        "secret",
+        "password",
+        "credential",
+        "cookie",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
+fn diff_field_line(path: &str, before: Option<&Value>, after: Option<&Value>) -> String {
+    if sensitive_field(path) {
+        return match (before, after) {
+            (Some(_), None) => format!("去掉请求字段 {path}"),
+            (None, Some(_)) => format!("加请求字段 {path}（值不显示）"),
+            _ => format!("请求字段 {path} 改了（值不显示）"),
+        };
+    }
+    format!(
+        "请求字段 {path}：{} → {}",
+        diff_value_or_missing(before),
+        diff_value_or_missing(after)
+    )
+}
+
+/// 改过的档只写真正变了的字段：哪个字段、旧值 → 新值；请求头只说哪项变了，不写值。
+fn variant_diff(before: &EffortVariant, after: &EffortVariant) -> String {
+    let mut parts = Vec::new();
+    let before_thinking = before.body.get("thinking");
+    let after_thinking = after.body.get("thinking");
+    // 两边都是对象时才合并成一句「思考」；一边不是对象就按叶子逐个写，免得漏掉。
+    let both_thinking_objects = matches!(
+        (before_thinking, after_thinking),
+        (Some(Value::Object(_)), Some(Value::Object(_)))
+    );
+    if both_thinking_objects {
+        let before_text = thinking_text(before_thinking);
+        let after_text = thinking_text(after_thinking);
+        if before_text != after_text {
+            parts.push(format!("思考：{before_text} → {after_text}"));
+        }
+    }
+    let before_effort = before.body.pointer("/output_config/effort");
+    let after_effort = after.body.pointer("/output_config/effort");
+    if before_effort != after_effort {
+        parts.push(format!(
+            "effort：{} → {}",
+            diff_value_or_missing(before_effort),
+            diff_value_or_missing(after_effort)
+        ));
+    }
+
+    let mut before_leaves = BTreeMap::new();
+    let mut after_leaves = BTreeMap::new();
+    collect_body_leaves(&before.body, "", &mut before_leaves);
+    collect_body_leaves(&after.body, "", &mut after_leaves);
+    if both_thinking_objects {
+        before_leaves.remove("thinking.type");
+        before_leaves.remove("thinking.budget_tokens");
+        after_leaves.remove("thinking.type");
+        after_leaves.remove("thinking.budget_tokens");
+    }
+    before_leaves.remove("output_config.effort");
+    after_leaves.remove("output_config.effort");
+    let mut paths: BTreeSet<&str> = before_leaves.keys().map(String::as_str).collect();
+    paths.extend(after_leaves.keys().map(String::as_str));
+    for path in paths {
+        let old = before_leaves.get(path);
+        let new = after_leaves.get(path);
+        if old == new {
+            continue;
+        }
+        parts.push(diff_field_line(path, old.copied(), new.copied()));
+    }
+
+    for (name, value) in &after.headers {
+        match before.headers.get(name) {
+            None => parts.push(format!("加请求头 {name}")),
+            Some(old) if old != value => parts.push(format!("请求头 {name} 改了")),
+            Some(_) => {}
+        }
+    }
+    for name in before.headers.keys() {
+        if !after.headers.contains_key(name) {
+            parts.push(format!("去掉请求头 {name}"));
+        }
+    }
+
+    if parts.is_empty() {
+        "请求字段或请求头有改动".to_owned()
+    } else {
+        parts.join("；")
+    }
+}
+
 /// 档位表前后变化里真正新增/改过的档，卡上写清那一档是什么。
 fn variant_facts(before: &Value, after: &Value) -> Vec<CardFact> {
     let before = variants(before);
@@ -300,7 +484,7 @@ fn variant_facts(before: &Value, after: &Value) -> Vec<CardFact> {
             Some(old) if old.body != variant.body || old.headers != variant.headers => {
                 facts.push(CardFact {
                     name: format!("改过的档 {}", variant.name),
-                    value: variant_text(variant),
+                    value: variant_diff(old, variant),
                 });
             }
             Some(_) => {}

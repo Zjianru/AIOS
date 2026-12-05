@@ -176,7 +176,7 @@ async fn model_settings_card_writes_only_after_click_and_adds_a_level() {
 }
 
 #[tokio::test]
-async fn model_settings_card_reports_custom_variant_without_raw_json() {
+async fn model_settings_card_reports_added_variant_field_without_raw_json() {
     let fixture = setup(
         "minimax-cn",
         "http://127.0.0.1:1",
@@ -198,7 +198,7 @@ async fn model_settings_card_reports_custom_variant_without_raw_json() {
                             "thinking": { "type": "enabled", "budget_tokens": 24000 },
                             "temperature": 0.5
                         },
-                        "headers": { "x-aios-variant": "high" }
+                        "headers": { "x-aios-variant": "secret-header" }
                     }]
                 }
             }),
@@ -207,13 +207,76 @@ async fn model_settings_card_reports_custom_variant_without_raw_json() {
         .expect("准备卡");
     let facts = action.describe(&prepared, &env).expect("卡事实");
     let high = fact(&facts, "改过的档 high");
-    assert!(high.contains("思考预算 24,000"), "{facts:?}");
-    assert!(high.contains("另有 1 个请求字段"), "{facts:?}");
-    assert!(high.contains("另加 1 个请求头"), "{facts:?}");
+    assert_eq!(
+        high, "请求字段 temperature：没写 → 0.5；加请求头 x-aios-variant",
+        "{facts:?}"
+    );
     assert!(
-        !high.contains('{') && !high.contains("temperature") && !high.contains("x-aios-variant"),
+        !high.contains('{') && !high.contains("secret-header"),
         "卡事实不写请求体/请求头原文：{facts:?}"
     );
+}
+
+/// 同名档、字段数不变、只改字段值时，卡要说清改的是哪个字段、旧值 → 新值；
+/// 请求头和像密钥的字段只说明哪项变了，不回显值。
+#[tokio::test]
+async fn model_settings_card_says_which_field_changed_in_a_same_named_variant() {
+    let mut model = row("MiniMax-M3.1-Flash");
+    model.reasoning_kind = Some("effort".to_owned());
+    model.efforts = Some(vec!["low".to_owned(), "high".to_owned()]);
+    model.effort_table = Some(vec![credentials::ModelEffortVariant {
+        name: "high".to_owned(),
+        body: json!({
+            "thinking": { "type": "enabled", "budget_tokens": 24000 },
+            "temperature": 0.2,
+            "api_key": "sk-old-secret"
+        }),
+        headers: [("x-aios-variant".to_owned(), "old-header-secret".to_owned())]
+            .into_iter()
+            .collect(),
+    }]);
+    let fixture = setup("minimax-cn", "http://127.0.0.1:1", vec![model]).await;
+    let action = action(&fixture, "model_settings_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "changes": {
+                    "effortTable": [{
+                        "name": "high",
+                        "body": {
+                            "thinking": { "type": "enabled", "budget_tokens": 10000 },
+                            "temperature": 0.8,
+                            "api_key": "sk-new-secret"
+                        },
+                        "headers": { "x-aios-variant": "new-header-secret" }
+                    }]
+                }
+            }),
+            &env,
+        )
+        .expect("准备卡");
+    let facts = action.describe(&prepared, &env).expect("卡事实");
+    let changed = fact(&facts, "改过的档 high");
+    assert!(
+        changed.contains("思考：思考预算 24,000 → 思考预算 10,000"),
+        "{facts:?}"
+    );
+    assert!(changed.contains("temperature：0.2 → 0.8"), "{facts:?}");
+    assert!(changed.contains("api_key 改了（值不显示）"), "{facts:?}");
+    assert!(changed.contains("请求头 x-aios-variant 改了"), "{facts:?}");
+    for secret in [
+        "sk-old-secret",
+        "sk-new-secret",
+        "old-header-secret",
+        "new-header-secret",
+    ] {
+        assert!(!changed.contains(secret), "敏感值不回显：{facts:?}");
+    }
+    assert!(!changed.contains('{'), "不把请求体原文搬上卡：{facts:?}");
 }
 
 #[tokio::test]
