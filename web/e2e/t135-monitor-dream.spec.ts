@@ -111,44 +111,8 @@ test('监控消耗：KPI/每日柱/环/模型排行/做梦卡都有做梦，金�
     await expect(dreamCard).toBeVisible();
     await expect(dreamCard.locator('[data-kind="dream-card-cost"]')).toHaveText(formatUsd(dreamCost));
 
-    // 故意把读面的做梦金额改成 9.99：页面显示读面值，不自己按 0.15 重算。
-    await page.route('**/api', async (route) => {
-      let call: { method?: string } = {};
-      try {
-        call = JSON.parse(route.request().postData() ?? '{}') as typeof call;
-      } catch {
-        call = {};
-      }
-      if (call.method !== 'monitor-snapshot') {
-        await route.continue();
-        return;
-      }
-      const response = await route.fetch();
-      const json = (await response.json()) as Snapshot;
-      for (const day of json.days) {
-        for (const group of day.groups) {
-          if (group.isDream) group.costUsd = 9.99;
-        }
-      }
-      for (const row of json.models) {
-        if (row.isDream) row.costUsd = 9.99;
-      }
-      if (json.rings) json.rings.costUsd = 9.99;
-      if (json.personalRings) json.personalRings.costUsd = 9.99;
-      for (const project of json.projectRings ?? []) project.rings.costUsd = 9.99;
-      await route.fulfill({ response, json });
-    });
-    await page.reload();
-    await expect(page.locator('[data-tab="cost"]')).toBeVisible({ timeout: 30_000 });
-    const fakeDream = formatUsd(9.99);
-    await expect(
-      page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '花费' }),
-    ).toContainText('· 做梦 ' + fakeDream);
-    await expect(page.locator('[data-kind="dream-card"]').locator('[data-kind="dream-card-cost"]')).toHaveText(fakeDream);
-    await expect(
-      page.locator('[data-kind="rank-row"]').filter({ hasText: '做梦' }),
-    ).toContainText(fakeDream);
-    await expect(page.locator('[data-tab="cost"]')).not.toContainText(formatUsd(dreamCost));
+    // 把读面金额换成 9.99 的哨兵反例在 web/seam/frontend-seams.spec.ts（前端接缝）；
+    // 这里只读真快照，页面不按单价自己重算（断言上面就是读面的同一数）。
 
     // 点进记忆页。
     await page.locator('[data-kind="dream-card"]').click();

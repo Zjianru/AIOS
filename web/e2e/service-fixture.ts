@@ -248,6 +248,16 @@ export async function startKernelFixture(
   if (options.t135DreamSeed) {
     seedT135Dream(dataDir, { latestFailed: options.t135DreamSeed === 'latest-failed' });
   }
+  if (options.realCatalog) {
+    // 真实目录截取直接当缓存用：mtime 是现在，服务按 cache 读，不再拉网络。
+    const capture = path.join(
+      FIXTURE_DIR,
+      '../../..',
+      'crates/model/tests/test_data/models.dev-20261204.json',
+    );
+    await mkdir(path.join(dataDir, 'catalog'), { recursive: true });
+    await copyFile(capture, path.join(dataDir, 'catalog', 'models-dev.json'));
+  }
   if (options.skillStore) {
     // 能力页：data-dir/skills 下一个真技能；服务第一次读时登记（不预置 sqlite）。
     const skill = path.join(dataDir, 'skills', 'demo');
@@ -833,6 +843,7 @@ export async function startKernelFixture(
     options.taskResult === 'pretext' ||
     options.t029Restart !== undefined ||
     options.t030 !== undefined ||
+    options.t135TaskTurn !== undefined ||
     options.officeGen !== undefined ||
     options.t054 === 'oldCard' ||
     options.t054 === 'update' ||
@@ -883,7 +894,7 @@ export async function startKernelFixture(
     if (seed.status !== 0) throw new Error('seed keyring failed: ' + String(seed.stderr));
   }
   // T013.5 修复：写任务要有 bash 才能产生「运行命令」步骤；任务创建时冻结这份设置。
-  if (options.t013ProcessTask) {
+  if (options.t013ProcessTask || options.t135TaskTurn) {
     await writeFile(
       path.join(dataDir, 'settings.json'),
       JSON.stringify({ exec: { bash: true } }),

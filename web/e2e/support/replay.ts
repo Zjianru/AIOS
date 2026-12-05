@@ -13,6 +13,7 @@ import {
   t073RouteFile,
   t078RouteFile,
   t030RouteFile,
+  t135TaskTurnRouteFile,
   t132RouteFile,
   t132OutsideRouteFile,
   officeGenRouteFile,
@@ -54,6 +55,7 @@ export function startReplay(
         t078RouteFile(options) ??
         t132OutsideRouteFile(options) ??
         t132RouteFile(options) ??
+        t135TaskTurnRouteFile(options) ??
         t030RouteFile(options) ??
         officeGenRouteFile(options) ??
         restartRouteFile(options) ??

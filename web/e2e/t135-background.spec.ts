@@ -145,10 +145,10 @@ test('后台用的模型：压缩默认跟对话、指定当场存、缓存句�
     await waitBackground(fixture, request, 'compaction', (choice) =>
       choice.mode === 'model' && choice.model === 'deepseek-v4-pro');
     const effortSelect = compactAgain.locator('[data-settings="background-effort"]');
-    if (await effortSelect.count()) {
-      const options = await effortSelect.locator('option').allTextContents();
-      await effortSelect.selectOption(options.includes('high') ? 'high' : options[0]);
-    }
+    // 档下拉的选项来自读面；等读面把 v4-pro 的档表送到页面再选，避免拿旧选项。
+    await expect(effortSelect.locator('option[value="high"]')).toHaveCount(1, { timeout: 20_000 });
+    await effortSelect.selectOption('high');
+    await expect(effortSelect).toHaveValue('high');
     await waitBackground(fixture, request, 'compaction', (choice) =>
       choice.mode === 'model' && choice.model === 'deepseek-v4-pro' && choice.effort === 'high');
     await expect(compactAgain.locator('[data-settings="background-cache-note"]')).toContainText('这次用不上对话缓存');
@@ -336,6 +336,7 @@ test('真内核：压缩指定模型下一次压缩就用它；看图改档/上�
     const visionRequest = await fixture.lastRequest();
     expect(visionRequest?.max_tokens).toBe(4096);
     expect(visionRequest?.thinking).toMatchObject({ type: 'enabled' });
+    expect(visionRequest?.output_config).toMatchObject({ effort: 'high' });
 
     // 再发一条：真内核先压缩再发；压缩请求用指定的模型。
     await page.goto(urlOf(fixture, '#kind'));
@@ -363,12 +364,13 @@ test('真内核：压缩指定模型下一次压缩就用它；看图改档/上�
     const compaction = bodies.find((body) => JSON.stringify(body).includes('compaction engine'));
     expect(compaction, '压缩请求要发到假厂商').toBeTruthy();
     expect(compaction?.model).toBe('deepseek-v4-pro');
+    expect(compaction?.output_config).toMatchObject({ effort: 'high' });
   } finally {
     await fixture.close();
   }
 });
 
-test('看图：默认 low/1024，填 1024 仍算缺省，不思考不带档，读面缺就显示空状态', async ({ page, request }) => {
+test('看图：默认 low/1024，填 1024 仍算缺省，不思考不带档', async ({ page, request }) => {
   test.setTimeout(180_000);
   const fixture = await startKernelFixture();
   try {
@@ -426,34 +428,7 @@ test('看图：默认 low/1024，填 1024 仍算缺省，不思考不带档，�
       .poll(async () => (await settingsOf(fixture, request)).visionModels?.[0]?.maxTokensSource ?? null)
       .toBe('default');
 
-    // 读面里没有这个模型的取值：显示空状态，不自己拼档。
-    await page.route('**/api', async (route) => {
-      let call: { method?: string } = {};
-      try {
-        call = JSON.parse(route.request().postData() ?? '{}') as typeof call;
-      } catch {
-        call = {};
-      }
-      if (call.method !== 'model-settings') {
-        await route.continue();
-        return;
-      }
-      const response = await route.fetch();
-      const json = (await response.json()) as {
-        resolvedModels?: { connection: string; model: string }[];
-        visionModels?: { connection: string; model: string }[];
-      };
-      json.resolvedModels = (json.resolvedModels ?? []).filter(
-        (row) => !(row.connection === 'deepseek' && row.model === 'deepseek-flash'),
-      );
-      await route.fulfill({ response, json });
-    });
-    await page.reload();
-    await expect(page.locator('[data-settings="model"]')).toBeVisible({ timeout: 30_000 });
-    const emptyRow = page.locator('[data-settings="vision"] [data-kind="vision-model"]').first();
-    await expect(emptyRow.locator('[data-kind="vision-no-value"]')).toContainText('这一轮还没有取值');
-    await expect(emptyRow.locator('[data-kind="vision-effort"]')).toHaveCount(0);
-    await expect(emptyRow.locator('[data-kind="vision-max-tokens"]')).toHaveCount(0);
+    // 读面缺该模型取值时的空状态反例在 web/seam/t135-frontend-seams.spec.ts（前端接缝）。
   } finally {
     await fixture.close();
   }
