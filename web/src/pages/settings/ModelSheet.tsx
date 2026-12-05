@@ -634,9 +634,9 @@ function ModelFields({
         <div className="grid grid-cols-4 gap-1.5" data-settings="price">
           {[
             ['priceInput', '输入'],
-            ['priceOutput', '输出'],
             ['priceCacheRead', '缓存读'],
             ['priceCacheWrite', '缓存写'],
+            ['priceOutput', '输出'],
           ].map(([field, label]) => {
             const key = field as DraftField;
             const value = (draft[key] as number | null | undefined) ?? (
