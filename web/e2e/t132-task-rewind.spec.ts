@@ -74,7 +74,8 @@ async function taskHeader(
 
 async function doubleEsc(page: Page): Promise<void> {
   await page.keyboard.press('Escape');
-  await page.waitForTimeout(120);
+  // 第一下先让页面处理完（提示出现），再按第二下；不再数固定 120ms。
+  await expect(page.locator('[data-kind="task-esc-hint"]')).toBeVisible({ timeout: 5_000 });
   await page.keyboard.press('Escape');
   await expect(menu(page)).toBeVisible({ timeout: 10_000 });
   await expect(menu(page)).toHaveAttribute('data-phase', 'list');
