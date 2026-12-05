@@ -145,7 +145,9 @@ test('后台用的模型：压缩默认跟对话、指定当场存、缓存句�
     await waitBackground(fixture, request, 'compaction', (choice) =>
       choice.mode === 'model' && choice.model === 'deepseek-v4-pro');
     const effortSelect = compactAgain.locator('[data-settings="background-effort"]');
-    // 档下拉的选项来自读面；等读面把 v4-pro 的档表送到页面再选，避免拿旧选项。
+    // 档下拉的改动按页面当下认的模型发：页面还没应用 v4-pro 这份读面就改档，
+    // 旧模型会被写回去。等缓存句出现（只有指定了别的模型才带）再改档。
+    await expect(compactAgain.locator('[data-settings="background-cache-note"]')).toContainText('这次用不上对话缓存');
     await expect(effortSelect.locator('option[value="high"]')).toHaveCount(1, { timeout: 20_000 });
     await effortSelect.selectOption('high');
     await expect(effortSelect).toHaveValue('high');
