@@ -2,7 +2,8 @@
  * 每任务头部事实的共享读者。
  *
  * 页面按 id 取同一份头部（用量等字段从这里选），完整 task-read 的头部也
- * 先 begin 再 commit 进来。根 WS 的 task-changed（同 id）和 ready 会让在途旧读作废后重取；
+ * 先 begin 再 commit 进来。同 id 的 task-changed 只在这里失效并取头部投影，
+ * 页面不再为同一变化另发完整读；断线重连的 ready 才让在途旧读作废后重取。
  * 换范围/卸载只释放订阅，不把别的任务的回包写进来。读失败保留上一份事实，
  * 不把金额写成 0，也不设定时重试。
  */
@@ -10,7 +11,6 @@ import { useEffect } from 'react';
 import { create } from 'zustand';
 
 import type { TaskReadHeader } from './generated/TaskReadHeader';
-import type { TaskUsageView } from './generated/TaskUsageView';
 import { subscribeRootFrames } from './liveRoot';
 import { taskReadHeader } from './service';
 import {
@@ -66,8 +66,17 @@ let stopWatching: (() => void) | null = null;
 
 function watch(): void {
   if (stopWatching) return;
-  stopWatching = subscribeRootFrames((frame) => {
+  stopWatching = subscribeRootFrames((frame, meta) => {
     if (frame.type === 'ready') {
+      // 首次连上不是「断线期间错过了变化」：挂载时的读自己负责这一份头部，
+      // 这里再补一次会让对话页首屏多一个窄读。只有读失败过、还没有头部的那条顺手重试。
+      if (meta.connection <= 1) {
+        for (const taskId of retained.keys()) {
+          const entry = cache.get(taskId);
+          if (entry && !entry.loading && entry.header === null) void cache.refresh(taskId);
+        }
+        return;
+      }
       // 重连时服务不重放断线期间的 task-changed：每个还在看的任务都作废后重取。
       for (const taskId of retained.keys()) {
         cache.invalidate(taskId);
@@ -76,16 +85,18 @@ function watch(): void {
       return;
     }
     if (frame.type !== 'task-changed' || !retained.has(frame.taskId)) return;
+    // 同 id 的变化统一在这里失效后取头部投影；页面不再各自发完整读。
     cache.invalidate(frame.taskId);
     void cache.refresh(frame.taskId);
   });
 }
 
-function retain(taskId: string): () => void {
+function retain(taskId: string, initialRead: boolean): () => void {
   retained.set(taskId, (retained.get(taskId) ?? 0) + 1);
   watch();
   // 挂上就取一份：卸载期间可能错过了通知，不能拿旧回包当现状；同代会合并。
-  void cache.refresh(taskId);
+  // 页面自己马上会发完整 task-read 并用它交头部时传 false：一次挂载只取一次。
+  if (initialRead) void cache.refresh(taskId);
   let released = false;
   return () => {
     if (released) return;
@@ -105,34 +116,37 @@ function retain(taskId: string): () => void {
   };
 }
 
-function useRetained(taskId: string | null): void {
-  useEffect(() => {
-    if (!taskId) return;
-    return retain(taskId);
-  }, [taskId]);
+export interface TaskHeaderReadOptions {
+  /**
+   * 挂上时是否先取一份窄读（默认 true）。页面随后会发完整 task-read 并用它交头部时传 false：
+   * 一次挂载只为同一份事实取一次，不让窄读和完整读各来一路。
+   */
+  initialRead?: boolean;
 }
 
-/** 只看头部字段：挂上就订阅；没有事实才主动取一份。 */
-export function useTaskHeader(taskId: string | null): TaskReadHeader | null {
-  useRetained(taskId);
+function useRetained(taskId: string | null, initialRead: boolean): void {
+  useEffect(() => {
+    if (!taskId) return;
+    return retain(taskId, initialRead);
+  }, [taskId, initialRead]);
+}
+
+/** 整份头部：挂上就订阅；同 id 的 task-changed/重连 ready 由共享读者失效补读。 */
+export function useTaskHeader(
+  taskId: string | null,
+  options?: TaskHeaderReadOptions,
+): TaskReadHeader | null {
+  useRetained(taskId, options?.initialRead ?? true);
   return useTaskHeaderStore((state) =>
     taskId ? (state.entries[taskId]?.header ?? null) : null,
   );
 }
 
 /** 和 useTaskHeader 同一份事实，但带读失败/在途状态（只有错误态要用）。 */
-export function useTaskHeaderEntry(taskId: string | null): TaskHeaderEntry | undefined {
-  useRetained(taskId);
+export function useTaskHeaderEntry(
+  taskId: string | null,
+  options?: TaskHeaderReadOptions,
+): TaskHeaderEntry | undefined {
+  useRetained(taskId, options?.initialRead ?? true);
   return useTaskHeaderStore((state) => (taskId ? state.entries[taskId] : undefined));
-}
-
-/**
- * 只选用量；页面展示共享事实就要跟着它的失效走，否则同 id 的 task-changed
- * 或 ready 之后金额不动。读失败或没有用量时返回 undefined，由页面画缺省，不变成 0。
- */
-export function useTaskHeaderUsage(taskId: string | null): TaskUsageView | undefined {
-  useRetained(taskId);
-  return useTaskHeaderStore((state) =>
-    taskId ? (state.entries[taskId]?.header?.usage ?? undefined) : undefined,
-  );
 }

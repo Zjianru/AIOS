@@ -51,7 +51,7 @@ type ReadResponse = {
   };
   events: { seq: number; type: string; data?: { message?: { content?: { text?: string }[] } } }[];
   lastSeq: number;
-  stats?: unknown;
+  stats?: { costUsd?: number | null; unpriced: boolean } | null;
   ledger: { constraints: unknown[]; notes: unknown[]; history: unknown[] };
   view?: string | null;
 };
@@ -106,8 +106,13 @@ const PROBE = () => {
   const state = {
     sockets: [] as { url: string; socket: WebSocket }[],
     events: [] as { kind: 'created' | 'open' | 'close'; at: number; code?: number }[],
-    frames: [] as { type: string | null; at: number }[],
-    reads: [] as { view: string | null; costCents: number | null; tokens: number | null; at: number }[],
+    frames: [] as { type: string | null; taskId: string | null; at: number }[],
+    /** 任务 WS（/ws?task=）收到的帧；它会收到整库任务 id 的 changed。 */
+    taskFrames: [] as { type: string | null; taskId: string | null; at: number }[],
+    /** 页面发起的 task-read（请求级）。 */
+    requests: [] as ReadFact[],
+    /** 页面自己的 json() 解析完的 task-read（消费级；回包原样，不 clone、不代解析）。 */
+    parsed: [] as ReadFact[],
     inFlight: 0,
     blockRoot: false,
   };
@@ -152,12 +157,15 @@ const PROBE = () => {
         );
         this.addEventListener('message', (event) => {
           let type: string | null = null;
+          let taskId: string | null = null;
           try {
-            type = String((JSON.parse(String(event.data)) as { type?: unknown }).type ?? '');
+            const frame = JSON.parse(String(event.data)) as { type?: unknown; taskId?: unknown };
+            type = typeof frame.type === 'string' ? frame.type : null;
+            taskId = typeof frame.taskId === 'string' ? frame.taskId : null;
           } catch {
             type = null;
           }
-          state.frames.push({ type, at: now() });
+          state.frames.push({ type, taskId, at: now() });
         });
         if (state.blockRoot) {
           queueMicrotask(() => {
@@ -169,53 +177,82 @@ const PROBE = () => {
           });
         }
       }
+      if (target.includes('task=')) {
+        this.addEventListener('message', (event) => {
+          let type: string | null = null;
+          let taskId: string | null = null;
+          try {
+            const frame = JSON.parse(String(event.data)) as { type?: unknown; taskId?: unknown };
+            type = typeof frame.type === 'string' ? frame.type : null;
+            taskId = typeof frame.taskId === 'string' ? frame.taskId : null;
+          } catch {
+            type = null;
+          }
+          state.taskFrames.push({ type, taskId, at: now() });
+        });
+      }
     }
   };
   const originalFetch = window.fetch;
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-    let isTaskRead = false;
+    let body: { method?: unknown; taskId?: unknown; view?: unknown } | null = null;
     try {
-      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
-      isTaskRead = (body as { method?: unknown } | null)?.method === 'task-read';
+      body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
     } catch {
-      isTaskRead = false;
+      body = null;
     }
-    if (isTaskRead) state.inFlight += 1;
+    if (body?.method !== 'task-read') return originalFetch.call(window, input, init);
+    const taskId = typeof body.taskId === 'string' ? body.taskId : null;
+    const requestView = typeof body.view === 'string' ? body.view : null;
+    state.inFlight += 1;
+    state.requests.push({ taskId, view: requestView, costCents: null, tokens: null, at: now() });
     try {
       const response = await originalFetch.call(window, input, init);
-      if (isTaskRead) {
-        const copy = response.clone();
-        void copy
-          .json()
-          .then((data: unknown) => {
-            const read = data as {
-              view?: string | null;
-              task?: { usage?: { costCents?: number | null; tokens?: number } | null };
-            };
-            state.reads.push({
-              view: read.view ?? null,
-              costCents: read.task?.usage?.costCents ?? null,
-              tokens: read.task?.usage?.tokens ?? null,
-              at: now(),
-            });
-          })
-          .catch(() => {
-            // 不是 JSON 就不记；不影响页面自己的读。
-          });
-      }
+      // .15c 的观察法：包生产响应的 json()，页面代码自己解析时才记一笔。
+      // 不 clone、不替页面解析；回包内容和送达都不动。
+      const pageJson = response.json.bind(response);
+      response.json = async () => {
+        const value = await pageJson();
+        const read = value as {
+          view?: string | null;
+          task?: { usage?: { costCents?: number | null; tokens?: number } | null };
+        };
+        state.parsed.push({
+          taskId,
+          view: read.view ?? requestView,
+          costCents: read.task?.usage?.costCents ?? null,
+          tokens: read.task?.usage?.tokens ?? null,
+          at: now(),
+        });
+        return value;
+      };
       return response;
     } finally {
-      if (isTaskRead) state.inFlight -= 1;
+      state.inFlight -= 1;
     }
   };
 };
+
+type ReadFact = {
+  taskId: string | null;
+  view: string | null;
+  costCents: number | null;
+  tokens: number | null;
+  at: number;
+};
+
+type FrameFact = { type: string | null; taskId: string | null; at: number };
 
 type ProbeSnapshot = {
   rootOpen: number;
   rootCreated: number;
   events: { kind: 'created' | 'open' | 'close'; at: number; code?: number }[];
-  frames: { type: string | null; at: number }[];
-  reads: { view: string | null; costCents: number | null; tokens: number | null; at: number }[];
+  /** 根 WS 的帧（liveRoot 的共享头部读者吃这一路）。 */
+  frames: FrameFact[];
+  /** 任务 WS 的帧（changed 是整库广播，不按任务筛）。 */
+  taskFrames: FrameFact[];
+  requests: ReadFact[];
+  parsed: ReadFact[];
   inFlight: number;
 };
 
@@ -226,8 +263,10 @@ async function probeSnapshot(page: Page): Promise<ProbeSnapshot> {
         __aiosProbe: {
           sockets: { url: string; socket: WebSocket }[];
           events: { kind: 'created' | 'open' | 'close'; at: number; code?: number }[];
-          frames: { type: string | null; at: number }[];
-          reads: { view: string | null; costCents: number | null; tokens: number | null; at: number }[];
+          frames: { type: string | null; taskId: string | null; at: number }[];
+          taskFrames: { type: string | null; taskId: string | null; at: number }[];
+          requests: { taskId: string | null; view: string | null; costCents: number | null; tokens: number | null; at: number }[];
+          parsed: { taskId: string | null; view: string | null; costCents: number | null; tokens: number | null; at: number }[];
           inFlight: number;
         };
       }
@@ -240,7 +279,9 @@ async function probeSnapshot(page: Page): Promise<ProbeSnapshot> {
       rootCreated: roots.length,
       events: state.events,
       frames: state.frames,
-      reads: state.reads,
+      taskFrames: state.taskFrames,
+      requests: state.requests,
+      parsed: state.parsed,
       inFlight: state.inFlight,
     };
   });
@@ -663,7 +704,7 @@ test('任务头部投影：只断该浏览器根 WS，另一入口再写，重�
     // 放行重连：等实际 open 和 ready，不按固定时间赌。
     const releaseMark = (await probeSnapshot(page)).events.length;
     const releaseFrameMark = (await probeSnapshot(page)).frames.length;
-    const releaseReadMark = (await probeSnapshot(page)).reads.length;
+    const releaseReadMark = (await probeSnapshot(page)).parsed.length;
     await page.evaluate(() => {
       (window as unknown as { __aiosProbe: { blockRoot: boolean } }).__aiosProbe.blockRoot = false;
     });
@@ -689,7 +730,7 @@ test('任务头部投影：只断该浏览器根 WS，另一入口再写，重�
     await expect
       .poll(
         async () =>
-          (await probeSnapshot(page)).reads.slice(releaseReadMark).filter(
+          (await probeSnapshot(page)).parsed.slice(releaseReadMark).filter(
             (read) => read.view === 'header' && read.costCents === exact.afterCents,
           ).length,
         { timeout: 30_000 },
@@ -717,7 +758,7 @@ test('任务头部投影：只断该浏览器根 WS，另一入口再写，重�
   }
 });
 
-test('任务头部投影：旧完整包晚到，不能把新投影的金额盖回去', async ({ page, request }) => {
+test('任务头部投影：旧完整包晚到且页面解析后，金额仍是新投影（生产 json() 观察）', async ({ page, request }) => {
   test.setTimeout(180_000);
   const fixture = await startKernelFixture({ t135TaskHeader: true });
   try {
@@ -737,10 +778,14 @@ test('任务头部投影：旧完整包晚到，不能把新投影的金额盖�
     await expect(usage).toContainText(beforeUsageText, { timeout: 30_000 });
     // 挂载时的完整读和投影都落地，之后扣住的才是写前旧包。
     await expect.poll(async () => (await probeSnapshot(page)).inFlight, { timeout: 20_000 }).toBe(0);
-    await page.evaluate(() => {
-      const state = (window as unknown as { __aiosProbe: { reads: unknown[] } }).__aiosProbe;
-      state.reads = [];
-    });
+    // 首屏这次挂载只为这一页取一次：完整读自带头部，不再另发一条窄读。
+    const mounted = await probeSnapshot(page);
+    const mountReads = mounted.requests.filter((read) => read.taskId === taskId);
+    expect(mountReads.map((read) => read.view), '首屏只发一次完整读，不另发窄读').toEqual([null]);
+    expect(
+      mounted.parsed.filter((read) => read.taskId === taskId).length,
+      '这条完整读由页面自己的 json() 解析',
+    ).toBeGreaterThan(0);
 
     let held = 0;
     let releaseHeld: (() => void) | null = null;
@@ -784,14 +829,26 @@ test('任务头部投影：旧完整包晚到，不能把新投影的金额盖�
       await route.continue();
     });
     armed = true;
-    // 断任务 WS 会触发页面自己的完整 task-read；不碰根 WS，后面的 task-changed 还能进来。
-    await page.evaluate(() => {
-      (window as unknown as { __aiosCloseTask: () => void }).__aiosCloseTask();
+    // 翻页（滚到顶）会触发页面自己的完整 task-read（带 beforeSeq）；真回包扣在浏览器侧，
+    // 两个 WS 都不动，后面的 task-changed 还能进来。翻页本来就该完整读，不是由 changed 触发的。
+    await page.locator('[data-kind="task-scroll"]').evaluate((element) => {
+      element.scrollTop = 0;
+      element.dispatchEvent(new Event('scroll', { bubbles: true }));
     });
     await heldSeenPromise;
     expect(heldWasFull, '扣住的是页面的完整 task-read').toBe(true);
     expect(held, '只扣住这一份旧包').toBe(1);
     expect(heldCents, '扣住的是写前金额').toBe(beforeCents);
+    // 扣住的请求发生在这条线之前；清空观察，只看写入之后页面为同一条变化取了几路。
+    await page.evaluate(() => {
+      const state = (
+        window as unknown as { __aiosProbe: { requests: unknown[]; parsed: unknown[] } }
+      ).__aiosProbe;
+      state.requests = [];
+      state.parsed = [];
+    });
+    const frameMark = (await probeSnapshot(page)).frames.length;
+    const taskFrameMark = (await probeSnapshot(page)).taskFrames.length;
 
     const userEvent = findUserEvent(before, '先只看新闻归档');
     expect(userEvent, '任务会话里有用户自己说的那句话').toBeTruthy();
@@ -817,17 +874,41 @@ test('任务头部投影：旧完整包晚到，不能把新投影的金额盖�
       attempts: after.task.attempts,
     });
     const afterUsageText = '花费 ' + money(exact.afterCents);
-    // 被扣住的还是写前旧包；新投影已经先落地，页面到新值。
+    // 被扣住的还是写前旧包；新投影先落地，页面到新值（等页面自己的 json() 解析过）。
     await expect(usage).toContainText(afterUsageText, { timeout: 30_000 });
     await expect
       .poll(
         async () =>
-          (await probeSnapshot(page)).reads.filter(
+          (await probeSnapshot(page)).parsed.filter(
             (read) => read.view === 'header' && read.costCents === exact.afterCents,
           ).length,
         { timeout: 20_000 },
       )
       .toBeGreaterThan(0);
+
+    // 同一条 changed 两路都到了：根 WS 走共享投影；任务 WS 只是整库广播
+    // （旧实现在这里直接完整读本页）。头部金额仍只由共享投影负责。
+    const during = await probeSnapshot(page);
+    const rootSameIdFrames = during.frames
+      .slice(frameMark)
+      .filter((frame) => frame.type === 'task-changed' && frame.taskId === taskId).length;
+    const taskSameIdFrames = during.taskFrames
+      .slice(taskFrameMark)
+      .filter((frame) => frame.type === 'task-changed' && frame.taskId === taskId).length;
+    expect(rootSameIdFrames, '同 id 的 changed 真的从根 WS 来了').toBeGreaterThan(0);
+    expect(taskSameIdFrames, '任务 WS 也广播了同一条 changed（旧双取的入口）').toBeGreaterThan(0);
+    // 结束总结让会话日志多了一条带用量的事件：这是真会话缺口，页面补一次完整读
+    // 把事件/账本/统计带回来（统计条的花费追上服务端 stats），不是为头部再取一遍。
+    const afterStats = after.stats;
+    expect(afterStats?.costUsd ?? null, '写后 task-read 带目录价统计').not.toBeNull();
+    const expectedStatsCost = formatCost(afterStats!.costUsd!, afterStats!.unpriced);
+    const statsCost = page.locator('[data-kind="task-stats"] [data-kind="stats-cost"]');
+    await expect(statsCost).toContainText(expectedStatsCost, { timeout: 30_000 });
+    console.log('task-header single refresh', JSON.stringify({
+      rootSameIdFrames,
+      taskSameIdFrames,
+      statsCost: expectedStatsCost,
+    }));
 
     // 放行写前旧包：它要在新投影之后才被页面解析。
     releaseHeld?.();
@@ -835,7 +916,7 @@ test('任务头部投影：旧完整包晚到，不能把新投影的金额盖�
     await expect
       .poll(
         async () => {
-          const reads = (await probeSnapshot(page)).reads;
+          const reads = (await probeSnapshot(page)).parsed;
           let newest = -1;
           let stale = -1;
           for (let index = 0; index < reads.length; index += 1) {
@@ -848,13 +929,7 @@ test('任务头部投影：旧完整包晚到，不能把新投影的金额盖�
         { timeout: 30_000 },
       )
       .toBe(true);
-    // 等页面把这份旧包真的解析完（两帧布局屏障），金额仍是新值。
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        ),
-    );
+    // 等到的是页面自己的 json() 解析（不是观察者 clone、不是两帧布局）；解析完金额仍是新值。
     await expect(usage).toContainText(afterUsageText);
     await expect(usage).not.toContainText(money(beforeCents));
     console.log('task-header late full', JSON.stringify({
@@ -864,10 +939,128 @@ test('任务头部投影：旧完整包晚到，不能把新投影的金额盖�
       staleParsedAfterNew: true,
     }));
 
+    // D190：这一页宽/窄两档的实际排版，金额是共享事实里的同一个新值。
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await d190Shot(page, page.locator('[data-pane="task-conversation"]'), 'd190-taskchat-1440.png');
+    await page.setViewportSize({ width: 640, height: 900 });
+    await d190Shot(page, usage, 'd190-taskchat-640.png');
+
     const header = await taskRead(request, fixture, taskId, 'header');
     expect(header.task.usage).toEqual(after.task.usage);
     expect(after.task.attempts).toBe(before.task.attempts);
     expect(after.task.cancelledAt).toBe(before.task.cancelledAt);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('任务对话：别的任务的 changed 不触发本页完整读', async ({ page, request }) => {
+  test.setTimeout(180_000);
+  // 预置任务库给出「别的任务」：同一真服务、真任务行，不是另造回包。
+  const fixture = await startKernelFixture({ t135TaskHeader: true, t062TaskGraphs: true });
+  try {
+    const taskId = await finishWriteTask(page, fixture, request);
+    await waitTaskTurnSettled(fixture.dataDir);
+    await page.addInitScript(PROBE);
+    await page.goto(urlOf(fixture, '#taskchat:' + taskId));
+    const usage = page.locator('[data-kind="task-usage"]');
+    await expect(usage).toBeVisible({ timeout: 30_000 });
+    // 挂载读完、任务 WS 也连上以后再看别的任务的变化。
+    await expect.poll(async () => (await probeSnapshot(page)).inFlight, { timeout: 20_000 }).toBe(0);
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).taskFrames.filter((frame) => frame.type === 'ready').length,
+        { timeout: 20_000 },
+      )
+      .toBeGreaterThan(0);
+
+    const other = (await workTasks(request, fixture)).find((task) => task.id !== taskId);
+    expect(other, '任务库里另有一件真任务').toBeTruthy();
+    // 真项目（改归属要有去处）；建项目自己也走 task-changed 空 id，先做掉再记起点。
+    const created = await apiJson(request, fixture.directBaseUrl, fixture.token, {
+      method: 'project_create',
+      name: 'T135.14q 别的任务',
+      goal: '证明别的 id 的 changed 不触发本页完整读',
+    });
+    const projectId = (created.project as { id: string }).id;
+
+    // ③ 一次同 id 的 changed（只改归属、不写会话事件）：金额/头部只由共享投影取一次。
+    const sameIdParsedMark = (await probeSnapshot(page)).parsed.length;
+    const sameIdRequestMark = (await probeSnapshot(page)).requests.length;
+    const sameIdFrameMark = (await probeSnapshot(page)).frames.length;
+    const sameIdTaskFrameMark = (await probeSnapshot(page)).taskFrames.length;
+    await apiJson(request, fixture.directBaseUrl, fixture.token, {
+      method: 'task_set_project',
+      taskId,
+      projectId,
+    });
+    // 这一条真的被页面解析过（共享投影）；解析前后都没有别的 task-read 混进来。
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).parsed
+            .slice(sameIdParsedMark)
+            .filter((read) => read.taskId === taskId && read.view === 'header').length,
+        { timeout: 20_000 },
+      )
+      .toBeGreaterThan(0);
+    const sameId = await probeSnapshot(page);
+    const sameIdReads = sameId.requests
+      .slice(sameIdRequestMark)
+      .filter((read) => read.taskId === taskId);
+    const sameIdRootFrames = sameId.frames
+      .slice(sameIdFrameMark)
+      .filter((frame) => frame.type === 'task-changed' && frame.taskId === taskId).length;
+    const sameIdTaskFrames = sameId.taskFrames
+      .slice(sameIdTaskFrameMark)
+      .filter((frame) => frame.type === 'task-changed' && frame.taskId === taskId).length;
+    expect(sameIdRootFrames, '同 id 的 changed 真的从根 WS 来了').toBeGreaterThan(0);
+    expect(sameIdTaskFrames, '任务 WS 也广播了同一条 changed（旧双取的入口）').toBeGreaterThan(0);
+    expect(sameIdReads.every((read) => read.view === 'header'), '只为头部取投影，不另发完整读').toBe(true);
+    expect(sameIdReads.length, '每条同 id 通知只发一条头部投影读').toBe(sameIdRootFrames);
+    console.log('task-header same id', JSON.stringify({
+      rootSameIdFrames: sameIdRootFrames,
+      taskSameIdFrames: sameIdTaskFrames,
+      headerReads: sameIdReads.length,
+      fullReads: sameIdReads.filter((read) => read.view == null).length,
+    }));
+
+    const requestMark = (await probeSnapshot(page)).requests.length;
+    const taskFrameMark = (await probeSnapshot(page)).taskFrames.length;
+
+    // 外部改另一件任务的归属：真服务写任务库，并广播它的 task-changed。
+    await apiJson(request, fixture.directBaseUrl, fixture.token, {
+      method: 'task_set_project',
+      taskId: other!.id,
+      projectId,
+    });
+    // 本页的任务 WS 真的收到了别的 id 的 changed（旧实现会在这里完整读本页）。
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).taskFrames
+            .slice(taskFrameMark)
+            .filter((frame) => frame.type === 'task-changed' && frame.taskId === other!.id).length,
+        { timeout: 20_000 },
+      )
+      .toBeGreaterThan(0);
+
+    // 帧到达时页面自己的处理器已经同步跑完；这时本页不该为别的 id 发起任何 task-read。
+    const after = await probeSnapshot(page);
+    const pageReads = after.requests.slice(requestMark).filter((read) => read.taskId === taskId);
+    expect(pageReads, '别的 id 的 changed 不触发本页的完整读或投影读').toEqual([]);
+    await expect(usage).toBeVisible();
+    await expect(page.locator('[data-kind="task-full-title"]')).toBeVisible();
+    const otherFrames = after.taskFrames
+      .slice(taskFrameMark)
+      .filter((frame) => frame.type === 'task-changed' && frame.taskId === other!.id).length;
+    expect(otherFrames, '别的 id 的 changed 确实到过本页任务 WS').toBeGreaterThan(0);
+    console.log('task-header other id', JSON.stringify({
+      otherTaskId: other!.id,
+      pageReads: pageReads.length,
+      otherIdFrames: otherFrames,
+    }));
   } finally {
     await fixture.close();
   }
