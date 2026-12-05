@@ -146,6 +146,19 @@ mod tests {
     }
 
     #[test]
+    fn budget_tokens_without_a_named_list_turns_thinking_off_for_none() {
+        // 预算型的档位表不是厂商的档位名单：目录没列档不代表关不掉。
+        // 要 none 就发关闭，actual 与请求同口径；预算型仍然不发 output_config。
+        let qwen = reasoning("modelis", "qwen/qwen3.7-plus");
+        assert_eq!(qwen.kind, ReasoningKind::BudgetTokens);
+        assert!(qwen.efforts.is_empty());
+        assert_eq!(actual_effort_for(&qwen, &Effort::new("none")), "none");
+        let wire = wire_effort(&qwen, &Effort::new("none"), 64_000);
+        assert_eq!(wire.thinking, Some(ThinkingWire::Disabled));
+        assert_eq!(wire.output_effort, None);
+    }
+
+    #[test]
     fn off_stays_off_until_a_refusal_is_learned() {
         // deepseek-flash 的档位表里有 none；关思考照发，actual 也报 none。
         let deepseek = reasoning("deepseek", "deepseek-flash");

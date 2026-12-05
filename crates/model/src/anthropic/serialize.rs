@@ -1104,6 +1104,20 @@ mod effort_wire_tests {
     }
 
     #[test]
+    fn budget_tokens_models_turn_thinking_off_for_none() {
+        // 预算型显式要 none：请求关思考、不带预算、不带 output_config，读面和日志同报 none。
+        let value = with_provider(
+            "modelis",
+            "https://modelishub.com/v1",
+            "qwen/qwen3.7-plus",
+            "none",
+            Some(64_000),
+        );
+        assert_eq!(thinking(&value), Some(("disabled", None)));
+        assert_eq!(output_effort(&value), None);
+    }
+
+    #[test]
     fn toggle_models_do_not_get_output_effort() {
         let value = with_provider(
             "minimax",
