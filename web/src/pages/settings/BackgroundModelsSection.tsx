@@ -11,6 +11,7 @@ import { toast } from 'sonner';
 import { go } from '@/app/navigate';
 import { cn } from '@/lib/utils';
 import { backgroundModelsUpdate, memoryRead } from '@/data/service';
+import { useModelSettingsStore } from '@/data/modelSettingsFacts';
 import type { ModelSettingsView } from '@/data/keyring';
 import type { BackgroundChoiceView } from '@/data/generated/BackgroundChoiceView';
 import type { BackgroundChoiceInput } from '@/data/generated/BackgroundChoiceInput';
@@ -193,6 +194,7 @@ export function BackgroundModelsSection({ view, onChanged }: {
   view: ModelSettingsView;
   onChanged: () => void;
 }) {
+  const applyBackgroundReceipt = useModelSettingsStore((state) => state.applyBackgroundReceipt);
   const [memory, setMemory] = useState<MemoryReadResponse | null>(null);
   const [busy, setBusy] = useState<Use | null>(null);
   const loadMemory = useCallback(async () => {
@@ -218,7 +220,9 @@ export function BackgroundModelsSection({ view, onChanged }: {
     setBusy(use);
     try {
       const request: BackgroundModelsUpdateRequest = { [use]: input };
-      await backgroundModelsUpdate(request);
+      // 回执就是写后的后台读面。先并进共享事实，再在 finally 放开控件；
+      // 只发起重读而不等它应用就放开，下一次改档会拿旧 picked 把整笔模型+档写回去。
+      applyBackgroundReceipt(use, await backgroundModelsUpdate(request));
       toast(say, { description: use === 'compaction' ? '下一次压缩就用上' : '下一次做梦就用上' });
       onChanged();
       void loadMemory();
