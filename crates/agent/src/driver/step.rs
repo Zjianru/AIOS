@@ -106,6 +106,9 @@ pub(super) async fn prepare_step(
             phase: crate::capabilities::PreStepPhase::Inject,
         })
         .await?;
+    // 设置是每次读的：先刷新本步解析（窗口、输出上限、档位表），压缩检查和随后的
+    // 请求读同一份（D218），窗口改小后不会先按旧窗检查、再按新窗发请求。
+    inner.refresh_step_resolution();
     // 请求前检查 token 压力；越过阈值就压缩较早历史（失败不打断本轮，事件已记录）。
     // 压缩实现已移出 loop，这里只派发固定挂点；压缩能力在 should_trigger/
     // select_split 确认后才会真正压缩，否则 no-op。
@@ -216,8 +219,7 @@ pub(super) async fn prepare_step(
         tools: tool_schemas,
         history: tool_history,
     };
-    // 设置是每次读的：工具调用后的下一步请求也按新的档位表/窗口算（D218）。
-    inner.refresh_step_resolution();
+    // 解析已在本步的压缩检查前刷新；预算和输出上限读同一份（D218）。
     let budget = inner.context_budget();
     let context_parts = estimate_context_parts(
         &messages,
