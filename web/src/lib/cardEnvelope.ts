@@ -92,7 +92,7 @@ export const optionalBodySlot = bodyInput.optional().catch(undefined);
 
 /**
  * 标签槽：不是字符串或空串退回这个槽位的默认值；超过 LABEL_MAX 字截断到上限再显示。
- * 小标题、标题、连接名、选项标签都放不下时截断，不因为超长整段消失。
+ * 小标题、连接名、选项标签都放不下时截断，不因为超长整段消失；卡片标题用 titleSlot。
  */
 export function labelSlot(fallbackValue: LabelSlot) {
   return z
@@ -101,6 +101,17 @@ export function labelSlot(fallbackValue: LabelSlot) {
       if (text === '') return fallbackValue;
       return chars(text) > LABEL_MAX ? [...text].slice(0, LABEL_MAX).join('') : text;
     })
+    .catch(fallbackValue);
+}
+
+/**
+ * 卡片标题槽：完整保留，交给卡片按宽度换行。
+ * 标题是给人读的一句话，不套用标签的 20 字上限；标签（选项、连接名）仍走 labelSlot。
+ */
+export function titleSlot(fallbackValue: LabelSlot) {
+  return z
+    .string()
+    .transform((text) => (text === '' ? fallbackValue : text))
     .catch(fallbackValue);
 }
 

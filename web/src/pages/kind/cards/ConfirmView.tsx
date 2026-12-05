@@ -126,8 +126,8 @@ function PendingCard({ envelope, slots, host }: CardViewProps<ConfirmSlots>) {
     >
       <div className={cn('flex items-center gap-1.5 text-2', tone.text)}>
         <CircleHelp className="size-3.5" />
-        <span>Kind 想让你决定一件事</span>
-        <span className="ml-auto text-1 text-ink-3">点了才会生效</span>
+        <span>Kind 提议，你点了才做</span>
+        <span className="ml-auto text-1 text-ink-3">不点就什么都不做</span>
       </div>
       {slots.title ? <div className="mt-3 text-3 leading-5 text-ink">{slots.title}</div> : null}
       <BodyText slot={slots.brief} className="mt-1 text-2 leading-5 text-ink-2" />

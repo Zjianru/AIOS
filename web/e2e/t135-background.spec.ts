@@ -222,12 +222,13 @@ test('Kind 卡 2：把压缩换成 X 写改前/改后和缓存，点确认与设
     // 第一轮：出卡，卡上写改前→改后和缓存事实；点之前不写。
     await page.getByPlaceholder('和 Kind 说…').fill('把压缩换成 DeepSeek V4 Pro');
     await page.getByRole('button', { name: '发送', exact: true }).click();
-    // 卡片标题槽会截断长标题；用前半段认卡，不依赖最后一个字符。
-    const firstCard = page.locator('[data-kind="confirm-card"]').filter({ hasText: '把压缩换成 DeepSeek V4' });
+    const firstCard = page.locator('[data-kind="confirm-card"]').filter({ hasText: '把压缩换成 DeepSeek V4 Pro · high' });
     await expect(firstCard).toBeVisible({ timeout: 60_000 });
+    await expect(firstCard).toContainText('Kind 提议，你点了才做');
     const facts = firstCard.locator('[data-kind="confirm-fact"]');
     await expect(facts.filter({ hasText: '压缩对话' })).toContainText('跟着对话');
-    await expect(facts.filter({ hasText: '压缩对话' })).toContainText('指定 deepseek/deepseek-v4-pro · high');
+    await expect(facts.filter({ hasText: '压缩对话' })).toContainText('DeepSeek V4 Pro · DeepSeek · high');
+    await expect(facts.filter({ hasText: '压缩对话' })).not.toContainText('deepseek/deepseek-v4-pro');
     await expect(facts.filter({ hasText: '缓存' })).toContainText('这次用不上对话缓存');
     let settings = await settingsOf(fixture, request);
     expect(settings.backgroundModels?.compaction.mode).toBe('follow');

@@ -603,9 +603,14 @@ test('Kind 卡 1/3：显示改前改后和缓存；卡后表变了回「没有�
       hasText: '加一档 huge',
     });
     await expect(addCard).toBeVisible();
-    await expect(addCard.locator('[data-kind="confirm-facts"]')).toContainText('档位');
-    await expect(addCard.locator('[data-kind="confirm-facts"]')).toContainText('huge');
-    await expect(addCard.locator('[data-kind="confirm-facts"]')).toContainText('消息缓存');
+    await expect(addCard).toContainText('Kind 提议，你点了才做');
+    await expect(addCard).toContainText('给 DeepSeek V4 Pro 加一档 huge');
+    const addFacts = addCard.locator('[data-kind="confirm-facts"]');
+    await expect(addFacts).toContainText('档位');
+    await expect(addFacts).toContainText('huge');
+    await expect(addFacts).toContainText('思考预算 10,000，effort 写 huge');
+    await expect(addFacts).toContainText('消息缓存');
+    await expect(addFacts).not.toContainText('请求体');
 
     // 卡开着的时候表被改了：卡带着打开时的 expected，点的时候只回「已经变了」。
     const kindWrite = await apiPost(request, fixture, {
@@ -636,8 +641,12 @@ test('Kind 卡 1/3：显示改前改后和缓存；卡后表变了回「没有�
       hasText: '测试 DeepSeek V4 Pro',
     });
     await expect(testCard).toBeVisible();
-    await expect(testCard.locator('[data-kind="confirm-facts"]')).toContainText('high');
-    await expect(testCard.locator('[data-kind="confirm-facts"]')).toContainText('预算');
+    await expect(testCard).toContainText('测试 DeepSeek V4 Pro 的 high 档');
+    const testFacts = testCard.locator('[data-kind="confirm-facts"]');
+    await expect(testFacts).toContainText('DeepSeek V4 Pro · DeepSeek');
+    await expect(testFacts).toContainText('high');
+    await expect(testFacts).toContainText('预算 24,000 token');
+    await expect(testFacts).not.toContainText('deepseek / deepseek-v4-pro');
     await testCard.locator('[data-action="card-confirm"]').click();
     await expect(
       page.getByText('输出 37 token，厂商没单独给思考数', { exact: false }),
