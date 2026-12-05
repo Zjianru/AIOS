@@ -183,3 +183,181 @@ async fn same_task_next_step_uses_refreshed_max_output() {
         "请求体与会话日志同值"
     );
 }
+
+// 窗口改到小于已用：旧窗口阈值 727040 仍高于已用（约 12.5 万），按旧解析检查会跳过；
+// 新窗口 100000 的阈值 min(0.8×100000, 100000−4096−65536)=30368 低于已用。同一件任务、
+// 同一条工具结果之后，压缩检查必须按刷新后的窗口在 assistant 请求前触发。
+const SHRUNK_WINDOW: u64 = 100_000;
+const SHRUNK_MAX_OUTPUT: u64 = 4_096;
+
+struct SameTaskRun {
+    bodies: Vec<Vec<u8>>,
+    events: Vec<session::Event>,
+}
+
+async fn run_same_task_with_gated_tool(shrink_window: bool) -> SameTaskRun {
+    let server = ScriptedSseServer::start(vec![
+        SseScript {
+            frames: tool_calls_sse(&[("call_0", "gate")]),
+            hold: false,
+        },
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+    ]);
+    let (started_tx, mut started) = mpsc::unbounded_channel();
+    let mut permits = Vec::new();
+    let tools = ToolSet::new(vec![gated(
+        "gate",
+        ToolConcurrency::Parallel,
+        &started_tx,
+        &mut permits,
+    )]);
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let store = SessionStore::create(data_dir.path(), cwd.path()).unwrap();
+    let id = store.id().clone();
+    let current = Arc::new(Mutex::new(resolution(OLD_WINDOW, OLD_MAX_OUTPUT)));
+    let resolver_state = Arc::clone(&current);
+    let mut config = isolated_config(data_dir.path());
+    config.model_resolver = Some(Arc::new(move |_model: &str| {
+        resolver_state.lock().expect("每轮解析状态锁被毒化").clone()
+    }));
+    let mut model_config = model_config(&server.base_url());
+    model_config.max_tokens = u32::try_from(OLD_MAX_OUTPUT).expect("旧输出上限能放进 u32");
+    model_config.context_window = OLD_WINDOW;
+    let agent = Agent::create(
+        config,
+        agent::Deps {
+            model: model::DeepSeek::with_catalog_resolution(model_config, test_credential())
+                .unwrap(),
+            tools,
+            store,
+        },
+    )
+    .await
+    .unwrap();
+
+    agent
+        .send(
+            UserMessage::text(format!("LONG {}", "x".repeat(500_000))),
+            Delivery::FollowUp,
+        )
+        .await
+        .unwrap();
+    match started.recv().await {
+        Some(ToolEvent::Started(name)) => assert_eq!(name, "gate"),
+        other => panic!("工具没有开始执行：{other:?}"),
+    }
+    if shrink_window {
+        *current.lock().expect("每轮解析状态锁被毒化") =
+            resolution(SHRUNK_WINDOW, SHRUNK_MAX_OUTPUT);
+    }
+    let permit = permits
+        .iter()
+        .find(|(name, _)| *name == "gate")
+        .map(|(_, permit)| Arc::clone(permit))
+        .expect("gate 工具在 permits 里");
+    permit.add_permits(1);
+    wait_idle(&agent, 60).await;
+
+    let bodies = server.request_bodies();
+    let snapshot = SessionStore::open_read_only(data_dir.path(), &id).unwrap();
+    SameTaskRun {
+        bodies,
+        events: snapshot.events().to_vec(),
+    }
+}
+
+fn body_text(body: &[u8]) -> String {
+    String::from_utf8_lossy(body).into_owned()
+}
+
+#[tokio::test]
+async fn window_shrunk_below_used_compacts_before_next_request() {
+    let run = run_same_task_with_gated_tool(true).await;
+    let bodies: Vec<String> = run.bodies.iter().map(|body| body_text(body)).collect();
+
+    // 请求顺序：第一步对话 → 摘要 → 压缩后的第二步对话。只看请求体，不看事后的窗口字段。
+    assert_eq!(
+        bodies.len(),
+        3,
+        "窗口改到小于已用后，第二步应在 assistant 请求前先发一次摘要请求"
+    );
+    assert!(bodies[0].contains("LONG "), "第一次是对话请求");
+    assert!(
+        bodies[1].contains("compaction engine"),
+        "第二次是压缩摘要请求，不是 assistant 请求"
+    );
+    assert!(
+        bodies[2].contains("<compacted-summary>") && bodies[2].contains("ok:gate"),
+        "第三次才是压缩后的 assistant 请求：{}",
+        bodies[2]
+    );
+
+    // 内核事件顺序：压缩开始、成功结束都在第二步 assistant/message 之前。
+    let starts: Vec<usize> = run
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| matches!(event.kind, EventKind::CompactionStart { .. }))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(starts.len(), 1, "这次只压一次：{starts:?}");
+    let end = run
+        .events
+        .iter()
+        .position(|event| matches!(&event.kind, EventKind::CompactionEnd { error: None, .. }))
+        .expect("压缩应成功结束");
+    let assistant = run
+        .events
+        .iter()
+        .position(|event| matches!(&event.kind, EventKind::AssistantMessage { step: 2, .. }))
+        .expect("第二步应有 assistant 消息");
+    assert!(
+        starts[0] < end && end < assistant,
+        "压缩事件必须在第二步 assistant 之前：start={} end={} assistant={}",
+        starts[0],
+        end,
+        assistant
+    );
+    let EventKind::AssistantMessage { request_at, .. } = &run.events[assistant].kind else {
+        unreachable!("上面已按 AssistantMessage 定位")
+    };
+    assert!(
+        request_at.is_some_and(|at| at >= run.events[end].time),
+        "assistant 请求发出时刻应在压缩结束之后：request_at={request_at:?} compact_end={}",
+        run.events[end].time
+    );
+}
+
+#[tokio::test]
+async fn window_unchanged_does_not_compact_before_next_request() {
+    let run = run_same_task_with_gated_tool(false).await;
+    let bodies: Vec<String> = run.bodies.iter().map(|body| body_text(body)).collect();
+
+    // 负控：窗口没变小，两步各一次对话请求，没有摘要请求，也没有压缩事件。
+    assert_eq!(bodies.len(), 2, "窗口没变小：两步各一次对话请求");
+    assert!(
+        !bodies.iter().any(|body| body.contains("compaction engine")),
+        "窗口没变小不该有摘要请求"
+    );
+    assert!(
+        !run.events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::CompactionStart { .. })),
+        "窗口没变小不该触发压缩"
+    );
+    let assistants = run
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::AssistantMessage { .. }))
+        .count();
+    assert_eq!(assistants, 2, "两步各一条 assistant 消息");
+}
