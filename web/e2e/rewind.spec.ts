@@ -67,6 +67,36 @@ async function selectRow(page: Page, text: string): Promise<void> {
   await expect(menu(page)).toHaveAttribute('data-phase', 'actions');
 }
 
+/**
+ * upTo 分隔在第三句前。刷新/自动滚动时视口 y 会先跳到顶再跟到底，
+ * 两次 boundingBox 之间列表可能已经滚走；先后关系以 DOM 顺序为准。
+ */
+async function expectDividerBefore(page: Page, text: string): Promise<void> {
+  const divider = page.locator('[data-kind="compaction"][data-manual="upTo"]');
+  const target = page.locator('[data-kind="user-bubble"]').filter({ hasText: text }).first();
+  await expect(divider).toHaveCount(1);
+  await expect(target).toHaveCount(1);
+  await expect
+    .poll(
+      () =>
+        page.evaluate((needle) => {
+          const dividerElement = document.querySelector(
+            '[data-kind="compaction"][data-manual="upTo"]',
+          );
+          const targetElement = Array.from(
+            document.querySelectorAll('[data-kind="user-bubble"]'),
+          ).find((element) => (element.textContent ?? '').includes(needle));
+          if (!dividerElement || !targetElement) return false;
+          return (
+            dividerElement.compareDocumentPosition(targetElement) &
+            Node.DOCUMENT_POSITION_FOLLOWING
+          ) !== 0;
+        }, text),
+      { timeout: 10_000 },
+    )
+    .toBe(true);
+}
+
 test('输入框有字：第一下 Esc 提示 500ms 后消失；两下清空，↑ 找回且光标在末尾', async ({ page }) => {
   await openKind(page);
   await input(page).fill('草稿别丢');
@@ -397,40 +427,20 @@ test('总结到这里为止：刷新/翻页后分隔还在原位，后续说话�
   await menu(page).locator('[data-kind="rewind-action"][data-action="summarize-up-to"]').click();
   const upTo = page.locator('[data-kind="compaction"][data-manual="upTo"]');
   await expect(upTo).toHaveCount(1, { timeout: 20_000 });
-  const third = page.locator('[data-kind="user-bubble"]').filter({ hasText: '第三句' }).first();
-  const before = await upTo.boundingBox();
-  const thirdBox = await third.boundingBox();
-  expect(before).not.toBeNull();
-  expect(thirdBox).not.toBeNull();
-  expect(before!.y).toBeLessThan(thirdBox!.y);
+  await expectDividerBefore(page, '第三句');
 
   await page.reload();
   await expect(input(page)).toBeVisible({ timeout: 20_000 });
-  // 刷新/重连时先在补事件；等连接恢复再量分隔位置。
-  await expect(page.getByText(/和内核的连接断了/)).toHaveCount(0, { timeout: 30_000 });
+  // 先等刷新后的快照/锚点落地，再等重连横幅消失：横幅可能在 reload 刚回来时还没出现。
   const afterReload = page.locator('[data-kind="compaction"][data-manual="upTo"]');
   await expect(afterReload).toHaveCount(1, { timeout: 20_000 });
-  const thirdReload = page.locator('[data-kind="user-bubble"]').filter({ hasText: '第三句' }).first();
-  const dividerBox = await afterReload.boundingBox();
-  const targetBox = await thirdReload.boundingBox();
-  expect(dividerBox).not.toBeNull();
-  expect(targetBox).not.toBeNull();
-  expect(dividerBox!.y).toBeLessThan(targetBox!.y);
+  await expect(page.locator('[data-kind="user-bubble"]').filter({ hasText: '第三句' })).toHaveCount(1);
+  await expect(page.locator('[data-kind="offline"]')).toHaveCount(0, { timeout: 30_000 });
+  await expectDividerBefore(page, '第三句');
 
   // K7：再发一句，分隔仍按 targetSeq 留在原位（不指向旧 id/被挪到末尾）。
   await sendAndWait(page, request, '第八句');
-  await expect(page.locator('[data-kind="compaction"][data-manual="upTo"]')).toHaveCount(1);
-  const laterDivider = await page
-    .locator('[data-kind="compaction"][data-manual="upTo"]')
-    .boundingBox();
-  const laterThird = await page
-    .locator('[data-kind="user-bubble"]')
-    .filter({ hasText: '第三句' })
-    .first()
-    .boundingBox();
-  expect(laterDivider).not.toBeNull();
-  expect(laterThird).not.toBeNull();
-  expect(laterDivider!.y).toBeLessThan(laterThird!.y);
+  await expectDividerBefore(page, '第三句');
 
   // F2：上翻加载更早的页后，upTo 分隔仍在第三句前。
   await page.locator('[data-pane="conversation"]').hover();
@@ -442,18 +452,8 @@ test('总结到这里为止：刷新/翻页后分隔还在原位，后续说话�
   await expect(
     page.locator('[data-kind="user-bubble"]').filter({ hasText: '第一句' }),
   ).toHaveCount(1, { timeout: 60_000 });
-  await expect(page.getByText(/和内核的连接断了/)).toHaveCount(0, { timeout: 30_000 });
-  const pagedDivider = await page
-    .locator('[data-kind="compaction"][data-manual="upTo"]')
-    .boundingBox();
-  const pagedThird = await page
-    .locator('[data-kind="user-bubble"]')
-    .filter({ hasText: '第三句' })
-    .first()
-    .boundingBox();
-  expect(pagedDivider).not.toBeNull();
-  expect(pagedThird).not.toBeNull();
-  expect(pagedDivider!.y).toBeLessThan(pagedThird!.y);
+  await expect(page.locator('[data-kind="offline"]')).toHaveCount(0, { timeout: 30_000 });
+  await expectDividerBefore(page, '第三句');
 });
 
 test('恢复对话：目标不在首屏时原文也能回输入框', async ({ page, request }) => {
