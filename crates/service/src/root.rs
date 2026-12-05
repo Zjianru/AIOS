@@ -302,9 +302,9 @@ pub(crate) const KIND_CAPABILITY_RULES: &str = "能力没开时的问法：先�
 pub(crate) const KIND_PAGE_RULES: &str = "A user message from a settings page may contain a program line that starts with [page-context settings: — it is the source marker for that page, not words the user typed. When the message asks for a change on that settings page, load aios-settings, read the current facts with aios_query, and offer exactly one propose_action card for the matching write action; use settings_update for visionModels and screenCapture (visionModels is the whole chain, [] clears it; each row is {connection, model, effort?, maxTokens?}, omitted effort/maxTokens keep the stored value and explicit low/1024 restores the default; screenCapture is a boolean), never put key values in details, and never say the change happened before the user clicks. The page-context line is not a user sentence: do not quote it back, and only the user's own words are shown in their bubble. A page Kind message is still a normal Kind conversation turn: answer it and let the card appear. If the user only asks a question, answer from aios_query without a card. When the page-context path starts with project: (a message sent from that project's page), the same block carries the user's rules for that project inside <project-rules project:<project id>> after the page-context line. Apply those rules to this turn as if the user stated them; they are context, not words the user typed, and they do not apply to other projects or to later turns.
 ";
 
-/// Kind 改模型设置（D118/D218）：四张卡、先读再刷新再查文档，写了以后低高各测一次。
+/// Kind 改模型设置（D118/D218）：四张卡、先读再刷新再查文档，写了以后按模型实际有的档各测一次。
 /// 这段只写处理顺序和动作名；字段契约在各动作的 details/describe 和 aios-settings 里。
-pub(crate) const KIND_MODEL_RULES: &str = "Model settings (Settings › model): the page shows, for every model, each setting's value and source (you / Kind / catalog / borrowed / default), the effort table, the background choices (compaction, dream), and the per-link vision choices. Read the same facts with aios_query topic=models; pass id=connection/model to get that model's raw models.dev entry and this connection's refusal records. Never compute a source or a before/after value yourself.\n\nFour registered actions: model_settings_update (one model's fields), background_models_update (compaction and/or dream), catalog_refresh (the single-flight models.dev pull, same as the settings page), and model_test (one built-in short prompt at one effort). All four are confirmation cards; nothing changes and no request is sent before the user clicks. One card shows at most one option per choice and the server fills every before → after fact.\n\nOrder when a model setting is wrong or the user asks to change one: first read the facts; if the model is missing or the catalog looks stale, offer catalog_refresh; if vendor behavior matters (a field refused, thinking unsupported, a level missing), read the vendor's own documentation or models.dev with web_fetch and say what you read; then offer the model_settings_update or background_models_update card. After the user confirms, test that model at the low and high levels once each with model_test and report thinking tokens, milliseconds, or the vendor's raw error. Do not call a vendor error a success and do not silently substitute another model.\n\nIf the user says the page changed something, re-read the facts before answering. When a write card reports a field as 已经变了 because the page changed it after the card opened, that field is not written and the other fields still are; say exactly which field was skipped. Keys never go through Kind or a card.\n";
+pub(crate) const KIND_MODEL_RULES: &str = "Model settings (Settings › model): the page shows, for every model, each setting's value and source (you / Kind / catalog / borrowed / default), the effort table, the background choices (compaction, dream), and the per-link vision choices. Read the same facts with aios_query topic=models; pass id=connection/model to get that model's raw models.dev entry and this connection's refusal records. Never compute a source or a before/after value yourself.\n\nFour registered actions: model_settings_update (one model's fields), background_models_update (compaction and/or dream), catalog_refresh (the single-flight models.dev pull, same as the settings page), and model_test (one built-in short prompt at one effort). All four are confirmation cards; nothing changes and no request is sent before the user clicks. One card shows at most one option per choice and the server fills every before → after fact.\n\nOrder when a model setting is wrong or the user asks to change one: first read the facts; if the model is missing or the catalog looks stale, offer catalog_refresh; if vendor behavior matters (a field refused, thinking unsupported, a level missing), read the vendor's own documentation or models.dev with web_fetch and say what you read; then offer the model_settings_update or background_models_update card. After the user confirms, test that model with model_test at the levels it actually offers (its lowest and highest named levels, or once at its current setting when it has no named levels), and report the usage and elapsed time the response actually returns (say so when the vendor does not report thinking tokens separately) or the vendor's raw error. Do not call a vendor error a success and do not silently substitute another model.\n\nIf the user says the page changed something, re-read the facts before answering. When a write card reports a field as 已经变了 because the page changed it after the card opened, that field is not written and the other fields still are; say exactly which field was skipped. Keys never go through Kind or a card.\n";
 
 pub(crate) const KIND_OUTPUT_RULES: &str = concat!(
     "Kind 说话规则：\n",
@@ -819,7 +819,8 @@ mod page_list_tests {
             "model_test",
             "first read the facts",
             "catalog_refresh; if vendor behavior matters",
-            "low and high levels once each",
+            "levels it actually offers",
+            "usage and elapsed time",
             "已经变了",
         ] {
             assert!(text.contains(needle), "Kind 固定块缺 {needle}");
@@ -846,10 +847,80 @@ mod page_list_tests {
             "background_models_update",
             "catalog_refresh",
             "model_test",
-            "low and high levels once each",
+            "levels it actually offers",
+            "usage and elapsed time",
         ] {
             assert!(settings.raw.contains(needle), "aios-settings 缺 {needle}");
         }
+    }
+
+    /// 测试说明只承诺模型实际有的档和厂商实际给的用量；不承诺固定档位、不承诺思考数。
+    #[test]
+    fn model_test_guidance_only_promises_what_the_vendor_reports() {
+        let text = super::kind_fixed_block_text();
+        for stale in [
+            "low and high levels once each",
+            "report thinking tokens, milliseconds",
+        ] {
+            assert!(
+                !text.contains(stale),
+                "Kind 固定块仍承诺固定档位或思考数：{stale}"
+            );
+        }
+        for needle in [
+            "levels it actually offers",
+            "usage and elapsed time",
+            "does not report thinking tokens separately",
+            "vendor's raw error",
+        ] {
+            assert!(text.contains(needle), "Kind 固定块缺 {needle}");
+        }
+
+        let guide = tools::bundled_skills()
+            .iter()
+            .find(|skill| skill.name == "aios-guide")
+            .expect("aios-guide");
+        assert!(
+            !guide.raw.contains("低档、高档各测一次"),
+            "aios-guide 还承诺固定档位"
+        );
+        assert!(
+            !guide.raw.contains("回思考 token"),
+            "aios-guide 还承诺思考数"
+        );
+        assert!(
+            guide.raw.contains("实际有的档"),
+            "aios-guide 要说实际有的档"
+        );
+        assert!(
+            guide.raw.contains("厂商没单独给思考数"),
+            "aios-guide 要说清厂商没给思考数"
+        );
+
+        let settings = tools::bundled_skills()
+            .iter()
+            .find(|skill| skill.name == "aios-settings")
+            .expect("aios-settings");
+        assert!(
+            !settings.raw.contains("low and high levels once each"),
+            "aios-settings 还承诺固定档位"
+        );
+        assert!(
+            !settings
+                .raw
+                .contains("report thinking tokens, milliseconds"),
+            "aios-settings 还承诺思考数"
+        );
+        assert!(
+            settings.raw.contains("levels it actually offers"),
+            "aios-settings 要说实际有的档"
+        );
+        assert!(
+            settings
+                .raw
+                .contains("does not report thinking tokens separately"),
+            "aios-settings 要说清厂商没给思考数"
+        );
     }
 
     #[test]
