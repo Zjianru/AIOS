@@ -56,12 +56,30 @@ import { LineProgress } from '@/components/LineProgress';
 import { RichBody } from '@/components/RichBody';
 import { useTaskChatSideData } from './parts/useTaskChatSideData';
 import { releaseTaskSocketRefs } from './parts/taskStream';
-import { acceptTaskHeader, useTaskHeaderUsage } from '@/data/taskHeaderFacts';
+import {
+  beginTaskHeaderRead,
+  commitTaskHeader,
+  currentTaskHeader,
+  useTaskHeaderUsage,
+} from '@/data/taskHeaderFacts';
+import type { TaskHeaderReadTicket } from '@/data/taskHeaderCache';
 
+
+/**
+ * 完整读回来先按同任务代际交头部；更晚开始的投影/完整读已经落地时，
+ * 页面选字段用共享的当前事实，不拿这份晚到的旧包。
+ */
+function settleHeader(
+  taskId: string,
+  ticket: TaskHeaderReadTicket,
+  header: TaskReadHeader,
+): TaskReadHeader {
+  return commitTaskHeader(ticket, header) ? header : (currentTaskHeader(taskId) ?? header);
+}
 
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
-  // 金额和别的页面同一份每任务头部事实；完整 task-read 回来就 accept 进去。
+  // 金额和别的页面同一份每任务头部事实；完整 task-read 回来也按同一代际交。
   const sharedUsage = useTaskHeaderUsage(taskId);
   const setTaskTitle = useTaskChromeStore((state) => state.setTaskTitle);
   const rememberTitle = useTaskChromeStore((state) => state.rememberTitle);
@@ -282,15 +300,17 @@ export function TaskChatScene() {
       connectRef.current = connect;
     };
 
+    const headerRead = beginTaskHeaderRead(taskId);
     void taskRead(taskId)
       .then((response) => {
-        if (disposed || token !== requestToken.current) return;
-        acceptTaskHeader(taskId, response.task);
-        setTask(response.task);
+        if (disposed) return;
+        const header = settleHeader(taskId, headerRead, response.task);
+        if (token !== requestToken.current) return;
+        setTask(header);
         setLedger(response.ledger);
-        setTaskTitle(response.task.title);
+        setTaskTitle(header.title);
         // 顶栏「← 来处」在切走之后还要写任务名：标题按 id 留一份（D181，还是这份 task-read 事实）。
-        rememberTitle(taskId, response.task.title);
+        rememberTitle(taskId, header.title);
         setAttemptStats(response.stats ?? null);
         setEvents(response.events);
         setHasOlder(response.events.length > 0);
@@ -409,17 +429,18 @@ export function TaskChatScene() {
     // 新 Attempt 登记会先落库并发 task-changed；等它再重连，不短轮询。
     if (token !== requestToken.current) return;
     try {
+      const headerRead = beginTaskHeaderRead(taskId);
       const response = await taskRead(taskId);
+      const header = settleHeader(taskId, headerRead, response.task);
       if (token !== requestToken.current) return;
-      acceptTaskHeader(taskId, response.task);
-      setTask(response.task);
+      setTask(header);
       setLedger(response.ledger);
       const fresh = response.events.filter((event) => event.seq > lastSeqRef.current);
       if (fresh.length > 0) {
         lastSeqRef.current = fresh[fresh.length - 1].seq;
         setEvents((current) => current.concat(fresh));
       }
-      if (!response.task.running) {
+      if (!header.running) {
         await new Promise<void>((resolve) => {
           let timer: number | null = null;
           const finish = () => {
@@ -605,10 +626,12 @@ export function TaskChatScene() {
    */
   async function refreshHeader() {
     const seq = ++headerRequest.current;
+    const headerRead = beginTaskHeaderRead(taskId);
     try {
       const response = await taskRead(taskId);
+      // 共享事实先按同任务代际裁决，再看页面自己的新旧：旧完整包不能盖掉新投影。
+      const header = settleHeader(taskId, headerRead, response.task);
       if (seq !== headerRequest.current) return;
-      acceptTaskHeader(taskId, response.task);
       setLedger(response.ledger);
       // 重拉不只是页头：断线/关会话后晚落盘的尾巴（最后一句话、turn/end）也在这份里，
       // 按 seq 把缺口并回事件流（和 WS follow 的补齐幂等，重复的自然丢掉）。
@@ -623,23 +646,23 @@ export function TaskChatScene() {
         current
           ? {
               ...current,
-              running: response.task.running,
-              backgroundRunning: response.task.backgroundRunning,
-              stopped: response.task.stopped,
-              interrupted: response.task.interrupted,
-              restartPending: response.task.restartPending,
-              reportedAt: response.task.reportedAt,
-              attempts: response.task.attempts,
-              report: response.task.report,
-              review: response.task.review,
-              accepted: response.task.accepted,
-              usageWait: response.task.usageWait,
-              cancelledAt: response.task.cancelledAt,
+              running: header.running,
+              backgroundRunning: header.backgroundRunning,
+              stopped: header.stopped,
+              interrupted: header.interrupted,
+              restartPending: header.restartPending,
+              reportedAt: header.reportedAt,
+              attempts: header.attempts,
+              report: header.report,
+              review: header.review,
+              accepted: header.accepted,
+              usageWait: header.usageWait,
+              cancelledAt: header.cancelledAt,
               // D175：改执行默认后两条线/做到几成也以任务库为准重拉，不只在打开时取一次。
-              line: response.task.line,
-              progress: response.task.progress,
+              line: header.line,
+              progress: header.progress,
             }
-          : response.task,
+          : header,
       );
       // 统计也以服务端为准（task-read 每次都带当前 Attempt 的 stats）。
       setAttemptStats(response.stats ?? null);
@@ -741,9 +764,10 @@ export function TaskChatScene() {
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
+      const headerRead = beginTaskHeaderRead(taskId);
       const response = await taskRead(taskId, oldestSeq);
+      settleHeader(taskId, headerRead, response.task);
       if (token !== requestToken.current) return;
-      acceptTaskHeader(taskId, response.task);
       if (response.events.length === 0) {
         setHasOlder(false);
         return;
