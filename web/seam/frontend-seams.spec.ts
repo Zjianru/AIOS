@@ -261,7 +261,7 @@ test('接缝 设置模型 §1/§2：摘要/设置单/测试档位读 model-setti
     await expect(sheet.locator('[data-settings="price-priceCacheRead"]')).toHaveValue('33.5');
     await expect(sheet.locator('[data-settings="price-priceCacheWrite"]')).toHaveValue('');
     const priceSources = sheet.locator('[data-settings="price"] [data-settings="source"]');
-    await expect(priceSources).toHaveText(['你改的', '目录', '目录', '没有价格']);
+    await expect(priceSources).toHaveText(['你改的', '目录', '没有价格', '目录']);
     await expect(field('priceInput').locator('[data-settings="restore"]')).toContainText('恢复成目录的价格 $1.11 / $2.22 / $3.33 / $4.44');
 
     const imagesField = field('images');
@@ -571,9 +571,11 @@ test('接缝 监控/记忆 §5：做梦 KPI/柱/环/排行/卡/今天合计只�
     await page.goto(urlOf(seam.fixture, '#monitor?tab=live'));
     const total = page.locator('[data-kind="live-today-total"]');
     await expect(total).toBeVisible({ timeout: 30_000 });
+    await expect(total).toContainText('今天跑完的');
     await expect(total).toContainText('今天花费合计');
     await expect(total).toContainText('$12.34');
-    await expect(total).toContainText('含做梦一次');
+    await expect(total).not.toContainText('含做梦一次');
+    await expect(total).toContainText('今天没有完成的任务。');
     await expect(total).not.toContainText('$22.33');
   } finally {
     await page.close().catch(() => {});
