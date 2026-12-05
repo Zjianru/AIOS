@@ -23,6 +23,9 @@ async function userMessages(request: APIRequestContext, text: string): Promise<n
 /// T007.9 清单 8：送消息 POST 失败 → 「没送到内核 · 重发」；重发同 requestId，日志只有一条。
 test('没送到内核：重发；Kind 只收到一次', async ({ page, request }) => {
   await page.goto(`${fixture.baseUrl}/?token=${encodeURIComponent(fixture.token)}#kind`);
+  // T135.13b：首屏 loadInitial 还没落地就发，失败后加的 unsent 行会被首屏 views 覆盖。
+  // 先等空对话状态出现（首屏取完最后一页），再制造发送失败。
+  await expect(page.locator('[data-kind="empty"]')).toBeVisible({ timeout: 30_000 });
   await failNextSend(page);
   await page.getByPlaceholder('和 Kind 说…').fill('这条会送不到');
   await page.getByRole('button', { name: '发送' }).click();

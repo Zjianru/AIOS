@@ -221,13 +221,14 @@ test('A/B 任务切换：统计数字跟着当前任务走', async ({ page, requ
   }
 });
 
-test('服务端没有价格/窗口（模型不在目录）：花费与占比隐藏，只留可靠统计', async ({
+test('服务端没有价格（模型不在目录）：花费隐藏，窗口按缺省 200k 仍显示占比', async ({
   page,
   request,
 }) => {
   test.setTimeout(180_000);
-  // 未声明路由的假模型不在目录里：task-read 的 stats 没有目录价、窗口查不到（0），
-  // 页面只显示服务端给得出的轮/步/token；花费与占比隐藏由服务端数据驱动，不再靠页面按名字匹配。
+  // 未声明路由的假模型不在目录里：task-read 的 stats 没有目录价；D219 起窗口按
+  // 「用户 → 目录 → 借来的 → 缺省 200k」取，所以占比仍是服务端给得出来的可靠统计。
+  // 页面只显示服务端算好的数，不按模型名字自己匹配价格/窗口。
   const fixture = await startKernelFixture({
     taskResult: 'live',
     routeModel: 'replay-uncatalogued-model',
@@ -242,12 +243,16 @@ test('服务端没有价格/窗口（模型不在目录）：花费与占比隐�
     await expect(statsDock(page)).toBeVisible({ timeout: 20_000 });
     const dock = statsDock(page);
     const read = await apiPost(request, fixture, { method: 'task-read', taskId });
-    const body = (await read.json()) as { stats?: { costUsd?: number | null } };
+    const body = (await read.json()) as { stats?: { costUsd?: number | null; contextWindow?: number } };
     expect(body.stats?.costUsd ?? null).toBeNull();
+    expect(body.stats?.contextWindow).toBe(200_000);
     await expect(dock.locator('[data-kind="stats-activity"]')).toBeVisible();
     await expect(dock.locator('[data-kind="stats-usage"]')).toBeVisible();
     await expect(dock.locator('[data-kind="stats-cost"]')).toHaveCount(0);
-    await expect(dock.locator('[data-kind="context-meter"]')).toHaveCount(0);
+    await expect(dock.locator('[data-kind="context-meter"]')).toHaveCount(1);
+    // 这一轮任务没有可用的 contextUsed（服务端给 0），窗口是 D219 的缺省 200k：
+    // 占比显示 0%，不是拿目录价/目录窗口现配出来的。
+    await expect(dock.locator('[data-kind="context-meter"]')).toContainText('0%');
   } finally {
     await fixture.close();
   }
