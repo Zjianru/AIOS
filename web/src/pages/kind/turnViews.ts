@@ -134,13 +134,14 @@ function dividerViewOf(
   };
 }
 
-/** 把一条总结分隔插回它在轮次之间的位置：到这里为止插在选中那句前，其余按事件 seq。 */
+/** 把一条总结分隔插回它在轮次之间的位置：到这里为止插在选中那句前，从这里起插在选中那句后；其余按事件 seq。 */
 function insertDivider(views: TurnViewData[], divider: TurnViewData): void {
   const target = divider.compaction?.targetSeq;
-  if (divider.compaction?.manual === 'upTo' && target !== undefined) {
+  const manual = divider.compaction?.manual;
+  if (target !== undefined && manual) {
     const index = views.findIndex((view) => view.user?.seq === target);
     if (index >= 0) {
-      views.splice(index, 0, divider);
+      views.splice(manual === 'from' ? index + 1 : index, 0, divider);
       return;
     }
   }

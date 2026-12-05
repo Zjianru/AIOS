@@ -1,0 +1,17 @@
+{
+  "routes": [
+    {
+      "contains": "acting as a compaction engine for this AI coding assistant",
+      "file": "t13513h-summary.jsonl"
+    },
+    {
+      "contains": "\"name\":\"task_accept\"",
+      "file": "t132-kind.jsonl"
+    },
+    {
+      "contains": "\"name\":\"task_report\"",
+      "file": "t13513h-task-two-turns.jsonl",
+      "paceMs": 60
+    }
+  ]
+}
