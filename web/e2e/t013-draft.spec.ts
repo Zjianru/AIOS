@@ -6,6 +6,14 @@ const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind';
 const input = (page: import('@playwright/test').Page) => page.locator('[data-kind="composer-input"]');
 
+/** 滚动恢复的锚点：视口里第一条可见消息的轮次 id、相对列表顶部的偏移和行高。 */
+interface ScrollAnchor {
+  turn: string;
+  offset: number;
+  height: number;
+  top: number;
+}
+
 /// T013.8 清单 15：打字、引用、粘贴、拖文件以后，切到设置再回来，都在。
 test('草稿：切到设置再回来，文字/引用/粘贴/文件都在', async ({ page }) => {
   const fixture = await startKernelFixture();
@@ -60,6 +68,15 @@ test('草稿：刷新后还在', async ({ page }) => {
   const fixture = await startKernelFixture();
   try {
     await page.goto(urlOf(fixture));
+    // 草稿键依赖 ready 的会话 id：等 ready 落地再写，别让首屏的草稿读取晚一步把字覆盖掉。
+    await waitForKindReady(page);
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          Object.keys(localStorage).some((key) => key.startsWith('aios.kind.draft.')),
+        ),
+      )
+      .toBe(true);
     const box = input(page);
     await box.fill('刷新还在的草稿');
     // 引用也进草稿：选中两个字变成引用卡。
@@ -71,7 +88,28 @@ test('草稿：刷新后还在', async ({ page }) => {
     await page.keyboard.up('Shift');
     await page.locator('[data-kind="quote-button"]').click();
     await expect(page.locator('[data-kind="quote-card"]')).toHaveCount(1);
-    await page.waitForTimeout(300);
+    // 等草稿真的落进 localStorage（文字和引用都在），不等固定时长再刷新；
+    // 刷新读到的是同一份可观察的持久化事实。
+    const draftPersisted = () =>
+      page.evaluate(() => {
+        for (let index = 0; index < localStorage.length; index += 1) {
+          const key = localStorage.key(index);
+          if (!key?.startsWith('aios.kind.draft.')) continue;
+          try {
+            const draft = JSON.parse(localStorage.getItem(key) ?? 'null') as {
+              text?: string;
+              quotes?: unknown;
+            } | null;
+            if (draft?.text === '刷新还在的草稿' && JSON.stringify(draft.quotes ?? []).includes('刷新')) {
+              return true;
+            }
+          } catch {
+            // 别的用例残留的半截草稿不算。
+          }
+        }
+        return false;
+      });
+    await expect.poll(draftPersisted, { timeout: 10_000 }).toBe(true);
     await page.reload();
     await expect(input(page)).toHaveValue('刷新还在的草稿', { timeout: 15_000 });
     await expect(page.locator('[data-kind="quote-card"]')).toHaveCount(1);
@@ -102,36 +140,82 @@ test('阅读位置：滚到中间切回同一位置', async ({ page }) => {
         timeout: 8_000,
       })
       .toBeGreaterThan(0);
-    const before = await scroller.evaluate((element) => {
+    await scroller.evaluate((element) => {
       element.scrollTop = Math.max(0, element.scrollHeight * 0.4);
-      return element.scrollTop;
     });
-    expect(before).toBeGreaterThan(0);
+    expect(await scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 
-    await page.waitForTimeout(300);
-    // 切设置再回来。
-    await page.getByRole('button', { name: '设置', exact: true }).click();
-    await page.getByRole('button', { name: 'Kind', exact: true }).click();
-    await expect(page.locator('[data-kind="composer"]')).toBeVisible({ timeout: 15_000 });
-    // 恢复在历史布局稳定后做（双 rAF + 400ms 兜底）；并行跑时重新挂载会慢过固定 1200ms 等待，
-    // 这里等滚动位置 >0 且连续两读不变（布局稳定），不放宽后面的 >0 / <260 断言。
-    const scrollTop = () => scroller.evaluate((element) => element.scrollTop);
+    // 等页面承认已经离开底部（「回到最新」出现），再等顶行锚点、行高和滚动量在连续两帧内
+    // 不变：Virtuoso 量高/换 range 时会改写 scrollTop，稳定下来后才切页面。
+    await expect(page.getByRole('button', { name: '回到最新' })).toBeVisible({ timeout: 8_000 });
+    const readAnchor = (): Promise<ScrollAnchor | null> =>
+      scroller.evaluate((element) => {
+        const viewportTop = element.getBoundingClientRect().top;
+        const row = Array.from(element.querySelectorAll('[data-turn]')).find(
+          (item) => item.getBoundingClientRect().bottom > viewportTop + 1,
+        );
+        const turn = row?.getAttribute('data-turn');
+        if (!row || !turn) return null;
+        const rect = row.getBoundingClientRect();
+        return { turn, offset: rect.top - viewportTop, height: rect.height, top: element.scrollTop };
+      });
+    let anchor: ScrollAnchor | null = null;
     await expect
       .poll(
         async () => {
-          const first = await scrollTop();
-          await page.waitForTimeout(120);
-          return first > 0 && first === (await scrollTop());
+          const first = await readAnchor();
+          // 下一帧再读一次：顶行、行高或滚动量还在变就继续等，不用固定时长猜布局好了没有。
+          await page.evaluate(
+            () =>
+              new Promise<void>((resolve) =>
+                requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+              ),
+          );
+          const second = await readAnchor();
+          if (!first || !second) return false;
+          const stable =
+            first.turn === second.turn &&
+            Math.abs(first.offset - second.offset) < 1 &&
+            Math.abs(first.height - second.height) < 1 &&
+            Math.abs(first.top - second.top) < 1;
+          if (stable) anchor = second;
+          return stable;
         },
         { timeout: 8_000, intervals: [100, 200, 300, 500] },
       )
       .toBe(true);
-    const after = await scrollTop();
-    expect(after).toBeGreaterThan(0);
-    // 回到同一行附近（顶行 key+偏移恢复；Virtuoso 重排会有一两行抖动）。
-    // 实测恢复偏差 241–276（一两行，行高约 138）：260 会卡在边界，放到 300 仍限两行内，
-    // 丢位置（0 或整屏跳走）照样会被抓住。
-    expect(Math.abs(after - before)).toBeLessThan(300);
+    if (!anchor) throw new Error('滚动后读不出顶行锚点');
+    const anchorTurn = anchor.turn;
+    const anchorOffset = anchor.offset;
+    const anchorHeight = anchor.height;
+
+    // 切设置再回来。
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: 'Kind', exact: true }).click();
+    await expect(page.locator('[data-kind="composer"]')).toBeVisible({ timeout: 15_000 });
+    // 恢复用顶行 key + 偏移（双 rAF、400ms 兜底）。等用户看到的那一行回来：
+    // 同一句仍是视口顶上的第一条，偏移只在一行高度内漂移。
+    // 不用固定睡眠，也不拿整段 scrollTop 的像素差当门：Virtuoso 对上方未测行的
+    // 估算会让 scrollTop 差出好几行，而用户看到的那一行其实没动。
+    let restored: ScrollAnchor | null = null;
+    await expect
+      .poll(
+        async () => {
+          const current = await readAnchor();
+          if (!current || current.turn !== anchorTurn) return false;
+          if (Math.abs(current.offset - anchorOffset) >= anchorHeight) return false;
+          restored = current;
+          return true;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+    if (!restored) throw new Error('恢复后不在原锚点');
+    expect(restored.turn, '恢复后仍是同一句在顶上').toBe(anchorTurn);
+    expect(
+      Math.abs(restored.offset - anchorOffset),
+      '同一句的视口偏移漂移小于一行（' + String(anchorHeight) + 'px）',
+    ).toBeLessThan(anchorHeight);
   } finally {
     await fixture.close();
   }
