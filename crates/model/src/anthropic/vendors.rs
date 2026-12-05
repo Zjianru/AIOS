@@ -37,7 +37,7 @@ pub(crate) fn wire_effort(
     if reasoning.kind == ReasoningKind::None {
         return plain;
     }
-    if effort.is_off() {
+    if effort.is_off() && table_has_off(reasoning) {
         return EffortWire {
             thinking: Some(ThinkingWire::Disabled),
             output_effort: None,
@@ -59,9 +59,25 @@ pub(crate) fn wire_effort(
     }
 }
 
+/// 这一轮的档位表里有没有「关」这一档。
+///
+/// 开关类模型和本来就不思考的模型天然有关；只有目录把档列出来时就认 none 这一项。
+fn table_has_off(reasoning: &ReasoningValue) -> bool {
+    match reasoning.kind {
+        ReasoningKind::None | ReasoningKind::Toggle => true,
+        ReasoningKind::Effort | ReasoningKind::BudgetTokens => reasoning
+            .efforts
+            .iter()
+            .any(|level| level == "none"),
+    }
+}
+
 /// 这一轮实际会发的档（用于日志和读面；与 wire_effort 的选择一致）。
+///
+/// 表里没有 none 时，要 none 就是「不在表里」的档，按 fit_effort 落到最近的一档
+/// （T135 spec:44；M3.1-Flash 是 low）。
 pub fn actual_effort_for(reasoning: &ReasoningValue, effort: &Effort) -> String {
-    if effort.is_off() {
+    if effort.is_off() && table_has_off(reasoning) {
         return "none".to_owned();
     }
     fit_effort(effort.as_str(), &reasoning.efforts)
@@ -113,11 +129,38 @@ mod tests {
     }
 
     #[test]
-    fn off_stays_off_and_the_closest_level_is_the_actual_one() {
+    fn requested_none_without_none_in_the_table_lands_on_the_lowest_level() {
+        // M3.1-Flash 的档位表没有 none；要 none 就按 fit_effort 落到最低一档（low），
+        // 请求也按这一档发，日志/读面的 actual 跟着报 low（T135.3b ①）。
         let minimax = reasoning("minimax", "MiniMax-M3.1-Flash");
-        assert_eq!(actual_effort_for(&minimax, &Effort::new("none")), "none");
+        assert_eq!(minimax.kind, ReasoningKind::Effort);
+        assert!(!minimax.efforts.iter().any(|level| level == "none"));
+        assert_eq!(actual_effort_for(&minimax, &Effort::new("none")), "low");
+        let wire = wire_effort(&minimax, &Effort::new("none"), 64_000);
+        assert_eq!(
+            wire.thinking,
+            Some(ThinkingWire::Enabled {
+                budget_tokens: 4096
+            })
+        );
+        assert_eq!(wire.output_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn off_stays_off_until_a_refusal_is_learned() {
+        // deepseek-flash 的档位表里有 none；关思考照发，actual 也报 none（T135.3 ②）。
         let deepseek = reasoning("deepseek", "deepseek-flash");
+        assert!(deepseek.efforts.iter().any(|level| level == "none"));
+        assert_eq!(actual_effort_for(&deepseek, &Effort::new("none")), "none");
+        assert_eq!(
+            wire_effort(&deepseek, &Effort::new("none"), 64_000).thinking,
+            Some(ThinkingWire::Disabled)
+        );
         assert_eq!(actual_effort_for(&deepseek, &Effort::new("high")), "high");
+    }
+
+    #[test]
+    fn the_closest_level_is_the_actual_one() {
         // 用户把档位改成 low/max 后，high 的实际档是 max（同一份解析）。
         let narrowed = ReasoningValue {
             kind: ReasoningKind::Effort,

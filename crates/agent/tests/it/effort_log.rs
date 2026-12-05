@@ -50,7 +50,7 @@ fn assistant_efforts(data_dir: &std::path::Path) -> Option<(String, String)> {
 }
 
 #[tokio::test]
-async fn m31_flash_none_is_retried_at_low_after_the_vendor_refuses() {
+async fn deepseek_flash_none_is_retried_at_low_after_the_vendor_refuses() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -59,7 +59,7 @@ async fn m31_flash_none_is_retried_at_low_after_the_vendor_refuses() {
         "type": "error",
         "error": {
             "type": "invalid_request_error",
-            "message": "MiniMax-M3.1-Flash requires adaptive thinking (2013)"
+            "message": "deepseek-flash requires adaptive thinking (2013)"
         }
     }));
     Mock::given(method("POST"))
@@ -75,7 +75,8 @@ async fn m31_flash_none_is_retried_at_low_after_the_vendor_refuses() {
         .await;
     let (agent, data_dir, _cwd, _id) = setup_agent_with_model(
         &server.uri(),
-        "MiniMax-M3.1-Flash",
+        // T135.3b：拒收关思考只走档位表有 none 的模型；deepseek-flash 有 none。
+        "deepseek-flash",
         model::Effort::new("none"),
     )
     .await;

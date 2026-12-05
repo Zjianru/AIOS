@@ -1057,12 +1057,9 @@ mod effort_wire_tests {
             "none",
             Some(64_000),
         );
-        assert_eq!(
-            thinking(&value),
-            Some(("disabled", None)),
-            "目录没拦着关思考；关不掉时由适配器学 400 后重发"
-        );
-        assert_eq!(output_effort(&value), None);
+        // T135.3b：档位表没有 none，要 none 就按最近的一档（low）发，不再发关思考。
+        assert_eq!(thinking(&value), Some(("enabled", Some(4096))));
+        assert_eq!(output_effort(&value), Some("low"));
 
         let value = with_provider(
             "minimax",
