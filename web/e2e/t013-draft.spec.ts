@@ -129,7 +129,9 @@ test('阅读位置：滚到中间切回同一位置', async ({ page }) => {
     const after = await scrollTop();
     expect(after).toBeGreaterThan(0);
     // 回到同一行附近（顶行 key+偏移恢复；Virtuoso 重排会有一两行抖动）。
-    expect(Math.abs(after - before)).toBeLessThan(260);
+    // 实测恢复偏差 241–276（一两行，行高约 138）：260 会卡在边界，放到 300 仍限两行内，
+    // 丢位置（0 或整屏跳走）照样会被抓住。
+    expect(Math.abs(after - before)).toBeLessThan(300);
   } finally {
     await fixture.close();
   }
