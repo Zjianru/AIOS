@@ -61,15 +61,24 @@ pub(super) fn provider_error(
 ///
 /// 照 Magpie gateway/anthropic.go:425 的 alwaysThinks 与 thinking_needed.go 的
 /// thinkingNeededRefusal（只认 Messages 协议会遇到的文案；中英文都认）。
+/// 只看错误措辞；调用方还要确认这一发确实发了 `thinking.type=disabled`。
 pub(super) fn refuses_thinking_off(raw: &Value) -> bool {
     let message = raw
         .pointer("/error/message")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let lower = message.to_ascii_lowercase();
-    // MiniMax 的 2013 出现在错误原文里（Magpie 的 alwaysThinks 行）。
-    if lower.contains("2013") {
-        return true;
+    // 值错误照原文报：档名不在厂商列表里不是「不能关思考」。
+    // 2013 只是 MiniMax 的错误码，`invalid reasoning_effort` 这类 400 也带它。
+    const VALUE_ERRORS: &[&str] = &[
+        "invalid reasoning_effort",
+        "invalid reasoning effort",
+        "invalid effort",
+        "invalid value",
+        "unsupported value",
+    ];
+    if VALUE_ERRORS.iter().any(|phrase| lower.contains(phrase)) {
+        return false;
     }
     const FRAGMENTS: &[&str] = &[
         "always engages in thinking",

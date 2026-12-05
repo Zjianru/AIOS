@@ -582,6 +582,8 @@ pub(super) fn request_body_with(
         keep_written_budget = false;
     }
     enforce_kernel_fields(&mut body, &wire, output_config, keep_written_budget);
+    let thinking_disabled =
+        body.pointer("/thinking/type").and_then(Value::as_str) == Some("disabled");
     let has_output_config = body.get("output_config").is_some();
     let body = serde_json::to_vec(&body).map_err(|error| {
         ModelError::new(
@@ -594,6 +596,7 @@ pub(super) fn request_body_with(
         tool_changes: !projected.insertions.is_empty(),
         headers,
         has_output_config,
+        thinking_disabled,
     })
 }
 
@@ -723,6 +726,9 @@ pub(super) struct PreparedRequest {
     pub headers: BTreeMap<String, String>,
     /// 这一次的请求体确实带了 `output_config`；拒收重发只在这种请求上做。
     pub has_output_config: bool,
+    /// 这一次的请求体确实把 `thinking.type` 发成 `disabled`；
+    /// 「关不掉思考」的重发只在这种请求上做，值错误照原文报。
+    pub thinking_disabled: bool,
 }
 
 /// DSH DeepSeek 序列化的三类防御校验（照 llm-deepseek/src/serialize.ts:136-146）
