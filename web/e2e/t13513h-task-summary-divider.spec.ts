@@ -1,4 +1,4 @@
-import { test, expect, type Page, type APIRequestContext, type TestInfo } from '@playwright/test';
+import { test, expect, type Page, type APIRequestContext, type Response, type TestInfo } from '@playwright/test';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
@@ -285,25 +285,59 @@ function assertDividerBetween(
   expect(dividerIndex).toBeLessThan(bIndex);
 }
 
-async function scrollBackToLines(page: Page): Promise<void> {
-  const pane = taskPane(page);
-  await pane.hover();
-  for (let step = 0; step < 14; step += 1) {
-    if (
-      (await pane.locator('[data-kind="user-bubble"]').filter({ hasText: LINE_A }).count()) > 0 &&
-      (await pane.locator('[data-kind="user-bubble"]').filter({ hasText: LINE_B }).count()) > 0
-    ) {
-      break;
-    }
-    await page.mouse.wheel(0, -2600);
-    await page.waitForTimeout(120);
+const lineBubble = (page: Page, text: string) =>
+  taskPane(page).locator('[data-kind="user-bubble"]').filter({ hasText: text });
+
+const scrollPane = (page: Page) => taskPane(page).locator('[data-kind="task-scroll"]');
+
+function isOlderPageResponse(response: Response): boolean {
+  if (!response.url().endsWith('/api') || response.request().method() !== 'POST') return false;
+  let body: { method?: unknown; beforeSeq?: unknown };
+  try {
+    body = response.request().postDataJSON() as { method?: unknown; beforeSeq?: unknown };
+  } catch {
+    return false;
   }
-  await expect(
-    pane.locator('[data-kind="user-bubble"]').filter({ hasText: LINE_A }),
-  ).toHaveCount(1, { timeout: 10_000 });
-  await expect(
-    pane.locator('[data-kind="user-bubble"]').filter({ hasText: LINE_B }),
-  ).toHaveCount(1, { timeout: 10_000 });
+  return body.method === 'task-read' && typeof body.beforeSeq === 'number';
+}
+
+/**
+ * 把目标两句滚进视口。
+ *
+ * 目标轮次还没插入时，滚真实滚动容器到顶，等产品的 task-read(beforeSeq) 回包，
+ * 再用「插入后容器长高」和「目标轮次可见」作为完成证据；不按固定等待时间猜。
+ * 目标已经在列表里（这一页够长）就直接滚到它，可见性由 Playwright 自动等布局。
+ */
+async function scrollBackToLines(page: Page, action: 'from' | 'upTo'): Promise<void> {
+  const scroller = scrollPane(page);
+  const lineA = lineBubble(page, LINE_A);
+  const lineB = lineBubble(page, LINE_B);
+
+  for (let pages = 0; pages < 12; pages += 1) {
+    if ((await lineA.count()) > 0 && (await lineB.count()) > 0) break;
+    const height = await scroller.evaluate((node) => node.scrollHeight);
+    const pageLoaded = page.waitForResponse(isOlderPageResponse, { timeout: 20_000 });
+    await scroller.evaluate((node) => node.scrollTo({ top: 0, behavior: 'auto' }));
+    const response = await pageLoaded;
+    expect(response.ok()).toBe(true);
+    const payload = (await response.json()) as { events?: unknown[] };
+    if (!payload.events || payload.events.length === 0) {
+      throw new Error('翻页没有更早的记录，目标轮次仍未出现');
+    }
+    // setEvents 插入新页、恢复阅读位置之后容器才长高；这是正式回包已落进页面的完成证据。
+    await expect
+      .poll(() => scroller.evaluate((node) => node.scrollHeight), { timeout: 20_000 })
+      .toBeGreaterThan(height);
+  }
+
+  await expect(lineA).toHaveCount(1, { timeout: 20_000 });
+  await expect(lineB).toHaveCount(1, { timeout: 20_000 });
+  await lineA.first().scrollIntoViewIfNeeded();
+  await expect(lineA).toBeInViewport();
+  await lineB.first().scrollIntoViewIfNeeded();
+  await expect(lineB).toBeInViewport();
+  await dividerOf(page, action).scrollIntoViewIfNeeded();
+  await expect(dividerOf(page, action)).toBeInViewport();
 }
 
 async function afterReload(page: Page, fixture: KernelFixture, action: 'from' | 'upTo') {
@@ -313,7 +347,7 @@ async function afterReload(page: Page, fixture: KernelFixture, action: 'from' | 
   });
   await expect(dividerOf(page, action)).toHaveCount(1, { timeout: 20_000 });
   await expect(page.locator('[data-kind="offline"]')).toHaveCount(0, { timeout: 30_000 });
-  await scrollBackToLines(page);
+  await scrollBackToLines(page, action);
   return orderOf(page);
 }
 
@@ -336,7 +370,7 @@ test('任务对话从这里起总结：live 和刷新后都是选中句、分隔
     await specifyCompaction(request, fixture);
     await applySummary(page, 'from');
 
-    await scrollBackToLines(page);
+    await scrollBackToLines(page, 'from');
     assertDividerBetween(await orderOf(page), 'from');
     await expect(dividerOf(page, 'from')).toContainText('你选的那句到这里');
     await shot(page, testInfo, 'from-live');
@@ -366,7 +400,7 @@ test('任务对话总结到这里为止：live 和刷新后都是选中句之前
     await specifyCompaction(request, fixture);
     await applySummary(page, 'upTo');
 
-    await scrollBackToLines(page);
+    await scrollBackToLines(page, 'upTo');
     assertDividerBetween(await orderOf(page), 'upTo');
     await expect(dividerOf(page, 'upTo')).toContainText('你选的那句之前');
     await shot(page, testInfo, 'upTo-live');
