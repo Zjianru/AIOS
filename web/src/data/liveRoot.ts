@@ -8,20 +8,27 @@ import type { Frame } from '@/data/generated/Frame';
 import { reconnectDelayMs } from '@/data/reconnect';
 import { connectSession } from '@/data/service';
 
-type FrameHandler = (frame: Frame) => void;
+/** 这一轮共享订阅里的第几个连接：1 = 首次；>1 = 断线后的重连。 */
+export interface RootConnection {
+  connection: number;
+}
+
+type FrameHandler = (frame: Frame, meta: RootConnection) => void;
 
 const handlers = new Set<FrameHandler>();
 let socket: WebSocket | null = null;
 let reconnectTimer: number | null = null;
 let attempt = 0;
+/** 每次 socket 真的 open 加一；全部订阅者离开、连接收起时归零。 */
+let connection = 0;
 
 function open(): void {
   if (socket !== null || handlers.size === 0) return;
-  socket = connectSession(
+  const next = connectSession(
     Number.MAX_SAFE_INTEGER,
     (frame) => {
       attempt = 0;
-      for (const handler of handlers) handler(frame);
+      for (const handler of handlers) handler(frame, { connection });
     },
     () => {
       socket = null;
@@ -35,6 +42,11 @@ function open(): void {
       }, delay);
     },
   );
+  // open 之后才会有帧；子类构造里同步挂监听，不会漏掉首帧。
+  next?.addEventListener('open', () => {
+    connection += 1;
+  });
+  socket = next;
 }
 
 /** 订阅根会话帧；返回取消订阅。第一个订阅者打开连接，最后一个离开才关。 */
@@ -51,5 +63,7 @@ export function subscribeRootFrames(handler: FrameHandler): () => void {
     socket?.close();
     socket = null;
     attempt = 0;
+    // 没有订阅者了：下一次订阅重新算「首次连接」，不把上一轮的连接数当重连。
+    connection = 0;
   };
 }

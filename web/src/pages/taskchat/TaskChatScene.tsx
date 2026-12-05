@@ -60,7 +60,7 @@ import {
   beginTaskHeaderRead,
   commitTaskHeader,
   currentTaskHeader,
-  useTaskHeaderUsage,
+  useTaskHeader,
 } from '@/data/taskHeaderFacts';
 import type { TaskHeaderReadTicket } from '@/data/taskHeaderCache';
 
@@ -77,10 +77,18 @@ function settleHeader(
   return commitTaskHeader(ticket, header) ? header : (currentTaskHeader(taskId) ?? header);
 }
 
+/** 头部用量的比较键：会话收尾后用它判断日志里是不是真多了一条带用量的记录。 */
+function usageKeyOf(usage: TaskReadHeader['usage']): string {
+  if (!usage) return 'none';
+  return String(usage.tokens) + ':' + String(usage.costCents ?? 'null') + ':' + String(usage.costUnknown);
+}
+
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
-  // 金额和别的页面同一份每任务头部事实；完整 task-read 回来也按同一代际交。
-  const sharedUsage = useTaskHeaderUsage(taskId);
+  // 金额和别的页面同一份每任务头部事实。首屏这次挂载不另发窄读：下面那次完整
+  // task-read 会把头部按同一代际交进来，一次挂载只为同一份事实取一次。
+  const sharedHeader = useTaskHeader(taskId, { initialRead: false });
+  const sharedUsage = sharedHeader?.usage;
   const setTaskTitle = useTaskChromeStore((state) => state.setTaskTitle);
   const rememberTitle = useTaskChromeStore((state) => state.rememberTitle);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -150,11 +158,58 @@ export function TaskChatScene() {
   const liveTurnRef = useRef<number | null>(null);
   const streamTextRef = useRef('');
   const followBottomRef = useRef(true);
+  /** 页面完整读已经落地的用量；共享投影的用量比它新，说明会话日志多了内容。 */
+  const settledUsageRef = useRef<{ taskId: string; key: string } | null>(null);
+  /** 正在为某个用量补缺口读，同一份缺口不重复发。 */
+  const gapReadRef = useRef<string | null>(null);
+  /** 在途的 refreshHeader 数：缺口读不和已经在跑的完整读抢。 */
+  const fullReadInFlightRef = useRef(0);
+  /** 报告收尾窗口的那次缺口读还在等：这一段归它，投影那边先不抢。 */
+  const tailWatchRef = useRef(false);
+
+  // 同 id 的 task-changed 只走共享投影：金额和会变的头部字段跟着这一份事实走。
+  // 事件、账本、统计仍归页面自己的完整读（会话缺口、恢复、翻页时才发）。
+  useEffect(() => {
+    if (!sharedHeader) return;
+    setTask((current) => {
+      if (!current || current.id !== sharedHeader.id) return current;
+      return {
+        ...current,
+        running: sharedHeader.running,
+        backgroundRunning: sharedHeader.backgroundRunning,
+        stopped: sharedHeader.stopped,
+        interrupted: sharedHeader.interrupted,
+        restartPending: sharedHeader.restartPending,
+        reportedAt: sharedHeader.reportedAt,
+        attempts: sharedHeader.attempts,
+        report: sharedHeader.report,
+        review: sharedHeader.review,
+        accepted: sharedHeader.accepted,
+        usageWait: sharedHeader.usageWait,
+        cancelledAt: sharedHeader.cancelledAt,
+        line: sharedHeader.line,
+        progress: sharedHeader.progress,
+      };
+    });
+    // 会话已收尾（没有 live 帧）时，头部用量变了 = 日志里多了一条带用量的记录
+    // （报告收尾、结束总结、压缩都是这样）。这是真会话缺口：补一次完整读把事件、
+    // 账本和统计带回来；只是状态/归属变化（用量没动）不读，金额继续走共享投影。
+    if (phase !== 'ready' || sharedHeader.reportedAt == null || sharedHeader.running) return;
+    if (tailWatchRef.current || fullReadInFlightRef.current > 0) return;
+    const key = usageKeyOf(sharedHeader.usage);
+    const settled = settledUsageRef.current;
+    if (!settled || settled.taskId !== taskId || settled.key === key) return;
+    if (gapReadRef.current === key) return;
+    gapReadRef.current = key;
+    void refreshHeader();
+  }, [sharedHeader, phase, taskId]);
 
   useEffect(() => {
     const token = ++requestToken.current;
     let disposed = false;
     let reconnectAttempt = 0;
+    /** 首屏的完整读在连之前就落；第一次连上不再重复拉，之后的重连才是恢复。 */
+    let openedOnce = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     setPhase('loading');
@@ -176,6 +231,9 @@ export function TaskChatScene() {
     lastSeqRef.current = 0;
     liveTurnRef.current = null;
     streamTextRef.current = '';
+    settledUsageRef.current = null;
+    gapReadRef.current = null;
+    tailWatchRef.current = false;
     const previous = socketRef.current;
     socketRef.current = null;
     previous?.close();
@@ -212,8 +270,12 @@ export function TaskChatScene() {
     const onFrame = (frame: Frame) => {
       if (disposed) return;
       if (frame.type === 'task-changed') {
+        // /ws?task= 的 changed 是整库任务 id 的广播（executor 的 changed 通道不按任务筛）：
+        // 别的任务、项目变化（空 id）都跟这页无关，不为它们读本页。
+        if (frame.taskId !== taskId) return;
+        // 同 id 的头部/金额由共享头部事实失效补读（一条投影），这里不再另发完整读；
+        // 完整读只留给确有会话缺口、恢复和翻页。
         setDeliveryNonce((value) => value + 1);
-        void refreshHeader();
         return;
       }
       if (frame.type === 'event') {
@@ -293,8 +355,14 @@ export function TaskChatScene() {
       });
       socketRef.current = socket;
       // T039：连上（含重启后的重连成功）先拉一次任务库事实，别等下一条日志事件。
+      // 但首屏那次完整读已经在连之前落了，第一次连上再拉一遍就是同一份事实取两次；
+      // 断线重连/主动断开后再连才是缺口恢复，照旧重读。窗口里的日志由 lastSeq 补齐，不靠这次读。
       socket.addEventListener('open', () => {
         if (disposed || socketRef.current !== socket) return;
+        if (!openedOnce) {
+          openedOnce = true;
+          return;
+        }
         void refreshHeader();
       });
       connectRef.current = connect;
@@ -306,6 +374,7 @@ export function TaskChatScene() {
         if (disposed) return;
         const header = settleHeader(taskId, headerRead, response.task);
         if (token !== requestToken.current) return;
+        settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
         setTask(header);
         setLedger(response.ledger);
         setTaskTitle(header.title);
@@ -326,14 +395,22 @@ export function TaskChatScene() {
         liveTurnRef.current = running;
         setPhase('ready');
         connect();
-        // 任务已交报告但会话可能还在收尾：等这个任务的 task-changed，不再按
-        // [600,1600,3200] 固定补拉；保留一次 10 秒兜底。
-        if (response.task.reportedAt != null && !response.task.running) {
+        // 任务已交报告但会话可能还在收尾：等这个任务的 task-changed 补读尾巴（会话缺口），
+        // 不再按 [600,1600,3200] 固定补拉；这一窗里保留一次 10 秒兜底。
+        // 首屏最后一条已经是 turn/end 时尾巴是齐的，不为一个「可能」再读一次。
+        const lastEvent = response.events[response.events.length - 1];
+        if (
+          response.task.reportedAt != null &&
+          !response.task.running &&
+          lastEvent?.type !== 'turn/end'
+        ) {
+          tailWatchRef.current = true;
           let settled = false;
           let timer: number | null = null;
           const unsubscribe = subscribeRootFrames((frame) => {
             if (frame.type !== 'task-changed' || frame.taskId !== taskId) return;
             settled = true;
+            tailWatchRef.current = false;
             unsubscribe();
             if (timer !== null) window.clearTimeout(timer);
             if (!disposed) void refreshHeader();
@@ -341,6 +418,7 @@ export function TaskChatScene() {
           timer = window.setTimeout(() => {
             if (settled) return;
             settled = true;
+            tailWatchRef.current = false;
             unsubscribe();
             if (!disposed) void refreshHeader();
           }, 10_000);
@@ -362,6 +440,7 @@ export function TaskChatScene() {
       const released = socketClosedRef.current;
       socketClosedRef.current = null;
       released?.();
+      tailWatchRef.current = false;
       setTaskTitle(null);
       useStreamStore.setState({ turnId: null, itemId: null, text: '' });
     };
@@ -433,6 +512,7 @@ export function TaskChatScene() {
       const response = await taskRead(taskId);
       const header = settleHeader(taskId, headerRead, response.task);
       if (token !== requestToken.current) return;
+      settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
       setTask(header);
       setLedger(response.ledger);
       const fresh = response.events.filter((event) => event.seq > lastSeqRef.current);
@@ -626,11 +706,14 @@ export function TaskChatScene() {
    */
   async function refreshHeader() {
     const seq = ++headerRequest.current;
+    fullReadInFlightRef.current += 1;
     const headerRead = beginTaskHeaderRead(taskId);
     try {
       const response = await taskRead(taskId);
       // 共享事实先按同任务代际裁决，再看页面自己的新旧：旧完整包不能盖掉新投影。
       const header = settleHeader(taskId, headerRead, response.task);
+      // 这一份完整读带回来的用量就是页面已经拿到的最新事实，缺口读不再重复发。
+      settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
       if (seq !== headerRequest.current) return;
       setLedger(response.ledger);
       // 重拉不只是页头：断线/关会话后晚落盘的尾巴（最后一句话、turn/end）也在这份里，
@@ -668,6 +751,8 @@ export function TaskChatScene() {
       setAttemptStats(response.stats ?? null);
     } catch {
       // 服务没回来/读失败：保持现状（不清空、不覆盖成错误状态），等重连再拉。
+    } finally {
+      fullReadInFlightRef.current -= 1;
     }
   }
 
@@ -766,7 +851,8 @@ export function TaskChatScene() {
     try {
       const headerRead = beginTaskHeaderRead(taskId);
       const response = await taskRead(taskId, oldestSeq);
-      settleHeader(taskId, headerRead, response.task);
+      const header = settleHeader(taskId, headerRead, response.task);
+      settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
       if (token !== requestToken.current) return;
       if (response.events.length === 0) {
         setHasOlder(false);
