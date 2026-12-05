@@ -1,51 +1,58 @@
 import { expect, test } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
 
-/** T093.2：设置页输入列、图片附件卡。 */
+/** T093.2：设置单能不能看图、图片附件卡。 */
 
 const urlOf = (fixture: { baseUrl: string; token: string }, hash = '#kind') =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + hash;
 
-test('设置页每个模型有「输入」列：跟目录/文字/文字+图片', async ({ page }) => {
+test('设置单每个模型有「能看图」：能/不能/跟目录', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture();
   try {
     await page.goto(urlOf(fixture));
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await expect(page.locator('[data-settings="model"]')).toBeVisible({ timeout: 20_000 });
-    await page.getByRole('button', { name: '编辑', exact: true }).first().click();
-    const editor = page.locator('[data-settings="editor"]');
-    await expect(editor).toBeVisible();
-    await editor.getByText('自定义设置').click();
-    const input = editor.locator('[data-settings="model-input"]').first();
-    await expect(input).toBeVisible();
-    await expect(input.locator('option')).toHaveText(['跟目录', '文字', '文字+图片']);
-    await input.selectOption('text+image');
-    await expect(input).toHaveValue('text+image');
-    // 保存后重新打开，覆盖值还在（空=跟目录、填=覆盖，和价格同路）。
-    await editor.getByRole('button', { name: '保存', exact: true }).click();
-    await expect(editor).toHaveCount(0);
-    await page.getByRole('button', { name: '编辑', exact: true }).first().click();
-    const reopened = page.locator('[data-settings="editor"]');
-    await expect(reopened).toBeVisible();
-    await reopened.getByText('自定义设置').click();
-    await expect(reopened.locator('[data-settings="model-input"]').first()).toHaveValue('text+image');
-    // 「文字」覆盖与清空回「跟目录」也各有落点。
-    const reopenedInput = reopened.locator('[data-settings="model-input"]').first();
-    await reopenedInput.selectOption('text');
-    await reopened.getByRole('button', { name: '保存', exact: true }).click();
-    await expect(reopened).toHaveCount(0);
-    await page.getByRole('button', { name: '编辑', exact: true }).first().click();
-    const textOnly = page.locator('[data-settings="editor"]');
-    await textOnly.getByText('自定义设置').click();
-    await expect(textOnly.locator('[data-settings="model-input"]').first()).toHaveValue('text');
-    await textOnly.locator('[data-settings="model-input"]').first().selectOption('');
-    await textOnly.getByRole('button', { name: '保存', exact: true }).click();
-    await expect(textOnly).toHaveCount(0);
-    await page.getByRole('button', { name: '编辑', exact: true }).first().click();
-    const follow = page.locator('[data-settings="editor"]');
-    await follow.getByText('自定义设置').click();
-    await expect(follow.locator('[data-settings="model-input"]').first()).toHaveValue('');
+
+    const openSheet = async () => {
+      await page.getByRole('button', { name: '编辑', exact: true }).first().click();
+      const editor = page.locator('[data-settings="editor"]');
+      await expect(editor).toBeVisible();
+      await editor.getByText('自定义设置').click();
+      await expect(editor.locator('[data-settings="row-settings"]').first()).toBeVisible({ timeout: 20_000 });
+      await editor.locator('[data-settings="row-settings"]').first().click();
+      const sheet = page.locator('[data-settings="model-sheet"]');
+      await expect(sheet).toBeVisible();
+      return { editor, sheet };
+    };
+    const finish = async (editor: import('@playwright/test').Locator, sheet: import('@playwright/test').Locator) => {
+      await sheet.locator('[data-settings="sheet-done"]').click();
+      await editor.getByRole('button', { name: '保存', exact: true }).click();
+      await expect(editor).toHaveCount(0);
+    };
+    const imagesOf = (sheet: import('@playwright/test').Locator) =>
+      sheet.locator('[data-settings="sheet-field"][data-field="images"]');
+
+    let { editor, sheet } = await openSheet();
+    await imagesOf(sheet).getByRole('radio', { name: '能' }).click();
+    await finish(editor, sheet);
+
+    // 保存后重新打开，覆盖值还在。
+    ({ editor, sheet } = await openSheet());
+    await expect(imagesOf(sheet).getByRole('radio', { name: '能' })).toHaveAttribute('aria-checked', 'true');
+    await expect(imagesOf(sheet).locator('[data-settings="source"]')).toHaveText('你改的');
+
+    // 「不能」覆盖也能存。
+    await imagesOf(sheet).getByRole('radio', { name: '不能' }).click();
+    await finish(editor, sheet);
+    ({ editor, sheet } = await openSheet());
+    await expect(imagesOf(sheet).getByRole('radio', { name: '不能' })).toHaveAttribute('aria-checked', 'true');
+
+    // 恢复回目录：覆盖没了，来源回到目录。
+    await imagesOf(sheet).locator('[data-settings="restore"]').click();
+    await finish(editor, sheet);
+    ({ editor, sheet } = await openSheet());
+    await expect(imagesOf(sheet).locator('[data-settings="source"]')).toHaveText('目录');
   } finally {
     await fixture.close();
   }
