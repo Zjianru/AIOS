@@ -716,7 +716,7 @@ impl Inner {
     /// 下一轮请求的上下文预算；换模型后、还没开跑时也能读。
     pub(crate) fn context_budget(&self) -> crate::ContextBudget {
         let window = self.model.planned_context_window();
-        let max_output = u64::from(self.model.config().max_tokens);
+        let max_output = self.model.max_output_tokens();
         let budget =
             crate::compaction::Budget::resolve_for(window, max_output, self.compaction_policy());
         crate::ContextBudget {

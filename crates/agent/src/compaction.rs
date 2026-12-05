@@ -84,7 +84,7 @@ impl Budget {
         let model = host.model();
         Self::resolve_for(
             model.context_window(),
-            u64::from(model.config().max_tokens),
+            model.max_output_tokens(),
             host.compaction_policy(),
         )
     }

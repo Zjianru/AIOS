@@ -306,6 +306,22 @@ impl DeepSeek {
             .unwrap_or_else(|| self.context_window())
     }
 
+    /// 本轮实际生效的输出上限：每步刷新后的解析优先，否则用装配时的值。
+    ///
+    /// 请求体、会话日志的 contextParts.maxOutput、服务读面都读这一份；不能再用
+    /// 装配时的 config.max_tokens，否则设置改了下一轮仍按旧上限记预算。
+    pub fn max_output_tokens(&self) -> u64 {
+        self.turn_resolution
+            .lock()
+            .ok()
+            .and_then(|current| {
+                current
+                    .as_ref()
+                    .map(|resolution| resolution.max_tokens.value)
+            })
+            .unwrap_or(u64::from(self.config.max_tokens))
+    }
+
     /// 本轮开始时冻结模型和档；stream 内不再读 next_*（D26）。
     pub fn begin_turn(&self) {
         // 没有待切换的模型时冻结装配时的模型：本轮的实际请求模型就是它。
