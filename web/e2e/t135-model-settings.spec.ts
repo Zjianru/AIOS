@@ -91,6 +91,16 @@ test('连接卡摘要读读面；设置单的来源/恢复/档位表恢复也从
 
     const sheet = page.locator('[data-settings="model-sheet"]');
     await expect(sheet).toBeVisible();
+    // 价格四格照原型：输入 / 缓存读 / 缓存写 / 输出；格位顺序是这张票的验收。
+    const priceOrder = await sheet
+      .locator('[data-settings="price"] input')
+      .evaluateAll((inputs) => inputs.map((input) => input.getAttribute('data-settings')));
+    expect(priceOrder).toEqual([
+      'price-priceInput',
+      'price-priceCacheRead',
+      'price-priceCacheWrite',
+      'price-priceOutput',
+    ]);
     const windowField = sheet.locator('[data-settings="sheet-field"][data-field="contextWindow"]');
     await expect(windowField.locator('input')).toHaveValue('123456');
     await expect(windowField.locator('[data-settings="source"]')).toHaveText('你改的');
