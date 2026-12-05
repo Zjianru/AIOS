@@ -26,10 +26,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// 交互式会话：空闲时打一行开新一轮；运行中打一行是 steer；/queue <文字> 排 follow-up；Ctrl-C 取消
+    ///
+    /// --context-window 只影响启动装配时的初始窗口；每轮窗口按模型设置解析，不覆盖每轮。
     Chat(ChatArgs),
     /// 跑一条消息，空闲后退出；completed 退出码 0，其余非 0
+    ///
+    /// --context-window 只影响启动装配时的初始窗口；每轮窗口按模型设置解析，不覆盖每轮。
     Run(RunArgs),
     /// 起 Web 服务（HTTP POST /api + WebSocket /ws，只绑本机，带启动令牌）
+    ///
+    /// --context-window 只影响启动/重开时的初始窗口（ready/status）；每轮窗口按模型设置解析，不覆盖每轮。
     Serve(ServeArgs),
     /// 配置 Keyring（key 只从标准输入读；命令行给 key 会被 clap 拒绝）
     Keyring(KeyringArgs),
@@ -127,7 +133,7 @@ struct CommonArgs {
     /// 思考档（模型自己的字符串，如 none/low/high/max；默认会话选择/上次选择/high）
     #[arg(long)]
     effort: Option<String>,
-    /// 仅开发/DoD 用：覆盖模型 context window（默认 1_000_000）
+    /// 仅开发/DoD 用：启动时的初始 context window；不传取模型缺省 200,000 作配置起点。只影响启动时的初始窗口，每轮窗口按模型设置解析，不覆盖每轮预算。
     #[arg(long)]
     context_window: Option<u64>,
     /// 仅开发/DoD 用：覆盖输出 token 上限（默认模型默认值）
@@ -207,6 +213,9 @@ async fn main() -> ExitCode {
 }
 
 /// 仅开发/DoD 用：把 dev 覆盖参数映射到 DeepSeekConfig/AgentConfig（纯函数便于单测）。
+///
+/// `--context-window` 不传时取模型缺省 200,000（`model::DEFAULT_CONTEXT_WINDOW`）作配置
+/// 起点；这个值只决定启动装配的初始窗口，每轮窗口由 driver 在轮开始时按模型设置解析后覆盖。
 fn config_from_args(
     common: &CommonArgs,
     base_url: String,
@@ -227,6 +236,7 @@ fn config_from_args(
     if max_tokens == 0 {
         return Err(CliError::Message("--max-tokens 必须大于 0".to_owned()));
     }
+    // 不传时取模型缺省 200,000 作配置起点；启动初始值，不覆盖每轮（见 open_agent）。
     let context_window = match common.context_window {
         None => model::DEFAULT_CONTEXT_WINDOW,
         Some(0) => return Err(CliError::Message("--context-window 必须大于 0".to_owned())),
@@ -470,6 +480,8 @@ fn model_with_keyring(
     resolved_common.effort = Some(effort);
     let (mut deepseek_config, mut agent_config) =
         config_from_args(&resolved_common, connection.endpoint.clone())?;
+    // 每轮窗口在 driver 的 resolve_turn_resolution/freeze_turn 里按模型设置解析并覆盖；
+    // 这里的 CLI 配置只决定启动装配的初始窗口，不是每轮预算。
     let model_settings =
         std::sync::Arc::new(service::model_settings_cache::ModelSettingsCache::new());
     agent_config.model_resolver =
@@ -502,6 +514,9 @@ fn model_with_keyring(
 
 /// 唯一组装入口（T006.15）：这里只把 CLI 参数/env 变成普通配置数据；模型、工具集、
 /// 会话存储的构造由 agent::Agent::open 一处完成（chat/run 共用，后续服务同样走它）。
+///
+/// chat/run 从这条入口装配：`--context-window` 只进初始窗口；每轮窗口仍由注入的
+/// model_resolver 按模型设置解析。chat/run 不另报这个初始值。
 async fn open_agent(common: &CommonArgs, cwd: PathBuf) -> Result<Agent, CliError> {
     let data_dir = match &common.data_dir {
         Some(path) => path.clone(),
@@ -1133,6 +1148,7 @@ async fn chat(args: ChatArgs) -> Result<(), CliError> {
         Some(path) => path,
         None => std::env::current_dir()?,
     };
+    // 启动装配：--context-window 只进初始窗口；每轮窗口由 driver 按模型设置解析。
     let agent = open_agent(&args.common, cwd).await?;
     println!("session: {}", agent.id());
     println!("log: {}", agent.log_path().display());
@@ -1247,6 +1263,7 @@ async fn chat(args: ChatArgs) -> Result<(), CliError> {
 }
 
 async fn run(args: RunArgs) -> Result<u8, CliError> {
+    // 启动装配：--context-window 只进初始窗口；每轮窗口由 driver 按模型设置解析。
     let agent = open_agent(&args.common, std::env::current_dir()?).await?;
     println!("session: {}", agent.id());
     println!("log: {}", agent.log_path().display());
@@ -1916,7 +1933,11 @@ mod tests {
     fn config_from_args_defaults_match_production_defaults() {
         let (deepseek, agent) = config_from_args(&dev_common(), "http://x".to_owned()).unwrap();
         assert_eq!(deepseek.max_tokens, DEFAULT_MAX_TOKENS);
-        assert_eq!(deepseek.context_window, model::DEFAULT_CONTEXT_WINDOW);
+        assert_eq!(
+            deepseek.context_window,
+            model::DEFAULT_CONTEXT_WINDOW,
+            "不传 --context-window 时取模型缺省 200,000 作配置起点"
+        );
         assert_eq!(
             agent.compaction_threshold_ratio,
             AgentConfig::default().compaction_threshold_ratio

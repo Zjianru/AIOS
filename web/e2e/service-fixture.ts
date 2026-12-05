@@ -1089,6 +1089,8 @@ export async function startKernelFixture(
   if (options.routeModel) {
     serveArgs.push('--connection', 'deepseek', '--model', options.routeModel);
   }
+  // 只改启动/重开的初始窗口（ready/status）；每轮窗口按模型设置解析。
+  // e2e 压每轮窗口走 support/model-window.ts 的 connection-update。
   if (options.contextWindow) {
     serveArgs.push('--context-window', String(options.contextWindow));
   }

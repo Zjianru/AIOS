@@ -30,8 +30,8 @@ async function followEvents(request: APIRequestContext, fixture: KernelFixture) 
 /// T007.8 清单 6：手动压缩 → 对话里出现分隔线，点开看摘要。
 test('手动压缩：分隔线出现，点开是摘要', async ({ page, request }) => {
   // 记忆工具进了 Kind 工具表后请求估算更大：窗口放大，避免这一轮结束先自动压缩。
-  // T135.13b：T135.7 起每轮窗口按模型设置解析，--context-window 只影响首屏；
-  // 压窗改走模型设置（目录里仍是 1M，页面/压缩必须用这里设的窗口）。
+  // T135.13b：T135.7 起每轮窗口按模型设置解析，--context-window 只影响启动/重开时的
+  // 初始窗口（ready/status）；压窗改走模型设置（目录里仍是 1M，页面/压缩必须用这里设的窗口）。
   const fixture = await startKernelFixture({ highUsage: true });
   try {
     await setModelContextWindow(request, fixture, 100000);

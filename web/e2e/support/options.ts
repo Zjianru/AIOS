@@ -62,9 +62,11 @@ export interface FixtureOptions {
   askTurnPaceMs?: number;
  /// 模型失败脚本：前两次 500 后成功 / 一直 500 / 401 凭证错误。
   failure?: 'retry-then-succeed' | 'model' | 'credential' | 'unknown';
- /// 高上下文占用回放（配小 --context-window），用来触发自动压缩 / 让压缩按钮可用。
+ /// 高上下文占用回放，用来触发自动压缩 / 让压缩按钮可用。
+ /// 压每轮窗口要写模型设置（support/model-window.ts），不是 --context-window。
   highUsage?: boolean;
- /// serve 的 --context-window（自动压缩测试用 5000）。
+ /// serve 启动/重开的初始窗口（只影响 ready/status）；每轮窗口按模型设置解析，
+ /// e2e 压窗用 support/model-window.ts。
   contextWindow?: number;
   /// T112.S4：压缩卡/圈按钮回放。card = 第二轮 Kind 调 compact_thread 出卡；
   /// button = 两轮普通回答后点圈里的按钮（没有卡）。

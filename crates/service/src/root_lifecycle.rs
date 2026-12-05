@@ -167,10 +167,12 @@ impl RootHost {
                 effort_wanted: options.model.effort.as_str().to_owned(),
             });
         }
-        // 窗口跟当前选中的模型走：工厂配置里的 context_window 是 CLI 的值，等于产品
-        // 默认值就表示「没显式指定」，按「目录+覆盖+借来的+缺省值」解析；解析器总会
-        // 给值（缺省 200k）。非默认值是显式覆盖（开发/DoD 的 --context-window），保留它
-        // （e2e 靠它压小窗口）。无工厂的定制宿主沿用 fallback_window。
+        // 这里只定启动/重开时的初始窗口（ready/status 读它）：工厂配置里的
+        // context_window 是 CLI 的值，等于产品默认值（模型缺省 200k）就表示「没显式
+        // 指定」，按「目录+覆盖+借来的+缺省值」解析；非默认值是显式覆盖（开发/DoD 的
+        // --context-window），启动时保留它。每轮窗口仍由 driver 在轮开始时按模型设置
+        // 解析并覆盖，--context-window 不覆盖每轮；e2e 压每轮窗口要写模型设置
+        // （connection-update），不是这个启动参数。无工厂的定制宿主沿用 fallback_window。
         let model_settings = Arc::new(crate::model_settings_cache::ModelSettingsCache::new());
         if let Some(selection) = &selection {
             options.config.model_resolver = Some(model_settings.resolver(
@@ -337,7 +339,8 @@ impl RootHost {
             .await
             {
                 Ok(root) => {
-                    // 压缩阈值从第一轮起就按解析出的窗口算：先设到 agent 上，再装宿主。
+                    // 启动/重开的初始窗口先设到 agent 上（压缩阈值第一轮前用），再装宿主；
+                    // 每轮开始 driver 仍按模型设置解析并覆盖。
                     root.agent.set_context_window(window);
                     match ensure_initial_selection(&root.agent, initial_selection.as_ref()).await {
                         Ok(()) => host.install(root.agent).await,
@@ -1176,7 +1179,8 @@ impl RootHost {
             }
         }
         // 新连接可能换模型/窗口；恢复时窗口和占用一起重置，热切换只换窗口。
-        // 和 open 同口径：先看显式覆盖，再按「目录+覆盖+借来的+缺省值」解析模型窗口。
+        // 这是重开后的初始窗口；和 open 同口径：先看显式覆盖，再按「目录+覆盖+借来的+
+        // 缺省值」解析模型窗口。每轮窗口仍由 driver 按模型设置解析。
         let current_selection = self.selection.lock().expect("selection 锁被毒化").clone();
         if let Some(selection) = &current_selection {
             options.config.model_resolver = Some(self.model_settings.resolver(
@@ -1230,7 +1234,7 @@ impl RootHost {
         .await
         {
             Ok(root) => {
-                // 重开后的第一轮也要按新窗口算压缩阈值，不能等 agent 撞一次溢出。
+                // 重开后先用初始窗口算压缩阈值，不能等 agent 撞一次溢出；每轮开始仍按模型设置解析。
                 root.agent.set_context_window(window);
                 let current = self.selection.lock().expect("selection 锁被毒化").clone();
                 if let Err(state) = ensure_initial_selection(&root.agent, current.as_ref()).await {

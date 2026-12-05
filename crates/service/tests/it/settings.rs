@@ -1993,8 +1993,9 @@ async fn 同连接换模型窗口跟新模型() {
     assert_eq!(body["model"], "model-b", "下一轮请求用新模型");
 }
 
-/// 两个模型的连接（model-a 1M、model-b 204800）+ 模拟 CLI 的工厂：只填 model，
-/// 窗口是 CLI 的值（默认 1M；传 5000 模拟显式 --context-window）。
+/// 两个模型的连接（model-a 1M、model-b 204800）+ 模拟 CLI 的工厂：只填 model。
+/// `window` 是 CLI 配置值（缺省 200k 表示「没显式指定」；传 5000 模拟显式
+/// --context-window）。这组用例测启动/重开的初始窗口，每轮窗口另按模型设置解析。
 fn two_model_options(
     dir: &std::path::Path,
     uri: String,
@@ -2042,7 +2043,7 @@ fn two_model_options(
     options
 }
 
-/// 重开根会话：窗口按会话日志里的选择从 Keyring 解析，不回到装配时的 1M。
+/// 重开根会话：窗口按会话日志里的选择从 Keyring 解析，不回到装配时的 CLI 缺省 200k。
 #[tokio::test]
 async fn 重开根会话窗口跟已选模型() {
     let server = MockServer::start().await;
@@ -2068,11 +2069,12 @@ async fn 重开根会话窗口跟已选模型() {
     assert_eq!(
         stats_of(&reopened).await.context_window,
         204_800,
-        "重开后窗口跟已选模型（不是装配时的 1M）"
+        "重开后窗口跟已选模型（不是装配时的 CLI 缺省 200k）"
     );
 }
 
-/// 显式 --context-window 是开发覆盖：重开也不被 Keyring 的模型窗口盖掉（e2e 压小窗口靠它）。
+/// 显式 --context-window 是开发覆盖，只影响启动/重开的初始窗口：重开也不被 Keyring 的
+/// 模型窗口盖掉。它不覆盖每轮；e2e 压每轮窗口走模型设置（connection-update）。
 #[tokio::test]
 async fn 显式窗口覆盖在重开后仍生效() {
     let server = MockServer::start().await;
@@ -2086,7 +2088,7 @@ async fn 显式窗口覆盖在重开后仍生效() {
     assert_eq!(
         stats_of(&reopened).await.context_window,
         5_000,
-        "显式覆盖优先于 Keyring 模型窗口"
+        "启动/重开的显式覆盖优先于 Keyring 模型窗口"
     );
 }
 
