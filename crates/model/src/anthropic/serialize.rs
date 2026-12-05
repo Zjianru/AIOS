@@ -1073,6 +1073,31 @@ mod effort_wire_tests {
     }
 
     #[test]
+    fn budget_tokens_models_send_a_budget_but_no_output_effort() {
+        // 目录把 qwen3.7-plus 标成 budget_tokens：请求只带 thinking 预算，
+        // 不带 output_config；预算按档生成，和 effort 类型的字段形态分开。
+        for (effort, budget) in [("high", 24_000), ("max", 32_000)] {
+            let value = with_provider(
+                "modelis",
+                "https://modelishub.com/v1",
+                "qwen/qwen3.7-plus",
+                effort,
+                Some(64_000),
+            );
+            assert_eq!(
+                thinking(&value),
+                Some(("enabled", Some(budget))),
+                "effort={effort}"
+            );
+            assert_eq!(
+                output_effort(&value),
+                None,
+                "budget_tokens 只发预算，不发 output_config：effort={effort}"
+            );
+        }
+    }
+
+    #[test]
     fn toggle_models_do_not_get_output_effort() {
         let value = with_provider(
             "minimax",
