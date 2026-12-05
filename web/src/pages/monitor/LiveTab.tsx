@@ -10,10 +10,13 @@ import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
 import { formatCost, formatPercent, formatTokens } from '@/lib/numbers';
 import { cn } from '@/lib/utils';
+import { useWorkPolling, useWorkStore } from '@/pages/work/workStore';
 import { matchesProject, useProjectName } from '@/pages/project/projectStore';
 import { detailKeyOf, useMonitorStore } from './monitorStore';
-import { monitorSnapshot } from '@/data/service';
+import { monitorSnapshot, taskRead } from '@/data/service';
 import type { MonitorDay, MonitorTaskSummary, ServiceEvent } from '@/data/service';
+import type { TaskFact } from '@/data/generated/TaskFact';
+import type { TaskUsageView } from '@/data/generated/TaskUsageView';
 import { Card, Kpi, Missing, StackBar, fmtClock, useTick } from './monitorParts';
 import { todayAmountOf } from './dreamFacts';
 
@@ -180,7 +183,7 @@ function LiveCard({ task }: { task: MonitorTaskSummary }) {
   );
 }
 
-function SimpleTaskRow({ task, state, showCost = false }: { task: MonitorTaskSummary; state: string; showCost?: boolean }) {
+function SimpleTaskRow({ task, state }: { task: MonitorTaskSummary; state: string }) {
   const projectName = useProjectName(task.projectId);
   return (
     <button type="button" data-kind="live-row" onClick={() => go('monitor:task:' + task.taskId)} className="flex w-full items-center gap-2 border-b border-line py-2 text-left last:border-0">
@@ -188,11 +191,49 @@ function SimpleTaskRow({ task, state, showCost = false }: { task: MonitorTaskSum
       <span className="shrink-0 text-1 text-ink-3">{projectName}</span>
       <span className="shrink-0 text-1 text-ink-3">{state}</span>
       <span className="shrink-0 text-1 text-ink-3">{task.attemptId ? '第 ' + task.attemptId + ' 次' : '没开跑'}</span>
-      {showCost ? (
-        <span data-kind="live-row-cost" className="brand-type shrink-0 text-1 text-ink-3">
-          {task.costUsd == null ? <Missing /> : formatCost(task.costUsd, task.unpriced)}
-        </span>
-      ) : null}
+    </button>
+  );
+}
+
+type UsageRead = { kind: 'loading' } | { kind: 'ready'; usage: TaskUsageView | null } | { kind: 'failed' };
+
+/**
+ * 今天跑完的一条：名单/归属只读 work 正式任务事实，花费读该任务自己的用量（task-read 头部）。
+ * 两个来源都不跟消耗页所选范围走；没采到就照实画斜线，不把任务藏掉。
+ */
+function FinishedRow({ task }: { task: TaskFact }) {
+  const projectName = useProjectName(task.projectId);
+  const [read, setRead] = useState<UsageRead>({ kind: 'loading' });
+  useEffect(() => {
+    let alive = true;
+    setRead({ kind: 'loading' });
+    void taskRead(task.id)
+      .then((response) => {
+        if (alive) setRead({ kind: 'ready', usage: response.task.usage ?? null });
+      })
+      .catch(() => {
+        if (alive) setRead({ kind: 'failed' });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [task.id, task.closedAt]);
+  const usage = read.kind === 'ready' ? read.usage : null;
+  return (
+    <button type="button" data-kind="live-row" data-task-id={task.id} onClick={() => go('monitor:task:' + task.id)} className="flex w-full items-center gap-2 border-b border-line py-2 text-left last:border-0">
+      <span className="min-w-0 flex-1 truncate text-2 text-ink">{task.title}</span>
+      <span className="shrink-0 text-1 text-ink-3">{projectName}</span>
+      <span className="shrink-0 text-1 text-ink-3">完成</span>
+      <span className="shrink-0 text-1 text-ink-3">{task.attempts ? '第 ' + task.attempts + ' 次' : '没开跑'}</span>
+      <span data-kind="live-row-cost" className="brand-type shrink-0 text-1 text-ink-3">
+        {read.kind === 'loading' ? (
+          <span className="text-ink-3">…</span>
+        ) : read.kind === 'failed' || usage == null || usage.costCents == null ? (
+          <Missing />
+        ) : (
+          formatCost(usage.costCents / 100, usage.costUnknown > 0)
+        )}
+      </span>
     </button>
   );
 }
@@ -237,6 +278,9 @@ function useTodayDays(range: string, fallback: MonitorDay[]): MonitorDay[] {
 export function LiveTab() {
   const snapshot = useMonitorStore((state) => state.snapshot);
   const route = useRouteStore((state) => state.route);
+  const work = useWorkStore((state) => state.work);
+  const workError = useWorkStore((state) => state.error);
+  useWorkPolling();
   const projectFilter = route.query.get('p');
   const todayDays = useTodayDays(snapshot?.range ?? 'today', snapshot?.days ?? []);
   if (!snapshot) {
@@ -251,10 +295,18 @@ export function LiveTab() {
   );
   const queue = snapshot.queue.filter((task) => matchesProject(task.projectId, projectFilter));
   const todayStart = startOfToday();
-  const finished = snapshot.tasks
+  // 名单只认正式任务事实：今天关闭、不是取消、有正式关闭时间。
+  // 停止/失败/被打断停在 needs_conditions，不会算完成；跨日、今天没有模型采样也照样列。
+  const finished = (work?.tasks ?? [])
     .filter((task) => matchesProject(task.projectId, projectFilter))
-    .filter((task) => !task.running && task.endedAt != null && task.endedAt >= todayStart)
-    .sort((left, right) => (right.endedAt ?? 0) - (left.endedAt ?? 0))
+    .filter(
+      (task) =>
+        task.stage === 'closed' &&
+        task.cancelledAt == null &&
+        task.closedAt != null &&
+        task.closedAt >= todayStart,
+    )
+    .sort((left, right) => (right.closedAt ?? 0) - (left.closedAt ?? 0))
     .slice(0, 8);
   const anomalous = snapshot.anomalies.length;
 
@@ -302,7 +354,17 @@ export function LiveTab() {
           {queue.length ? queue.map((task) => <SimpleTaskRow key={task.taskId} task={task} state="等待中" />) : <p className="text-2 text-ink-3">没有排队的任务。</p>}
         </Card>
         <Card title="今天跑完的" note={'今天花费合计 ' + todayCostText} data-kind="live-today-total">
-          {finished.length ? finished.map((task) => <SimpleTaskRow key={task.taskId} task={task} state={task.state === 'closed' ? '已关闭' : '完成'} showCost />) : <p className="text-2 text-ink-3">今天没有完成的任务。</p>}
+          {work === null ? (
+            workError ? (
+              <p className="text-2 text-ink-3">任务事实没读到：{workError}</p>
+            ) : (
+              <p className="text-2 text-ink-3">正在取任务事实…</p>
+            )
+          ) : finished.length ? (
+            finished.map((task) => <FinishedRow key={task.id} task={task} />)
+          ) : (
+            <p className="text-2 text-ink-3">今天没有完成的任务。</p>
+          )}
         </Card>
       </div>
     </div>

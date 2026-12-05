@@ -80,7 +80,12 @@ export function MonitorScene() {
                       ? 'border-ink text-ink'
                       : 'border-transparent text-ink-3 hover:text-ink-2',
                   )}
-                  onClick={() => go('monitor?tab=' + key)}
+                  onClick={() => {
+                    const params = new URLSearchParams();
+                    params.set('tab', key);
+                    if (projectFilter) params.set('p', projectFilter);
+                    go('monitor?' + params.toString());
+                  }}
                 >
                   {label}
                   {key === 'live' && runningCount ? (
