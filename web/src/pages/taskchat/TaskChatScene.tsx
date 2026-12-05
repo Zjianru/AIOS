@@ -513,6 +513,7 @@ export function TaskChatScene() {
     async (action: RewindAction) => {
       const seq = rewindSelected;
       if (seq === null || !taskId) return;
+      const token = requestToken.current;
       if (liveTurnRef.current !== null) {
         setRewindNotice('任务正在做事。先点停止，再选。');
         setRewindPhase('list');
@@ -526,14 +527,18 @@ export function TaskChatScene() {
                 ?.message,
             );
       try {
+        // 任务停了/结束以后，这条 live WS 还握着会话宿主：服务端恢复要拿会话写者，
+        // 等不到就拒。和 say() 一样先放开连接，退完再按新的 lastSeq 接回来。
+        if (!task?.running) await releaseTaskSocketRefs(socketRef, socketClosedRef);
         const response = await rewindApply(action, seq, taskId);
         if (!response.applied) throw new Error('服务没有回写入结果');
         if (action === 'restore') {
           const startSeq = response.applied.startSeq;
-          lastSeqRef.current = Math.max(0, startSeq - 1);
+          // 恢复事件是日志新的末尾：接着它读，重连时不会把刚收起的旧轮又补回页面。
+          lastSeqRef.current = response.applied.eventSeq;
           setEvents((current) => current.filter((event) => event.seq < startSeq));
           closeRewind();
-          // 服务端的会话日志已经退回；断开重连，按新的 lastSeq 补齐。
+          // 服务端的会话日志已经退回；断开后按新的 lastSeq 重连。
           socketRef.current?.close();
           toast('对话和文件退回去了', {
             description: response.applied.files ?? '文件退回到这句之前',
@@ -551,9 +556,12 @@ export function TaskChatScene() {
               : '这句现在回退不了';
         setRewindNotice(detail);
         setRewindPhase('list');
+      } finally {
+        // 放开过连接：成功、被拒都接回来，页面别停在断线状态；换了任务就不再接。
+        if (token === requestToken.current && !socketRef.current) connectRef.current?.();
       }
     },
-    [closeRewind, events, rewindSelected, taskId],
+    [closeRewind, events, rewindSelected, task?.running, taskId],
   );
 
   // 双 Esc 开面板：有弹层/菜单开着时让它们先处理 Esc。
