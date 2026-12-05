@@ -54,6 +54,71 @@ async function openKindPicker(page: Page, fixture: KernelFixture) {
   return trigger;
 }
 
+/**
+ * 测试侧观察点（不改产品）：记录浏览器里 model-settings 回包被页面代码 JSON 解析的时点。
+ * route.fulfill 只证明「放行」；扣住的旧回包要等这份解析发生，断言「没被覆盖」才真的
+ * 反证了晚到旧读被写后失效作废。pending 只算页面发起的 model-settings 读。
+ */
+async function installModelSettingsReadObserver(page: Page, newName: string): Promise<void> {
+  await page.addInitScript((expected: string) => {
+    const state = { pending: 0, oldParsed: 0 };
+    (window as unknown as { __t13515Reads: typeof state }).__t13515Reads = state;
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const body = typeof init?.body === 'string' ? init.body : null;
+      let method: unknown = null;
+      if (body !== null) {
+        try {
+          method = (JSON.parse(body) as { method?: unknown }).method;
+        } catch {
+          // 不是 JSON 请求：照原样发。
+        }
+      }
+      if (!url.endsWith('/api') || method !== 'model-settings') {
+        return originalFetch(input, init);
+      }
+      state.pending += 1;
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        state.pending -= 1;
+      };
+      try {
+        const response = await originalFetch(input, init);
+        const parsed = response.json.bind(response);
+        response.json = async () => {
+          try {
+            const value = await parsed();
+            // 写之前的真服务快照不含新名字；这一份晚到，才需要证明它没盖回页面。
+            if (!JSON.stringify(value).includes(expected)) state.oldParsed += 1;
+            return value;
+          } finally {
+            settle();
+          }
+        };
+        return response;
+      } catch (error) {
+        settle();
+        throw error;
+      }
+    }) as typeof window.fetch;
+  }, newName);
+}
+
+/** 观察点状态：在途的 model-settings 读，和已解析的写前旧快照数。 */
+async function modelSettingsReadState(
+  page: Page,
+): Promise<{ pending: number; oldParsed: number }> {
+  return page.evaluate(
+    () =>
+      (window as unknown as { __t13515Reads: { pending: number; oldParsed: number } })
+        .__t13515Reads,
+  );
+}
+
 async function openRolePicker(page: Page, fixture: KernelFixture, roleId: string) {
   await page.goto(
     fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#role:' + roleId,
@@ -139,6 +204,8 @@ test('旧读在途时另一端写入：旧回包作废，两处显示新名/档'
     const roleId = await createRole(request, fixture);
 
     const kindPage = await context.newPage();
+    // 观察点只记页面读代码何时解析 model-settings 回包，不碰产品。
+    await installModelSettingsReadObserver(kindPage, 'Flash 改名');
     // bootstrap 先 await 共享读面的初始读，再发 events；events 出现说明初始读已落地。
     // 连接就绪还会补取一次；等两次都落地，之后打开选择器触发的那次读才是要扣的「旧读」。
     let settingsResponses = 0;
@@ -153,6 +220,10 @@ test('旧读在途时另一端写入：旧回包作废，两处显示新名/档'
     );
     await initialEvents;
     await expect.poll(() => settingsResponses, { timeout: 30_000 }).toBeGreaterThanOrEqual(2);
+    // 挂载读和 ready 补取都解析完，再无在途旧读，才开始扣选择器这次读。
+    await expect
+      .poll(async () => (await modelSettingsReadState(kindPage)).pending, { timeout: 30_000 })
+      .toBe(0);
     const kindTrigger = kindPage.locator('[data-kind="model-picker"]');
     await expect(kindTrigger).toBeVisible({ timeout: 30_000 });
 
@@ -183,6 +254,10 @@ test('旧读在途时另一端写入：旧回包作废，两处显示新名/档'
     armed = true;
     await kindTrigger.click();
     await heldSeenPromise;
+    // 扣住的这次读在途；若页面另外发起了读，先等它们结束，扣的才确实是旧读。
+    await expect
+      .poll(async () => (await modelSettingsReadState(kindPage)).pending, { timeout: 15_000 })
+      .toBe(1);
 
     const kindRow = kindPage.locator(
       '[role="menuitem"][data-model="deepseek:deepseek-flash"]',
@@ -216,17 +291,23 @@ test('旧读在途时另一端写入：旧回包作废，两处显示新名/档'
     await expect(roleRow).toContainText('Flash 改名', { timeout: 20_000 });
     await expect(roleRow).toContainText('推理 ultra', { timeout: 20_000 });
 
+    // 写后的补取都已解析，只剩扣住的旧读在途；否则更晚的新读会把「旧包覆盖」遮掉。
+    await expect
+      .poll(async () => (await modelSettingsReadState(kindPage)).pending, { timeout: 20_000 })
+      .toBe(1);
+    const oldParsedBeforeRelease = (await modelSettingsReadState(kindPage)).oldParsed;
     // 放行旧回包：即便它在写之后才到，也不能把新事实盖回去。
     releaseHeld?.();
     releaseHeld = null;
-    await kindPage.evaluate(
-      () =>
-        new Promise<void>((resolve) => {
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-        }),
-    );
+    // 放行不等于页面收到：等页面读代码真的把这份写前旧包 JSON 解析完，再断言没被覆盖。
+    await expect
+      .poll(async () => (await modelSettingsReadState(kindPage)).oldParsed, { timeout: 20_000 })
+      .toBeGreaterThan(oldParsedBeforeRelease);
     await expect(kindRow).toContainText('Flash 改名');
     await expect(kindTrigger).toContainText('Flash 改名');
+    await expect(kindPage.getByRole('button', { name: 'ultra', exact: true })).toBeVisible();
+    await expect(roleRow).toContainText('Flash 改名');
+    await expect(roleRow).toContainText('推理 ultra');
 
     // 两个入口一直开着：没有关掉再打开。
     await expect(kindTrigger).toHaveAttribute('aria-expanded', 'true');
