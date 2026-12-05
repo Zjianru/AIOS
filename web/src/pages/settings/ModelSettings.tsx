@@ -565,8 +565,8 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
   const [key, setKey] = useState('');
   const [endpoint, setEndpoint] = useState(conn.endpoint);
   const [models, setModels] = useState<ModelRow[]>(conn.models);
-  // 输入框失焦和点保存可能在同一个事件循环里发生；保存读 ref 里的最新行，
-  // 不读上一次渲染的闭包，免得多打一枪价格/窗口。
+  // 改模型 ID 和点保存可能在同一个事件循环里发生；保存读 ref 里的最新行，
+  // 不读上一次渲染的闭包，免得漏掉刚改的 ID/顺序。
   const modelsRef = useRef(models);
   const updateModels = (next: ModelRow[]) => {
     modelsRef.current = next;
