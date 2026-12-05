@@ -38,7 +38,7 @@ import type {
 import type { ModelSettingsUpdateResponse } from '@/data/generated/ModelSettingsUpdateResponse';
 import type { ModelSettingFailure } from '@/data/generated/ModelSettingFailure';
 import type { WebSearchReadResponse } from '@/data/generated/WebSearchReadResponse';
-import { ModelSheet, modelSummary, overriddenFields } from './ModelSheet';
+import { ModelSheet, connectionCostSummary, modelSummary, overriddenFields } from './ModelSheet';
 import {
   buildUpdate, snapshotOf,
   type DraftField, type DraftValues, type Snapshot,
@@ -391,6 +391,7 @@ function ModelCatalog({ models, onChange, defaults, discover, required, connecti
                   >
                     <span className="truncate text-ink-2">{resolution.name.value}</span>
                     <span className="truncate text-ink-3">{modelSummary(resolution)}</span>
+                    <span className="shrink-0 text-ink-3">{connectionCostSummary(resolution)}</span>
                     {changed ? (
                       <span className="shrink-0 rounded-btn bg-hover px-1 text-ink-2">改了 {changed} 项</span>
                     ) : null}
@@ -1710,13 +1711,13 @@ export function ModelSettings() {
         </div>
       </section>
 
-      <BackgroundModelsSection view={view} onChanged={() => void load()} />
-
-      <VisionSection view={view} onChanged={() => void load()} />
-
       <MaskSection view={view} onView={setView} onMask={(pattern) => setMasking(pattern)} />
 
       <WebSearchSection broken={broken} onChanged={() => void load()} />
+
+      <VisionSection view={view} onChanged={() => void load()} />
+
+      <BackgroundModelsSection view={view} onChanged={() => void load()} />
 
       <KeyringSection view={view} onView={setView} />
 

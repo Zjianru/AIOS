@@ -1,5 +1,5 @@
 /**
- * 监控 · 在跑：席位/在跑/排队/异常；每个 ThinAgent 一张卡，下面排队和最近完成。
+ * 监控 · 在跑：席位/在跑/排队/异常；每个 ThinAgent 一张卡，下面排队和今天跑完的。
  * 卡片数据来自 Snapshot 摘要 + MonitorTask（todo、五块、链路），WS TaskEvent 到达时重读该任务；
  * 页面只本地走 elapsed，不轮询。
  */
@@ -289,11 +289,7 @@ export function LiveTab() {
         <Card title="排队" note={queue.length + ' 件'}>
           {queue.length ? queue.map((task) => <SimpleTaskRow key={task.taskId} task={task} state="等待中" />) : <p className="text-2 text-ink-3">没有排队的任务。</p>}
         </Card>
-        <Card title="最近完成" note={finished.length + ' 件'}>
-          <p className="mb-1.5 border-b border-line pb-1.5 text-1 text-ink-3" data-kind="live-today-total">
-            今天花费合计 <span className="brand-type text-ink-2">{todayCostText}</span>
-            <span className="ml-1">（含做梦一次；不按分项再加一遍）</span>
-          </p>
+        <Card title="今天跑完的" note={'今天花费合计 ' + todayCostText} data-kind="live-today-total">
           {finished.length ? finished.map((task) => <SimpleTaskRow key={task.taskId} task={task} state={task.state === 'closed' ? '已关闭' : '完成'} />) : <p className="text-2 text-ink-3">这段时间没有完成的任务。</p>}
         </Card>
       </div>
