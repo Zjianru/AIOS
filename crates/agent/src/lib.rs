@@ -1014,6 +1014,16 @@ impl Agent {
         self.inner.compact_manual(source_command_id).await
     }
 
+    /// 没有普通轮的一次性宿主（恢复总结的临时宿主）先冻结一份设置解析。
+    ///
+    /// 摘要请求和普通请求共用发送路径，要读本轮解析；临时宿主不走 turn，begin_turn
+    /// 不会跑。这里按服务注入的同一个解析器取一份，落进这次请求要用的窗口/输出上限/
+    /// 推理取值，不填 turn_model——这不是一回合，只是这次摘要请求的解析。模型和档仍是
+    /// 装配时的会话选择；没有解析器时不写任何值，摘要照旧明确报错，恢复不受影响。
+    pub fn freeze_oneshot_resolution(&self) {
+        self.inner.refresh_step_resolution();
+    }
+
     /// 恢复对话（写 conversation/rewound + 外壳 replace 区间）。
     pub async fn rewind_restore(&self, from_seq: u64) -> Result<RewindOutcome, AgentError> {
         compaction::rewind_restore(self.inner.as_ref(), from_seq).await

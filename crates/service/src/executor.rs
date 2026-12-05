@@ -4920,6 +4920,17 @@ impl TaskRuntime {
             });
         }
         let host = self.open_rewind_host(&task, &attempt).await?;
+        // 这个宿主只用来恢复/总结，不走 turn；两种总结都是摘要请求，和普通请求共用
+        // 发送路径，要读本轮解析。开好就按任务连接/模型冻结一份（模型和档仍是任务
+        // 冻结的选择，不恢复按目录猜），请求、运维日志和回执才用同一份。
+        // 恢复不动模型，不必读设置。
+        if matches!(
+            request.action,
+            crate::protocol::RewindAction::SummarizeFrom
+                | crate::protocol::RewindAction::SummarizeUpTo
+        ) {
+            host.agent().freeze_oneshot_resolution();
+        }
         let response = host.rewind(request).await;
         host.shutdown().await;
         response
