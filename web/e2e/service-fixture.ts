@@ -182,14 +182,24 @@ export async function apiPost(
   fixture: KernelFixture,
   data: unknown,
 ) {
+  return apiPostTo(request, fixture.baseUrl, fixture.token, data);
+}
+
+/** 绕过页面与服务的代理直连服务；断线期服务端仍要收到写入时用。 */
+export async function apiPostTo(
+  request: any,
+  baseUrl: string,
+  token: string,
+  data: unknown,
+) {
   const connect = await request.get(
-    fixture.baseUrl + '/connect?token=' + encodeURIComponent(fixture.token),
+    baseUrl + '/connect?token=' + encodeURIComponent(token),
     { maxRedirects: 0 },
   );
   const setCookie = connect.headers()['set-cookie'];
   if (!setCookie) throw new Error('connect 没有返回 set-cookie');
   const cookie = setCookie.split(';', 1)[0];
-  return request.post(fixture.baseUrl + '/api', {
+  return request.post(baseUrl + '/api', {
     data,
     headers: { Cookie: cookie },
   });
@@ -197,6 +207,8 @@ export async function apiPost(
 
 export interface KernelFixture {
   baseUrl: string;
+  /** 不经页面与服务之间代理的服务地址；代理断开时写服务端用。 */
+  directBaseUrl: string;
   token: string;
   dataDir: string;
   /** D78：隔离的 HOME；真 key 写文件用例在它下面看结果。 */
@@ -1364,6 +1376,7 @@ export async function startKernelFixture(
   return {
     ...parsed,
     baseUrl,
+    directBaseUrl: parsed.baseUrl,
     // restart 会换新令牌：读属性要拿当前值，不能是启动时的快照。
     get token() {
       return token;
@@ -1538,6 +1551,7 @@ export async function startRealKernelFixture(
   return {
     ...parsed,
     baseUrl,
+    directBaseUrl: parsed.baseUrl,
     dataDir,
     fakeEndpoint: '',
     lastModel: async () => null,
@@ -1593,6 +1607,7 @@ export async function startRealDodFixture(): Promise<KernelFixture> {
   });
   return {
     ...parsed,
+    directBaseUrl: parsed.baseUrl,
     dataDir,
     fakeEndpoint: '',
     lastModel: async () => null,
@@ -1830,6 +1845,7 @@ export async function startD78KernelFixture(
   });
   return {
     ...parsed,
+    directBaseUrl: parsed.baseUrl,
     dataDir,
     homeDir,
     fakeEndpoint: '',
