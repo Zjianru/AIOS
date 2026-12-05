@@ -349,3 +349,271 @@ async fn a_retained_host_rewinds_files_through_the_task_id() {
     );
     wait_task_idle(&fixture, task.id.as_str()).await;
 }
+
+const SUMMARY_MARKER: &str = "acting as a compaction engine for this AI coding assistant";
+
+/// 请求体里带摘要指令的那几次请求（任务会话的摘要）。
+fn summary_requests(fixture: &Fixture) -> Vec<serde_json::Value> {
+    fixture
+        .router
+        .bodies(true)
+        .iter()
+        .filter(|body| body.contains(SUMMARY_MARKER))
+        .map(|body| serde_json::from_str(body).expect("请求体 JSON"))
+        .collect()
+}
+
+/// 摘要请求跟着任务的冻结模型；档和这段对话的普通请求一致（不是空解析、不是目录兜底）。
+fn assert_summary_request_follows_conversation(fixture: &Fixture, task: &Task) {
+    let requests = summary_requests(fixture);
+    assert_eq!(requests.len(), 1, "摘要只发一次请求");
+    let summary = &requests[0];
+    assert_eq!(summary["model"], serde_json::json!(task.model.model));
+    let normal = fixture
+        .router
+        .bodies(true)
+        .into_iter()
+        .rev()
+        .find(|body| !body.contains(SUMMARY_MARKER))
+        .map(|body| serde_json::from_str::<serde_json::Value>(&body).expect("请求体 JSON"))
+        .expect("普通请求");
+    assert_eq!(
+        summary["thinking"], normal["thinking"],
+        "摘要的思考档跟普通请求一致"
+    );
+    assert_eq!(
+        summary["output_config"], normal["output_config"],
+        "摘要的档跟普通请求一致"
+    );
+}
+
+/// 会话日志里这次 checkpoint 的实际模型/连接：跟任务冻结值一致，正常收尾。
+fn assert_summary_logged_for_task(fixture: &Fixture, task: &Task) {
+    let events = task_session_events(fixture, task);
+    let (provider, summary_model, connection) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::CompactionSummary {
+                llm_stream_call: true,
+                provider,
+                model,
+                connection,
+                ..
+            } => Some((provider.clone(), model.clone(), connection.clone())),
+            _ => None,
+        })
+        .expect("compaction/summary");
+    assert_eq!(provider, "deepseek");
+    assert_eq!(summary_model, task.model.model);
+    assert_eq!(connection, None, "跟对话的摘要不另记连接");
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::CompactionEnd { error: None, .. }
+        )),
+        "checkpoint 要收尾成功"
+    );
+}
+
+/// 一个已结束的任务：第一轮里先跑一条等命令给用户说话留时间，用户的话都落在这同一轮里，
+/// 然后 ThinAgent 报 ready 收尾。不另开 Attempt，结束后也没有迟到的模型请求。
+async fn finished_task_with_lines(fixture: &Fixture, lines: &[&str]) -> Task {
+    set_bash(&fixture.host, true).await;
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        crate::common::tool_use_sse(
+            0,
+            "call-hold",
+            "bash",
+            &serde_json::json!({
+                "description": "等用户说一句",
+                "command": "python3 -c 'import time; time.sleep(6)'",
+                "timeoutMs": 30000
+            })
+            .to_string(),
+        ),
+    );
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        report_sse(1, "call-r1", "ready", "第一轮好了", None),
+    );
+    fixture
+        .router
+        .push_thin_for_title("改一下判重", crate::common::text_sse("done"));
+    let task = fixture.accept_args(false, scoped_write_args(), 1).await;
+    // 第一份请求（等命令）到了，说明这一轮在跑；用户的话现在说进去，落在同一轮。
+    wait_until("任务第一轮开跑", || {
+        !fixture.router.bodies(true).is_empty()
+    })
+    .await;
+    for line in lines {
+        say_to_task(fixture, task.id.as_str(), line).await;
+    }
+    wait_until("第一轮结束、宿主撤掉", || {
+        tasks_store(fixture.data())
+            .task(&task.id)
+            .unwrap()
+            .unwrap()
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.ended_at.is_some())
+            && fixture
+                .host
+                .task_runtime()
+                .expect("runtime")
+                .running_host_for_task(task.id.as_str())
+                .is_none()
+    })
+    .await;
+    tasks_store(fixture.data()).task(&task.id).unwrap().unwrap()
+}
+
+/// 任务页「从这里起总结」在任务结束后要真成功：临时宿主没有普通轮，也要有本轮解析。
+#[tokio::test]
+async fn a_finished_task_summarizes_from_with_the_frozen_task_model() {
+    let fixture = Fixture::new().await;
+    let task = finished_task_with_lines(&fixture, &["这一句之后全部总结"]).await;
+    let attempts_before = attempt_count(&task);
+    let stage_before = tasks_store(fixture.data()).stage(&task.id).unwrap();
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "这一句之后全部总结");
+
+    fixture
+        .router
+        .push_thin(crate::common::text_sse("## 起点总结\n- 这一句之后压好了"));
+    let applied = rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    )
+    .await
+    .expect("结束了也能从这里起总结")
+    .applied
+    .expect("有总结回执");
+    assert_eq!(applied.start_seq, seq, "从这里起：区间从选中这句开始");
+    assert!(applied.checkpoint_seq.is_some(), "要真的落一份 checkpoint");
+
+    assert_summary_request_follows_conversation(&fixture, &task);
+    assert_summary_logged_for_task(&fixture, &task);
+
+    let after = tasks_store(fixture.data()).task(&task.id).unwrap().unwrap();
+    assert_eq!(attempt_count(&after), attempts_before, "总结不建新 Attempt");
+    assert_eq!(
+        tasks_store(fixture.data()).stage(&task.id).unwrap(),
+        stage_before,
+        "任务状态不变"
+    );
+}
+
+/// 任务页「总结到这里为止」同样走临时宿主；选中句之前的段压成 checkpoint。
+#[tokio::test]
+async fn a_finished_task_summarizes_up_to_with_the_frozen_task_model() {
+    let fixture = Fixture::new().await;
+    let task =
+        finished_task_with_lines(&fixture, &["第一句：在跑时说的", "总结到这里为止的那句"]).await;
+    let attempts_before = attempt_count(&task);
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "总结到这里为止的那句");
+
+    fixture
+        .router
+        .push_thin(crate::common::text_sse("## 前半段总结\n- 这句之前的压好了"));
+    let applied = rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeUpTo,
+        Some(seq),
+    )
+    .await
+    .expect("结束了也能总结到这里为止")
+    .applied
+    .expect("有总结回执");
+    assert!(applied.start_seq < seq, "区间在选中句之前");
+    assert!(applied.end_seq < seq, "选中的那句留着：{applied:?}");
+    assert!(applied.checkpoint_seq.is_some(), "要真的落一份 checkpoint");
+
+    assert_summary_request_follows_conversation(&fixture, &task);
+    assert_summary_logged_for_task(&fixture, &task);
+
+    let after = tasks_store(fixture.data()).task(&task.id).unwrap().unwrap();
+    assert_eq!(attempt_count(&after), attempts_before, "总结不建新 Attempt");
+}
+
+/// 指定的压缩模型配置坏了：照实报配置原因，不把「没有解析器」给用户，也不换回对话模型。
+#[tokio::test]
+async fn a_refused_summary_reports_the_real_cause_not_the_missing_resolver() {
+    let fixture = Fixture::new().await;
+    let task = finished_task_with_lines(&fixture, &["这一句之后全部总结"]).await;
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "这一句之后全部总结");
+
+    // 真实配置拒绝：后台压缩指定了一个不存在的连接。
+    std::fs::write(
+        fixture.data().join("settings.json"),
+        serde_json::json!({
+            "background": {
+                "compaction": {
+                    "mode": "model",
+                    "connection": "missing-connection",
+                    "model": "missing-model"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let error = rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    )
+    .await
+    .expect_err("配置坏了总结要失败");
+    let message = error.to_string();
+    assert!(
+        message.contains("压缩指定的模型用不了"),
+        "报真实配置原因：{message}"
+    );
+    assert!(
+        message.contains("missing-connection"),
+        "原因里要指出哪条连接：{message}"
+    );
+    assert!(
+        !message.contains("没有模型解析"),
+        "不能把缺解析器的旧错给用户：{message}"
+    );
+    assert!(
+        !message.contains("没有注入解析器"),
+        "不能把缺解析器的旧错给用户：{message}"
+    );
+
+    assert!(
+        summary_requests(&fixture).is_empty(),
+        "配置拒绝时不该发摘要请求，更不能换回对话模型重发"
+    );
+    let after_events = task_session_events(&fixture, &task);
+    assert!(
+        after_events.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::CompactionEnd {
+                error: Some(text),
+                ..
+            } if text.contains("压缩指定的模型用不了")
+        )),
+        "失败原因要落日志"
+    );
+    assert!(
+        !after_events
+            .iter()
+            .any(|event| matches!(&event.kind, session::EventKind::CompactionSummary { .. })),
+        "失败不写摘要"
+    );
+    let after = tasks_store(fixture.data()).task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        attempt_count(&after),
+        attempt_count(&task),
+        "总结失败也不建新 Attempt"
+    );
+}
