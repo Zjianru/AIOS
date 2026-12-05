@@ -121,6 +121,8 @@ export interface FixtureOptions {
   t123PluginCard?: boolean;
   /// 单轮回放两张卡：改模型设置（加一档）和测试一个模型；卡事实由服务端出。
   t135ModelCards?: boolean;
+  /// 两张模型确认卡：十档逐档列出；长档名的请求字段从数组换成对象，验窄栏排版。
+  t135CardTiers?: boolean;
   /// 够长的普通回放：一轮会顺带发日记/压缩请求，脚本不能被后台请求吃空。
   t135HighContext?: boolean;
   /// 测试按钮的厂商 400 原文：多次同样的 400，后台请求先吃掉一份也不影响结果。

@@ -56,6 +56,7 @@ export function replaySelection(options: FixtureOptions): ReplaySelection {
   if (options.teamOnboard) return { file: 't110-team-onboard' };
   if (options.t123SettingsCard) return { file: 't123-settings-card' };
   if (options.t135ModelCards) return { file: 't135-model-cards' };
+  if (options.t135CardTiers) return { file: 't135-card-tiers' };
   if (options.t135BackgroundCard) return { file: 't135-background-card' };
   if (options.t135HighContext) return { file: 't135-high-context' };
   if (options.t135TestBad) return { file: 'text', override: 't135-test-bad' };

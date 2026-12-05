@@ -22,10 +22,17 @@ function FactRows({ facts }: { facts: ConfirmFactSlot[] }) {
         <li
           key={fact.name + '-' + String(index)}
           data-kind="confirm-fact"
-          className="flex min-w-0 gap-2 text-1 leading-4"
+          className="flex min-w-0 flex-wrap items-start gap-x-2 gap-y-0 text-1 leading-4"
         >
-          <span className="shrink-0 text-ink-3">{fact.name}</span>
-          <span className="min-w-0 break-words text-ink-2">{fact.value}</span>
+          <span data-kind="confirm-fact-name" className="min-w-0 break-words text-ink-3">
+            {fact.name}
+          </span>
+          <span
+            data-kind="confirm-fact-value"
+            className="min-w-0 grow basis-40 break-words text-ink-2"
+          >
+            {fact.value}
+          </span>
         </li>
       ))}
     </ul>

@@ -310,6 +310,8 @@ fn diff_value_text(value: &Value) -> String {
         Value::Bool(false) => "false".to_owned(),
         Value::Number(number) => number.to_string(),
         Value::String(text) => text.clone(),
+        Value::Object(object) if object.is_empty() => "空对象".to_owned(),
+        Value::Array(items) if items.is_empty() => "空数组".to_owned(),
         other => other.to_string(),
     }
 }
@@ -341,38 +343,67 @@ fn diff_value_pair(before: Option<&Value>, after: Option<&Value>) -> (String, St
     }
 }
 
-/// 叶子路径用 JSON Pointer（/a/b，键里的 ~、/ 转义）当键：
-/// 字面字段名 a.b 是 /a.b，对象里的 a → b 是 /a/b，不会重名。
-fn leaf_path(prefix: &str, segment: &str) -> String {
-    let escaped = segment.replace('~', "~0").replace('/', "~1");
-    if prefix.is_empty() {
-        format!("/{escaped}")
-    } else {
-        format!("{prefix}/{escaped}")
+/// 一句人话摘要能不能完整表达这个值：标量和空对象/空数组可以，
+/// 非空对象/数组交给逐层路径写，不把结构压成一句摘要。
+fn summary_can_carry(value: Option<&Value>) -> bool {
+    match value {
+        None => true,
+        Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => true,
+        Some(Value::Object(object)) => object.is_empty(),
+        Some(Value::Array(items)) => items.is_empty(),
     }
 }
 
-fn unescape_segment(segment: &str) -> String {
-    segment.replace("~1", "/").replace("~0", "~")
+/// 请求体里的一段路径：对象键或数组下标。
+/// 两种段分开存，单元素数组 `a[0]` 和键名是 "0" 的对象 `a → 0` 不会混成同一段。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BodySegment {
+    Key(String),
+    Index(usize),
 }
 
-/// 卡上给人看的路径：逐层用「→」连；含点的字面键保持原样。
-fn display_path(path: &str) -> String {
-    path.split('/')
-        .skip(1)
-        .map(unescape_segment)
-        .collect::<Vec<_>>()
-        .join(" → ")
+/// 卡上给人看的路径：键逐层用「→」连，数组下标写成 `[i]` 接在前一段后面。
+fn display_path(path: &[BodySegment]) -> String {
+    let mut shown = String::new();
+    for segment in path {
+        match segment {
+            BodySegment::Key(name) => {
+                if !shown.is_empty() {
+                    shown.push_str(" → ");
+                }
+                shown.push_str(name);
+            }
+            BodySegment::Index(index) => {
+                shown.push('[');
+                shown.push_str(&index.to_string());
+                shown.push(']');
+            }
+        }
+    }
+    shown
+}
+
+/// 一组对象键的路径（固定位置的摘要把对应叶子从差异里去掉时用）。
+fn key_path(names: &[&str]) -> Vec<BodySegment> {
+    names
+        .iter()
+        .map(|name| BodySegment::Key((*name).to_owned()))
+        .collect()
 }
 
 /// 请求体按叶子拆成路径；数组按项拆，空对象/空数组也当一个值，
 /// 别让「加了个空对象」看不见。
 /// 名字像密钥的字段连整个对象/数组当一个叶子，不再往下拆：子孙值都不上卡。
-fn collect_body_leaves<'a>(value: &'a Value, prefix: &str, out: &mut BTreeMap<String, &'a Value>) {
+fn collect_body_leaves<'a>(
+    value: &'a Value,
+    prefix: &[BodySegment],
+    out: &mut BTreeMap<Vec<BodySegment>, &'a Value>,
+) {
     match value {
         Value::Object(object) if !object.is_empty() => {
             for (name, child) in object {
-                let path = leaf_path(prefix, name);
+                let mut path = prefix.to_vec();
+                path.push(BodySegment::Key(name.clone()));
                 if sensitive_name(name) {
                     out.insert(path, child);
                 } else {
@@ -382,13 +413,14 @@ fn collect_body_leaves<'a>(value: &'a Value, prefix: &str, out: &mut BTreeMap<St
         }
         Value::Array(items) if !items.is_empty() => {
             for (index, child) in items.iter().enumerate() {
-                let path = leaf_path(prefix, &index.to_string());
+                let mut path = prefix.to_vec();
+                path.push(BodySegment::Index(index));
                 collect_body_leaves(child, &path, out);
             }
         }
         other => {
             if !prefix.is_empty() {
-                out.insert(prefix.to_owned(), other);
+                out.insert(prefix.to_vec(), other);
             }
         }
     }
@@ -421,14 +453,16 @@ fn sensitive_name(name: &str) -> bool {
     .any(|needle| compact.contains(needle))
 }
 
-fn sensitive_field(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    sensitive_name(&unescape_segment(name))
+fn sensitive_path(path: &[BodySegment]) -> bool {
+    match path.last() {
+        Some(BodySegment::Key(name)) => sensitive_name(name),
+        Some(BodySegment::Index(_)) | None => false,
+    }
 }
 
-fn diff_field_line(path: &str, before: Option<&Value>, after: Option<&Value>) -> String {
+fn diff_field_line(path: &[BodySegment], before: Option<&Value>, after: Option<&Value>) -> String {
     let shown = display_path(path);
-    if sensitive_field(path) {
+    if sensitive_path(path) {
         return match (before, after) {
             (Some(_), None) => format!("去掉请求字段 {shown}"),
             (None, Some(_)) => format!("加请求字段 {shown}（值不显示）"),
@@ -462,8 +496,8 @@ fn variant_diff(before: &EffortVariant, after: &EffortVariant) -> String {
 
     let mut before_leaves = BTreeMap::new();
     let mut after_leaves = BTreeMap::new();
-    collect_body_leaves(&before.body, "", &mut before_leaves);
-    collect_body_leaves(&after.body, "", &mut after_leaves);
+    collect_body_leaves(&before.body, &[], &mut before_leaves);
+    collect_body_leaves(&after.body, &[], &mut after_leaves);
 
     let before_thinking = before.body.get("thinking");
     let after_thinking = after.body.get("thinking");
@@ -491,24 +525,27 @@ fn variant_diff(before: &EffortVariant, after: &EffortVariant) -> String {
 
     let before_effort = before.body.pointer("/output_config/effort");
     let after_effort = after.body.pointer("/output_config/effort");
-    let effort_summary = before_effort != after_effort;
+    // effort 正常是字符串；哪边是对象/数组时照叶子逐层写，不把结构压成一句原文。
+    let effort_summary = before_effort != after_effort
+        && summary_can_carry(before_effort)
+        && summary_can_carry(after_effort);
     if effort_summary {
         let (old, new) = diff_value_pair(before_effort, after_effort);
         parts.push(format!("effort：{old} → {new}"));
     }
 
     if thinking_summary {
-        before_leaves.remove("/thinking/type");
-        before_leaves.remove("/thinking/budget_tokens");
-        after_leaves.remove("/thinking/type");
-        after_leaves.remove("/thinking/budget_tokens");
+        for key in ["type", "budget_tokens"] {
+            before_leaves.remove(&key_path(&["thinking", key]));
+            after_leaves.remove(&key_path(&["thinking", key]));
+        }
     }
     if effort_summary {
-        before_leaves.remove("/output_config/effort");
-        after_leaves.remove("/output_config/effort");
+        before_leaves.remove(&key_path(&["output_config", "effort"]));
+        after_leaves.remove(&key_path(&["output_config", "effort"]));
     }
-    let mut paths: BTreeSet<&str> = before_leaves.keys().map(String::as_str).collect();
-    paths.extend(after_leaves.keys().map(String::as_str));
+    let mut paths: BTreeSet<&[BodySegment]> = before_leaves.keys().map(Vec::as_slice).collect();
+    paths.extend(after_leaves.keys().map(Vec::as_slice));
     for path in paths {
         let old = before_leaves.get(path);
         let new = after_leaves.get(path);
@@ -557,14 +594,6 @@ fn variant_facts(before: &Value, after: &Value) -> Vec<CardFact> {
             }
             Some(_) => {}
         }
-    }
-    if facts.len() > 8 {
-        let rest = facts.len() - 8;
-        facts.truncate(8);
-        facts.push(CardFact {
-            name: "档位表".to_owned(),
-            value: format!("还有 {rest} 档一起变了"),
-        });
     }
     facts
 }
