@@ -11,6 +11,7 @@ mod common;
 mod compact_manual;
 mod compaction;
 mod compaction_dsh;
+mod context_budget_refresh;
 mod credential_context;
 mod effort_log;
 mod fixed_block;

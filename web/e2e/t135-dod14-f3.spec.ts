@@ -27,6 +27,13 @@ const NEW_MAX_TOKENS = 4_096;
 const NEW_WINDOW = 900_000;
 const NEW_BUDGET = 12_345;
 const NEW_TEMPERATURE = 0.42;
+// 压缩阈值（AgentConfig 缺省策略）：min(窗口 × 0.8, 窗口 − 输出上限 − 65536)。
+// 旧一轮 1048576/256000 → 727040；改设置后 900000/4096 → 720000。
+// 578464 是输出上限没刷新时的旧值；830368 只是 4096 时的消息预算，
+// 0.8 × 900000 = 720000 更小，阈值取它。
+const compactAtOf = (window: number, maxOutput: number) =>
+  Math.min(Math.floor(window * 0.8), window - maxOutput - 65_536);
+const NEW_COMPACT_AT = 720_000;
 
 const urlOf = (fixture: KernelFixture, hash: string) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + hash;
@@ -227,25 +234,25 @@ test('真内核：同一件在跑的任务，改设置后下一轮实际用新�
     );
 
     // 执行证据：任务 Attempt 自己的会话日志，每次真实请求都带 contextParts。
-    // 第一条是改设置前发的（负控：旧窗口/旧输出上限仍生效，不被新值追溯）；
-    // 放开信号后的第二条起，实际请求的窗口和压缩点都换成新值。
-    // 输出上限以回放请求体里的 max_tokens 为准（下面是同一份证据）；contextParts.maxOutput
-    // 是装配时的模型配置，不跟着这一次设置改，不作为本轮执行上限的证据。
+    // 第一条是改设置前发的（负控：旧窗口/旧输出上限/旧压缩点仍生效，不被新值追溯）；
+    // 放开信号后的第二条起，实际请求的窗口、输出上限和压缩点都换成新值。
+    // 输出上限和回放请求体的 max_tokens 是同一份值（T135.14h 前这里还记装配时的 256000）。
+    // 压缩点按 min(0.8×窗口, 窗口−输出上限−65536) 算：578464 是旧输出上限 256000 下的值；
+    // 4096 时消息预算是 830368，但 0.8×900000=720000 更小，所以新压缩点是 720000。
+    const oldCompactAt = compactAtOf(beforeWindow, OLD_MAX_TOKENS);
     const executed = executedContext(done!.events);
     expect(executed.length, '同一 Attempt 的任务日志至少三次请求（bash/read/report）').toBeGreaterThanOrEqual(3);
     const oldTurn = executed[0]!;
     expect(oldTurn.window, '改设置前的请求按旧窗口执行').toBe(beforeWindow);
     expect(oldTurn.window, '负控：旧请求不能记成新窗口').not.toBe(NEW_WINDOW);
-    expect(oldTurn.maxOutput).toBe(OLD_MAX_TOKENS);
-    expect(oldTurn.compactAt, '旧请求的压缩点也按旧预算算').toBeDefined();
-    expect(oldTurn.compactAt!).toBeLessThan(beforeWindow);
+    expect(oldTurn.maxOutput, '负控：旧请求仍记旧输出上限').toBe(OLD_MAX_TOKENS);
+    expect(oldTurn.compactAt, '旧请求的压缩点也按旧预算算').toBe(oldCompactAt);
 
     for (const part of executed.slice(1)) {
       expect(part.window, '下一轮真实请求用的窗口').toBe(NEW_WINDOW);
       expect(part.window).not.toBe(beforeWindow);
-      expect(part.compactAt, '压缩点按新窗口算').toBeDefined();
-      expect(part.compactAt!).toBeLessThan(NEW_WINDOW);
-      expect(part.compactAt!, '压缩点不能还是旧窗口的阈值').not.toBe(oldTurn.compactAt);
+      expect(part.maxOutput, '下一轮真实请求用的输出上限').toBe(NEW_MAX_TOKENS);
+      expect(part.compactAt, '压缩点按新窗口/新输出上限算').toBe(NEW_COMPACT_AT);
     }
 
     // 回放里的任务请求：第一条旧值，放开 gate 后的请求都是新值。
