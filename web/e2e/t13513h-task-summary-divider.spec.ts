@@ -116,6 +116,50 @@ function userLineSeq(events: SessionEvent[], line: string): number {
   return found.seq;
 }
 
+interface TaskReadPage {
+  task: TaskHeader;
+  events: SessionEvent[];
+  lastSeq: number;
+}
+
+/** 正式 task-read（不带 beforeSeq = 首屏；带 beforeSeq = 旧游标往回一页）。 */
+async function taskReadPage(
+  request: APIRequestContext,
+  fixture: KernelFixture,
+  taskId: string,
+  beforeSeq?: number,
+): Promise<TaskReadPage> {
+  const response = await apiPost(request, fixture, {
+    method: 'task-read',
+    taskId,
+    ...(beforeSeq === undefined ? {} : { beforeSeq }),
+  });
+  if (!response.ok()) {
+    throw new Error('task-read ' + response.status() + '：' + (await response.text()));
+  }
+  return (await response.json()) as TaskReadPage;
+}
+
+/** 这一页里有没有这句用户原话（和服务端分页的 events 同形）。 */
+function pageHasUserLine(page: { events: SessionEvent[] }, line: string): boolean {
+  return page.events.some(
+    (event) => event.type === 'user/message' && textOfMessage(event.data?.message) === line,
+  );
+}
+
+function messageCountOf(page: { events: SessionEvent[] }): number {
+  return page.events.filter(
+    (event) => event.type === 'user/message' || event.type === 'assistant/message',
+  ).length;
+}
+
+function pageHasSummary(page: { events: SessionEvent[] }, source: string): boolean {
+  return page.events.some(
+    (event) =>
+      event.type === 'compaction/summary' && event.data?.sourceCommandId === source,
+  );
+}
+
 async function doubleEsc(page: Page): Promise<void> {
   await page.keyboard.press('Escape');
   await expect(page.locator('[data-kind="task-esc-hint"]')).toBeVisible({ timeout: 5_000 });
@@ -240,6 +284,75 @@ async function applySummary(page: Page, action: 'from' | 'upTo'): Promise<void> 
   await expect(dividerOf(page, action)).toHaveCount(1, { timeout: 20_000 });
 }
 
+/**
+ * 真实翻页样本：任务结束后按正式 task-say 接着说话，把目标两句推到更早的页。
+ *
+ * 分页是产品的 task-read(beforeSeq)，这里不替换回包、不改产品；续话走页面的同一个
+ * task-say 命令。分两批、中间等这一批真的收轮，保证目标后面至少跨两轮、够一页。
+ */
+const EXTRA_PREFIX = '翻页样本第';
+
+function extraLine(index: number): string {
+  return EXTRA_PREFIX + String(index) + '句';
+}
+
+async function sayToTask(
+  request: APIRequestContext,
+  fixture: KernelFixture,
+  taskId: string,
+  text: string,
+): Promise<void> {
+  const response = await apiPost(request, fixture, { method: 'task-say', taskId, text });
+  if (!response.ok()) {
+    throw new Error('task-say ' + response.status() + '：' + (await response.text()));
+  }
+}
+
+async function extendTaskConversation(
+  request: APIRequestContext,
+  fixture: KernelFixture,
+  taskId: string,
+  lines: string[],
+): Promise<void> {
+  for (const line of lines) await sayToTask(request, fixture, taskId, line);
+}
+
+/** 这一批全部落进会话日志，且最后一句所在的轮已收尾、任务不在跑。 */
+async function waitForBatchDelivered(
+  request: APIRequestContext,
+  fixture: KernelFixture,
+  taskId: string,
+  lines: string[],
+): Promise<void> {
+  const file = await taskSessionPath(fixture);
+  await waitFor('续话批次全部落进会话日志并收轮', async () => {
+    const events = sessionEvents(await readFile(file, 'utf8'));
+    const seqOf = new Map<string, number>();
+    for (const event of events) {
+      if (event.type !== 'user/message' || typeof event.seq !== 'number') continue;
+      seqOf.set(textOfMessage(event.data?.message), event.seq);
+    }
+    if (!lines.every((line) => seqOf.has(line))) return null;
+    const lastSeq = seqOf.get(lines[lines.length - 1]) as number;
+    const last = events.find((event) => event.seq === lastSeq);
+    const turn = typeof last?.data?.turn === 'number' ? last.data.turn : null;
+    if (turn === null) return null;
+    return events.some(
+      (event) =>
+        event.type === 'turn/end' &&
+        typeof event.seq === 'number' &&
+        event.seq > lastSeq &&
+        event.data?.turn === turn,
+    )
+      ? true
+      : null;
+  });
+  await waitFor('续话批次所在轮收尾（任务不在跑）', async () => {
+    const header = await taskHeader(request, fixture, taskId);
+    return header.running ? null : header;
+  });
+}
+
 async function waitSummaryEvent(
   fixture: KernelFixture,
   action: 'from' | 'upTo',
@@ -301,28 +414,77 @@ function isOlderPageResponse(response: Response): boolean {
   return body.method === 'task-read' && typeof body.beforeSeq === 'number';
 }
 
+interface OlderPageExpectation {
+  taskId: string;
+  /** 首屏页首的 seq（页面 loadOlder 用的旧游标）。 */
+  beforeSeq: number;
+  /** 目标分隔在会话日志里的 sourceCommandId（这页要带回分隔和两句原话）。 */
+  summarySource: string;
+}
+
+interface OlderPageEvidence {
+  pages: number;
+  targetOnOlderPage: boolean;
+  summaryOnOlderPage: boolean;
+}
+
 /**
  * 把目标两句滚进视口。
  *
  * 目标轮次还没插入时，滚真实滚动容器到顶，等产品的 task-read(beforeSeq) 回包，
  * 再用「插入后容器长高」和「目标轮次可见」作为完成证据；不按固定等待时间猜。
  * 目标已经在列表里（这一页够长）就直接滚到它，可见性由 Playwright 自动等布局。
+ *
+ * 给 firstOlderPage 时，第一份正式回包必须同任务 id、同旧游标，并且这一页要带回
+ * 目标两句和总结标记；不先等分隔出现（分隔本身可能在更早页），由目标缺失驱动翻页。
  */
-async function scrollBackToLines(page: Page, action: 'from' | 'upTo'): Promise<void> {
+async function scrollBackToLines(
+  page: Page,
+  action: 'from' | 'upTo',
+  firstOlderPage?: OlderPageExpectation,
+): Promise<OlderPageEvidence> {
   const scroller = scrollPane(page);
   const lineA = lineBubble(page, LINE_A);
   const lineB = lineBubble(page, LINE_B);
+  let expected = firstOlderPage;
+  let pages = 0;
+  let targetOnOlderPage = false;
+  let summaryOnOlderPage = false;
 
-  for (let pages = 0; pages < 12; pages += 1) {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
     if ((await lineA.count()) > 0 && (await lineB.count()) > 0) break;
     const height = await scroller.evaluate((node) => node.scrollHeight);
     const pageLoaded = page.waitForResponse(isOlderPageResponse, { timeout: 20_000 });
     await scroller.evaluate((node) => node.scrollTo({ top: 0, behavior: 'auto' }));
     const response = await pageLoaded;
     expect(response.ok()).toBe(true);
-    const payload = (await response.json()) as { events?: unknown[] };
+    if (expected) {
+      const body = response.request().postDataJSON() as {
+        taskId?: unknown;
+        beforeSeq?: unknown;
+      };
+      expect(body.taskId).toBe(expected.taskId);
+      expect(body.beforeSeq).toBe(expected.beforeSeq);
+      expected = undefined;
+    }
+    const payload = (await response.json()) as { events?: SessionEvent[] };
     if (!payload.events || payload.events.length === 0) {
       throw new Error('翻页没有更早的记录，目标轮次仍未出现');
+    }
+    pages += 1;
+    const pageEvents = { events: payload.events };
+    if (pageHasUserLine(pageEvents, LINE_A) && pageHasUserLine(pageEvents, LINE_B)) {
+      targetOnOlderPage = true;
+    }
+    if (
+      firstOlderPage &&
+      payload.events.some(
+        (event) =>
+          event.type === 'compaction/summary' &&
+          event.data?.sourceCommandId === firstOlderPage.summarySource,
+      )
+    ) {
+      summaryOnOlderPage = true;
     }
     // setEvents 插入新页、恢复阅读位置之后容器才长高；这是正式回包已落进页面的完成证据。
     await expect
@@ -338,6 +500,7 @@ async function scrollBackToLines(page: Page, action: 'from' | 'upTo'): Promise<v
   await expect(lineB).toBeInViewport();
   await dividerOf(page, action).scrollIntoViewIfNeeded();
   await expect(dividerOf(page, action)).toBeInViewport();
+  return { pages, targetOnOlderPage, summaryOnOlderPage };
 }
 
 async function afterReload(page: Page, fixture: KernelFixture, action: 'from' | 'upTo') {
@@ -349,6 +512,23 @@ async function afterReload(page: Page, fixture: KernelFixture, action: 'from' | 
   await expect(page.locator('[data-kind="offline"]')).toHaveCount(0, { timeout: 30_000 });
   await scrollBackToLines(page, action);
   return orderOf(page);
+}
+
+/**
+ * 真实翻页后的刷新：首屏可以连分隔一起缺；不先等分隔，先滚到顶触发正式分页。
+ */
+async function afterReloadPaged(
+  page: Page,
+  fixture: KernelFixture,
+  action: 'from' | 'upTo',
+  firstOlderPage: OlderPageExpectation,
+): Promise<OlderPageEvidence> {
+  await page.reload();
+  await expect(taskPane(page).locator('[data-kind="task-full-title"]')).toHaveText(TITLE, {
+    timeout: 20_000,
+  });
+  await expect(page.locator('[data-kind="offline"]')).toHaveCount(0, { timeout: 30_000 });
+  return scrollBackToLines(page, action, firstOlderPage);
 }
 
 async function shot(page: Page, testInfo: TestInfo, name: string): Promise<void> {
@@ -410,6 +590,112 @@ test('任务对话总结到这里为止：live 和刷新后都是选中句之前
 
     const after = await taskHeader(request, fixture, taskId);
     expect(after.attempts).toBe(before.attempts);
+    expect(after.running).toBe(false);
+    expect(after.stopped).toBe(false);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('任务对话真实翻页：首屏缺目标，beforeSeq 取回更早页后再核 A/分隔/B', async ({ page, request }, testInfo) => {
+  test.setTimeout(240_000);
+  const fixture = await startKernelFixture({ t132Rewind: true });
+  try {
+    await useSummaryReplay(request, fixture);
+    const { taskId } = await finishTaskWithLines(page, request, fixture);
+    const file = await taskSessionPath(fixture);
+    const seq = userLineSeq(sessionEvents(await readFile(file, 'utf8')), LINE_A);
+    const summarySource = 'rewind:from:' + seq;
+
+    // 先在同一页写总结（原同页强断言已覆盖）；随后按正式 task-say 续话，
+    // 把总结标记和目标两句一起推到更早的页，首屏只剩较新的续话。
+    await specifyCompaction(request, fixture);
+    await applySummary(page, 'from');
+    await expect(dividerOf(page, 'from')).toContainText('你选的那句到这里');
+    await waitSummaryEvent(fixture, 'from', seq);
+
+    const firstBatch = Array.from({ length: 30 }, (_, index) => extraLine(index + 1));
+    const secondBatch = Array.from({ length: 30 }, (_, index) => extraLine(index + 31));
+    await extendTaskConversation(request, fixture, taskId, firstBatch);
+    await waitForBatchDelivered(request, fixture, taskId, firstBatch);
+    await extendTaskConversation(request, fixture, taskId, secondBatch);
+    await waitForBatchDelivered(request, fixture, taskId, secondBatch);
+
+    // 正式 task-read 证明首屏缺目标：>=50 条消息的一页里没有 A、B，也没有分隔。
+    const firstPage = await taskReadPage(request, fixture, taskId);
+    expect(messageCountOf(firstPage)).toBeGreaterThanOrEqual(50);
+    expect(pageHasUserLine(firstPage, LINE_A)).toBe(false);
+    expect(pageHasUserLine(firstPage, LINE_B)).toBe(false);
+    expect(pageHasSummary(firstPage, summarySource)).toBe(false);
+    const beforeSeq = firstPage.events[0]?.seq;
+    if (typeof beforeSeq !== 'number') throw new Error('首屏没有页首 seq');
+    console.log(
+      '[真实翻页] 首屏 events=' +
+        String(firstPage.events.length) +
+        ' messages=' +
+        String(messageCountOf(firstPage)) +
+        ' beforeSeq=' +
+        String(beforeSeq) +
+        ' A=' +
+        String(pageHasUserLine(firstPage, LINE_A)) +
+        ' B=' +
+        String(pageHasUserLine(firstPage, LINE_B)) +
+        ' summary=' +
+        String(pageHasSummary(firstPage, summarySource)),
+    );
+
+    // 同一个正式读口用旧游标回翻：这一页才带回目标两句和分隔（和页面 loadOlder 同一条）。
+    const olderPage = await taskReadPage(request, fixture, taskId, beforeSeq);
+    expect(pageHasUserLine(olderPage, LINE_A)).toBe(true);
+    expect(pageHasUserLine(olderPage, LINE_B)).toBe(true);
+    expect(pageHasSummary(olderPage, summarySource)).toBe(true);
+
+    await page.goto(urlOf(fixture, '#taskchat:' + taskId));
+    await expect(taskPane(page).locator('[data-kind="task-full-title"]')).toHaveText(TITLE, {
+      timeout: 20_000,
+    });
+    // 首屏确实没有目标、也没有分隔：不先等分隔出现，直接滚到顶触发正式分页。
+    await expect(lineBubble(page, LINE_A)).toHaveCount(0);
+    await expect(lineBubble(page, LINE_B)).toHaveCount(0);
+    await expect(dividerOf(page, 'from')).toHaveCount(0);
+
+    const live = await scrollBackToLines(page, 'from', { taskId, beforeSeq, summarySource });
+    expect(live.pages).toBeGreaterThanOrEqual(1);
+    expect(live.targetOnOlderPage).toBe(true);
+    expect(live.summaryOnOlderPage).toBe(true);
+    console.log(
+      '[真实翻页] 即时 pages=' +
+        String(live.pages) +
+        ' 目标在这页=' +
+        String(live.targetOnOlderPage) +
+        ' 分隔在这页=' +
+        String(live.summaryOnOlderPage),
+    );
+    assertDividerBetween(await orderOf(page), 'from');
+    await expect(dividerOf(page, 'from')).toContainText('你选的那句到这里');
+    await shot(page, testInfo, 'from-live-paged');
+
+    // 刷新后同样从缺目标的首屏开始，再由 beforeSeq 取回目标轮次。
+    const refreshed = await afterReloadPaged(page, fixture, 'from', {
+      taskId,
+      beforeSeq,
+      summarySource,
+    });
+    expect(refreshed.pages).toBeGreaterThanOrEqual(1);
+    expect(refreshed.targetOnOlderPage).toBe(true);
+    expect(refreshed.summaryOnOlderPage).toBe(true);
+    console.log(
+      '[真实翻页] 刷新后 pages=' +
+        String(refreshed.pages) +
+        ' 目标在这页=' +
+        String(refreshed.targetOnOlderPage) +
+        ' 分隔在这页=' +
+        String(refreshed.summaryOnOlderPage),
+    );
+    assertDividerBetween(await orderOf(page), 'from');
+    await shot(page, testInfo, 'from-refresh-paged');
+
+    const after = await taskHeader(request, fixture, taskId);
     expect(after.running).toBe(false);
     expect(after.stopped).toBe(false);
   } finally {
