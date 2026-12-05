@@ -66,7 +66,7 @@ async function holdFirstStatus(page: Page): Promise<StatusHold> {
 
 test('页面一打开就发：旧 status 晚到不覆盖新状态', async ({ page, request }) => {
   // T135.13b：T135.7 起每轮窗口按模型设置解析；这里把窗口写进模型设置，
-  // --context-window 只影响首屏，不能用来压每轮预算。
+  // --context-window 只影响启动/重开时的初始窗口（ready/status），不能用来压每轮预算。
   const fixture = await startKernelFixture({ highUsage: true });
   try {
     await setModelContextWindow(request, fixture, 5000);
