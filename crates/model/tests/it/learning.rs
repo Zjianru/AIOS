@@ -167,6 +167,59 @@ async fn 学_400_后本轮立即按最低非关档重发且下一轮直接最低
     assert_eq!(bodies[2]["thinking"]["budget_tokens"], 4096);
 }
 
+/// 2013 也可能是值错误：请求本来就在关思考，但厂商说的是档名不对，
+/// 不是「这个模型关不掉思考」。照原文报 400，不重发，也不记成「关不掉」。
+#[tokio::test]
+async fn 厂商回2013值错误照原文报不重发不学习() {
+    let server = MockServer::start().await;
+    let message = "invalid params, invalid reasoning_effort: \"tiny\" (allowed: low, medium, high, xhigh, max) (2013)";
+    let rejected = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": message
+        },
+        "request_id": "0762f3869bb814caa8a735d21dc4c6a1"
+    }));
+    let ok = sse(FINAL_TEXT_SSE.to_owned());
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(SequenceResponder::new(vec![rejected, ok]))
+        .mount(&server)
+        .await;
+    let source = Arc::new(RecordingSource::default());
+    let deepseek = DeepSeek::with_catalog_resolution(
+        config(&server.uri()),
+        Arc::clone(&source) as Arc<dyn CredentialSource>,
+    )
+    .expect("构造");
+    let config = deepseek.config().clone();
+    crate::common::start_with_catalog_resolution(&deepseek, &config.provider, &config.model);
+    let off = deepseek.with_effort(model::Effort::new("none"));
+
+    let error = drain(&off)
+        .await
+        .expect_err("2013 值错误要原样返回 400，不按关思考重发");
+    assert_eq!(error.status, Some(400));
+    assert_eq!(error.code, model::ErrorCode::InvalidRequest);
+    assert_eq!(error.message, message, "透传厂商原文，不改写");
+
+    // 再跑一轮：若这次被误记成「关不掉思考」，第二次会先发 low；仍发 disabled 才说明没学。
+    drain(&off).await.expect("第二轮直接 200");
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 2, "值错误不重发：第一轮 1 次 + 第二轮 1 次");
+    let bodies: Vec<Value> = requests.iter().map(body_of).collect();
+    for (index, body) in bodies.iter().enumerate() {
+        assert_eq!(
+            body["thinking"]["type"],
+            "disabled",
+            "第 {} 次请求仍是关思考：{}",
+            index + 1,
+            body
+        );
+    }
+}
+
 /// 测试清单 5：mock 拒绝两个头一起带；断言各试一次（x-api-key 先、Authorization 后），
 /// 并记住通过的那个；下一轮只带学到的头。
 #[tokio::test]
