@@ -34,7 +34,7 @@ import { canvasTracks, compactionViewOf, deriveTurnViews, manualSummaryOf, merge
 import { rewindSourceOfMessage } from './rewind.ts';
 import { contextTokens } from '@/data/turnUsage';
 import { partialKindReactId, partialKindSayParts } from './kindOutput';
-import { getModelSettings } from '@/data/keyring';
+import { useModelSettingsStore } from '@/data/modelSettingsFacts';
 import { go } from '@/app/navigate';
 import { mark } from '@/lib/perf';
 import { memoryChanged } from './memoryCards';
@@ -719,28 +719,31 @@ export const useKindStore = create<KindState>()((set, get) => ({
 
   bootstrap: async () => {
     try {
-      const view = await getModelSettings();
-      const names: Record<string, string> = {};
-      const windows: Record<string, number> = {};
-      const connectionNames: Record<string, string> = {};
-      for (const connection of view.connections) {
-        for (const model of connection.models) {
-          if (model.name) names[model.id] = model.name;
-          if (model.contextWindow) windows[model.id] = model.contextWindow;
-          connectionNames[model.id] = connection.name;
+      // 轮次上的模型名/窗口也从设置的那一份读面来，不另取一次 model-settings。
+      const view = await useModelSettingsStore.getState().refresh();
+      if (view) {
+        const names: Record<string, string> = {};
+        const windows: Record<string, number> = {};
+        const connectionNames: Record<string, string> = {};
+        for (const connection of view.connections) {
+          for (const model of connection.models) {
+            if (model.name) names[model.id] = model.name;
+            if (model.contextWindow) windows[model.id] = model.contextWindow;
+            connectionNames[model.id] = connection.name;
+          }
         }
-      }
-      for (const provider of view.catalog) {
-        for (const model of provider.defaultModels) {
-          if (model.name) names[model.id] = model.name;
-          if (model.contextWindow) windows[model.id] = model.contextWindow;
+        for (const provider of view.catalog) {
+          for (const model of provider.defaultModels) {
+            if (model.name) names[model.id] = model.name;
+            if (model.contextWindow) windows[model.id] = model.contextWindow;
+          }
         }
+        set({
+          modelNames: names,
+          modelWindows: windows,
+          connectionNames,
+        });
       }
-      set({
-        modelNames: names,
-        modelWindows: windows,
-        connectionNames,
-      });
     } catch {
       // 设置读不到时模型名退回 id、压缩占用不显示（日志里的事实还在）。
     }

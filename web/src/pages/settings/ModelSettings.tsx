@@ -692,8 +692,10 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
         responses = await pending;
       } else {
         // 模型行 ID/顺序变了或要存 key：先读一次现在的行，保留 Kind 改过的值和作者。
+        // 读不到就先不写，别拿打开时的旧行盖掉别人后来的改动。
         const latest = await useModelSettingsStore.getState().refresh();
-        const latestConnection = latest?.connections.find((item) => item.id === conn.id);
+        if (!latest) throw new Error('读不到最新模型设置，先不保存；草稿还在。');
+        const latestConnection = latest.connections.find((item) => item.id === conn.id);
         const rows = desired.map((row) => {
           const stored = latestConnection?.models.find((item) => item.id === row.id);
           // 新行还没有存过：把表单里看得见的字段一起写进去；已有行用刚读到的值，
