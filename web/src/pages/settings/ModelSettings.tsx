@@ -15,9 +15,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Ban, ChevronDown, ChevronRight, CircleAlert, Eye, EyeOff, Loader2, Plus, X } from 'lucide-react';
 import { toast } from 'sonner';
 import {
-  addConnection, discoverModels, getModelSettings, moveKeyFile, relinkKeyFile,
+  addConnection, discoverModels, moveKeyFile, relinkKeyFile,
   removeConnection, resetKeyring, revokeKey, saveConnectionCard, setDisabledModels,
 } from '@/data/keyring';
+import {
+  modelChoices,
+  useModelSettingsLive,
+  useModelSettingsStore,
+} from '@/data/modelSettingsFacts';
 import { matchDisabled } from '@/data/disabled';
 import {
   checkDisabledModels, displayPath, fetchStatus, modelSettingsUpdate, webSearchAuthSet,
@@ -28,7 +33,6 @@ import {
 import { cachedQuota, loadQuota } from '@/data/quota';
 import { formatModelTokens } from '@/lib/numbers';
 import { formatLocalDateTime } from '@/lib/time';
-import { useSettingsState } from '@/lib/settingsState';
 import { BackgroundModelsSection } from './BackgroundModelsSection';
 import { VisionSection } from './VisionSection';
 import { PROTOCOL_LABEL } from '@/data/keyring';
@@ -688,8 +692,8 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
         responses = await pending;
       } else {
         // 模型行 ID/顺序变了或要存 key：先读一次现在的行，保留 Kind 改过的值和作者。
-        const latest = await getModelSettings();
-        const latestConnection = latest.connections.find((item) => item.id === conn.id);
+        const latest = await useModelSettingsStore.getState().refresh();
+        const latestConnection = latest?.connections.find((item) => item.id === conn.id);
         const rows = desired.map((row) => {
           const stored = latestConnection?.models.find((item) => item.id === row.id);
           // 新行还没有存过：把表单里看得见的字段一起写进去；已有行用刚读到的值，
@@ -708,7 +712,7 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
         responses = await sendModels();
       }
 
-      onView(await getModelSettings());
+      await useModelSettingsStore.getState().refresh();
       const conflicts = responses.flatMap((response) => response.conflicts ?? []);
       const failed = responses.flatMap((response) => response.failed ?? []);
       if (conflicts.length || failed.length) {
@@ -769,7 +773,7 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
           discover={async () => {
             const list = await discoverModels(conn.id);
             // 获取后服务端存下了厂商列表：把设置视图刷新一次，小标签/选择器立刻用它。
-            onView(await getModelSettings());
+            await useModelSettingsStore.getState().refresh();
             return list;
           }}
           connectionId={conn.id}
@@ -1371,18 +1375,14 @@ function MaskSection({ view, onView, onMask }: {
   onView: (view: ModelSettingsView) => void;
   onMask: (pattern: string) => void;
 }) {
-  const refreshMasks = useSettingsState((state) => state.refreshMasks);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const duplicate = view.disabledModels.some(
     (pattern) => pattern.toLowerCase() === draft.trim().toLowerCase(),
   );
-  // 提示从已知模型里选：和选择器同一个口径（勾了的；没勾就是厂商列表/内置目录）。
-  const known = view.connections.flatMap((conn) =>
-    (conn.models.length
-      ? conn.models
-      : conn.availableModels ?? view.catalog.find((item) => item.id === conn.id)?.defaultModels ?? []
-    ).map((row) => conn.id + '/' + row.id),
+  // 提示从已知模型里选：和两个选择器同一份读面、同一个派生。
+  const known = modelChoices(view).flatMap(({ connection, rows }) =>
+    rows.map((row) => connection.id + '/' + row.model),
   );
 
   const submit = () => {
@@ -1397,7 +1397,6 @@ function MaskSection({ view, onView, onMask }: {
     setBusy(pattern);
     try {
       onView(await setDisabledModels(view.disabledModels.filter((item) => item !== pattern)));
-      await refreshMasks();
       toast('已解除屏蔽「' + pattern + '」');
     } catch (error) {
       toast.error((error as Error).message);
@@ -1587,7 +1586,11 @@ function MaskDialog({ pattern, busy, onCancel, onConfirm }: {
 /* ───────────────────────── 整组 ───────────────────────── */
 
 export function ModelSettings() {
-  const [view, setView] = useState<ModelSettingsView | null>(null);
+  // 设置页、Kind 选择器、角色选择器只看这一份模型设置读面；卡片里的表单草稿仍留在卡片。
+  const view = useModelSettingsStore((state) => state.view);
+  const replaceView = useModelSettingsStore((state) => state.replace);
+  const refreshView = useModelSettingsStore((state) => state.refresh);
+  useModelSettingsLive();
   /** 当前这段对话用的模型和已用上下文（设置单的窗口警告只读这一份）。 */
   const [conversation, setConversation] = useState<{
     connection: string; model: string; used: number;
@@ -1597,39 +1600,35 @@ export function ModelSettings() {
   /** 正在确认屏蔽的规则；null = 没有对话框。 */
   const [masking, setMasking] = useState<string | null>(null);
   const [maskBusy, setMaskBusy] = useState(false);
-  const refreshMasks = useSettingsState((state) => state.refreshMasks);
 
   const load = useCallback(async () => {
-    const [next, status] = await Promise.all([
-      getModelSettings(),
+    const [status] = await Promise.all([
       fetchStatus().catch(() => null),
+      refreshView(),
     ]);
-    setView(next);
     const stats = status?.stats;
     setConversation(
       stats
         ? { connection: stats.connection, model: stats.model, used: stats.contextUsed }
         : null,
     );
-    // 首次运行：一个提供商都没有时，直接展开添加卡片
-    if (!next.connections.length) setOpen('add');
-  }, []);
+  }, [refreshView]);
 
   useEffect(() => {
     void load();
-    const refresh = () => void load();
-    window.addEventListener('aios:settings-changed', refresh);
-    return () => window.removeEventListener('aios:settings-changed', refresh);
   }, [load]);
+
+  // 一个提供商都没有（首次运行，或推送把最后一个删了）时直接展开添加卡片。
+  useEffect(() => {
+    if (view && !view.connections.length) setOpen('add');
+  }, [view]);
 
   const mask = async (wasRunning: boolean) => {
     if (!masking) return;
     const pattern = masking;
     setMaskBusy(true);
     try {
-      setView(await setDisabledModels(view ? [...view.disabledModels, pattern] : [pattern]));
-      // 页面不用刷新：选择器上的「已屏蔽」立刻跟上。
-      await refreshMasks();
+      replaceView(await setDisabledModels(view ? [...view.disabledModels, pattern] : [pattern]));
       toast('已屏蔽「' + pattern + '」' + (wasRunning ? '；Kind 对话里在跑的一轮已经停下' : ''));
       setMasking(null);
     } catch (error) {
@@ -1640,7 +1639,7 @@ export function ModelSettings() {
   };
 
   const onCreated = async (_id: string, withKey: boolean, next: ModelSettingsView) => {
-    setView(next);
+    replaceView(next);
     setOpen(null);
     toast.success(withKey ? '已添加；密钥进了 Keyring' : '已添加；填上密钥才能用');
   };
@@ -1656,7 +1655,7 @@ export function ModelSettings() {
         用你自己的模型服务，不用注册 AIOS 账号。在这里填的密钥都存进 Keyring。
       </p>
 
-      {broken ? <KeyringBroken view={view} onView={setView} /> : null}
+      {broken ? <KeyringBroken view={view} onView={replaceView} /> : null}
 
       <section className="mt-6">
         <h2 className="text-3 font-medium text-ink">模型提供商</h2>
@@ -1690,7 +1689,7 @@ export function ModelSettings() {
                       view={view}
                       conversation={conversation}
                       onDone={() => setOpen(null)}
-                      onView={setView}
+                      onView={replaceView}
                       onMask={(pattern) => setMasking(pattern)}
                     />
                   ) : null}
@@ -1711,7 +1710,7 @@ export function ModelSettings() {
         </div>
       </section>
 
-      <MaskSection view={view} onView={setView} onMask={(pattern) => setMasking(pattern)} />
+      <MaskSection view={view} onView={replaceView} onMask={(pattern) => setMasking(pattern)} />
 
       <WebSearchSection broken={broken} onChanged={() => void load()} />
 
@@ -1719,7 +1718,7 @@ export function ModelSettings() {
 
       <BackgroundModelsSection view={view} onChanged={() => void load()} />
 
-      <KeyringSection view={view} onView={setView} />
+      <KeyringSection view={view} onView={replaceView} />
 
       {masking ? (
         <MaskDialog

@@ -9,7 +9,6 @@ import { create } from 'zustand';
 import { toast } from 'sonner';
 import { answerQuestions, cancelTurn, cardAct, compactThread, connectSession, dismissQuestions, fetchEventsPage, fetchFirstUse, fetchStatus, peekAvailableModels, recheckRoot, reportMonitor, selectSessionModel, sendMessage, setUnauthorizedHandler } from '@/data/service';
 import type { Frame, ServiceEvent } from '@/data/service';
-import { useSettingsState } from '@/lib/settingsState';
 import { effortName } from './effortName';
 import { eventSelectionEffort, serviceSelectionEffort } from './effortSelection';
 
@@ -272,7 +271,6 @@ function applyLiveEvent(event: ServiceEvent): void {
   if (event.type === 'settings/changed') {
     // 设置变化是 seq=0 的合成事件：带改了哪些键；不进日志、不动 lastSeq。
     const keys = (event.data as { keys?: string[] } | undefined)?.keys ?? [];
-    void useSettingsState.getState().refreshMasks();
     if (keys.some((key) => key.startsWith('model.') || key === 'exec' || key === 'vision')) {
       // 价格/窗口/连接变了，模型目录缓存必须重读；否则选择器还拿旧价和旧窗口。
       catalogCache.clear();
@@ -743,7 +741,6 @@ export const useKindStore = create<KindState>()((set, get) => ({
         modelWindows: windows,
         connectionNames,
       });
-      useSettingsState.setState({ masked: view.disabledModels });
     } catch {
       // 设置读不到时模型名退回 id、压缩占用不显示（日志里的事实还在）。
     }

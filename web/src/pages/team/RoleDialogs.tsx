@@ -21,10 +21,14 @@ import type { TeamVersionView } from '@/data/generated/TeamVersionView';
 import {
   actionAct,
   actionDescribe,
-  fetchModelSettings,
   ServiceHttpError,
   skillList,
 } from '@/data/service';
+import {
+  modelChoices,
+  useModelSettingsLive,
+  useModelSettingsStore,
+} from '@/data/modelSettingsFacts';
 import { useKindStore } from '@/pages/kind/kindStore';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
@@ -380,46 +384,30 @@ export function ModelPicker({
   onClose: () => void;
   onPick: (model: TeamModelView | null) => void;
 }) {
-  const [options, setOptions] = useState<ModelOption[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // 和设置页、Kind 选择器读同一份模型设置事实；选择只存在这张浮层里。
+  const view = useModelSettingsStore((state) => state.view);
+  const loadError = useModelSettingsStore((state) => state.error);
+  const refresh = useModelSettingsStore((state) => state.refresh);
+  useModelSettingsLive();
   const [picked, setPicked] = useState<ModelOption | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setPicked(null);
-    setError(null);
-    setOptions(null);
-    let alive = true;
-    void fetchModelSettings()
-      .then((response) => {
-        if (!alive) return;
-        const out: ModelOption[] = [];
-        for (const connection of response.settings.connections) {
-          const listed = response.listed[connection.id]?.models ?? [];
-          const models =
-            listed.length > 0
-              ? listed
-              : (connection.models ?? []).map((row) => ({ ...row, efforts: [] as string[] }));
-          for (const model of models) {
-            out.push({
-              connection: connection.id,
-              connectionName: connection.name,
-              model: model.id,
-              modelName: model.name || model.id,
-              effort: (model as { efforts?: string[] }).efforts?.[0],
-            });
-          }
-        }
-        setOptions(out);
-      })
-      .catch((reason) => {
-        if (alive) setError(errorText(reason));
-      });
-    return () => {
-      alive = false;
-    };
-  }, [open]);
+    void refresh();
+  }, [open, refresh]);
 
+  const options: ModelOption[] = view
+    ? modelChoices(view).flatMap(({ connection, rows }) =>
+        rows.map((row) => ({
+          connection: connection.id,
+          connectionName: connection.name,
+          model: row.model,
+          modelName: row.name,
+          effort: row.efforts[0],
+        })),
+      )
+    : [];
   const currentLabel = current.model
     ? current.model.connection + ' · ' + current.model.model
     : '跟着 Kind';
@@ -432,8 +420,8 @@ export function ModelPicker({
             现在：{currentLabel}。只影响之后派给它的活；正在做的还用开始时那一版。
           </DialogDescription>
         </DialogHeader>
-        {error ? <p className="text-2 text-fail">{error}</p> : null}
-        {!options && !error ? <p className="text-2 text-ink-3">正在读连接…</p> : null}
+        {!view && loadError ? <p className="text-2 text-fail">{loadError}</p> : null}
+        {!view && !loadError ? <p className="text-2 text-ink-3">正在读连接…</p> : null}
         <div className={cn(PANEL, 'max-h-[320px] overflow-y-auto')}>
           <button
             type="button"
@@ -451,7 +439,7 @@ export function ModelPicker({
             </span>
             <span className="text-1 text-ink-3">{current.model ? '' : '现在用的'}</span>
           </button>
-          {(options ?? []).map((option) => (
+          {options.map((option) => (
             <button
               key={option.connection + ':' + option.model}
               type="button"

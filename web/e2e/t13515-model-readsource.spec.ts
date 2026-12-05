@@ -77,8 +77,7 @@ test('两个选择器开着时，另一端改名/改档，不重开也显示新�
     // 两个入口都打开选择器，之后不再关/重开。
     const kindPage = await context.newPage();
     const kindTrigger = await openKindPicker(kindPage, fixture);
-    // 连接的模型表里第一条就是现在的模型（设置行顺序）。
-    const kindRow = kindPage.getByRole('menuitem').first();
+    const kindRow = kindPage.locator('[role="menuitem"][data-model="deepseek:deepseek-flash"]');
     await expect(kindRow).toBeVisible({ timeout: 30_000 });
 
     const rolePage = await context.newPage();
