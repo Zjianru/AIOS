@@ -140,7 +140,11 @@ test('旧读在途时另一端写入：旧回包作废，两处显示新名/档'
 
     const kindPage = await context.newPage();
     // bootstrap 先 await 共享读面的初始读，再发 events；events 出现说明初始读已落地。
-    // 之后打开选择器触发的那次读，才是下面要扣住的「旧读」。
+    // 连接就绪还会补取一次；等两次都落地，之后打开选择器触发的那次读才是要扣的「旧读」。
+    let settingsResponses = 0;
+    kindPage.on('response', (response) => {
+      if (methodOf(response.request()) === 'model-settings') settingsResponses += 1;
+    });
     const initialEvents = kindPage.waitForResponse(
       (response) => methodOf(response.request()) === 'events',
     );
@@ -148,6 +152,7 @@ test('旧读在途时另一端写入：旧回包作废，两处显示新名/档'
       fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind',
     );
     await initialEvents;
+    await expect.poll(() => settingsResponses, { timeout: 30_000 }).toBeGreaterThanOrEqual(2);
     const kindTrigger = kindPage.locator('[data-kind="model-picker"]');
     await expect(kindTrigger).toBeVisible({ timeout: 30_000 });
 
