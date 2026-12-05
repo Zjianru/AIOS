@@ -246,7 +246,7 @@ export async function startKernelFixture(
     await seedT1106(dataDir);
   }
   if (options.t135DreamSeed) {
-    seedT135Dream(dataDir);
+    seedT135Dream(dataDir, { latestFailed: options.t135DreamSeed === 'latest-failed' });
   }
   if (options.skillStore) {
     // 能力页：data-dir/skills 下一个真技能；服务第一次读时登记（不预置 sqlite）。

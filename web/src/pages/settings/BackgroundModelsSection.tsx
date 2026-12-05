@@ -59,7 +59,7 @@ function currentLine(choice: BackgroundChoiceView, options: BackgroundModelOptio
 }
 
 function UseRow({
-  use, title, followLabel, followHint, pickedHint, choice, options, busy, onChoose, footer,
+  use, title, followLabel, followHint, pickedHint, choice, options, busy, onChoose, failure, footer,
 }: {
   use: Use;
   title: string;
@@ -70,6 +70,7 @@ function UseRow({
   options: BackgroundModelOption[];
   busy: boolean;
   onChoose: (input: BackgroundChoiceInput, say: string) => void;
+  failure?: MemoryDreamRunView;
   footer?: React.ReactNode;
 }) {
   const follow = choice.mode !== 'model';
@@ -170,9 +171,17 @@ function UseRow({
           {choice.cacheNote}：整段对话要重新发给这个模型，按没有缓存的价算。
         </div>
       ) : null}
-      {!follow && choice.problem ? (
+      {!follow && (failure || choice.problem) ? (
         <div className="mt-1 pl-[84px] text-1 leading-5 text-[var(--fail)]" data-settings="background-problem">
-          现在用不了：{choice.problem}。不会换别的模型顶上；换一个，或者改回「{followLabel}」。
+          {failure ? (
+            <>
+              上次{title}没跑成（{formatRunTime(failure.endedAt)}）：
+              <span className="brand-type"> {failure.error}</span>
+              {' '}· 模型 {failure.model}。不会换别的模型顶上；换一个，或者改回「{followLabel}」。
+            </>
+          ) : (
+            <>现在用不了：{choice.problem}。不会换别的模型顶上；换一个，或者改回「{followLabel}」。</>
+          )}
         </div>
       ) : null}
       {footer}
@@ -200,10 +209,10 @@ export function BackgroundModelsSection({ view, onChanged }: {
 
   const options = useMemo(() => backgroundModelOptions(view), [view]);
   const runs = memory?.dream.runs ?? [];
-  // 最近一次失败：从新到旧找；最新一次成功不影响把上一次的失败原话写出来。
-  const failure: MemoryDreamRunView | undefined = runs.find(
-    (run) => run.outcome === 'failed' && run.error,
-  );
+  // 失败行只看最新一次（runs[0]）：最新一次成功就不提更早的失败。
+  const latest = runs[0];
+  const failure: MemoryDreamRunView | undefined =
+    latest?.outcome === 'failed' && latest.error ? latest : undefined;
 
   const choose = async (use: Use, input: BackgroundChoiceInput, say: string) => {
     setBusy(use);
@@ -276,18 +285,8 @@ export function BackgroundModelsSection({ view, onChanged }: {
           options={options}
           busy={busy === 'dream'}
           onChoose={(input, say) => void choose('dream', input, say)}
-          footer={(
-            <>
-              {failure ? (
-                <div className="mt-1 pl-[84px] text-1 leading-5 text-[var(--fail)]" data-settings="background-problem">
-                  上次做梦没跑成（{formatRunTime(failure.endedAt)}）：
-                  <span className="brand-type"> {failure.error}</span>
-                  {' '}· 模型 {failure.model}。不会换别的模型顶上；换一个，或者改回「跟着 Kind 对话」。
-                </div>
-              ) : null}
-              {dreamFooter}
-            </>
-          )}
+          failure={failure}
+          footer={dreamFooter}
         />
       </div>
       {options.some((option) => option.reason) ? (
