@@ -32,16 +32,17 @@ const OLD_COMPACT_AT: u64 = 727_040;
 const NEW_COMPACT_AT: u64 = 720_000;
 
 fn resolution(window: u64, max_output: u64) -> ModelResolution {
-    let mut resolution = ModelResolution::default();
-    resolution.context_window = NumberValue {
-        value: window,
-        source: Source::User,
-    };
-    resolution.max_tokens = NumberValue {
-        value: max_output,
-        source: Source::User,
-    };
-    resolution
+    ModelResolution {
+        context_window: NumberValue {
+            value: window,
+            source: Source::User,
+        },
+        max_tokens: NumberValue {
+            value: max_output,
+            source: Source::User,
+        },
+        ..ModelResolution::default()
+    }
 }
 
 fn executed_parts(store: &session::SessionSnapshot) -> Vec<ContextParts> {
