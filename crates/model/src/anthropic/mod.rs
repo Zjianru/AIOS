@@ -467,6 +467,7 @@ impl DeepSeek {
             },
         )?;
         let has_output_config = prepared.has_output_config;
+        let thinking_disabled = prepared.thinking_disabled;
         let attempt = self
             .post_messages(
                 prepared.body,
@@ -527,7 +528,10 @@ impl DeepSeek {
             };
         }
         // 400 拒绝关掉思考 → 学到 + 本轮立即按最低非关档重发一次。
+        // 两个条件同时成立才算：这一发确实在要关思考，且错误说的是关不掉。
+        // 2013 只是厂商错误码，值错误（invalid reasoning_effort）也带它，照原文报。
         if attempt.status == reqwest::StatusCode::BAD_REQUEST
+            && thinking_disabled
             && transport::refuses_thinking_off(&attempt.raw)
         {
             self.learned
