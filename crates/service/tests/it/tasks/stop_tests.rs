@@ -166,6 +166,7 @@ async fn stopping_a_running_task_persists_the_stop_before_cancelling_and_relays_
     // 页头事实：这次 Attempt 正在跑、还没停；这决定「任务」菜单能不能点。
     let read = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))
@@ -199,6 +200,7 @@ async fn stopping_a_running_task_persists_the_stop_before_cancelling_and_relays_
     // 停下落库后页头固定：「已停止」、不再在跑；刷新也读得到。
     let read = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))
@@ -540,6 +542,7 @@ async fn interrupting_a_running_turn_keeps_the_attempt_and_the_next_sentence_con
     let read = fixture
         .host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))
@@ -1725,6 +1728,7 @@ async fn saying_after_an_interruption_resumes_with_the_recovery_note_before_the_
     // 新 Attempt 已经开跑：页头不再带上一 Attempt 的停止标记，阶段也不是被打断了。
     let read = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: crashed[0].id.as_str().to_owned(),
             before_seq: None,
         }))

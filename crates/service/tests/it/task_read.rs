@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use model::{ContentBlock, Message, MessageId, MessageSource, Role, UserMessage};
-use service::{Call, Response, RootHost, TASKS_DB_FILE, THIN_TOOLS, TaskReadRequest};
+use service::{
+    Call, Response, RootHost, TASKS_DB_FILE, THIN_TOOLS, TaskReadLedger, TaskReadRequest,
+    TaskReadView,
+};
 use session::{EventKind, SessionId, SessionStore, TurnEndReason};
 use tasks::{
     AttemptId, ConversationId, ModelChoice, NewReport, NewTask, ReportOrigin, ReportState, Store,
@@ -37,11 +40,35 @@ fn draft(conversation: &ConversationId, cwd: &Path, title: &str) -> NewTask {
     }
 }
 
+fn draft_with_model(
+    conversation: &ConversationId,
+    cwd: &Path,
+    title: &str,
+    model: &str,
+) -> NewTask {
+    let mut task = draft(conversation, cwd, title);
+    task.model.model = model.to_owned();
+    task
+}
+
 /// 建一个任务，把当前 Attempt 指到给定的会话。
 fn seed_task(data: &Path, cwd: &Path, conversation: &str, title: &str) -> TaskId {
+    seed_task_with_model(data, cwd, conversation, title, "deepseek-flash")
+}
+
+fn seed_task_with_model(
+    data: &Path,
+    cwd: &Path,
+    conversation: &str,
+    title: &str,
+    model: &str,
+) -> TaskId {
     let store = Store::open(data.join(TASKS_DB_FILE)).expect("任务库");
     let task = store
-        .create_task(draft(&ConversationId::new(conversation), cwd, title), 1_000)
+        .create_task(
+            draft_with_model(&ConversationId::new(conversation), cwd, title, model),
+            1_000,
+        )
         .expect("建任务");
     let attempt = store.begin_attempt(&task.id, 1_001).expect("开 Attempt");
     store
@@ -128,13 +155,68 @@ fn seed_session(data: &Path, cwd: &Path, turns: u64) -> SessionId {
     id
 }
 
+/// 一条带真实用量事件、超过一页的会话；价格由测试里的 Keyring 连接决定。
+fn seed_priced_session(data: &Path, cwd: &Path) -> SessionId {
+    let mut store = SessionStore::create(data, cwd).expect("建会话");
+    let id = store.id().clone();
+    let mut kinds = Vec::new();
+    for turn in 1..=3 {
+        kinds.push(EventKind::TurnStart { turn });
+        if turn == 1 {
+            kinds.push(assignment(
+                "{\"task_id\":\"task-header\",\"title\":\"算头部用量\"}",
+            ));
+            kinds.push(EventKind::AssistantMessage {
+                turn,
+                step: 1,
+                message: Message::text(Role::Assistant, "带用量的回答"),
+                stream: Vec::new(),
+                // 目录价很小；用足量 token 让合计在「分」这一级非零。
+                usage: Some(model::Usage {
+                    input_tokens: Some(100_000),
+                    output_tokens: Some(50_000),
+                    reasoning_tokens: None,
+                    cache_read_input_tokens: Some(10_000_000),
+                    cache_creation_input_tokens: Some(0),
+                }),
+                interrupted: None,
+                effort: None,
+                effort_wanted: None,
+                request_at: None,
+                context_parts: None,
+            });
+        } else {
+            for step in 1..=25 {
+                kinds.push(answer(turn, step, &format!("第 {turn} 轮第 {step} 步")));
+            }
+        }
+        kinds.push(EventKind::TurnEnd {
+            turn,
+            reason: TurnEndReason::Completed,
+        });
+    }
+    store.append(&kinds).expect("写会话事件");
+    id
+}
+
 async fn read(host: &RootHost, task_id: &TaskId, before_seq: Option<u64>) -> Response {
     host.dispatch(Call::TaskRead(TaskReadRequest {
+        view: None,
         task_id: task_id.as_str().to_owned(),
         before_seq,
     }))
     .await
     .expect("task-read 要成功")
+}
+
+async fn read_header(host: &RootHost, task_id: &TaskId) -> Response {
+    host.dispatch(Call::TaskRead(TaskReadRequest {
+        view: Some(TaskReadView::Header),
+        task_id: task_id.as_str().to_owned(),
+        before_seq: None,
+    }))
+    .await
+    .expect("头部投影要成功")
 }
 
 #[tokio::test]
@@ -441,6 +523,7 @@ async fn missing_task_is_a_readable_error() {
 
     let error = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: "no-such-task".to_owned(),
             before_seq: None,
         }))
@@ -471,6 +554,7 @@ async fn unopened_task_reads_as_a_waiting_header_with_no_events() {
         .expect("建任务");
     let Response::TaskRead(read) = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))
@@ -506,6 +590,7 @@ async fn missing_session_is_a_readable_error() {
     let task_id = seed_task(data.path(), cwd.path(), missing, "会话没了");
     let error = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task_id.as_str().to_owned(),
             before_seq: None,
         }))
@@ -538,6 +623,7 @@ async fn corrupt_session_is_a_readable_error() {
     let task_id = seed_task(data.path(), cwd.path(), conversation, "会话坏了");
     let error = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task_id.as_str().to_owned(),
             before_seq: None,
         }))
@@ -932,4 +1018,164 @@ async fn read_only_ready_report_is_not_review() {
     assert!(read.task.report.is_some());
     assert!(!read.task.review, "只读任务 ready 不是待你核");
     assert!(!read.task.accepted);
+}
+
+/// 同一份头部事实：完整读和头部投影的 task/lastSeq 一致，投影不组装事件页、统计和账本。
+#[tokio::test]
+async fn header_projection_matches_the_full_head_and_leaves_the_page_out() {
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open_host(data.path()).await;
+    host.task_runtime()
+        .expect("任务执行者")
+        .set_pump_paused(true);
+
+    // 已定价的连接：目录给 deepseek-flash 标价，摘要/普通请求的用量都算得出非零花费。
+    let keyring = credentials::Keyring::open(
+        data.path().to_path_buf(),
+        Some(&data.path().join("identity.txt")),
+    )
+    .expect("keyring");
+    keyring
+        .save_connection(credentials::NewConnection {
+            id: "deepseek".to_owned(),
+            name: "DeepSeek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            endpoint: "https://api.deepseek.com/anthropic".to_owned(),
+            api_key: "test-key".to_owned(),
+            preset: Some("deepseek".to_owned()),
+            models: None,
+            auth_header: None,
+        })
+        .expect("存连接");
+
+    let conversation = seed_priced_session(data.path(), cwd.path());
+    let task_id = seed_task(
+        data.path(),
+        cwd.path(),
+        conversation.as_str(),
+        "同一份头部用量",
+    );
+    let store = Store::open(data.path().join(TASKS_DB_FILE)).expect("任务库");
+    let attempt = store
+        .task(&task_id)
+        .expect("读任务")
+        .expect("任务存在")
+        .latest_attempt()
+        .expect("Attempt")
+        .id;
+    store
+        .add_ledger_notes(
+            &task_id,
+            attempt,
+            &[tasks::NewLedgerNote {
+                kind: tasks::LedgerNoteKind::Rejected,
+                topic: "cache".to_owned(),
+                text: "缓存不可行".to_owned(),
+            }],
+            1_700_000_000_000_i64,
+        )
+        .expect("写账本");
+
+    let Response::TaskRead(full) = read(&host, &task_id, None).await else {
+        panic!("task-read 响应");
+    };
+    let Response::TaskRead(header) = read_header(&host, &task_id).await else {
+        panic!("头部投影响应");
+    };
+
+    assert_eq!(header.task, full.task, "两形态的头部必须同一份事实");
+    assert_eq!(header.last_seq, full.last_seq, "末序号仍取真实日志末端");
+    assert!(header.last_seq > 0, "有日志就不造 0");
+    assert_eq!(full.view, None, "缺省仍是原形");
+    assert_eq!(header.view, Some(TaskReadView::Header));
+    assert!(header.events.is_empty(), "头部投影不传事件页");
+    assert!(header.stats.is_none(), "头部投影不算会话统计");
+    assert_eq!(
+        header.ledger,
+        TaskReadLedger::default(),
+        "头部投影的账本是空形状，不是任务没有账本"
+    );
+    let usage = header.task.usage.clone().expect("头部带用量");
+    assert_eq!(usage.cost_unknown, 0, "已定价的不算缺价");
+    assert!(
+        usage.cost_cents.is_some_and(|cents| cents > 0),
+        "已定价的用量是正数：{usage:?}"
+    );
+    assert!(usage.tokens > 0);
+
+    assert!(!full.events.is_empty(), "缺省形态仍给有内容的事件页");
+    assert!(full.stats.is_some(), "缺省形态仍给会话统计");
+    assert!(!full.ledger.notes.is_empty(), "缺省形态仍给账本");
+
+    let wire = serde_json::to_value(&header).expect("头部投影序列化");
+    assert_eq!(wire["view"], "header");
+    assert_eq!(
+        wire["events"].as_array().map(Vec::len),
+        Some(0),
+        "回包里能看出是空投影，不是空会话：{wire}"
+    );
+    assert!(
+        wire.get("stats").is_none(),
+        "没请求的统计按缺省表示：{wire}"
+    );
+}
+
+/// 没配价时头部保留「未知」，不写 0；两形态仍然同一份。
+#[tokio::test]
+async fn header_projection_keeps_unpriced_usage_unknown_instead_of_zero() {
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open_host(data.path()).await;
+    host.task_runtime()
+        .expect("任务执行者")
+        .set_pump_paused(true);
+
+    let conversation = seed_priced_session(data.path(), cwd.path());
+    let task_id = seed_task_with_model(
+        data.path(),
+        cwd.path(),
+        conversation.as_str(),
+        "没配价",
+        "no-such-priced-model",
+    );
+    let Response::TaskRead(full) = read(&host, &task_id, None).await else {
+        panic!("task-read 响应");
+    };
+    let Response::TaskRead(header) = read_header(&host, &task_id).await else {
+        panic!("头部投影响应");
+    };
+
+    assert_eq!(header.task, full.task, "没配价时两形态也一致");
+    let usage = header.task.usage.expect("头部带用量");
+    assert_eq!(usage.cost_cents, None, "没配价不写 0");
+    assert!(usage.cost_unknown > 0, "缺价要计数");
+    assert!(usage.tokens > 0, "token 照常给");
+}
+
+/// 头部投影不翻页：显式 beforeSeq 直接拒，不静默退回完整页。
+#[tokio::test]
+async fn header_projection_refuses_before_seq_instead_of_returning_the_full_page() {
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open_host(data.path()).await;
+    host.task_runtime()
+        .expect("任务执行者")
+        .set_pump_paused(true);
+
+    let conversation = seed_priced_session(data.path(), cwd.path());
+    let task_id = seed_task(data.path(), cwd.path(), conversation.as_str(), "头部不翻页");
+    let error = host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            view: Some(TaskReadView::Header),
+            task_id: task_id.as_str().to_owned(),
+            before_seq: Some(2),
+        }))
+        .await
+        .expect_err("头部投影和 beforeSeq 不能一起用");
+    assert_eq!(error.code().as_str(), "task/unavailable");
+    assert!(
+        error.to_string().contains("头部投影不翻页"),
+        "错误要能读：{error}"
+    );
 }

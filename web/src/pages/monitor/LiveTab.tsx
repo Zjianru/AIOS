@@ -13,10 +13,10 @@ import { cn } from '@/lib/utils';
 import { useWorkPolling, useWorkStore } from '@/pages/work/workStore';
 import { matchesProject, useProjectName } from '@/pages/project/projectStore';
 import { detailKeyOf, useMonitorStore } from './monitorStore';
-import { monitorSnapshot, taskRead } from '@/data/service';
+import { monitorSnapshot } from '@/data/service';
 import type { MonitorDay, MonitorTaskSummary, ServiceEvent } from '@/data/service';
 import type { TaskFact } from '@/data/generated/TaskFact';
-import type { TaskUsageView } from '@/data/generated/TaskUsageView';
+import { useTaskHeaderEntry } from '@/data/taskHeaderFacts';
 import { Card, Kpi, Missing, StackBar, fmtClock, useTick } from './monitorParts';
 import { todayAmountOf } from './dreamFacts';
 
@@ -195,30 +195,16 @@ function SimpleTaskRow({ task, state }: { task: MonitorTaskSummary; state: strin
   );
 }
 
-type UsageRead = { kind: 'loading' } | { kind: 'ready'; usage: TaskUsageView | null } | { kind: 'failed' };
-
 /**
- * 今天跑完的一条：名单/归属只读 work 正式任务事实，花费读该任务自己的用量（task-read 头部）。
- * 两个来源都不跟消耗页所选范围走；没采到就照实画斜线，不把任务藏掉。
+ * 今天跑完的一条：名单/归属只读 work 正式任务事实，花费读该任务自己的头部事实
+ * （同一个 task-read 的头部投影）。两个来源都不跟消耗页所选范围走；
+ * 没采到就照实画斜线，不把任务藏掉，也不写 0。
  */
 function FinishedRow({ task }: { task: TaskFact }) {
   const projectName = useProjectName(task.projectId);
-  const [read, setRead] = useState<UsageRead>({ kind: 'loading' });
-  useEffect(() => {
-    let alive = true;
-    setRead({ kind: 'loading' });
-    void taskRead(task.id)
-      .then((response) => {
-        if (alive) setRead({ kind: 'ready', usage: response.task.usage ?? null });
-      })
-      .catch(() => {
-        if (alive) setRead({ kind: 'failed' });
-      });
-    return () => {
-      alive = false;
-    };
-  }, [task.id, task.closedAt]);
-  const usage = read.kind === 'ready' ? read.usage : null;
+  const entry = useTaskHeaderEntry(task.id);
+  const usage = entry?.header?.usage ?? null;
+  const loading = entry === undefined || (entry.loading && !entry.header);
   return (
     <button type="button" data-kind="live-row" data-task-id={task.id} onClick={() => go('monitor:task:' + task.id)} className="flex w-full items-center gap-2 border-b border-line py-2 text-left last:border-0">
       <span className="min-w-0 flex-1 truncate text-2 text-ink">{task.title}</span>
@@ -226,9 +212,9 @@ function FinishedRow({ task }: { task: TaskFact }) {
       <span className="shrink-0 text-1 text-ink-3">完成</span>
       <span className="shrink-0 text-1 text-ink-3">{task.attempts ? '第 ' + task.attempts + ' 次' : '没开跑'}</span>
       <span data-kind="live-row-cost" className="brand-type shrink-0 text-1 text-ink-3">
-        {read.kind === 'loading' ? (
+        {loading ? (
           <span className="text-ink-3">…</span>
-        ) : read.kind === 'failed' || usage == null || usage.costCents == null ? (
+        ) : usage == null || usage.costCents == null ? (
           <Missing />
         ) : (
           formatCost(usage.costCents / 100, usage.costUnknown > 0)

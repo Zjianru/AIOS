@@ -243,6 +243,7 @@ async fn a_role_task_assembles_the_frozen_version_and_a_new_dispatch_uses_the_ne
     // 读口给同一份谁做事实。
     let response = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task1.id.as_str().to_owned(),
             before_seq: None,
         }))
@@ -627,6 +628,7 @@ async fn a_revised_role_is_used_by_the_next_attempt_of_the_same_task() {
     assert_eq!(stored.role_version_in_use(), Some(2));
     let response = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))

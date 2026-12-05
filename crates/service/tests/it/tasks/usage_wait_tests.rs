@@ -104,6 +104,7 @@ async fn long_429_enters_usage_wait_and_resumes_at_due() {
     let read = fixture
         .host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))
@@ -196,6 +197,7 @@ async fn stopping_a_waiting_task_appends_stops_and_keeps_history_then_continue_r
     let read = fixture
         .host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))

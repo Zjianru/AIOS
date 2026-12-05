@@ -56,10 +56,13 @@ import { LineProgress } from '@/components/LineProgress';
 import { RichBody } from '@/components/RichBody';
 import { useTaskChatSideData } from './parts/useTaskChatSideData';
 import { releaseTaskSocketRefs } from './parts/taskStream';
+import { acceptTaskHeader, useTaskHeaderUsage } from '@/data/taskHeaderFacts';
 
 
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
+  // 金额和别的页面同一份每任务头部事实；完整 task-read 回来就 accept 进去。
+  const sharedUsage = useTaskHeaderUsage(taskId);
   const setTaskTitle = useTaskChromeStore((state) => state.setTaskTitle);
   const rememberTitle = useTaskChromeStore((state) => state.rememberTitle);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -282,6 +285,7 @@ export function TaskChatScene() {
     void taskRead(taskId)
       .then((response) => {
         if (disposed || token !== requestToken.current) return;
+        acceptTaskHeader(taskId, response.task);
         setTask(response.task);
         setLedger(response.ledger);
         setTaskTitle(response.task.title);
@@ -407,6 +411,7 @@ export function TaskChatScene() {
     try {
       const response = await taskRead(taskId);
       if (token !== requestToken.current) return;
+      acceptTaskHeader(taskId, response.task);
       setTask(response.task);
       setLedger(response.ledger);
       const fresh = response.events.filter((event) => event.seq > lastSeqRef.current);
@@ -603,6 +608,7 @@ export function TaskChatScene() {
     try {
       const response = await taskRead(taskId);
       if (seq !== headerRequest.current) return;
+      acceptTaskHeader(taskId, response.task);
       setLedger(response.ledger);
       // 重拉不只是页头：断线/关会话后晚落盘的尾巴（最后一句话、turn/end）也在这份里，
       // 按 seq 把缺口并回事件流（和 WS follow 的补齐幂等，重复的自然丢掉）。
@@ -737,6 +743,7 @@ export function TaskChatScene() {
     try {
       const response = await taskRead(taskId, oldestSeq);
       if (token !== requestToken.current) return;
+      acceptTaskHeader(taskId, response.task);
       if (response.events.length === 0) {
         setHasOlder(false);
         return;
@@ -923,8 +930,8 @@ export function TaskChatScene() {
               ) : null}
             </span>
             <LineProgress line={task.line} parts="line" />
-            {task.usage ? (
-              <span data-kind="task-usage">{usageText(task.usage)}</span>
+            {sharedUsage ? (
+              <span data-kind="task-usage">{usageText(sharedUsage)}</span>
             ) : null}
             {task.parentId ? (
               <button

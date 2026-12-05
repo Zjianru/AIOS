@@ -1166,16 +1166,28 @@ pub struct RequirementVersionView {
     pub quote_source: Option<String>,
 }
 
+/// task-read 要哪一份：省略是完整读（原形），header 只要头部。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskReadView {
+    /// 只读头部：不组装/传输对话事件页、会话统计和账本；没请求的部分用空形状
+    /// 表示（events 空列表、stats 缺省、ledger 空），lastSeq 仍是真实日志末端。
+    Header,
+}
+
 /// task-read：打开任务当前 Attempt 的会话，拿头部和一页事件。
 ///
 /// `beforeSeq` 的语义和 events 一样：页的末端（不含本条）；省略 = 日志末端之后。
 /// `lastSeq` 始终是这条会话日志的末端序号（=0 表示日志为空），往上翻页不改它。
+/// `view` 省略照旧；显式 header 只读头部，不能和 `beforeSeq` 一起用。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct TaskReadRequest {
     #[serde(rename = "taskId")]
     pub task_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "beforeSeq")]
     pub before_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<TaskReadView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1190,6 +1202,9 @@ pub struct TaskReadResponse {
     /// T056.2：账本（约束、在用叙述条、历史）；旧任务为空数组，页面不显示。
     #[serde(default)]
     pub ledger: TaskReadLedger,
+    /// 这次回的投影；完整读没有这个字段（旧回包照旧）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<TaskReadView>,
 }
 
 /// 任务指派的角色（只给显示和核对；档案内容在团队读口）。
@@ -3515,6 +3530,13 @@ pub struct SkillFileReadView {
 ///   share-delete 五个命令和 share/changed 事件（只带 batchId），Share*View 全是新类型；
 ///   TeamPersonView 加 knowledge（角色当前版资料 id，只增字段）；导入记录写 share.sqlite。
 ///
+/// - 71：task-read 可选头部投影——TaskReadRequest 加 view（TaskReadView："header"），
+///   TaskReadResponse 加 view（只在该投影带）。缺省仍是原完整读（task/events/lastSeq/
+///   stats/ledger、翻页和错误语义不变）；显式 header 复用同一份 TaskReadHeader 和用量，
+///   不组装/传输事件页、会话统计和账本，events 空列表、stats 缺省、ledger 空形状，
+///   lastSeq 仍是真实日志末端；header 与 beforeSeq 互斥并报可读错误。只增可选字段，
+///   旧页忽略。
+///
 /// - 70：模型设置每轮取值——model-settings 加 resolvedModels（ResolvedModelRow：
 ///   connection/model/resolution）；available-models 每行加 resolution；ModelResolution 含
 ///   contextWindow/maxTokens/reasoning（kind/efforts/source）/effortTable（variants 的
@@ -3549,7 +3571,7 @@ pub struct SkillFileReadView {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 70;
+pub const PROTOCOL_VERSION: u64 = 71;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

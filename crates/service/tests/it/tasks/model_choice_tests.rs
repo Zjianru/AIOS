@@ -164,6 +164,7 @@ async fn a_written_model_is_frozen_shown_on_the_header_and_used_by_the_launch_re
     // 任务头（task-read）显示同一份和三项来源。
     let Response::TaskRead(read) = host
         .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
             task_id: task.id.as_str().to_owned(),
             before_seq: None,
         }))

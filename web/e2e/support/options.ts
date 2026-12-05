@@ -198,6 +198,8 @@ export interface FixtureOptions {
   /** Kind 派写任务，ThinAgent 用 office_create 生成 xlsx。 */
   officeGen?: 'office';
   t030?: 'write' | 'ask' | 'expand' | 'bash' | 'retained' | 'worktree' | 'nonrepo' | 'typo' | 'scope';
+  /** 任务头部投影：写任务跑完后还能用结束后的总结再写一笔摘要用量。 */
+  t135TaskHeader?: boolean;
   /** T078.2：Kind kind_react + kind_say 分条/表情回放。 */
   t078Say?: boolean;
   /** T078.2：Kind 只回表情、空文本完成。 */

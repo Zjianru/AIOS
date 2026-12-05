@@ -1,9 +1,9 @@
 import { useEffect, useMemo } from 'react';
 
-import { taskRead } from '@/data/service';
 import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
 import { useKindStore } from './kindStore';
 import { subscribeRootFrames } from '@/data/liveRoot';
+import { invalidateTaskHeader, refreshTaskHeader } from '@/data/taskHeaderFacts';
 import { activeTaskIds } from './taskCardState';
 
 /**
@@ -23,15 +23,13 @@ export function TaskCardStateSync() {
     const taskIds = signature.split(',');
     let disposed = false;
 
-    const refresh = async () => {
+    const refresh = async (changedId?: string) => {
+      if (changedId) invalidateTaskHeader(changedId);
       const entries = await Promise.all(
         taskIds.map(async (taskId) => {
-          try {
-            return [taskId, (await taskRead(taskId)).task] as const;
-          } catch {
-            // 任务读不到（已归档/服务抖动）：保持现状，下一次变化再试。
-            return null;
-          }
+          const header = await refreshTaskHeader(taskId);
+          // 任务读不到（已归档/服务抖动）：保持现状，下一次变化再试。
+          return header ? ([taskId, header] as const) : null;
         }),
       );
       // 卸载后在途回来：不写 store。
@@ -45,8 +43,13 @@ export function TaskCardStateSync() {
 
     void refresh();
     const unsubscribe = subscribeRootFrames((frame) => {
-      if (frame.type === 'ready' || (frame.type === 'task-changed' && taskIds.includes(frame.taskId))) {
+      if (frame.type === 'ready') {
+        for (const taskId of taskIds) invalidateTaskHeader(taskId);
         void refresh();
+        return;
+      }
+      if (frame.type === 'task-changed' && taskIds.includes(frame.taskId)) {
+        void refresh(frame.taskId);
       }
     });
 
