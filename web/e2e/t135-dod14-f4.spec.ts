@@ -123,6 +123,11 @@ test('真内核：设置页点「获取可用模型」加 M4，选择器出五�
     await m4Item.click();
     await expect(picker).toContainText('MiniMax-M4', { timeout: 30_000 });
 
+    // 选完这一项后菜单还在播关闭动画；在动画里再点触发器，这次打开会被吞掉，
+    // 只留下一个正在退场的旧菜单（全量负载下这条曾在重跑里看到 0 个档按钮）。
+    // 等旧菜单真正卸载再开下一次，不数固定时长。
+    await expect(page.locator('[role="menu"]')).toHaveCount(0, { timeout: 10_000 });
+
     await picker.click();
     const effort = page.locator('[data-kind="effort"]');
     await expect(effort).toBeVisible({ timeout: 30_000 });

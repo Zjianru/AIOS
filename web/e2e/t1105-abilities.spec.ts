@@ -254,6 +254,13 @@ test('a/c 谁在用：流程步骤出现、改名读新名、点它进流程、�
     await expect(page).toHaveURL(new RegExp('#flow:' + flowId));
     await expect(page.locator('[data-flow-editor]')).toContainText('定价流程', { timeout: 20_000 });
 
+    // React Flow 的小地图在右下角盖住节点时，真实指针会先落到它上面（T135.13b 全量已知 flake）。
+    // 用页面自己的开关把小地图关掉再点节点；开关是用户可见的产品路径，不改产品。
+    const minimap = page.getByRole('button', { name: '小地图', exact: true });
+    await expect(minimap).toBeVisible({ timeout: 20_000 });
+    if ((await minimap.getAttribute('aria-pressed')) === 'true') await minimap.click();
+    await expect(minimap).toHaveAttribute('aria-pressed', 'false');
+
     // 步骤面板：谁做显示角色名，技能显示 demo；引用一个没了的角色照 id，不报错。
     await page.locator('[data-kind="flow-node"]', { hasText: '收集' }).first().click();
     const panel = page.locator('[data-step-panel]');
