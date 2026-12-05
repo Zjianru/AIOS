@@ -302,49 +302,87 @@ fn thinking_text(thinking: Option<&Value>) -> String {
     }
 }
 
-/// 一个字段值在差异里怎么写：标量直接写，长的截断；单个字段的对象/数组用紧凑写法。
+/// 一个字段值在差异里怎么写：按原值完整写，不按字符数截；宽度交给卡片排版（D229）。
 fn diff_value_text(value: &Value) -> String {
-    let text = match value {
+    match value {
         Value::Null => "空值".to_owned(),
         Value::Bool(true) => "true".to_owned(),
         Value::Bool(false) => "false".to_owned(),
         Value::Number(number) => number.to_string(),
         Value::String(text) => text.clone(),
         other => other.to_string(),
-    };
-    if text.chars().count() <= 48 {
-        return text;
     }
-    let mut truncated: String = text.chars().take(48).collect();
-    truncated.push('…');
-    truncated
 }
 
 fn diff_value_or_missing(value: Option<&Value>) -> String {
     value.map_or_else(|| "没写".to_owned(), diff_value_text)
 }
 
+/// 两边显示文字一样、实际值不一样时（字符串 "5" 与数字 5），退回带引号的写法，
+/// 让「不等但同文」的改动在卡上也看得出来。
+fn exact_value_or_missing(value: Option<&Value>) -> String {
+    match value {
+        None => "没写".to_owned(),
+        Some(Value::Null) => "空值".to_owned(),
+        Some(Value::String(text)) => serde_json::to_string(text).unwrap_or_else(|_| text.clone()),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn diff_value_pair(before: Option<&Value>, after: Option<&Value>) -> (String, String) {
+    let (old, new) = (diff_value_or_missing(before), diff_value_or_missing(after));
+    if old == new && before != after {
+        (
+            exact_value_or_missing(before),
+            exact_value_or_missing(after),
+        )
+    } else {
+        (old, new)
+    }
+}
+
+/// 叶子路径用 JSON Pointer（/a/b，键里的 ~、/ 转义）当键：
+/// 字面字段名 a.b 是 /a.b，对象里的 a → b 是 /a/b，不会重名。
+fn leaf_path(prefix: &str, segment: &str) -> String {
+    let escaped = segment.replace('~', "~0").replace('/', "~1");
+    if prefix.is_empty() {
+        format!("/{escaped}")
+    } else {
+        format!("{prefix}/{escaped}")
+    }
+}
+
+fn unescape_segment(segment: &str) -> String {
+    segment.replace("~1", "/").replace("~0", "~")
+}
+
+/// 卡上给人看的路径：逐层用「→」连；含点的字面键保持原样。
+fn display_path(path: &str) -> String {
+    path.split('/')
+        .skip(1)
+        .map(unescape_segment)
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
 /// 请求体按叶子拆成路径；数组按项拆，空对象/空数组也当一个值，
-/// 别让「加了个空对象」看不见，也别让数组里的敏感值整段上卡。
+/// 别让「加了个空对象」看不见。
+/// 名字像密钥的字段连整个对象/数组当一个叶子，不再往下拆：子孙值都不上卡。
 fn collect_body_leaves<'a>(value: &'a Value, prefix: &str, out: &mut BTreeMap<String, &'a Value>) {
     match value {
         Value::Object(object) if !object.is_empty() => {
             for (name, child) in object {
-                let path = if prefix.is_empty() {
-                    name.clone()
+                let path = leaf_path(prefix, name);
+                if sensitive_name(name) {
+                    out.insert(path, child);
                 } else {
-                    format!("{prefix}.{name}")
-                };
-                collect_body_leaves(child, &path, out);
+                    collect_body_leaves(child, &path, out);
+                }
             }
         }
         Value::Array(items) if !items.is_empty() => {
             for (index, child) in items.iter().enumerate() {
-                let path = if prefix.is_empty() {
-                    index.to_string()
-                } else {
-                    format!("{prefix}.{index}")
-                };
+                let path = leaf_path(prefix, &index.to_string());
                 collect_body_leaves(child, &path, out);
             }
         }
@@ -358,8 +396,8 @@ fn collect_body_leaves<'a>(value: &'a Value, prefix: &str, out: &mut BTreeMap<St
 
 /// 像密钥的字段名：卡上只写哪项变了，不回显值。
 /// 比名字时去掉下划线和连字符，accessToken / access_token 都算。
-fn sensitive_field(path: &str) -> bool {
-    let name = path.rsplit('.').next().unwrap_or(path).to_ascii_lowercase();
+fn sensitive_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     let compact: String = name.chars().filter(|c| !matches!(c, '_' | '-')).collect();
     if matches!(compact.as_str(), "key" | "token" | "password" | "secret") {
         return true;
@@ -383,60 +421,92 @@ fn sensitive_field(path: &str) -> bool {
     .any(|needle| compact.contains(needle))
 }
 
+fn sensitive_field(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    sensitive_name(&unescape_segment(name))
+}
+
 fn diff_field_line(path: &str, before: Option<&Value>, after: Option<&Value>) -> String {
+    let shown = display_path(path);
     if sensitive_field(path) {
         return match (before, after) {
-            (Some(_), None) => format!("去掉请求字段 {path}"),
-            (None, Some(_)) => format!("加请求字段 {path}（值不显示）"),
-            _ => format!("请求字段 {path} 改了（值不显示）"),
+            (Some(_), None) => format!("去掉请求字段 {shown}"),
+            (None, Some(_)) => format!("加请求字段 {shown}（值不显示）"),
+            _ => format!("请求字段 {shown} 改了（值不显示）"),
         };
     }
-    format!(
-        "请求字段 {path}：{} → {}",
-        diff_value_or_missing(before),
-        diff_value_or_missing(after)
-    )
+    let (old, new) = diff_value_pair(before, after);
+    format!("请求字段 {shown}：{old} → {new}")
+}
+
+/// 人话摘要「思考预算 N / 不思考」有没有完整说出这个 thinking 对象：
+/// 只认 enabled + u64 预算、disabled 不带预算；其余类型或预算写法不摘要，逐叶子写。
+fn thinking_summary_exact(thinking: Option<&Value>) -> bool {
+    let Some(thinking) = thinking.and_then(Value::as_object) else {
+        return false;
+    };
+    match thinking.get("type").and_then(Value::as_str) {
+        Some("enabled") => match thinking.get("budget_tokens") {
+            None => true,
+            Some(Value::Number(budget)) => budget.as_u64().is_some(),
+            Some(_) => false,
+        },
+        Some("disabled") => !thinking.contains_key("budget_tokens"),
+        _ => false,
+    }
 }
 
 /// 改过的档只写真正变了的字段：哪个字段、旧值 → 新值；请求头只说哪项变了，不写值。
 fn variant_diff(before: &EffortVariant, after: &EffortVariant) -> String {
     let mut parts = Vec::new();
-    let before_thinking = before.body.get("thinking");
-    let after_thinking = after.body.get("thinking");
-    // 两边都是对象时才合并成一句「思考」；一边不是对象就按叶子逐个写，免得漏掉。
-    let both_thinking_objects = matches!(
-        (before_thinking, after_thinking),
-        (Some(Value::Object(_)), Some(Value::Object(_)))
-    );
-    if both_thinking_objects {
-        let before_text = thinking_text(before_thinking);
-        let after_text = thinking_text(after_thinking);
-        if before_text != after_text {
-            parts.push(format!("思考：{before_text} → {after_text}"));
-        }
-    }
-    let before_effort = before.body.pointer("/output_config/effort");
-    let after_effort = after.body.pointer("/output_config/effort");
-    if before_effort != after_effort {
-        parts.push(format!(
-            "effort：{} → {}",
-            diff_value_or_missing(before_effort),
-            diff_value_or_missing(after_effort)
-        ));
-    }
 
     let mut before_leaves = BTreeMap::new();
     let mut after_leaves = BTreeMap::new();
     collect_body_leaves(&before.body, "", &mut before_leaves);
     collect_body_leaves(&after.body, "", &mut after_leaves);
-    if both_thinking_objects {
-        before_leaves.remove("thinking.type");
-        before_leaves.remove("thinking.budget_tokens");
-        after_leaves.remove("thinking.type");
-        after_leaves.remove("thinking.budget_tokens");
+
+    let before_thinking = before.body.get("thinking");
+    let after_thinking = after.body.get("thinking");
+    // 两边都是对象、摘要文字也不同、而且摘要能完整表达两边时，才合并成一句「思考」。
+    // 摘要一样或表达不全时不合并；下面删掉的两个叶子只在摘要确实代表它们时才算已显示。
+    let both_thinking_objects = matches!(
+        (before_thinking, after_thinking),
+        (Some(Value::Object(_)), Some(Value::Object(_)))
+    );
+    let thinking_summary = if both_thinking_objects {
+        let before_text = thinking_text(before_thinking);
+        let after_text = thinking_text(after_thinking);
+        if before_text != after_text
+            && thinking_summary_exact(before_thinking)
+            && thinking_summary_exact(after_thinking)
+        {
+            parts.push(format!("思考：{before_text} → {after_text}"));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let before_effort = before.body.pointer("/output_config/effort");
+    let after_effort = after.body.pointer("/output_config/effort");
+    let effort_summary = before_effort != after_effort;
+    if effort_summary {
+        let (old, new) = diff_value_pair(before_effort, after_effort);
+        parts.push(format!("effort：{old} → {new}"));
     }
-    before_leaves.remove("output_config.effort");
-    after_leaves.remove("output_config.effort");
+
+    if thinking_summary {
+        before_leaves.remove("/thinking/type");
+        before_leaves.remove("/thinking/budget_tokens");
+        after_leaves.remove("/thinking/type");
+        after_leaves.remove("/thinking/budget_tokens");
+    }
+    if effort_summary {
+        before_leaves.remove("/output_config/effort");
+        after_leaves.remove("/output_config/effort");
+    }
     let mut paths: BTreeSet<&str> = before_leaves.keys().map(String::as_str).collect();
     paths.extend(after_leaves.keys().map(String::as_str));
     for path in paths {

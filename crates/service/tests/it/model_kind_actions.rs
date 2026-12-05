@@ -287,6 +287,157 @@ async fn model_settings_card_says_which_field_changed_in_a_same_named_variant() 
     assert!(!changed.contains('{'), "不把请求体原文搬上卡：{facts:?}");
 }
 
+/// 同一档只改请求体的场景：返回卡上「改过的档 high」这一条事实。
+async fn changed_variant_fact(before_body: Value, after_body: Value) -> String {
+    let mut model = row("MiniMax-M3.1-Flash");
+    model.reasoning_kind = Some("effort".to_owned());
+    model.efforts = Some(vec!["high".to_owned()]);
+    model.effort_table = Some(vec![credentials::ModelEffortVariant {
+        name: "high".to_owned(),
+        body: before_body,
+        headers: Default::default(),
+    }]);
+    let fixture = setup("minimax-cn", "http://127.0.0.1:1", vec![model]).await;
+    let action = action(&fixture, "model_settings_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let prepared = action
+        .prepare(
+            &json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "changes": {
+                    "effortTable": [{
+                        "name": "high",
+                        "body": after_body,
+                    }]
+                }
+            }),
+            &env,
+        )
+        .expect("准备卡");
+    let facts = action.describe(&prepared, &env).expect("卡事实");
+    fact(&facts, "改过的档 high").to_owned()
+}
+
+#[tokio::test]
+async fn model_settings_card_keeps_values_that_differ_only_at_the_tail() {
+    let prefix = "尾部之前都一样的请求体文本".repeat(5);
+    let before = format!("{prefix}旧尾");
+    let after = format!("{prefix}新尾");
+    let changed = changed_variant_fact(
+        json!({ "description": before.clone() }),
+        json!({ "description": after.clone() }),
+    )
+    .await;
+    assert!(changed.contains(&before), "完整旧值要上卡：{changed}");
+    assert!(changed.contains(&after), "完整新值要上卡：{changed}");
+    assert!(!changed.contains('…'), "不截值：{changed}");
+}
+
+#[tokio::test]
+async fn model_settings_card_keeps_value_past_the_first_48_characters() {
+    let prefix = "a".repeat(48);
+    let before = format!("{prefix}old-tail");
+    let after = format!("{prefix}new-tail");
+    let changed = changed_variant_fact(
+        json!({ "description": before.clone() }),
+        json!({ "description": after.clone() }),
+    )
+    .await;
+    assert!(
+        changed.contains("old-tail"),
+        "前 48 字之后的不同要上卡：{changed}"
+    );
+    assert!(
+        changed.contains("new-tail"),
+        "前 48 字之后的不同要上卡：{changed}"
+    );
+    assert!(changed.contains(&before), "旧值完整：{changed}");
+    assert!(changed.contains(&after), "新值完整：{changed}");
+}
+
+#[tokio::test]
+async fn model_settings_card_keeps_literal_dotted_key_apart_from_nested_object() {
+    let changed =
+        changed_variant_fact(json!({ "a.b": "same" }), json!({ "a": { "b": "same" } })).await;
+    assert!(
+        changed.contains("请求字段 a.b：same → 没写"),
+        "字面键按原样写，单独一条：{changed}"
+    );
+    assert!(
+        changed.contains("请求字段 a → b：没写 → same"),
+        "对象里的层级要写成路径，不和字面键混：{changed}"
+    );
+}
+
+#[tokio::test]
+async fn model_settings_card_masks_sensitive_object_subtree() {
+    let changed = changed_variant_fact(
+        json!({ "api_key": { "token": "sk-old-object-secret", "note": "旧子项" } }),
+        json!({ "api_key": { "token": "sk-new-object-secret", "note": "新子项" } }),
+    )
+    .await;
+    assert!(
+        changed.contains("请求字段 api_key 改了（值不显示）"),
+        "敏感对象整段遮：{changed}"
+    );
+    for secret in [
+        "sk-old-object-secret",
+        "sk-new-object-secret",
+        "旧子项",
+        "新子项",
+    ] {
+        assert!(!changed.contains(secret), "敏感子树的值不上卡：{changed}");
+    }
+}
+
+#[tokio::test]
+async fn model_settings_card_masks_sensitive_array_subtree() {
+    let changed = changed_variant_fact(
+        json!({ "accessToken": ["old-array-secret", "old-array-secret-2"] }),
+        json!({ "accessToken": ["new-array-secret"] }),
+    )
+    .await;
+    assert!(
+        changed.contains("请求字段 accessToken 改了（值不显示）"),
+        "敏感数组整段遮：{changed}"
+    );
+    for secret in ["old-array-secret", "old-array-secret-2", "new-array-secret"] {
+        assert!(!changed.contains(secret), "敏感数组的值不上卡：{changed}");
+    }
+}
+
+#[tokio::test]
+async fn model_settings_card_does_not_merge_thinking_changes_into_same_text() {
+    let changed = changed_variant_fact(
+        json!({ "thinking": { "type": "auto", "budget_tokens": 1000 } }),
+        json!({ "thinking": { "type": "enabled" } }),
+    )
+    .await;
+    assert!(
+        changed.contains("thinking → type"),
+        "思考类型变了要写出来：{changed}"
+    );
+    assert!(
+        changed.contains("thinking → budget_tokens"),
+        "思考预算删了要写出来：{changed}"
+    );
+    assert!(
+        !changed.contains("请求字段或请求头有改动"),
+        "不能只剩一句泛泛的改动：{changed}"
+    );
+}
+
+#[tokio::test]
+async fn model_settings_card_separates_values_that_read_the_same() {
+    let changed = changed_variant_fact(json!({ "note": 5 }), json!({ "note": "5" })).await;
+    assert!(
+        changed.contains("请求字段 note：5 → \"5\""),
+        "数字和字符串要分开写：{changed}"
+    );
+}
+
 #[tokio::test]
 async fn model_settings_card_reports_one_changed_item_and_keeps_writing_the_other() {
     let fixture = setup(

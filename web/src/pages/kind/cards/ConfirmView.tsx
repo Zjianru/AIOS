@@ -25,7 +25,7 @@ function FactRows({ facts }: { facts: ConfirmFactSlot[] }) {
           className="flex min-w-0 gap-2 text-1 leading-4"
         >
           <span className="shrink-0 text-ink-3">{fact.name}</span>
-          <span className="min-w-0 text-ink-2">{fact.value}</span>
+          <span className="min-w-0 break-words text-ink-2">{fact.value}</span>
         </li>
       ))}
     </ul>
