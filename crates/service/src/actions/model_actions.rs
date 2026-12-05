@@ -362,7 +362,24 @@ enum BodySegment {
     Index(usize),
 }
 
-/// 卡上给人看的路径：键逐层用「→」连，数组下标写成 `[i]` 接在前一段后面。
+/// 卡上一个对象键的写法：普通键原样；含路径符号（`[`、`]`、`→`）、引号、反斜杠、
+/// 控制字符或首尾空格的键，用 JSON 字符串的写法加引号，免得和「层级 →」「下标 [i]」同名。
+fn display_key(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name.trim() == name
+        && !name
+            .chars()
+            .any(|c| matches!(c, '[' | ']' | '→' | '"' | '\\') || c.is_control());
+    if plain {
+        name.to_owned()
+    } else {
+        serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""))
+    }
+}
+
+/// 卡上给人看的路径：键逐层用「→」连，数组下标写成 `[i]` 接在前一段后面；
+/// 键本身带路径符号时加引号（如字面键 `"a → b"` 与嵌套 `a → b`、字面键
+/// `"payload[0]"` 与数组项 `payload[0]`），同值时也分得清来源。
 fn display_path(path: &[BodySegment]) -> String {
     let mut shown = String::new();
     for segment in path {
@@ -371,7 +388,7 @@ fn display_path(path: &[BodySegment]) -> String {
                 if !shown.is_empty() {
                     shown.push_str(" → ");
                 }
-                shown.push_str(name);
+                shown.push_str(&display_key(name));
             }
             BodySegment::Index(index) => {
                 shown.push('[');

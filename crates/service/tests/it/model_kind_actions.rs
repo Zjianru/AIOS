@@ -371,6 +371,42 @@ async fn model_settings_card_keeps_literal_dotted_key_apart_from_nested_object()
     );
 }
 
+/// 字面键自己带方括号时和数组下标同形；卡上给字面键加引号，同值也分得清。
+#[tokio::test]
+async fn model_settings_card_keeps_literal_bracketed_key_apart_from_array_item() {
+    let changed = changed_variant_fact(
+        json!({ "payload[0]": 1, "payload": [1] }),
+        json!({ "payload[0]": 2, "payload": [2] }),
+    )
+    .await;
+    assert!(
+        changed.contains("请求字段 \"payload[0]\"：1 → 2"),
+        "字面键加引号，与数组项分开：{changed}"
+    );
+    assert!(
+        changed.contains("请求字段 payload[0]：1 → 2"),
+        "数组项仍写成下标：{changed}"
+    );
+}
+
+/// 字面键自己带层级箭头时和嵌套路径同形；卡上给字面键加引号，同值也分得清。
+#[tokio::test]
+async fn model_settings_card_keeps_literal_arrow_key_apart_from_nested_key() {
+    let changed = changed_variant_fact(
+        json!({ "a → b": "旧", "a": { "b": "旧" } }),
+        json!({ "a → b": "新", "a": { "b": "新" } }),
+    )
+    .await;
+    assert!(
+        changed.contains("请求字段 \"a → b\"：旧 → 新"),
+        "字面键加引号，与嵌套路径分开：{changed}"
+    );
+    assert!(
+        changed.contains("请求字段 a → b：旧 → 新"),
+        "嵌套键仍写成层级：{changed}"
+    );
+}
+
 #[tokio::test]
 async fn model_settings_card_masks_sensitive_object_subtree() {
     let changed = changed_variant_fact(
