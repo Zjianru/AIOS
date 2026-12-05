@@ -1,0 +1,13 @@
+{
+  "routes": [
+    {
+      "contains": "\"name\":\"task_accept\"",
+      "file": "t135-task-turn-kind.jsonl"
+    },
+    {
+      "contains": "\"name\":\"task_report\"",
+      "file": "t135-task-turn-thin.jsonl",
+      "paceMs": 20
+    }
+  ]
+}

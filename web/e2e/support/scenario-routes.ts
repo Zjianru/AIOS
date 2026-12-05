@@ -192,6 +192,12 @@ export function t030RouteFile(options: FixtureOptions): string | null {
   return 't030-routes-' + options.t030 + '.json';
 }
 
+/** T135.14b F3：Kind 派写任务；ThinAgent 先跑一条等信号的 bash，再读文件、交报告。 */
+export function t135TaskTurnRouteFile(options: FixtureOptions): string | null {
+  if (!options.t135TaskTurn) return null;
+  return 't135-task-turn-routes.json';
+}
+
 /** T132.8：任务对话删除后双 Esc 恢复文件的回放路由。 */
 export function t132RouteFile(options: FixtureOptions): string | null {
   if (!options.t132Rewind) return null;

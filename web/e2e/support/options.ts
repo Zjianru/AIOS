@@ -132,6 +132,12 @@ export interface FixtureOptions {
   t135DreamSeed?: boolean | 'latest-failed';
   /// 两轮各出一张「改后台用的模型」卡（压缩换模型），验卡事实/确认/冲突。
   t135BackgroundCard?: boolean;
+  /// T135.14b F3：一件真任务跑到 bash 步时停住等信号，期间改模型设置；
+  /// 放开后同一件任务继续下一轮，验下一轮请求用新值。
+  t135TaskTurn?: boolean;
+  /// T135.14b F4：起服务前把真实 models.dev 截取写成目录缓存（不做网络拉取），
+  /// 页面走「获取可用模型」→ 加 M4 → 选择器五档。
+  realCatalog?: boolean;
  /// ：一张只有一个选项的屏蔽卡，回放只给模型流。
   t014Mask?: boolean;
  /// ：先加载 skill web，再收尾一句回答（联网搜索的目录/工具表用）。

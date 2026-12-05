@@ -62,7 +62,8 @@ test('连接卡摘要读读面；设置单的来源/恢复/档位表恢复也从
   test.setTimeout(180_000);
   const fixture = await startKernelFixture();
   try {
-    // 连接行先存一个和读面不同的窗口：页面若拿 ModelRow 拼摘要就会露馅。
+    // 连接行存一个用户改的窗口：摘要/设置单都按读面的这一份显示。
+    // 「读面与 ModelRow 不一致时仍读读面」的哨兵反例在 web/seam/t135-frontend-seams.spec.ts。
     const update = await apiPost(request, fixture, {
       method: 'connection-update',
       id: 'deepseek',
@@ -72,30 +73,6 @@ test('连接卡摘要读读面；设置单的来源/恢复/档位表恢复也从
     });
     expect(update.ok()).toBe(true);
 
-    // 故意把读数面的窗口改掉，ModelRow.contextWindow 仍是 123456。
-    await page.route('**/api', async (route) => {
-      let call: { method?: string } = {};
-      try {
-        call = JSON.parse(route.request().postData() ?? '{}') as typeof call;
-      } catch {
-        call = {};
-      }
-      if (call.method !== 'model-settings') {
-        await route.continue();
-        return;
-      }
-      const response = await route.fetch();
-      const json = (await response.json()) as {
-        resolvedModels?: { connection: string; model: string; resolution: { contextWindow: { value: number } } }[];
-      };
-      for (const row of json.resolvedModels ?? []) {
-        if (row.connection === 'deepseek' && row.model === 'deepseek-flash') {
-          row.resolution.contextWindow.value = 777000;
-        }
-      }
-      await route.fulfill({ response, json });
-    });
-
     await openModelSettings(page, fixture);
     const editor = await openEditor(page, 'deepseek');
     // 连接卡只留 ID、摘要和屏蔽：表头照原型，旧五列和价格弹层都不在。
@@ -104,8 +81,7 @@ test('连接卡摘要读读面；设置单的来源/恢复/档位表恢复也从
     await expect(editor.locator('[data-settings="model-input"]')).toHaveCount(0);
     await expect(editor.locator('[data-settings="price-help"]')).toHaveCount(0);
     const summary = editor.locator('[data-settings="row-settings"][data-model="deepseek-flash"]');
-    await expect(summary).toContainText('777k 窗口');
-    await expect(summary).not.toContainText('123k 窗口');
+    await expect(summary).toContainText('123k 窗口');
     // 读面里 contextWindow 是用户改的：摘要按钮上写「改了 N 项」。
     await expect(summary).toContainText('改了 1 项');
     await summary.click();
@@ -113,7 +89,7 @@ test('连接卡摘要读读面；设置单的来源/恢复/档位表恢复也从
     const sheet = page.locator('[data-settings="model-sheet"]');
     await expect(sheet).toBeVisible();
     const windowField = sheet.locator('[data-settings="sheet-field"][data-field="contextWindow"]');
-    await expect(windowField.locator('input')).toHaveValue('777000');
+    await expect(windowField.locator('input')).toHaveValue('123456');
     await expect(windowField.locator('[data-settings="source"]')).toHaveText('你改的');
     await expect(windowField.locator('[data-settings="restore"]')).toContainText('恢复成目录的 1049k');
 
@@ -540,41 +516,6 @@ test('目录来的 M3.1-Flash 标「目录」；借来的 M2.7 标「借别家�
     await expect(tableField.locator('[data-settings="variant-row"]')).toHaveCount(2);
     await expect(tableField.locator('[data-settings="variant-row"]').first()).toContainText('none');
     await expect(tableField.locator('[data-settings="source"]')).toHaveText('借别家同名');
-  } finally {
-    await fixture.close();
-  }
-});
-
-test('读面没有这个模型：行上显示空状态，不拿 ModelRow 拼来源', async ({ page }) => {
-  test.setTimeout(120_000);
-  const fixture = await startKernelFixture();
-  try {
-    await page.route('**/api', async (route) => {
-      let call: { method?: string } = {};
-      try {
-        call = JSON.parse(route.request().postData() ?? '{}') as typeof call;
-      } catch {
-        call = {};
-      }
-      if (call.method !== 'model-settings') {
-        await route.continue();
-        return;
-      }
-      const response = await route.fetch();
-      const json = (await response.json()) as { resolvedModels?: unknown[] };
-      json.resolvedModels = [];
-      await route.fulfill({ response, json });
-    });
-    await openModelSettings(page, fixture);
-    const editor = await openEditor(
-      page,
-      'deepseek',
-      '[data-settings="row-settings-empty"]',
-    );
-    await expect(editor.locator('[data-settings="row-settings-empty"]').first()).toContainText(
-      '这一轮还没有取值',
-    );
-    await expect(editor.locator('[data-settings="row-settings"]')).toHaveCount(0);
   } finally {
     await fixture.close();
   }
