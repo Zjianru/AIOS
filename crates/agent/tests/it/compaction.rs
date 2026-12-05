@@ -171,14 +171,21 @@ async fn summary_uses_the_conversation_model_and_effort_with_the_same_prefix() {
         .expect("应有一次摘要请求");
     // 本轮真正的对话请求：压缩之后发的那一次（请求顺序：第一轮、摘要、第二轮）。
     let conversation = bodies.last().expect("第二轮请求");
-    // 摘要和对话这一轮同一个模型、同一份系统提示和工具定义；档也按用户要的 none 发。
+    // 摘要和对话这一轮同一个模型、同一份系统提示和工具定义；M3.1-Flash 的档位表
+    // 没有 none，要 none 就落到最近的 low 档，摘要和对话都按这一档发。
     assert_eq!(summary["model"], conversation["model"]);
     assert_eq!(summary["system"], conversation["system"]);
     assert_eq!(summary["tools"], conversation["tools"]);
     assert_eq!(summary["thinking"], conversation["thinking"]);
+    assert_eq!(summary["output_config"], conversation["output_config"]);
     assert_eq!(
-        summary["thinking"]["type"], "disabled",
-        "摘要请求跟对话这一轮的 none 档，不再换成模型默认档：{summary}"
+        summary["thinking"],
+        json!({"type": "enabled", "budget_tokens": 4096}),
+        "摘要请求跟对话这一轮实际的 low 档，不再换成模型默认档：{summary}"
+    );
+    assert_eq!(
+        summary["output_config"]["effort"], "low",
+        "摘要请求的实际档位跟对话这一轮一致：{summary}"
     );
 }
 
