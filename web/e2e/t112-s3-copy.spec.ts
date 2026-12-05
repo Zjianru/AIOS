@@ -91,7 +91,7 @@ test('T112.S3 联网未开保留「读链接」；服务商标签逐家照上游
   }
 });
 
-test('T112.S3 token 输入：原数 1048576/393216，失焦不改，393K 存 393000', async ({
+test('T112.S3 token 输入：原数 1048576/393216（输出按 256K 封顶），失焦不改，64K 存 65536', async ({
   page,
   request,
 }) => {
@@ -122,20 +122,30 @@ test('T112.S3 token 输入：原数 1048576/393216，失焦不改，393K 存 393
     let editor = page.locator('[data-settings="editor"]');
     await expect(editor).toBeVisible();
     await editor.getByText('自定义设置').click();
+    await editor.locator('[data-settings="open-sheet"]').click();
+    let sheet = page.locator('[data-settings="model-sheet"]');
+    await expect(sheet).toBeVisible();
+    await sheet.locator('[data-model="deepseek-flash"] button').first().click();
 
-    const contextInput = editor.locator('input[value="1048576"]');
-    const maxInput = editor.locator('input[value="393216"]');
+    // T135.7/D218：窗口/输出上限已从连接卡搬到模型设置单；原数仍按属性值显示。
+    const contextInput = sheet.locator('[data-settings="window"]');
+    const maxInput = sheet.locator('[data-settings="max-tokens"]');
     await expect(contextInput).toHaveCount(1);
     await expect(maxInput).toHaveCount(1);
+    await expect(contextInput).toHaveValue('1048576');
+    // D219：输出上限最多 256K；393216 的旧目录值显示为封顶后的 256000。
+    await expect(maxInput).toHaveValue('256000');
 
-    // 只点进去再离开、不改：两个数原样；保存后也不能变成 393000。
+    // 只点进去再离开、不改：显示值原样；保存后也不写回旧值。
     await contextInput.click();
     await page.keyboard.press('Tab');
     await maxInput.click();
     await page.keyboard.press('Tab');
     await expect(contextInput).toHaveValue('1048576');
-    await expect(maxInput).toHaveValue('393216');
+    await expect(maxInput).toHaveValue('256000');
 
+    await sheet.locator('[data-settings="sheet-done"]').click();
+    await expect(sheet).toHaveCount(0);
     await editor.getByRole('button', { name: '保存', exact: true }).click();
     await expect(editor).toHaveCount(0);
 
@@ -153,19 +163,27 @@ test('T112.S3 token 输入：原数 1048576/393216，失焦不改，393K 存 393
       expect.objectContaining({ id: 'deepseek-flash', contextWindow: 1048576, maxTokens: 393216 }),
     );
 
-    // 手输 393K：仍按 K 收成 393000（现有逻辑不动）。
+    // 手输 64K：仍按 1K=1024 收成 65536（K 后缀换算不变；超过 256K 由服务端拒收，
+    // 那条上限由 t135-model-settings 覆盖）。
     await page.getByRole('button', { name: '编辑', exact: true }).first().click();
     editor = page.locator('[data-settings="editor"]');
     await expect(editor).toBeVisible();
     await editor.getByText('自定义设置').click();
-    const maxAgain = editor.locator('input[value="393216"]');
-    await maxAgain.fill('393K');
+    await editor.locator('[data-settings="open-sheet"]').click();
+    sheet = page.locator('[data-settings="model-sheet"]');
+    await expect(sheet).toBeVisible();
+    await sheet.locator('[data-model="deepseek-flash"] button').first().click();
+    const maxAgain = sheet.locator('[data-settings="max-tokens"]');
+    await expect(maxAgain).toHaveValue('256000');
+    await maxAgain.fill('64K');
     await page.keyboard.press('Tab');
+    await sheet.locator('[data-settings="sheet-done"]').click();
+    await expect(sheet).toHaveCount(0);
     await editor.getByRole('button', { name: '保存', exact: true }).click();
     await expect(editor).toHaveCount(0);
 
     expect(await readModels()).toContainEqual(
-      expect.objectContaining({ id: 'deepseek-flash', maxTokens: 393000 }),
+      expect.objectContaining({ id: 'deepseek-flash', maxTokens: 65536 }),
     );
   } finally {
     await fixture.close();

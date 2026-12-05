@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { setModelContextWindow } from './support/model-window';
 
 async function waitForBootstrap(page: import('@playwright/test').Page) {
   // 首屏 refreshStats() 是异步的：它和 turn/end 触发的刷新是两次独立请求，
@@ -29,8 +30,11 @@ async function followEvents(request: APIRequestContext, fixture: KernelFixture) 
 /// T007.8 清单 6：手动压缩 → 对话里出现分隔线，点开看摘要。
 test('手动压缩：分隔线出现，点开是摘要', async ({ page, request }) => {
   // 记忆工具进了 Kind 工具表后请求估算更大：窗口放大，避免这一轮结束先自动压缩。
-  const fixture = await startKernelFixture({ highUsage: true, contextWindow: 100000 });
+  // T135.13b：T135.7 起每轮窗口按模型设置解析，--context-window 只影响首屏；
+  // 压窗改走模型设置（目录里仍是 1M，页面/压缩必须用这里设的窗口）。
+  const fixture = await startKernelFixture({ highUsage: true });
   try {
+    await setModelContextWindow(request, fixture, 100000);
     await page.goto(`${fixture.baseUrl}/?token=${encodeURIComponent(fixture.token)}#kind`);
     await openAndSend(page, fixture, '写点东西，我要手动压缩');
     // 等这一轮真的结束：压缩按钮在该轮跑着时是禁用的、文案也不同。
@@ -66,8 +70,9 @@ test('手动压缩：分隔线出现，点开是摘要', async ({ page, request 
 
 /// T007.8 清单 6：自动压缩 → 分隔线出现（快满了，自动），点开是摘要。
 test('自动压缩：分隔线出现', async ({ page, request }) => {
-  const fixture = await startKernelFixture({ highUsage: true, contextWindow: 5000 });
+  const fixture = await startKernelFixture({ highUsage: true });
   try {
+    await setModelContextWindow(request, fixture, 5000);
     await page.goto(`${fixture.baseUrl}/?token=${encodeURIComponent(fixture.token)}#kind`);
     await openAndSend(page, fixture, '先把上下文撑大');
     await openAndSend(page, fixture, '再发一条，触发自动压缩');

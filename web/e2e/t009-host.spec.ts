@@ -23,6 +23,11 @@ test('设置页的钥匙文件路径用 ~/ 缩写', async ({ page }) => {
   const fixture = await startKernelFixture({ home: 'dataDir' });
   try {
     await page.goto(urlOf(fixture, 'kind'));
+    // T135.13b：host.home 由 ready 帧写进页面模块变量；ready 前打开设置页，
+    // 设置页渲染时还拿不到 home，之后也不会重渲染。先等首屏模型名落地再进设置。
+    await expect(page.locator('[data-kind="model-picker"]')).toContainText(/DeepSeek V4/, {
+      timeout: 30_000,
+    });
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await expect(page.getByText('~/identity.txt')).toBeVisible({ timeout: 20_000 });
     await expect(page.getByText(fixture.dataDir + '/identity.txt')).toHaveCount(0);

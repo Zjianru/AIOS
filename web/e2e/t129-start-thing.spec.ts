@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
 
 /** 工作页「交给 Kind 一件事」= 一个输入框 + 发给 Kind；不再让人选档。 */
 test('交给 Kind 一件事：发给 Kind 直接进 Kind 对话，不选档', async ({ page }) => {
@@ -36,6 +37,7 @@ test('Kind 忙时字留在框里：失败不丢，恢复后再发进对话', asy
   try {
     // 先让 Kind 跑一轮长回答，停止按钮可见 = 正在忙。
     await page.goto(url('#kind'));
+    await waitForKindReady(page);
     await page.getByPlaceholder('和 Kind 说…').fill('先讲一个长一点的故事');
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible({

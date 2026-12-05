@@ -136,6 +136,17 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
       return header.running ? null : header;
     });
     const attemptsBefore = before.attempts;
+    // 任务头已结束，但派它的 Kind 原会话可能还在收尾；这时菜会提示「等它收完再退」并保持打开。
+    // 等原会话也停下来，再双 Esc。
+    await expect
+      .poll(
+        async () => {
+          const response = await apiPost(request, fixture, { method: 'status' });
+          return (await response.json()).running as boolean;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(false);
 
     // 双 Esc → 选那句 → 恢复对话和文件。
     await doubleEsc(page);

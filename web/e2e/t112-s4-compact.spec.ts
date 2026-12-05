@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
+import { setModelContextWindow } from './support/model-window';
 import {
   contextOf,
   eventsOf,
@@ -21,8 +22,9 @@ import {
 
 test('T112.S4 压缩卡：Kind 说现在压缩出卡，取消不压', async ({ page, request }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ t112Compress: 'card', contextWindow: 30000 });
+  const fixture = await startKernelFixture({ t112Compress: 'card' });
   try {
+    await setModelContextWindow(request, fixture, 30000);
     await page.goto(urlOf(fixture));
     const rail = page.locator('[data-block="carrying"]');
     await expect(rail).toBeVisible();
@@ -62,8 +64,9 @@ test('T112.S4 压缩卡：确认后右栏和圆环在压缩完成瞬间一起小
   request,
 }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ t112Compress: 'card', contextWindow: 30000 });
+  const fixture = await startKernelFixture({ t112Compress: 'card' });
   try {
+    await setModelContextWindow(request, fixture, 30000);
     await page.goto(urlOf(fixture));
     const rail = page.locator('[data-block="carrying"]');
     await expect(rail).toBeVisible();
@@ -128,8 +131,9 @@ test('T112.S4 压缩卡：确认后右栏和圆环在压缩完成瞬间一起小
 
 test('T112.S4 圈里的按钮：直接压、不出卡，右栏和圆环一起小', async ({ page, request }) => {
   test.setTimeout(180_000);
-  const fixture = await startKernelFixture({ t112Compress: 'button', contextWindow: 30000 });
+  const fixture = await startKernelFixture({ t112Compress: 'button' });
   try {
+    await setModelContextWindow(request, fixture, 30000);
     await page.goto(urlOf(fixture));
     const rail = page.locator('[data-block="carrying"]');
     await expect(rail).toBeVisible();

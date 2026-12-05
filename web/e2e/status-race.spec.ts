@@ -1,5 +1,6 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
+import { setModelContextWindow } from './support/model-window';
 
 /**
  * T021：页面的 status 刷新是异步的（首屏一次、turn/end 一次、recheck 一次）。
@@ -63,9 +64,12 @@ async function holdFirstStatus(page: Page): Promise<StatusHold> {
   return { held, release: () => release(), delivered };
 }
 
-test('页面一打开就发：旧 status 晚到不覆盖新状态', async ({ page }) => {
-  const fixture = await startKernelFixture({ highUsage: true, contextWindow: 5000 });
+test('页面一打开就发：旧 status 晚到不覆盖新状态', async ({ page, request }) => {
+  // T135.13b：T135.7 起每轮窗口按模型设置解析；这里把窗口写进模型设置，
+  // --context-window 只影响首屏，不能用来压每轮预算。
+  const fixture = await startKernelFixture({ highUsage: true });
   try {
+    await setModelContextWindow(request, fixture, 5000);
     const hold = await holdFirstStatus(page);
     await page.goto(`${fixture.baseUrl}/?token=${encodeURIComponent(fixture.token)}#kind`);
     // 不等首屏 status 落地（它正被扣着），页面能输入就立刻发。

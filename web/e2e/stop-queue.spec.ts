@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
 
 // T090.1：停止清掉排队消息时，页面从日志投影把字/粘贴/附件放回输入框；
 // 每条 canceled splice 最多放回一次；页面关着时按的停止，重开页面补放回；断线发送不静默丢。
@@ -65,6 +66,8 @@ const input = (page: import('@playwright/test').Page) => page.locator('[data-kin
 
 async function sendSlowTurn(page: import('@playwright/test').Page): Promise<void> {
   await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
+  // 全量负载下首屏 WS 可能还没接上：先等 ready 写进右栏，再发这一轮。
+  await waitForKindReady(page);
   await input(page).fill('第一句');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible({

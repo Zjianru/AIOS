@@ -1,5 +1,6 @@
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { setModelContextWindow } from './support/model-window';
 
 /**
  * T112.S2：Kind 右栏、圆环、压缩分隔条只读同一份 context 事实。
@@ -229,9 +230,11 @@ test('T112.S2 右栏/圆环同源：与 ready、assistant contextParts 同数，
 
 test('T112.S2 窗口取内核预算不假报；圆环按压缩点提醒；分隔条同源且刷新不丢', async ({ page, request }) => {
   test.setTimeout(180_000);
-  // 模型目录里的窗口是 1M，serve 的预算窗口是 5000：页面必须显示 5000，不能拿目录现配。
-  const fixture = await startKernelFixture({ highUsage: true, contextWindow: 5000 });
+  // 模型目录里的窗口是 1M；模型设置把这一轮窗口压到 5000：页面必须显示 5000，
+  // 不能拿目录现配。T135.13b：T135.7 起压窗走模型设置，--context-window 只影响首屏。
+  const fixture = await startKernelFixture({ highUsage: true });
   try {
+    await setModelContextWindow(request, fixture, 5000);
     const readyFrames = captureReady(page);
     await page.goto(urlOf(fixture));
     const rail = page.locator('[data-block="carrying"]');

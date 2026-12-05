@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
 
 let fixture: KernelFixture;
 
@@ -23,6 +24,7 @@ async function abortedTurns(request: APIRequestContext): Promise<number> {
 /// 页面留下一行「停下了这一轮」。
 test('停止：按钮和 Esc 各一次，服务收到取消', async ({ page, request }) => {
   await page.goto(`${fixture.baseUrl}/?token=${encodeURIComponent(fixture.token)}#kind`);
+  await waitForKindReady(page);
   const input = page.getByPlaceholder('和 Kind 说…');
 
   await input.fill('先停一下（按钮）');

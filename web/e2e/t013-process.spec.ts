@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { startKernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
 
 const urlOf = (fixture: { baseUrl: string; token: string }, hash = '#kind') =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + hash;
@@ -107,6 +108,7 @@ test('工作过程中途停：整轮一直展开、不能收、标已停止', as
   const fixture = await startKernelFixture({ t013Interrupted: true });
   try {
     await page.goto(urlOf(fixture));
+    await waitForKindReady(page);
     await page.getByPlaceholder('和 Kind 说…').fill('读文件、搜文件，然后停下');
     await page.getByRole('button', { name: '发送', exact: true }).click();
     // 回放放慢：等在跑的整轮出现（「Kind 工作中」），再点停止。
@@ -115,7 +117,8 @@ test('工作过程中途停：整轮一直展开、不能收、标已停止', as
       timeout: 30_000,
     });
     const stop = page.getByRole('button', { name: '停止', exact: true });
-    if (await stop.count()) await stop.click();
+    await expect(stop).toBeVisible({ timeout: 15_000 });
+    await stop.click();
     // 停下的一轮：整轮行写「已停止」，一直展开（data-open=true），点也不收起。
     await expect(process.locator('button').first()).toContainText('已停止', { timeout: 30_000 });
     await expect(process).toHaveAttribute('data-open', 'true');
