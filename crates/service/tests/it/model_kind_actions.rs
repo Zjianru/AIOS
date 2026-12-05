@@ -438,6 +438,89 @@ async fn model_settings_card_separates_values_that_read_the_same() {
     );
 }
 
+/// 一次改过的档超过八档时，每一档都单独上卡；不拿一句「还有 N 档」把后面的吞掉。
+#[tokio::test]
+async fn model_settings_card_lists_every_changed_level_past_eight() {
+    let levels: Vec<String> = (0..10).map(|index| format!("tier-{index}")).collect();
+    let mut model = row("MiniMax-M3.1-Flash");
+    model.reasoning_kind = Some("effort".to_owned());
+    model.efforts = Some(levels.clone());
+    model.effort_table = Some(
+        levels
+            .iter()
+            .map(|name| credentials::ModelEffortVariant {
+                name: name.clone(),
+                body: json!({ "temperature": 0.1 }),
+                headers: Default::default(),
+            })
+            .collect(),
+    );
+    let fixture = setup("minimax-cn", "http://127.0.0.1:1", vec![model]).await;
+    let action = action(&fixture, "model_settings_update");
+    let events = Vec::new();
+    let env = env(&fixture, &events);
+    let table: Vec<Value> = levels
+        .iter()
+        .map(|name| json!({ "name": name, "body": { "temperature": 0.2 } }))
+        .collect();
+    let prepared = action
+        .prepare(
+            &json!({
+                "connection": "conn",
+                "model": "MiniMax-M3.1-Flash",
+                "changes": { "effortTable": table }
+            }),
+            &env,
+        )
+        .expect("准备卡");
+    let facts = action.describe(&prepared, &env).expect("卡事实");
+    let changed: Vec<&service::CardFact> = facts
+        .iter()
+        .filter(|fact| fact.name.starts_with("改过的档 "))
+        .collect();
+    assert_eq!(changed.len(), levels.len(), "每一档都要逐档列出：{facts:?}");
+    for name in &levels {
+        let fact = changed
+            .iter()
+            .find(|fact| fact.name == format!("改过的档 {name}"))
+            .unwrap_or_else(|| panic!("缺 {name} 这一档：{facts:?}"));
+        assert_eq!(fact.value, "请求字段 temperature：0.1 → 0.2", "{facts:?}");
+    }
+    assert!(
+        !facts.iter().any(|fact| fact.value.contains("档一起变了")),
+        "后面的档不能被一句汇总吞掉：{facts:?}"
+    );
+}
+
+/// 单元素数组改成键名 `0` 的对象，叶子值相同，但结构变了；卡上要能看出数组下标和对象键的区别。
+#[tokio::test]
+async fn model_settings_card_separates_array_indexes_from_object_keys() {
+    let changed =
+        changed_variant_fact(json!({ "payload": [1] }), json!({ "payload": { "0": 1 } })).await;
+    assert!(
+        changed.contains("请求字段 payload[0]：1 → 没写"),
+        "数组下标要写成 [0]：{changed}"
+    );
+    assert!(
+        changed.contains("请求字段 payload → 0：没写 → 1"),
+        "对象键 0 要按层级写：{changed}"
+    );
+    assert!(
+        !changed.contains("请求字段或请求头有改动"),
+        "结构变化不能只剩一句泛泛的改动：{changed}"
+    );
+}
+
+/// 空对象和空数组也是结构事实：卡上写「空对象」「空数组」，不写 JSON 括号。
+#[tokio::test]
+async fn model_settings_card_names_empty_containers() {
+    let changed = changed_variant_fact(json!({ "payload": {} }), json!({ "payload": [] })).await;
+    assert!(
+        changed.contains("请求字段 payload：空对象 → 空数组"),
+        "空对象和空数组要分开写：{changed}"
+    );
+}
+
 #[tokio::test]
 async fn model_settings_card_reports_one_changed_item_and_keeps_writing_the_other() {
     let fixture = setup(
