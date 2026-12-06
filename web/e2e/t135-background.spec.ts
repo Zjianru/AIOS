@@ -202,6 +202,39 @@ async function observeReads(
   }, marks);
 }
 
+
+/** 真 WS 代理：可临时丢掉 settings/changed，只让测试扣住的正式读决定交付时机。 */
+async function proxySettingsNotices(
+  page: Page,
+): Promise<{ drop: () => void; forward: () => void }> {
+  let dropping = false;
+  await page.routeWebSocket(/\/ws\?/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((message) => server.send(message));
+    server.onMessage((message) => {
+      const text = typeof message === 'string' ? message : message.toString();
+      let frame: { type?: string; event?: { type?: string } } | null = null;
+      try {
+        frame = JSON.parse(text) as typeof frame;
+      } catch {
+        frame = null;
+      }
+      if (dropping && frame?.type === 'event' && frame?.event?.type === 'settings/changed') {
+        return;
+      }
+      ws.send(message);
+    });
+  });
+  return {
+    drop: () => {
+      dropping = true;
+    },
+    forward: () => {
+      dropping = false;
+    },
+  };
+}
+
 /** 两条连接：deepseek 带两个模型（都能看图）；minimax-cn 存一把 key 再撤掉。 */
 async function setupModels(fixture: KernelFixture, request: APIRequestContext) {
   const update = await apiPost(request, fixture, {
@@ -1648,3 +1681,637 @@ test('看图：迟到的旧写回执不盖已经应用的较新整链', async ({
     await fixture.close();
   }
 });
+
+test('后台用的模型：压缩写已返回、做梦开始作废它的后读时，两笔等同一份新正式读才放开', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture();
+  let releaseCompaction = () => {};
+  let releaseDream = () => {};
+  let holdReads = false;
+  const heldReads: { route: Route; response: APIResponse }[] = [];
+  try {
+    const notices = await proxySettingsNotices(page);
+    // 通知不参与这一轮：只让两笔写自己的正式读决定何时交付。
+    notices.drop();
+    await setupModels(fixture, request);
+    const baseline = await apiPost(request, fixture, {
+      method: 'background-models-update',
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'low' },
+      dream: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'high' },
+    });
+    expect(baseline.ok(), await baseline.text()).toBe(true);
+
+    let compactionHeld = false;
+    let openCompactionGate = () => {};
+    const compactionGate = new Promise<void>((resolve) => { openCompactionGate = resolve; });
+    releaseCompaction = () => openCompactionGate();
+    let dreamHeld = false;
+    let openDreamGate = () => {};
+    const dreamGate = new Promise<void>((resolve) => { openDreamGate = resolve; });
+    releaseDream = () => openDreamGate();
+    await page.route('**/api', async (route) => {
+      let body: {
+        method?: string;
+        compaction?: { model?: string | null };
+        dream?: { model?: string | null };
+      } = {};
+      try {
+        body = JSON.parse(route.request().postData() ?? '{}') as typeof body;
+      } catch {
+        body = {};
+      }
+      if (
+        body.method === 'background-models-update'
+        && body.compaction?.model === 'deepseek-v4-pro'
+        && !compactionHeld
+      ) {
+        compactionHeld = true;
+        const response = await route.fetch();
+        const text = await response.text();
+        await compactionGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (
+        body.method === 'background-models-update'
+        && body.dream?.model === 'deepseek-v4-pro'
+        && !dreamHeld
+      ) {
+        dreamHeld = true;
+        const response = await route.fetch();
+        const text = await response.text();
+        await dreamGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (body.method === 'model-settings' && holdReads) {
+        const response = await route.fetch();
+        if (!holdReads) {
+          await route.fulfill({ response }).catch(() => {});
+          return;
+        }
+        heldReads.push({ route, response });
+        return;
+      }
+      await route.continue();
+    });
+
+    await installReadObserver(page);
+    await openModelSettings(page, fixture);
+    const compact = page.locator(
+      '[data-settings="background-models"] [data-settings="background-compact"]',
+    );
+    const dream = page.locator(
+      '[data-settings="background-models"] [data-settings="background-dream"]',
+    );
+    const compactModel = compact.locator('[data-settings="background-model"]');
+    const compactEffort = compact.locator('[data-settings="background-effort"]');
+    const dreamModel = dream.locator('[data-settings="background-model"]');
+    const dreamEffort = dream.locator('[data-settings="background-effort"]');
+    await expect(compactModel).toHaveValue('deepseek/deepseek-flash', { timeout: 20_000 });
+    await expect(compactEffort).toHaveValue('low');
+    await expect(dreamModel).toHaveValue('deepseek/deepseek-flash');
+    await expect(dreamEffort).toHaveValue('high');
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 20_000 })
+      .toBe(0);
+
+    // 第一笔：压缩改到 v4-pro。服务端先应用，回执扣在测试这一侧。
+    holdReads = true;
+    await compactModel.selectOption('deepseek/deepseek-v4-pro');
+    await waitBackground(fixture, request, 'compaction', (choice) =>
+      choice.mode === 'model' && choice.model === 'deepseek-v4-pro');
+    releaseCompaction();
+    // 回执放回页面，页面按它发起写后正式读；这份读被扣住。
+    await expect.poll(() => heldReads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(compactModel).toBeDisabled();
+    await expect(compactEffort).toBeDisabled();
+    // 另一独立范围已经有正式底稿，可以交叉开始。
+    await expect(dreamModel).toBeEnabled();
+
+    // 第二笔：做梦改到 v4-pro。开始时作废第一笔在途的写后读；它的回执还没回。
+    await dreamModel.selectOption('deepseek/deepseek-v4-pro');
+    await waitBackground(fixture, request, 'dream', (choice) =>
+      choice.mode === 'model' && choice.model === 'deepseek-v4-pro');
+    await expect(dreamModel).toBeDisabled();
+
+    // 放掉第一笔已被作废的写后读：页面解析了它，但两笔都不能被它完成。
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await expect(compactModel).toBeDisabled();
+    await expect(compactEffort).toBeDisabled();
+    await expect(dreamModel).toBeDisabled();
+    await expect(compactModel).toHaveValue('deepseek/deepseek-flash');
+    await expect(dreamModel).toHaveValue('deepseek/deepseek-flash');
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 20_000 })
+      .toBe(0);
+
+    // 放第二笔的回执：它发起覆盖两笔的继任读；读应用前谁都不放开。
+    releaseDream();
+    await expect.poll(() => heldReads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(compactModel).toBeDisabled();
+    await expect(dreamModel).toBeDisabled();
+
+    holdReads = false;
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await expect(compactModel).toBeEnabled({ timeout: 20_000 });
+    await expect(dreamModel).toBeEnabled({ timeout: 20_000 });
+    await expect(compactModel).toHaveValue('deepseek/deepseek-v4-pro');
+    await expect(compactEffort).toHaveValue('low');
+    await expect(dreamModel).toHaveValue('deepseek/deepseek-v4-pro');
+    await expect(dreamEffort).toHaveValue('high');
+
+    const formal = await settingsOf(fixture, request);
+    expect(formal.backgroundModels?.compaction).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'low',
+    });
+    expect(formal.backgroundModels?.dream).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'high',
+    });
+
+    // 下一笔只改压缩的档：必须带刚应用的 v4-pro，不能拿写前读面的 flash 拼。
+    const currentEffort = await compactEffort.inputValue();
+    const efforts = await compactEffort.locator('option').evaluateAll(
+      (options) => options.map((option) => (option as HTMLOptionElement).value),
+    );
+    const nextEffort = efforts.find((effort) => effort !== currentEffort);
+    expect(nextEffort).toBeTruthy();
+    const nextWrite = page.waitForRequest((candidate) => {
+      try {
+        const body = JSON.parse(candidate.postData() ?? '{}') as {
+          method?: string;
+          compaction?: { model?: string; effort?: string | null };
+        };
+        return body.method === 'background-models-update'
+          && body.compaction?.model === 'deepseek-v4-pro'
+          && body.compaction?.effort === nextEffort;
+      } catch {
+        return false;
+      }
+    });
+    await compactEffort.selectOption(nextEffort!);
+    expect((await nextWrite).postDataJSON()).toMatchObject({
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: nextEffort },
+    });
+    await expect(compactEffort).toHaveValue(nextEffort!);
+    await expect(compactModel).toBeEnabled();
+    const afterNext = await settingsOf(fixture, request);
+    expect(afterNext.backgroundModels?.compaction).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: nextEffort,
+    });
+  } finally {
+    releaseCompaction();
+    releaseDream();
+    holdReads = false;
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await page.unroute('**/api').catch(() => {});
+    await fixture.close();
+  }
+});
+
+test('后台与看图交叠：看图写已返回、压缩开始作废它的后读时，两笔都等一份新正式读', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture();
+  let releaseVision = () => {};
+  let releaseCompaction = () => {};
+  let holdReads = false;
+  const heldReads: { route: Route; response: APIResponse }[] = [];
+  try {
+    const notices = await proxySettingsNotices(page);
+    notices.drop();
+    await setupModels(fixture, request);
+    const chain = await apiPost(request, fixture, {
+      method: 'settings-update',
+      visionModels: [
+        { connection: 'deepseek', model: 'deepseek-flash', effort: 'low', maxTokens: 2048 },
+        { connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'high', maxTokens: 3072 },
+      ],
+    });
+    expect(chain.ok(), await chain.text()).toBe(true);
+    const baseline = await apiPost(request, fixture, {
+      method: 'background-models-update',
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'low' },
+    });
+    expect(baseline.ok(), await baseline.text()).toBe(true);
+
+    let visionHeld = false;
+    let openVisionGate = () => {};
+    const visionGate = new Promise<void>((resolve) => { openVisionGate = resolve; });
+    releaseVision = () => openVisionGate();
+    let compactionHeld = false;
+    let openCompactionGate = () => {};
+    const compactionGate = new Promise<void>((resolve) => { openCompactionGate = resolve; });
+    releaseCompaction = () => openCompactionGate();
+    await page.route('**/api', async (route) => {
+      let body: {
+        method?: string;
+        visionModels?: unknown[];
+        compaction?: { model?: string | null };
+      } = {};
+      try {
+        body = JSON.parse(route.request().postData() ?? '{}') as typeof body;
+      } catch {
+        body = {};
+      }
+      if (body.method === 'settings-update' && Array.isArray(body.visionModels) && !visionHeld) {
+        visionHeld = true;
+        const response = await route.fetch();
+        const text = await response.text();
+        await visionGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (
+        body.method === 'background-models-update'
+        && body.compaction?.model === 'deepseek-v4-pro'
+        && !compactionHeld
+      ) {
+        compactionHeld = true;
+        const response = await route.fetch();
+        const text = await response.text();
+        await compactionGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (body.method === 'model-settings' && holdReads) {
+        const response = await route.fetch();
+        if (!holdReads) {
+          await route.fulfill({ response }).catch(() => {});
+          return;
+        }
+        heldReads.push({ route, response });
+        return;
+      }
+      await route.continue();
+    });
+
+    await installReadObserver(page);
+    await openModelSettings(page, fixture);
+    const rows = page.locator('[data-settings="vision"] [data-kind="vision-model"]');
+    await expect(rows).toHaveCount(2);
+    const first = rows.nth(0);
+    const firstEffort = first.locator('[data-kind="vision-effort"]');
+    const firstMax = first.locator('[data-kind="vision-max-tokens"]');
+    const compact = page.locator(
+      '[data-settings="background-models"] [data-settings="background-compact"]',
+    );
+    const compactModel = compact.locator('[data-settings="background-model"]');
+    await expect(firstEffort).toHaveValue('low');
+    await expect(firstMax).toHaveValue('2,048');
+    await expect(compactModel).toHaveValue('deepseek/deepseek-flash');
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 20_000 })
+      .toBe(0);
+
+    // 第一笔：看图第一行改档 low->high。服务端先应用，回执扣在测试这一侧。
+    holdReads = true;
+    await firstEffort.selectOption('high');
+    await expect
+      .poll(async () => (await settingsOf(fixture, request)).visionModels?.[0]?.effort ?? null, {
+        timeout: 20_000,
+      })
+      .toBe('high');
+    releaseVision();
+    // 回执放回页面：写后正式读被扣住。
+    await expect.poll(() => heldReads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(firstEffort).toBeDisabled();
+    // 另一独立范围可以交叉开始。
+    await expect(compactModel).toBeEnabled();
+
+    // 第二笔：压缩改到 v4-pro。开始时作废看图的写后读；回执还没回。
+    await compactModel.selectOption('deepseek/deepseek-v4-pro');
+    await waitBackground(fixture, request, 'compaction', (choice) =>
+      choice.mode === 'model' && choice.model === 'deepseek-v4-pro');
+    await expect(compactModel).toBeDisabled();
+
+    // 放掉看图的写后读：它已被压缩开始作废，不能用来解锁看图，也不能清压缩的在途。
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await expect(firstEffort).toBeDisabled();
+    await expect(compactModel).toBeDisabled();
+    await expect(firstEffort).toHaveValue('low');
+    await expect(compactModel).toHaveValue('deepseek/deepseek-flash');
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 20_000 })
+      .toBe(0);
+
+    // 放压缩的回执：继任读覆盖两笔；应用前谁都不放开。
+    releaseCompaction();
+    await expect.poll(() => heldReads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(firstEffort).toBeDisabled();
+    await expect(compactModel).toBeDisabled();
+
+    holdReads = false;
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await expect(firstEffort).toBeEnabled({ timeout: 20_000 });
+    await expect(compactModel).toBeEnabled({ timeout: 20_000 });
+    await expect(firstEffort).toHaveValue('high');
+    await expect(firstMax).toHaveValue('2,048');
+    await expect(compactModel).toHaveValue('deepseek/deepseek-v4-pro');
+
+    const formal = await settingsOf(fixture, request);
+    expect(formal.visionModels?.[0]).toMatchObject({
+      connection: 'deepseek', model: 'deepseek-flash', effort: 'high', maxTokens: 2048,
+    });
+    expect(formal.visionModels?.[1]).toMatchObject({
+      connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'high', maxTokens: 3072,
+    });
+    expect(formal.backgroundModels?.compaction).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'low',
+    });
+
+    // 下一笔只改第一行上限：底稿是刚应用的链，只带身份行 + 新上限。
+    const nextWrite = page.waitForRequest((candidate) => {
+      try {
+        const body = JSON.parse(candidate.postData() ?? '{}') as {
+          method?: string;
+          visionModels?: { maxTokens?: number | null }[];
+        };
+        return body.method === 'settings-update'
+          && Array.isArray(body.visionModels)
+          && body.visionModels[0]?.maxTokens === 4096;
+      } catch {
+        return false;
+      }
+    });
+    await firstMax.fill('4096');
+    await firstMax.blur();
+    expect((await nextWrite).postDataJSON()).toEqual({
+      method: 'settings-update',
+      visionModels: [
+        { connection: 'deepseek', model: 'deepseek-flash', maxTokens: 4096 },
+        { connection: 'deepseek', model: 'deepseek-v4-pro' },
+      ],
+    });
+    await expect(firstMax).toHaveValue('4,096');
+    await expect(firstEffort).toBeEnabled();
+    await expect
+      .poll(async () => (await settingsOf(fixture, request)).visionModels?.[0]?.maxTokens ?? null, {
+        timeout: 20_000,
+      })
+      .toBe(4096);
+  } finally {
+    releaseVision();
+    releaseCompaction();
+    holdReads = false;
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await page.unroute('**/api').catch(() => {});
+    await fixture.close();
+  }
+});
+
+test('继任读失败且有旧视图：保存与读失败分开，依赖写保持关闭，恢复读应用后才开放', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture();
+  let releaseCompaction = () => {};
+  let releaseDream = () => {};
+  let holdReads = false;
+  let failReads = false;
+  const heldReads: { route: Route; response: APIResponse }[] = [];
+  try {
+    const notices = await proxySettingsNotices(page);
+    notices.drop();
+    await setupModels(fixture, request);
+    const chain = await apiPost(request, fixture, {
+      method: 'settings-update',
+      visionModels: [{ connection: 'deepseek', model: 'deepseek-flash', effort: 'low', maxTokens: 2048 }],
+    });
+    expect(chain.ok(), await chain.text()).toBe(true);
+    const baseline = await apiPost(request, fixture, {
+      method: 'background-models-update',
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'low' },
+      dream: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'high' },
+    });
+    expect(baseline.ok(), await baseline.text()).toBe(true);
+
+    let compactionHeld = false;
+    let openCompactionGate = () => {};
+    const compactionGate = new Promise<void>((resolve) => { openCompactionGate = resolve; });
+    releaseCompaction = () => openCompactionGate();
+    let dreamHeld = false;
+    let openDreamGate = () => {};
+    const dreamGate = new Promise<void>((resolve) => { openDreamGate = resolve; });
+    releaseDream = () => openDreamGate();
+    await page.route('**/api', async (route) => {
+      let body: {
+        method?: string;
+        compaction?: { model?: string | null };
+        dream?: { model?: string | null };
+      } = {};
+      try {
+        body = JSON.parse(route.request().postData() ?? '{}') as typeof body;
+      } catch {
+        body = {};
+      }
+      if (
+        body.method === 'background-models-update'
+        && body.compaction?.model === 'deepseek-v4-pro'
+        && !compactionHeld
+      ) {
+        compactionHeld = true;
+        const response = await route.fetch();
+        const text = await response.text();
+        await compactionGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (
+        body.method === 'background-models-update'
+        && body.dream?.model === 'deepseek-v4-pro'
+        && !dreamHeld
+      ) {
+        dreamHeld = true;
+        const response = await route.fetch();
+        const text = await response.text();
+        await dreamGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (body.method === 'model-settings') {
+        if (failReads) {
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({ code: 'internal', message: '设置暂时读不到' }),
+          });
+          return;
+        }
+        if (holdReads) {
+          const response = await route.fetch();
+          if (!holdReads) {
+            await route.fulfill({ response }).catch(() => {});
+            return;
+          }
+          heldReads.push({ route, response });
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await installReadObserver(page);
+    await openModelSettings(page, fixture);
+    const compact = page.locator(
+      '[data-settings="background-models"] [data-settings="background-compact"]',
+    );
+    const dream = page.locator(
+      '[data-settings="background-models"] [data-settings="background-dream"]',
+    );
+    const compactModel = compact.locator('[data-settings="background-model"]');
+    const compactEffort = compact.locator('[data-settings="background-effort"]');
+    const dreamModel = dream.locator('[data-settings="background-model"]');
+    const dreamEffort = dream.locator('[data-settings="background-effort"]');
+    const stale = page.locator('[data-settings="background-models"] [data-settings="background-stale"]');
+    const visionEffort = page.locator(
+      '[data-settings="vision"] [data-kind="vision-model"] [data-kind="vision-effort"]',
+    ).first();
+    await expect(compactModel).toHaveValue('deepseek/deepseek-flash', { timeout: 20_000 });
+    await expect(compactEffort).toHaveValue('low');
+    await expect(dreamModel).toHaveValue('deepseek/deepseek-flash');
+    await expect(dreamEffort).toHaveValue('high');
+    await expect(visionEffort).toHaveValue('low');
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 20_000 })
+      .toBe(0);
+
+    // 第一笔：压缩改 v4-pro；回执扣住。
+    holdReads = true;
+    await compactModel.selectOption('deepseek/deepseek-v4-pro');
+    await waitBackground(fixture, request, 'compaction', (choice) =>
+      choice.mode === 'model' && choice.model === 'deepseek-v4-pro');
+    releaseCompaction();
+    await expect.poll(() => heldReads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+
+    // 第二笔：做梦改 v4-pro。开始作废第一笔的后读；回执扣住。
+    await dreamModel.selectOption('deepseek/deepseek-v4-pro');
+    await waitBackground(fixture, request, 'dream', (choice) =>
+      choice.mode === 'model' && choice.model === 'deepseek-v4-pro');
+    await expect(dreamModel).toBeDisabled();
+
+    // 放掉第一笔已被作废的后读：它不能完成任何一笔。
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await expect(compactModel).toBeDisabled();
+    await expect(dreamModel).toBeDisabled();
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 20_000 })
+      .toBe(0);
+
+    // 第二笔回执放回：它的继任读是当前有效读，但服务回 503。两笔保存结果
+    // 是「命令已返回」，读失败是另一件事：页面不能拿旧值当新底稿。
+    failReads = true;
+    releaseDream();
+    await expect(stale).toBeVisible({ timeout: 20_000 });
+    await expect(
+      page.getByText('这笔保存已经写进去了，但没读到最新设置', { exact: false }).first(),
+    ).toBeVisible();
+    await expect(compactModel).toBeDisabled();
+    await expect(dreamModel).toBeDisabled();
+    await expect(visionEffort).toBeDisabled();
+    // 旧值还能看，但不能写下一笔。
+    await expect(compactModel).toHaveValue('deepseek/deepseek-flash');
+    await expect(dreamModel).toHaveValue('deepseek/deepseek-flash');
+
+    // 服务端两笔都已落地；页面与它不一致，且页面明说读不到最新设置。
+    const saved = await settingsOf(fixture, request);
+    expect(saved.backgroundModels?.compaction).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'low',
+    });
+    expect(saved.backgroundModels?.dream).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'high',
+    });
+
+    // 恢复：另一入口写做梦，真实 settings/changed 触发补取。补取成功应用前，
+    // 错误状态不能被「又开始读了」清掉。
+    notices.forward();
+    failReads = false;
+    holdReads = true;
+    const recovered = await apiPost(request, fixture, {
+      method: 'background-models-update',
+      dream: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'high' },
+    });
+    expect(recovered.ok(), await recovered.text()).toBe(true);
+    await expect.poll(() => heldReads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(stale).toBeVisible();
+    await expect(compactModel).toBeDisabled();
+    await expect(dreamModel).toBeDisabled();
+    await expect(visionEffort).toBeDisabled();
+
+    // 这一次补取真正应用后才清错误、才放开；页面与正式读一致。
+    holdReads = false;
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await expect(stale).toHaveCount(0, { timeout: 20_000 });
+    await expect(compactModel).toBeEnabled({ timeout: 20_000 });
+    await expect(dreamModel).toBeEnabled({ timeout: 20_000 });
+    await expect(visionEffort).toBeEnabled({ timeout: 20_000 });
+    await expect(compactModel).toHaveValue('deepseek/deepseek-v4-pro');
+    await expect(dreamModel).toHaveValue('deepseek/deepseek-flash');
+    await expect(dreamEffort).toHaveValue('high');
+
+    const formal = await settingsOf(fixture, request);
+    expect(formal.backgroundModels?.compaction).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'low',
+    });
+    expect(formal.backgroundModels?.dream).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'high',
+    });
+
+    // 恢复后的下一笔只改压缩的档：底稿是刚应用的 v4-pro。
+    const currentEffort = await compactEffort.inputValue();
+    const efforts = await compactEffort.locator('option').evaluateAll(
+      (options) => options.map((option) => (option as HTMLOptionElement).value),
+    );
+    const nextEffort = efforts.find((effort) => effort !== currentEffort);
+    expect(nextEffort).toBeTruthy();
+    const nextWrite = page.waitForRequest((candidate) => {
+      try {
+        const body = JSON.parse(candidate.postData() ?? '{}') as {
+          method?: string;
+          compaction?: { model?: string; effort?: string | null };
+        };
+        return body.method === 'background-models-update'
+          && body.compaction?.model === 'deepseek-v4-pro'
+          && body.compaction?.effort === nextEffort;
+      } catch {
+        return false;
+      }
+    });
+    await compactEffort.selectOption(nextEffort!);
+    expect((await nextWrite).postDataJSON()).toMatchObject({
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: nextEffort },
+    });
+    await expect(compactEffort).toHaveValue(nextEffort!);
+    await expect(compactModel).toBeEnabled();
+    const afterNext = await settingsOf(fixture, request);
+    expect(afterNext.backgroundModels?.compaction).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-v4-pro', effort: nextEffort,
+    });
+  } finally {
+    releaseCompaction();
+    releaseDream();
+    holdReads = false;
+    failReads = false;
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await page.unroute('**/api').catch(() => {});
+    await fixture.close();
+  }
+});
+
+
+
