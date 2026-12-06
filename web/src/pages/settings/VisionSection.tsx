@@ -474,12 +474,12 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
-    const start = beginVisionWrite();
+    beginVisionWrite();
     try {
       // 写面只发这一笔要改的行/字段；回执才是写后的正式链，直接并进共享事实。
       // 不拿页面本地那份（可能被晚到的旧读盖过）整表回写。
       const receipt = await updateSettings({ visionModels: rows });
-      applyVisionReceipt(start, mapVisionModels(receipt.visionModels));
+      applyVisionReceipt(mapVisionModels(receipt.visionModels));
       notifyVisionSettings();
       onChanged();
     } catch (error) {

@@ -31,11 +31,6 @@ export interface BackgroundWriteStart {
   appliedSaves: number;
 }
 
-/** 一次看图链写的起点：写开始时这条链已经应用过几次保存结果。 */
-export interface VisionWriteStart {
-  appliedSaves: number;
-}
-
 interface ModelSettingsFacts {
   view: ModelSettingsView | null;
   error: string | null;
@@ -50,13 +45,13 @@ interface ModelSettingsFacts {
    * 但同一项在写开始后已经被后一次保存换掉时（哪怕换回写前的同值），旧回执不写回。
    */
   applyBackgroundReceipt: (start: BackgroundWriteStart, receipt: BackgroundModelsView) => void;
-  /** 发看图写之前记下这条链的保存代数；回执晚到时按它判有没有更晚的保存先落地。 */
-  beginVisionWrite: () => VisionWriteStart;
+  /** 发看图写之前作废在途旧读：写后的回执和正式读才是新底稿。 */
+  beginVisionWrite: () => void;
   /**
    * 看图链的写回执：只把回执里的这条链并进共享事实，不整张覆盖设置。
-   * 写已经发生，先让在途旧读作废；写开始后这条链已被更晚的保存换掉时，旧回执不写回。
+   * 写已经发生，先让在途旧读作废；随后页面照常补一次正式读校对。
    */
-  applyVisionReceipt: (start: VisionWriteStart, receipt: VisionModelRefView[]) => void;
+  applyVisionReceipt: (receipt: VisionModelRefView[]) => void;
 }
 
 function backgroundChoiceKey(
@@ -103,12 +98,7 @@ function invalidate(): void {
  */
 const appliedSaves: Record<BackgroundUse, number> = { compaction: 0, dream: 0 };
 
-/**
- * 看图链已经应用过几次保存结果。整条链（次序、成员、每行的档/上限及其来源）
- * 每变一次 +1；只记次序，不存第二份设置值。
- */
-let appliedVisionSaves = 0;
-
+/** 同一份看图链的比较键：只看读面会显示的字段，不参与排序或存值。 */
 function visionChainKey(rows: VisionModelRefView[] | null | undefined): string {
   return (rows ?? [])
     .map((row) => [
@@ -126,9 +116,6 @@ function noteAppliedView(previous: ModelSettingsView | null, next: ModelSettings
     const after = backgroundChoiceKey(next.backgroundModels?.[use]);
     if (before === null && after === null) continue;
     if (!sameBackgroundChoice(before, after)) appliedSaves[use] += 1;
-  }
-  if (visionChainKey(previous.visionModels) !== visionChainKey(next.visionModels)) {
-    appliedVisionSaves += 1;
   }
 }
 
@@ -200,22 +187,17 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
   beginVisionWrite: () => {
     // 请求马上发出：写前已经在途的读一律作废，晚到的旧值不能交给等读的人。
     invalidate();
-    return { appliedSaves: appliedVisionSaves };
   },
-  applyVisionReceipt: (start, receipt) => {
+  applyVisionReceipt: (receipt) => {
     // 写已经发生：先让在途旧读作废，免得它晚到后把刚写下的链盖回去。
     invalidate();
     requestSeq += 1;
     inflight = null;
     const current = get().view;
     if (!current) return;
-    // 这份回执已经被共享事实应用过（可能来自写后的完整读）：保留读面里更新的来源字段。
+    // 这份回执已经被共享事实应用过（可能来自写后的完整读）：不重复 set。
     if (visionChainKey(current.visionModels) === visionChainKey(receipt)) return;
-    // 写开始后这条链已经应用过更晚的保存：旧回执只作废旧读，不写回。
-    if (appliedVisionSaves !== start.appliedSaves) return;
-    const next: ModelSettingsView = { ...current, visionModels: receipt };
-    noteAppliedView(current, next);
-    set({ view: next, error: null });
+    set({ view: { ...current, visionModels: receipt }, error: null });
   },
 }));
 
