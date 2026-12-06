@@ -44,6 +44,11 @@ function visionRequests(requests: VendorRequest[]): VendorRequest[] {
   );
 }
 
+/** 本机失败时这一发不能有看图请求；下一用例用真出站做负控，证明它真的会红。 */
+function expectNoVisionRequests(requests: VendorRequest[]) {
+  expect(visionRequests(requests).length, '本机失败不能有看图请求').toBe(0);
+}
+
 /** 假厂商：记下方法/URL/到达时间/请求体；Messages 请求回 400，说模型不支持图片。 */
 async function startVisionVendor(): Promise<VisionVendor> {
   const requests: VendorRequest[] = [];
@@ -136,7 +141,7 @@ test('看图：本机临时目录失败回 error，不谎称模型拒图且零�
     await expect(vision).toContainText('测试图临时目录创建失败');
     await expect(vision).not.toContainText('图片请求被模型拒绝');
     // 打开设置页时行头查余额/余量也会打到这个假地址；零断言只数看图这一发。
-    expect(visionRequests(vendor.requests).length, '本机失败不能有看图请求').toBe(0);
+    expectNoVisionRequests(vendor.requests);
   } finally {
     await vendor.close();
     await fixture.close();
@@ -157,6 +162,7 @@ test('看图：厂商真拒图回 text-only，请求确实带图到达厂商', a
     // 负控：真发看图请求时，上一条的零断言必须红；同一个判定要能数到这次出站。
     const sent = visionRequests(vendor.requests);
     expect(sent.length, '真拒图前看图请求必须到达厂商').toBeGreaterThanOrEqual(1);
+    expect(() => expectNoVisionRequests(vendor.requests)).toThrow('本机失败不能有看图请求');
     expect(
       sent.some((request) => JSON.stringify(request.body).includes('"type":"image"')),
       '发到厂商的看图请求里要有图片块：' + JSON.stringify(sent),
