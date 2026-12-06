@@ -430,6 +430,7 @@ impl RootHost {
     }
 
     /// 目录 + 厂商 GET /v1/models 合并；用户填的字段最后覆盖。
+    /// 厂商列表成功时只留这次给的模型（目录独有项不进口，10 篇 10.2）；拉不到时用目录兜底。
     pub async fn available_models(
         &self,
         request: AvailableModelsRequest,
@@ -487,6 +488,9 @@ impl RootHost {
             }
             live_ids = live_models.iter().map(|model| model.id.clone()).collect();
             models = model::catalog::merge_live(&catalog, &provider_id, live_models);
+            // 面板只列厂商这次给的模型（10 篇 10.2）：目录独有、厂商没给的 id 不进口。
+            // 用户显式行在下面单独补，不受这条影响；拉不到厂商列表时仍用目录兜底。
+            models.retain(|model| live_ids.contains(&model.id));
             live = true;
         }
         // 显式模型行不过滤：目录标了下线的也照样列；先补上目录字段，用户字段在下面覆盖。

@@ -725,7 +725,7 @@ async fn 获取成功只存厂商列表且第二次只标新增() {
 }
 
 /// 列表跟厂商 live 顺序走（不按版本重排）；目录标 deprecated 的去掉，目录没有的保留；
-/// 目录里的字段照常合并，目录没有的模型没有标价。
+/// 目录独有、厂商这次没给的不进面板（10 篇 10.2）；目录里的字段照常合并，目录没有的模型没有标价。
 #[tokio::test]
 async fn minimax_列表保留厂商顺序() {
     model::catalog::set_global(model::catalog::snapshot());
@@ -774,8 +774,15 @@ async fn minimax_列表保留厂商顺序() {
         .collect();
     assert_eq!(
         order,
-        vec!["MiniMax-M3.1-Flash", "MiniMax-M2.1-highspeed", "MiniMax-M3"],
-        "厂商顺序原样保留（M2 已下线被去掉），目录独有项排在后"
+        vec!["MiniMax-M3.1-Flash", "MiniMax-M2.1-highspeed"],
+        "厂商顺序原样保留（M2 已下线被去掉），目录独有项不进口"
+    );
+    assert!(
+        !response
+            .models
+            .iter()
+            .any(|row| row.model.id == "MiniMax-M3"),
+        "目录独有、厂商这次没给的 M3 不进面板（10 篇 10.2）"
     );
     assert!(
         find("MiniMax-M3.1-Flash").model.price_input.is_some(),
