@@ -33,6 +33,9 @@ import {
 import {
   adoptQuotaFacts, cachedQuota, loadQuota, quotaIdentity, remountQuotaIdentity, savedQuotaIdentity,
 } from '@/data/quota';
+import {
+  currentQuotaState, quotaAsked, quotaFailed, quotaLoaded, type QuotaState,
+} from '@/data/quotaState';
 import { formatModelTokens } from '@/lib/numbers';
 import { formatLocalDateTime } from '@/lib/time';
 import { BackgroundModelsSection } from './BackgroundModelsSection';
@@ -1522,14 +1525,6 @@ function quotaFacts(conn: ConnectionView): string {
   ]);
 }
 
-interface QuotaState {
-  /** 这份结果属于哪一代身份；和当前代不相等时不显示，免得旧值挂在新配置上。 */
-  identity: number;
-  quota: ConnectionQuotaResponse | null;
-  error: string | null;
-  asking: boolean;
-}
-
 /** 行头这一行只读正式 quota；展开编辑不另存一份、也不另查一次。 */
 function useConnectionQuota(conn: ConnectionView, identity: number) {
   const saved = conn.key.saved;
@@ -1542,18 +1537,12 @@ function useConnectionQuota(conn: ConnectionView, identity: number) {
   const ask = useCallback(async (force: boolean) => {
     if (!saved) return;
     // 只写当前身份的状态：旧身份的迟到回包到这里时，状态已经换代，直接丢掉。
-    setState((previous) => previous.identity === identity
-      ? { ...previous, asking: true, error: null }
-      : previous);
+    setState((previous) => quotaAsked(previous, identity));
     try {
       const quota = await loadQuota(conn.id, identity, { force });
-      setState((previous) => previous.identity === identity
-        ? { identity, quota, error: null, asking: false }
-        : previous);
+      setState((previous) => quotaLoaded(previous, identity, quota));
     } catch (next) {
-      setState((previous) => previous.identity === identity
-        ? { ...previous, error: (next as Error).message, asking: false }
-        : previous);
+      setState((previous) => quotaFailed(previous, identity, (next as Error).message));
     }
   }, [conn.id, identity, saved]);
 
@@ -1572,7 +1561,7 @@ function useConnectionQuota(conn: ConnectionView, identity: number) {
   }, [ask, saved, conn.id, identity]);
 
   // 新身份的结果还没回来时先不显示旧身份的那一份。
-  const current = state.identity === identity ? state : null;
+  const current = currentQuotaState(state, identity);
   return {
     quota: current?.quota ?? null,
     error: current?.error ?? null,
