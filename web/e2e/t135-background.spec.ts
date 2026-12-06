@@ -2312,3 +2312,186 @@ test('继任读失败且有旧视图：保存与读失败分开，依赖写保�
     await fixture.close();
   }
 });
+
+test('设置分节重挂：两节写回执仍在途时控件和测试看图都不放行，正式后读应用后才恢复', async ({ page, request }) => {
+  test.setTimeout(180_000);
+  const fixture = await startKernelFixture();
+  interface VisionRow {
+    connection: string;
+    model: string;
+    effort?: string | null;
+    maxTokens?: number | null;
+  }
+  interface BackgroundWrite {
+    compaction?: { mode?: string; connection?: string; model?: string; effort?: string | null };
+  }
+  // 两笔写（看图、压缩）各自真实发到服务并应用，回执先扣在页面外；页面在
+  // 回执回来之前从「模型与连接」切到「外观」再切回来，让两个分节卸载重挂。
+  // 旧实现重挂后本地 saving/busy 归零，测试看图重新启用并真的发出请求。
+  let releaseWrites = () => {};
+  const writeGate = new Promise<void>((resolve) => { releaseWrites = resolve; });
+  let holdReads = false;
+  const heldReads: { route: Route; response: APIResponse }[] = [];
+  const visionWrites: VisionRow[][] = [];
+  const backgroundWrites: BackgroundWrite[] = [];
+  const visionTests: string[] = [];
+  try {
+    await setupModels(fixture, request);
+    const chain = await apiPost(request, fixture, {
+      method: 'settings-update',
+      visionModels: [
+        { connection: 'deepseek', model: 'deepseek-flash', effort: 'low', maxTokens: 2048 },
+        { connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'high', maxTokens: 3072 },
+      ],
+    });
+    expect(chain.ok(), await chain.text()).toBe(true);
+
+    await page.route('**/api', async (route) => {
+      let body: { method?: string; visionModels?: VisionRow[] } & BackgroundWrite = {};
+      try {
+        body = JSON.parse(route.request().postData() ?? '{}') as typeof body;
+      } catch {
+        body = {};
+      }
+      if (body.method === 'vision-test') {
+        visionTests.push(route.request().postData() ?? '');
+        await route.continue();
+        return;
+      }
+      if (body.method === 'settings-update' && Array.isArray(body.visionModels)) {
+        visionWrites.push(body.visionModels);
+        const response = await route.fetch();
+        await writeGate;
+        await route.fulfill({ response }).catch(() => {});
+        return;
+      }
+      if (body.method === 'background-models-update') {
+        backgroundWrites.push(body);
+        const response = await route.fetch();
+        await writeGate;
+        await route.fulfill({ response }).catch(() => {});
+        return;
+      }
+      if (holdReads && body.method === 'model-settings') {
+        const response = await route.fetch();
+        if (!holdReads) {
+          await route.fulfill({ response }).catch(() => {});
+          return;
+        }
+        heldReads.push({ route, response });
+        return;
+      }
+      await route.continue();
+    });
+
+    await openModelSettings(page, fixture);
+    const nav = page.getByRole('navigation', { name: '设置分组' });
+    const vision = page.locator('[data-settings="vision"]');
+    const first = vision.locator('[data-kind="vision-model"]').first();
+    const effort = first.locator('[data-kind="vision-effort"]');
+    const maxTokens = first.locator('[data-kind="vision-max-tokens"]');
+    const testButton = first.getByRole('button', { name: '测试看图', exact: true });
+    await expect(effort).toHaveValue('low');
+    await expect(maxTokens).toHaveValue('2,048');
+
+    const background = page.locator('[data-settings="background-models"]');
+    const compact = background.locator('[data-settings="background-compact"]');
+    const follow = compact.getByRole('radio').filter({ hasText: '跟着对话' });
+    const pick = compact.getByRole('radio').filter({ hasText: '指定一个' });
+    await expect(follow).toHaveAttribute('aria-checked', 'true');
+
+    // 第一笔：看图写。服务端先应用；回执扣在页面外，控件在途。
+    await effort.selectOption('high');
+    await expect
+      .poll(async () => {
+        const models = (await settingsOf(fixture, request)).visionModels ?? [];
+        return models.map((row) => row.connection + '/' + row.model + ':' + row.effort + '/' + row.maxTokens).join(',');
+      }, { timeout: 20_000 })
+      .toBe('deepseek/deepseek-flash:high/2048,deepseek/deepseek-v4-pro:high/3072');
+    await expect.poll(() => visionWrites.length, { timeout: 20_000 }).toBe(1);
+    await expect(effort).toBeDisabled();
+    await expect(testButton).toBeDisabled();
+
+    // 第二笔：压缩写，另一个独立范围。回执也扣住，两节同时在途。
+    await pick.click();
+    await expect.poll(() => backgroundWrites.length, { timeout: 20_000 }).toBe(1);
+    await expect
+      .poll(async () => (await settingsOf(fixture, request)).backgroundModels?.compaction.mode, {
+        timeout: 20_000,
+      })
+      .toBe('model');
+    await expect(follow).toBeDisabled();
+    await expect(pick).toBeDisabled();
+
+    // 同窗口正常切分组：外观 → 模型与连接。两个分节都卸载重挂。
+    await nav.getByRole('button', { name: '外观' }).click();
+    await expect(page.locator('[data-settings="appearance"]')).toBeVisible();
+    await nav.getByRole('button', { name: '模型与连接' }).click();
+    await expect(vision).toBeVisible();
+    await expect(vision.locator('[data-kind="vision-model"]')).toHaveCount(2);
+
+    const remountedFirst = vision.locator('[data-kind="vision-model"]').first();
+    const remountedEffort = remountedFirst.locator('[data-kind="vision-effort"]');
+    const remountedTest = remountedFirst.getByRole('button', { name: '测试看图', exact: true });
+    const remountedCompact = background.locator('[data-settings="background-compact"]');
+
+    // 红点：旧实现这里看图的档/测试按钮和后台两行都重新启用。
+    await expect(remountedEffort).toBeDisabled();
+    await expect(remountedFirst.locator('[data-kind="vision-max-tokens"]')).toBeDisabled();
+    await expect(remountedTest).toBeDisabled();
+    await expect(remountedFirst.getByRole('button', { name: '移除' })).toBeDisabled();
+    await expect(remountedCompact.getByRole('radio').filter({ hasText: '跟着对话' })).toBeDisabled();
+    await expect(remountedCompact.getByRole('radio').filter({ hasText: '指定一个' })).toBeDisabled();
+
+    // 点/改仍被共享范围扣住的入口：按钮先禁用；即使把 change 送到 handler，
+    // 同范围也不能再发一笔（全场景末尾按请求数核对）。
+    await remountedTest.click({ force: true });
+    await remountedEffort.evaluate((element) => {
+      const select = element as HTMLSelectElement;
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+      setter?.call(select, 'low');
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // 放行两笔回执：各自发起写后正式读；正式读还没应用，仍不放行。
+    holdReads = true;
+    releaseWrites();
+    await expect.poll(() => heldReads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(remountedEffort).toBeDisabled();
+    await expect(remountedTest).toBeDisabled();
+    await expect(remountedCompact.getByRole('radio').filter({ hasText: '指定一个' })).toBeDisabled();
+
+    // 放行正式后读：真正应用后才恢复，恢复成服务里的新值。
+    holdReads = false;
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await expect(remountedEffort).toBeEnabled({ timeout: 20_000 });
+    await expect(remountedTest).toBeEnabled({ timeout: 20_000 });
+    await expect(remountedEffort).toHaveValue('high');
+    await expect(remountedFirst.locator('[data-kind="vision-max-tokens"]')).toHaveValue('2,048');
+    const recoveredCompact = background.locator('[data-settings="background-compact"]');
+    await expect(recoveredCompact.getByRole('radio').filter({ hasText: '指定一个' })).toBeEnabled({
+      timeout: 20_000,
+    });
+    await expect(recoveredCompact.locator('[data-settings="background-model"]')).toHaveValue(
+      'deepseek/deepseek-flash',
+    );
+
+    // 恢复后的测试入口真的能发；整个场景（含重挂后那次 force 点击和 change）
+    // 只能有这两笔写和一次测试请求。
+    await remountedTest.click();
+    await expect(remountedFirst).toHaveAttribute('data-test-state', 'ok', { timeout: 60_000 });
+    expect(visionWrites).toHaveLength(1);
+    expect(backgroundWrites).toHaveLength(1);
+    expect(visionTests).toHaveLength(1);
+  } finally {
+    releaseWrites();
+    holdReads = false;
+    for (const entry of heldReads.splice(0)) {
+      await entry.route.fulfill({ response: entry.response }).catch(() => {});
+    }
+    await page.unroute('**/api').catch(() => {});
+    await fixture.close();
+  }
+});
