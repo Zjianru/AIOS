@@ -25,13 +25,30 @@ interface TaskHeaderFacts {
 
 export const useTaskHeaderStore = create<TaskHeaderFacts>(() => ({ entries: {} }));
 
+/**
+ * 头部投影回包里的正式日志末端。正文读回包晚到、投影先到时，页面用它
+ * 判断旧回包有没有覆盖已经收到的变化；不拿金额的增减当这个判据。
+ */
+const lastSeqByTask = new Map<string, number>();
+/** 只有真正交上来的那份投影 task 才带着 lastSeq；旧/被拒的回包不更新。 */
+const seqOfHeader = new WeakMap<TaskReadHeader, number>();
+
 const cache = createTaskHeaderCache({
-  read: (taskId) => taskReadHeader(taskId).then((response) => response.task),
+  read: (taskId) =>
+    taskReadHeader(taskId).then((response) => {
+      seqOfHeader.set(response.task, response.lastSeq);
+      return response.task;
+    }),
   get: (taskId) => useTaskHeaderStore.getState().entries[taskId],
-  set: (taskId, entry) =>
+  set: (taskId, entry) => {
+    if (entry.header) {
+      const seq = seqOfHeader.get(entry.header);
+      if (seq !== undefined) lastSeqByTask.set(taskId, seq);
+    }
     useTaskHeaderStore.setState((state) => ({
       entries: { ...state.entries, [taskId]: entry },
-    })),
+    }));
+  },
 });
 
 /** 发完整 task-read 前先记一次读开始；回包拿同一张票据交，旧包会被拒。 */
@@ -58,6 +75,11 @@ export function refreshTaskHeader(taskId: string): Promise<TaskReadHeader | null
 
 export function invalidateTaskHeader(taskId: string): void {
   cache.invalidate(taskId);
+}
+
+/** 最近一次已交上来的头部投影所带的正式日志末端；还没读过为 null。 */
+export function currentTaskHeaderSeq(taskId: string): number | null {
+  return lastSeqByTask.get(taskId) ?? null;
 }
 
 /** 订阅计数：只有还挂着的任务才跟着根 WS 重读。 */
@@ -107,8 +129,9 @@ function retain(taskId: string, initialRead: boolean): () => void {
       return;
     }
     retained.delete(taskId);
-    // 卸载后回来的旧读不再算数；下次挂上会重新取。
+    // 卸载后回来的旧读不再算数；下次挂上会重新取，也不拿上一轮的末端当缺口。
     cache.invalidate(taskId);
+    lastSeqByTask.delete(taskId);
     if (retained.size === 0) {
       stopWatching?.();
       stopWatching = null;

@@ -60,6 +60,7 @@ import {
   beginTaskHeaderRead,
   commitTaskHeader,
   currentTaskHeader,
+  currentTaskHeaderSeq,
   useTaskHeader,
 } from '@/data/taskHeaderFacts';
 import type { TaskHeaderReadTicket } from '@/data/taskHeaderCache';
@@ -77,12 +78,6 @@ function settleHeader(
   return commitTaskHeader(ticket, header) ? header : (currentTaskHeader(taskId) ?? header);
 }
 
-/** 头部用量的比较键：会话收尾后用它判断日志里是不是真多了一条带用量的记录。 */
-function usageKeyOf(usage: TaskReadHeader['usage']): string {
-  if (!usage) return 'none';
-  return String(usage.tokens) + ':' + String(usage.costCents ?? 'null') + ':' + String(usage.costUnknown);
-}
-
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
   // 金额和别的页面同一份每任务头部事实。首屏这次挂载不另发窄读：下面那次完整
@@ -92,12 +87,19 @@ export function TaskChatScene() {
   const setTaskTitle = useTaskChromeStore((state) => state.setTaskTitle);
   const rememberTitle = useTaskChromeStore((state) => state.rememberTitle);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
+  /** 连接闭包里的 refreshHeader 可能是挂载那一帧的：补读判据读 ref，不读旧 phase。 */
+  const phaseRef = useRef<'loading' | 'ready' | 'error'>('loading');
+  useEffect(() => {
+    phaseRef.current = phase;
+  }, [phase]);
   const [task, setTask] = useState<TaskReadHeader | null>(null);
   /**
    * 当前页头事实的最新一份。帧处理器在 effect 闭包里看不到最后渲染的 state：
    * 守卫门 id（交付记录跟着门判定重读）和「连上时有没有在跑」都从这里取。
    */
   const taskRef = useRef<TaskReadHeader | null>(null);
+  /** 最新一份头部事实（投影或完整读）：补读判据看它，不等 setTask 后的 effect。 */
+  const latestHeaderRef = useRef<TaskReadHeader | null>(null);
   useEffect(() => {
     taskRef.current = task;
   }, [task]);
@@ -166,10 +168,23 @@ export function TaskChatScene() {
   const liveTurnRef = useRef<number | null>(null);
   const streamTextRef = useRef('');
   const followBottomRef = useRef(true);
-  /** 页面完整读已经落地的用量；共享投影的用量比它新，说明会话日志多了内容。 */
-  const settledUsageRef = useRef<{ taskId: string; key: string } | null>(null);
-  /** 正在为某个用量补缺口读，同一份缺口不重复发。 */
-  const gapReadRef = useRef<string | null>(null);
+  /**
+   * 页面正文（事件、账本、统计）已经按正式读对到的日志末端。
+   * 和 lastSeqRef 分开：live 帧能让事件先到，但统计/账本还没读到那一段。
+   */
+  const bodySeqRef = useRef(0);
+  /** 已经收到、正文还没读到的末端；在途旧包结束后补一次正式读。 */
+  const pendingFillRef = useRef<number | null>(null);
+  /** 已经为哪个末端发过补读：同一目标不重复发，不轮询。 */
+  const fillTargetRef = useRef<number | null>(null);
+  /** 页面上一次应用过的 accepted 事实：false→true 说明账本已关，要换一份正式读。 */
+  const acceptedAppliedRef = useRef(false);
+  /** 投影已经看到 accepted：同 id 通知里它意味着账本从在用转历史。 */
+  const acceptedProjectedRef = useRef(false);
+  /** 已经为这次 accepted 变化发过正式读，等回包/旧回包落地。 */
+  const acceptedRequestedRef = useRef(false);
+  /** 旧回包没带 accepted 时允许一次收尾补读，不反复查。 */
+  const acceptedRetryRef = useRef(0);
   /** 在途的 refreshHeader 数：缺口读不和已经在跑的完整读抢。 */
   const fullReadInFlightRef = useRef(0);
   /** 报告收尾窗口的那次缺口读还在等：这一段归它，投影那边先不抢。 */
@@ -179,6 +194,10 @@ export function TaskChatScene() {
   // 事件、账本、统计仍归页面自己的完整读（会话缺口、恢复、翻页时才发）。
   useEffect(() => {
     if (!sharedHeader) return;
+    latestHeaderRef.current = sharedHeader;
+    // 外部接受结果会关掉全部在用叙述条；它不写会话日志，金额也不变，但账本确实变了。
+    // accepted 是原回包里的正式事实：false→true 时用一次正式读换账本，别拿历史页或金额代签。
+    acceptedProjectedRef.current = sharedHeader.accepted;
     setTask((current) => {
       if (!current || current.id !== sharedHeader.id) return current;
       // running 是读那一刻的「宿主正在跑」，不是终态事实：同一条变化的投影可能比
@@ -207,17 +226,8 @@ export function TaskChatScene() {
         progress: sharedHeader.progress,
       };
     });
-    // 会话已收尾（没有 live 帧）时，头部用量变了 = 日志里多了一条带用量的记录
-    // （报告收尾、结束总结、压缩都是这样）。这是真会话缺口：补一次完整读把事件、
-    // 账本和统计带回来；只是状态/归属变化（用量没动）不读，金额继续走共享投影。
-    if (phase !== 'ready' || sharedHeader.reportedAt == null || sharedHeader.running) return;
-    if (tailWatchRef.current || fullReadInFlightRef.current > 0) return;
-    const key = usageKeyOf(sharedHeader.usage);
-    const settled = settledUsageRef.current;
-    if (!settled || settled.taskId !== taskId || settled.key === key) return;
-    if (gapReadRef.current === key) return;
-    gapReadRef.current = key;
-    void refreshHeader();
+    if (phase !== 'ready') return;
+    requestSettledRead();
   }, [sharedHeader, phase, taskId]);
 
   useEffect(() => {
@@ -254,8 +264,14 @@ export function TaskChatScene() {
     lastSeqRef.current = 0;
     liveTurnRef.current = null;
     streamTextRef.current = '';
-    settledUsageRef.current = null;
-    gapReadRef.current = null;
+    latestHeaderRef.current = null;
+    bodySeqRef.current = 0;
+    pendingFillRef.current = null;
+    fillTargetRef.current = null;
+    acceptedAppliedRef.current = false;
+    acceptedProjectedRef.current = false;
+    acceptedRequestedRef.current = false;
+    acceptedRetryRef.current = 0;
     tailWatchRef.current = false;
     const previous = socketRef.current;
     socketRef.current = null;
@@ -437,9 +453,13 @@ export function TaskChatScene() {
         if (disposed) return;
         const header = settleHeader(taskId, headerRead, response.task);
         if (token !== requestToken.current) return;
-        settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
         // 连接紧跟着这次读：连上时页头事实以这一份为准（帧处理器从这里判断）。
         taskRef.current = header;
+        latestHeaderRef.current = header;
+        // 这次首屏读实际带回来的正文末端和 accepted；投影若比它新，下面 effect 补一次。
+        bodySeqRef.current = response.lastSeq;
+        acceptedAppliedRef.current = response.task.accepted;
+        acceptedProjectedRef.current = header.accepted;
         setTask(header);
         setLedger(response.ledger);
         setTaskTitle(header.title);
@@ -460,6 +480,8 @@ export function TaskChatScene() {
         liveTurnRef.current = running;
         setPhase('ready');
         connect();
+        // 首屏读在途时投影先到：这里不拿旧 events/stats 当已补，交给 phase 变化的 effect
+        // 按正式 lastSeq 补一次正文（账本同理）。
         // 任务已交报告但会话可能还在收尾：等这个任务的 task-changed 补读尾巴（会话缺口），
         // 不再按 [600,1600,3200] 固定补拉；这一窗里保留一次 10 秒兜底。
         // 首屏最后一条已经是 turn/end 时尾巴是齐的，不为一个「可能」再读一次。
@@ -577,8 +599,11 @@ export function TaskChatScene() {
       const response = await taskRead(taskId);
       const header = settleHeader(taskId, headerRead, response.task);
       if (token !== requestToken.current) return;
-      settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
       taskRef.current = header;
+      latestHeaderRef.current = header;
+      bodySeqRef.current = response.lastSeq;
+      acceptedAppliedRef.current = response.task.accepted;
+      acceptedProjectedRef.current = header.accepted;
       setTask(header);
       setLedger(response.ledger);
       const fresh = response.events.filter((event) => event.seq > lastSeqRef.current);
@@ -586,6 +611,7 @@ export function TaskChatScene() {
         lastSeqRef.current = fresh[fresh.length - 1].seq;
         setEvents((current) => current.concat(fresh));
       }
+      requestSettledRead();
       if (!header.running) {
         await new Promise<void>((resolve) => {
           let timer: number | null = null;
@@ -767,22 +793,59 @@ export function TaskChatScene() {
   }, [openRewind, task?.running, turnRunning]);
 
   /**
+   * 会话收尾后，投影已经看到变更、但页面正文（事件/账本/统计）还没对到那个末端：
+   * 用原 task-read 补一次。判据是回包自己的 lastSeq 和 accepted，不拿金额增减当差距；
+   * 同一目标只发一次，不设轮询。
+   */
+  function requestSettledRead() {
+    if (phaseRef.current !== 'ready' || !taskId) return;
+    if (tailWatchRef.current || fullReadInFlightRef.current > 0) return;
+    const current = latestHeaderRef.current;
+    // 还没收尾/还在跑：live 帧会继续送，别用一次正式读抢；收尾后由 effect/回包再触发。
+    if (!current || current.id !== taskId || current.reportedAt == null || current.running) return;
+    const projected = currentTaskHeaderSeq(taskId) ?? 0;
+    // live 帧可能先把事件带到更后面；统计/账本仍要一次正式读才能对上，所以取三者的最大末端。
+    const target = Math.max(projected, lastSeqRef.current, pendingFillRef.current ?? 0);
+    const needBody = target > bodySeqRef.current;
+    const needLedger =
+      acceptedProjectedRef.current && !acceptedAppliedRef.current && !acceptedRequestedRef.current;
+    const bodyBlocked = needBody && fillTargetRef.current === target;
+    if (!needLedger && (!needBody || bodyBlocked)) return;
+    if (needBody && !bodyBlocked) {
+      fillTargetRef.current = target;
+      pendingFillRef.current = target;
+    }
+    if (needLedger) acceptedRequestedRef.current = true;
+    void refreshHeader();
+  }
+
+  /**
    * 刷新页头事实：running/stopped/interrupted/reportedAt 一律以任务库为准，页面不自己猜。
    * 断线重连可能连拉几次，只认最新一次的回包（旧回包不把新状态盖回去）。
+   *
+   * 旧末页在途时，回包自带的 lastSeq 可能比已经收到的投影/ live 末端旧：这份 events/stats
+   * 不能当「正文已补」签字，也不能拿它把统计盖回写前；正文留缺口，等在途结束后按正式末端补一次。
    */
   async function refreshHeader() {
     const seq = ++headerRequest.current;
     fullReadInFlightRef.current += 1;
     const headerRead = beginTaskHeaderRead(taskId);
+    const knownAtStart = Math.max(lastSeqRef.current, currentTaskHeaderSeq(taskId) ?? 0);
     try {
       const response = await taskRead(taskId);
       // 共享事实先按同任务代际裁决，再看页面自己的新旧：旧完整包不能盖掉新投影。
       const header = settleHeader(taskId, headerRead, response.task);
-      // 这一份完整读带回来的用量就是页面已经拿到的最新事实，缺口读不再重复发。
-      settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
       if (seq !== headerRequest.current) return;
+      const projectedNow = currentTaskHeaderSeq(taskId) ?? 0;
+      const knownAtEnd = Math.max(knownAtStart, projectedNow);
+      // 回包快照比已经收到的正式末端旧：正文这半份不算数。
+      const staleBody = response.lastSeq < knownAtEnd;
+      const acceptedHere = response.task.accepted;
       taskRef.current = header;
-      setLedger(response.ledger);
+      latestHeaderRef.current = header;
+      // 接受关账本不写会话日志、也不改金额；回包自己已经看到 accepted 时就应用它的账本，
+      // 不因为正文末端旧而把这条账本事实一起丢掉。
+      if (!staleBody || acceptedHere) setLedger(response.ledger);
       // 重拉不只是页头：断线/关会话后晚落盘的尾巴（最后一句话、turn/end）也在这份里，
       // 按 seq 把缺口并回事件流（和 WS follow 的补齐幂等，重复的自然丢掉）。
       const fresh = response.events.filter((event) => event.seq > lastSeqRef.current);
@@ -814,12 +877,37 @@ export function TaskChatScene() {
             }
           : header,
       );
-      // 统计也以服务端为准（task-read 每次都带当前 Attempt 的 stats）。
-      setAttemptStats(response.stats ?? null);
+      if (!staleBody) {
+        // 统计也以服务端为准（task-read 每次都带当前 Attempt 的 stats）。
+        setAttemptStats(response.stats ?? null);
+        bodySeqRef.current = Math.max(bodySeqRef.current, response.lastSeq);
+        const pending = pendingFillRef.current;
+        if (pending !== null && response.lastSeq >= pending) {
+          pendingFillRef.current = null;
+          fillTargetRef.current = null;
+        }
+      } else {
+        // 先记住这个末端；在途的旧包结束后由 finally 补一次，不丢已经收到的变化。
+        pendingFillRef.current = Math.max(pendingFillRef.current ?? 0, knownAtEnd);
+      }
+      if (acceptedHere) {
+        acceptedAppliedRef.current = true;
+        acceptedRequestedRef.current = false;
+        acceptedRetryRef.current = 0;
+      } else if (acceptedProjectedRef.current && !acceptedAppliedRef.current) {
+        // 这次读开始时接受还没落库：允许一次收尾重读；第二次还旧就等下一次通知，不轮询。
+        if (acceptedRetryRef.current < 1) {
+          acceptedRetryRef.current += 1;
+          acceptedRequestedRef.current = false;
+        } else {
+          acceptedRequestedRef.current = true;
+        }
+      }
     } catch {
       // 服务没回来/读失败：保持现状（不清空、不覆盖成错误状态），等重连再拉。
     } finally {
       fullReadInFlightRef.current -= 1;
+      requestSettledRead();
     }
   }
 
@@ -918,9 +1006,13 @@ export function TaskChatScene() {
     try {
       const headerRead = beginTaskHeaderRead(taskId);
       const response = await taskRead(taskId, oldestSeq);
-      const header = settleHeader(taskId, headerRead, response.task);
-      settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
+      // 历史页只补正文前半段；它不替统计/账本签字，也不拿金额当「已补」。
+      // 但回包自带正式 lastSeq：如果它比页面正文事实更后，说明确实有尾巴没读到。
+      settleHeader(taskId, headerRead, response.task);
       if (token !== requestToken.current) return;
+      if (response.lastSeq > bodySeqRef.current) {
+        pendingFillRef.current = Math.max(pendingFillRef.current ?? 0, response.lastSeq);
+      }
       if (response.events.length === 0) {
         setHasOlder(false);
         return;
@@ -936,6 +1028,7 @@ export function TaskChatScene() {
       if (token === requestToken.current) {
         loadingOlderRef.current = false;
         setLoadingOlder(false);
+        requestSettledRead();
       }
     }
   }
