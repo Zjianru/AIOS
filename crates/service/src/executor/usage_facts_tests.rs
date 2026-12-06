@@ -84,6 +84,23 @@ fn summary(compaction_id: &str, usage: Option<Usage>) -> session::EventKind {
     }
 }
 
+fn compaction_start(compaction_id: &str) -> session::EventKind {
+    session::EventKind::CompactionStart {
+        compaction_id: compaction_id.to_owned(),
+        source_command_id: None,
+        turn: None,
+    }
+}
+
+fn compaction_end(compaction_id: &str) -> session::EventKind {
+    session::EventKind::CompactionEnd {
+        compaction_id: compaction_id.to_owned(),
+        source_command_id: None,
+        turn: None,
+        error: None,
+    }
+}
+
 fn usage() -> Usage {
     Usage {
         input_tokens: Some(10),
@@ -95,6 +112,7 @@ fn usage() -> Usage {
 }
 
 /// 带用量的摘要落盘才叫醒；没有用量的（失败/没写）不动已显示的价格。
+/// 用量要落在同一 compaction_id 的 start/end 之间，别的压缩的用量不算。
 #[test]
 fn only_a_persisted_summary_with_usage_wakes_the_task() {
     let (directory, runtime) = runtime();
@@ -105,34 +123,37 @@ fn only_a_persisted_summary_with_usage_wakes_the_task() {
     let mut session = SessionStore::create(directory.path(), directory.path()).expect("建会话");
     let session_id = session.id().clone();
     session
-        .append(&[summary("compaction-ok", Some(usage()))])
-        .expect("写摘要");
+        .append(&[
+            compaction_start("compaction-no-usage"),
+            summary("compaction-no-usage", None),
+            compaction_end("compaction-no-usage"),
+        ])
+        .expect("写无用量摘要");
     let mut changed = runtime.subscribe_task_changed();
 
-    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-ok");
-    assert_eq!(
-        changed.try_recv().expect("摘要有用量，要叫醒"),
-        task.id.as_str()
-    );
-
-    session
-        .append(&[summary("compaction-failed", None)])
-        .expect("写失败摘要");
-    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-failed");
+    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-no-usage");
     assert!(
         changed.try_recv().is_err(),
         "没有用量的摘要不改已显示的价格"
     );
 
-    let last = session.events().last().expect("日志有事件").seq;
-    runtime.notify_usage_since(&task.id, &session_id, 0);
-    assert_eq!(
-        changed.try_recv().expect("since 之前有用量摘要"),
-        task.id.as_str()
-    );
-    runtime.notify_usage_since(&task.id, &session_id, last);
+    session
+        .append(&[
+            compaction_start("compaction-ok"),
+            summary("compaction-ok", Some(usage())),
+            compaction_end("compaction-ok"),
+        ])
+        .expect("写摘要");
+
+    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-no-usage");
     assert!(
         changed.try_recv().is_err(),
-        "since 之后没有新用量摘要就不叫醒"
+        "另一次压缩的用量不能算到这次头上"
+    );
+
+    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-ok");
+    assert_eq!(
+        changed.try_recv().expect("摘要有用量，要叫醒"),
+        task.id.as_str()
     );
 }

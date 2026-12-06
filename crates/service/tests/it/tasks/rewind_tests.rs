@@ -405,7 +405,11 @@ fn assert_summary_logged_for_task(fixture: &Fixture, task: &Task) {
         .expect("compaction/summary");
     assert_eq!(provider, "deepseek");
     assert_eq!(summary_model, task.model.model);
-    assert_eq!(connection, None, "跟对话的摘要不另记连接");
+    assert_eq!(
+        connection.as_deref(),
+        Some(task.model.connection.as_str()),
+        "摘要记任务冻结的连接"
+    );
     assert!(
         events.iter().any(|event| matches!(
             &event.kind,
