@@ -316,6 +316,13 @@ struct RunningThin {
     retained: bool,
 }
 
+/// 这次准备是去调模型，还是只把原会话接回来退文件。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareMode {
+    NeedsModel,
+    RecoveryOnly,
+}
+
 /// 起跑前解析好的执行装配（角色、工具、模型）；缺项在 prepare 里就拒绝开跑。
 pub(crate) struct PreparedAttempt {
     model: model::DeepSeekConfig,
@@ -3556,7 +3563,7 @@ impl TaskRuntime {
                 )));
             }
         };
-        let prepared = match self.prepare(task, None) {
+        let prepared = match self.prepare(task, None, PrepareMode::NeedsModel) {
             Ok(prepared) => prepared,
             Err(missing) => {
                 // 这次接续的 Attempt 已经落了：缺项写在它上面再收尾，不另开一条。
@@ -3991,7 +3998,7 @@ impl TaskRuntime {
                 self.finish_or_fail(&claim, Ok(()));
                 return false;
             };
-            let prepared = match self.prepare(&task, None) {
+            let prepared = match self.prepare(&task, None, PrepareMode::NeedsModel) {
                 Ok(prepared) => prepared,
                 Err(missing) => {
                     self.record_missing(&task, missing);
@@ -4059,7 +4066,7 @@ impl TaskRuntime {
             // 席位留到核验会话结束（报告/轮次结束释放）；检查跑完但开不出会话时由 runner 释放。
             return true;
         }
-        let prepared = match self.prepare(&task, None) {
+        let prepared = match self.prepare(&task, None, PrepareMode::NeedsModel) {
             Ok(prepared) => prepared,
             Err(missing) => {
                 self.record_missing(&task, missing);
@@ -4395,11 +4402,13 @@ impl TaskRuntime {
     /// 起跑前的任务包检查：解析这次接手的角色用版、收紧工具、算出模型；缺项时返回缺的每一项。
     ///
     /// 新 Attempt 传 None：按当前有效版本（或用户固定选版）解析；同一个 Attempt 的
-    /// 后续调用传它的 Attempt：只按记下的那一版，不再看当前版（D26）。
+    /// 后续调用传它的 Attempt：只按记下的那一版，不再看当前版（D26）。`_mode` 区分
+    /// 要调模型的动作和不调模型的恢复：恢复只读会话日志和文件快照。
     fn prepare(
         &self,
         task: &Task,
         attempt: Option<&Attempt>,
+        _mode: PrepareMode,
     ) -> Result<PreparedAttempt, Vec<MissingItem>> {
         // 默认角色的 skill、规则和账本（写「无」）是编进本 crate 的常量：缺了是产品装配
         // 错误，不是任务事实，这里不拿常量自证。下面查的是任务本身和凭证的事实。
@@ -4990,7 +4999,12 @@ impl TaskRuntime {
         } else {
             (None, 0)
         };
-        let host = self.open_rewind_host(&task, &attempt).await?;
+        let mode = if summarize {
+            PrepareMode::NeedsModel
+        } else {
+            PrepareMode::RecoveryOnly
+        };
+        let host = self.open_rewind_host(&task, &attempt, mode).await?;
         // 这个宿主只用来恢复/总结，不走 turn；两种总结都是摘要请求，和普通请求共用
         // 发送路径，要读本轮解析。开好就按任务连接/模型冻结一份（模型和档仍是任务
         // 冻结的选择，不恢复按目录猜），请求、运维日志和回执才用同一份。
@@ -5025,11 +5039,12 @@ impl TaskRuntime {
     }
 
     /// 用已完成 Attempt 的会话开一个只用来恢复的宿主：走 open_thin 的原会话接回路径，
-    /// 不建 Attempt，也不进在跑表。
+    /// 不建 Attempt，也不进在跑表。`mode` 跟着动作走。
     async fn open_rewind_host(
         self: &Arc<Self>,
         task: &Task,
         attempt: &Attempt,
+        mode: PrepareMode,
     ) -> Result<Arc<ServiceHost>, ServiceError> {
         let conversation = attempt
             .conversation
@@ -5057,7 +5072,7 @@ impl TaskRuntime {
                 _ => break,
             }
         }
-        let prepared = self.prepare(task, Some(attempt)).map_err(|missing| {
+        let prepared = self.prepare(task, Some(attempt), mode).map_err(|missing| {
             let detail = missing
                 .iter()
                 .map(|item| item.as_str().to_owned())
