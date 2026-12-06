@@ -1,4 +1,6 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import {
+  test, expect, type APIRequestContext, type APIResponse, type Page, type Route, type WebSocketRoute,
+} from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
@@ -934,6 +936,207 @@ test('看图：默认 low/1024，填 1024 仍算缺省，不思考不带档', as
 
     // 读面缺该模型取值时的空状态反例在 web/seam/t135-frontend-seams.spec.ts（前端接缝）。
   } finally {
+    await fixture.close();
+  }
+});
+
+test('看图：写前旧读晚到，下一笔改上限不把旧档写回去', async ({ page, request }) => {
+  test.setTimeout(180_000);
+  const fixture = await startKernelFixture();
+  interface VisionRow {
+    connection: string;
+    model: string;
+    effort?: string | null;
+    maxTokens?: number | null;
+    effortSource?: string | null;
+    maxTokensSource?: string | null;
+  }
+  /** 扣住页面的 model-settings 读；由测试按顺序放行。 */
+  let holdReads = false;
+  let holdFirstVisionWrite = true;
+  const heldReads: { route: Route; response: APIResponse }[] = [];
+  /** 扣住真实的 settings/changed：模拟回声迟到，不让它替写回执兜底。 */
+  const queuedEvents: string[] = [];
+  /** 页面真正发出的看图写，以及每笔写的正式回执。 */
+  const visionWrites: VisionRow[][] = [];
+  const visionReceipts: VisionRow[][] = [];
+  let pageSocket: WebSocketRoute | null = null;
+  try {
+    await setupModels(fixture, request);
+    // 两条看图行：第一行 low/2048，第二行 high/3072；行序和这些值后面都不能被别的行/字段改掉。
+    const chain = await apiPost(request, fixture, {
+      method: 'settings-update',
+      visionModels: [
+        { connection: 'deepseek', model: 'deepseek-flash', effort: 'low', maxTokens: 2048 },
+        { connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'high', maxTokens: 3072 },
+      ],
+    });
+    expect(chain.ok(), await chain.text()).toBe(true);
+
+    await page.routeWebSocket(/\/ws\?/, (ws) => {
+      pageSocket = ws;
+      const server = ws.connectToServer();
+      ws.onMessage((message) => server.send(message));
+      server.onMessage((message) => {
+        const text = typeof message === 'string' ? message : message.toString();
+        let frame: { type?: string; event?: { type?: string } } | null = null;
+        try {
+          frame = JSON.parse(text) as typeof frame;
+        } catch {
+          frame = null;
+        }
+        if (frame?.type === 'event' && frame?.event?.type === 'settings/changed') {
+          queuedEvents.push(text);
+          return;
+        }
+        ws.send(message);
+      });
+    });
+    await page.route('**/api', async (route) => {
+      let body: { method?: string; visionModels?: VisionRow[] } = {};
+      try {
+        body = JSON.parse(route.request().postData() ?? '{}') as typeof body;
+      } catch {
+        body = {};
+      }
+      if (body.method === 'model-settings' && holdReads) {
+        const response = await route.fetch();
+        heldReads.push({ route, response });
+        return;
+      }
+      if (body.method === 'settings-update' && Array.isArray(body.visionModels)) {
+        visionWrites.push(body.visionModels);
+        // 回执是写后的正式读面：先原样收下，再决定放不放它回页面。
+        const response = await route.fetch();
+        const text = await response.text();
+        const parsed = JSON.parse(text) as { visionModels?: VisionRow[] };
+        visionReceipts.push(parsed.visionModels ?? []);
+        if (holdFirstVisionWrite) {
+          holdFirstVisionWrite = false;
+          // 先让写前旧读真正应用到页面，再放这笔写的回执：旧读不能成为下一笔的底稿。
+          for (const item of heldReads.splice(0)) {
+            await item.route.fulfill({ response: item.response }).catch(() => {});
+          }
+          await page.evaluate(
+            () => new Promise<void>((resolve) => {
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+            }),
+          );
+        }
+        await route.fulfill({ response, body: text });
+        return;
+      }
+      await route.continue();
+    });
+
+    await installReadObserver(page);
+    await openModelSettings(page, fixture);
+    const rows = page.locator('[data-settings="vision"] [data-kind="vision-model"]');
+    await expect(rows).toHaveCount(2);
+    const first = rows.nth(0);
+    const second = rows.nth(1);
+    const effort = first.locator('[data-kind="vision-effort"]');
+    const maxTokens = first.locator('[data-kind="vision-max-tokens"]');
+    await expect(effort).toHaveValue('low');
+    await expect(maxTokens).toHaveValue('2,048');
+    await expect(second.locator('[data-kind="vision-effort"]')).toHaveValue('high');
+    await expect(second.locator('[data-kind="vision-max-tokens"]')).toHaveValue('3,072');
+
+    // 另一个页面写（截桌面开关）会触发一次正常读；扣住它，就是改档前的在途旧读。
+    // 先确认没有别的读在途，免得 refresh 复用旧 Promise、这次读根本没发出去。
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 10_000 })
+      .toBe(0);
+    holdReads = true;
+    await page.locator('[data-kind="screen-toggle"]').click();
+    await expect.poll(() => heldReads.length, { timeout: 10_000 }).toBeGreaterThan(0);
+
+    // 第一笔写：只改第一行的档。服务端先应用；回执等旧读放行后才回页面。
+    await effort.selectOption('high');
+    await expect
+      .poll(async () => {
+        const models = (await settingsOf(fixture, request)).visionModels ?? [];
+        return models.map((row) => row.connection + '/' + row.model + ':' + row.effort + '/' + row.maxTokens).join(',');
+      }, { timeout: 20_000 })
+      .toBe('deepseek/deepseek-flash:high/2048,deepseek/deepseek-v4-pro:high/3072');
+    await expect(effort).toBeEnabled({ timeout: 20_000 });
+
+    // 第二笔写：只改第一行的上限。这一笔不得带 effort，尤其不能带写前的旧档 low。
+    await maxTokens.fill('4096');
+    await maxTokens.blur();
+    await expect.poll(() => visionWrites.length, { timeout: 20_000 }).toBe(2);
+    expect(visionWrites[1]?.[0]).toMatchObject({
+      connection: 'deepseek', model: 'deepseek-flash', maxTokens: 4096,
+    });
+    expect(visionWrites[1]?.[0]?.effort ?? null).toBeNull();
+    expect(visionWrites[1]?.[1]).toMatchObject({ connection: 'deepseek', model: 'deepseek-v4-pro' });
+    expect(visionWrites[1]?.[1]?.effort ?? null).toBeNull();
+    expect(visionWrites[1]?.[1]?.maxTokens ?? null).toBeNull();
+    await expect.poll(() => visionReceipts.length, { timeout: 20_000 }).toBe(2);
+    expect(visionReceipts[1]?.map((row) => row.model)).toEqual(['deepseek-flash', 'deepseek-v4-pro']);
+    expect(visionReceipts[1]?.[0]).toMatchObject({
+      connection: 'deepseek', model: 'deepseek-flash', effort: 'high', maxTokens: 4096,
+      effortSource: 'user', maxTokensSource: 'user',
+    });
+    expect(visionReceipts[1]?.[1]).toMatchObject({
+      connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'high', maxTokens: 3072,
+      effortSource: 'user', maxTokensSource: 'user',
+    });
+    // 正式读单独核一次：和回执同一行序、同一组值。
+    await expect
+      .poll(async () => {
+        const models = (await settingsOf(fixture, request)).visionModels ?? [];
+        return models.map((row) => row.connection + '/' + row.model + ':' + row.effort + '/' + row.maxTokens).join(',');
+      }, { timeout: 20_000 })
+      .toBe('deepseek/deepseek-flash:high/4096,deepseek/deepseek-v4-pro:high/3072');
+
+    // 第一笔写和正式回执：只带第一行的 effort；另一行、行序、同一行没改的上限都还在。
+    await expect.poll(() => visionWrites.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(1);
+    expect(visionWrites[0]?.[0]).toMatchObject({
+      connection: 'deepseek', model: 'deepseek-flash', effort: 'high',
+    });
+    expect(visionWrites[0]?.[0]?.maxTokens ?? null).toBeNull();
+    expect(visionWrites[0]?.[1]).toMatchObject({ connection: 'deepseek', model: 'deepseek-v4-pro' });
+    expect(visionWrites[0]?.[1]?.effort ?? null).toBeNull();
+    expect(visionWrites[0]?.[1]?.maxTokens ?? null).toBeNull();
+    await expect.poll(() => visionReceipts.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(1);
+    expect(visionReceipts[0]?.map((row) => row.model)).toEqual(['deepseek-flash', 'deepseek-v4-pro']);
+    expect(visionReceipts[0]?.[0]).toMatchObject({
+      connection: 'deepseek', model: 'deepseek-flash', effort: 'high', maxTokens: 2048,
+      effortSource: 'user', maxTokensSource: 'user',
+    });
+    expect(visionReceipts[0]?.[1]).toMatchObject({
+      connection: 'deepseek', model: 'deepseek-v4-pro', effort: 'high', maxTokens: 3072,
+      effortSource: 'user', maxTokensSource: 'user',
+    });
+
+    // 放掉扣住的旧读与迟到回声：晚到的写前旧读不能把页面/共享事实拉回写前。
+    holdReads = false;
+    for (const item of heldReads.splice(0)) {
+      await item.route.fulfill({ response: item.response }).catch(() => {});
+    }
+    for (const text of queuedEvents.splice(0)) pageSocket?.send(text);
+
+    await expect(effort).toHaveValue('high');
+    await expect(maxTokens).toHaveValue('4,096');
+    await expect(first.locator('[data-kind="vision-source"]')).toHaveText(['你改的', '你改的']);
+    await expect(second.locator('[data-kind="vision-effort"]')).toHaveValue('high');
+    await expect(second.locator('[data-kind="vision-max-tokens"]')).toHaveValue('3,072');
+    await expect(second.locator('[data-kind="vision-source"]')).toHaveText(['你改的', '你改的']);
+
+    // 真看图测试按页面/正式读的同一份链发请求（第一行先用）。
+    await first.getByRole('button', { name: '测试看图', exact: true }).click();
+    await expect(first).toHaveAttribute('data-test-state', 'ok', { timeout: 60_000 });
+    const visionRequest = await fixture.lastRequest();
+    expect(visionRequest?.max_tokens).toBe(4096);
+    expect(visionRequest?.thinking).toMatchObject({ type: 'enabled' });
+    expect(visionRequest?.output_config).toMatchObject({ effort: 'high' });
+  } finally {
+    holdReads = false;
+    for (const item of heldReads.splice(0)) {
+      await item.route.fulfill({ response: item.response }).catch(() => {});
+    }
+    await page.unroute('**/api').catch(() => {});
     await fixture.close();
   }
 });

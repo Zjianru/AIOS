@@ -8,7 +8,9 @@
 import { useEffect } from 'react';
 import { create } from 'zustand';
 import { getModelSettings } from '@/data/keyring';
-import type { ConnectionView, ModelSettingsView, ResolvedModelView } from '@/data/keyring';
+import type {
+  ConnectionView, ModelSettingsView, ResolvedModelView, VisionModelRefView,
+} from '@/data/keyring';
 import type { BackgroundChoiceView } from '@/data/generated/BackgroundChoiceView';
 import type { BackgroundModelsView } from '@/data/generated/BackgroundModelsView';
 import { matchDisabled } from '@/data/disabled';
@@ -43,6 +45,13 @@ interface ModelSettingsFacts {
    * 但同一项在写开始后已经被后一次保存换掉时（哪怕换回写前的同值），旧回执不写回。
    */
   applyBackgroundReceipt: (start: BackgroundWriteStart, receipt: BackgroundModelsView) => void;
+  /** 发看图写之前作废在途旧读：写后的回执和正式读才是新底稿。 */
+  beginVisionWrite: () => void;
+  /**
+   * 看图链的写回执：只把回执里的这条链并进共享事实，不整张覆盖设置。
+   * 写已经发生，先让在途旧读作废；随后页面照常补一次正式读校对。
+   */
+  applyVisionReceipt: (receipt: VisionModelRefView[]) => void;
 }
 
 function backgroundChoiceKey(
@@ -89,7 +98,17 @@ function invalidate(): void {
  */
 const appliedSaves: Record<BackgroundUse, number> = { compaction: 0, dream: 0 };
 
-/** 共享事实换了一份读面：这一项的值变了才算有一次保存落地。 */
+/** 同一份看图链的比较键：只看读面会显示的字段，不参与排序或存值。 */
+function visionChainKey(rows: VisionModelRefView[] | null | undefined): string {
+  return (rows ?? [])
+    .map((row) => [
+      row.connection, row.model, row.effort ?? '', row.maxTokens ?? 0,
+      row.effortSource ?? '', row.maxTokensSource ?? '',
+    ].join('\u0000'))
+    .join('\u0001');
+}
+
+/** 共享事实换了一份读面：某一项的值变了才算有一次保存落地。 */
 function noteAppliedView(previous: ModelSettingsView | null, next: ModelSettingsView): void {
   if (!previous) return;
   for (const use of ['compaction', 'dream'] as const) {
@@ -164,6 +183,21 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
     const next: ModelSettingsView = { ...current, backgroundModels };
     noteAppliedView(current, next);
     set({ view: next, error: null });
+  },
+  beginVisionWrite: () => {
+    // 请求马上发出：写前已经在途的读一律作废，晚到的旧值不能交给等读的人。
+    invalidate();
+  },
+  applyVisionReceipt: (receipt) => {
+    // 写已经发生：先让在途旧读作废，免得它晚到后把刚写下的链盖回去。
+    invalidate();
+    requestSeq += 1;
+    inflight = null;
+    const current = get().view;
+    if (!current) return;
+    // 这份回执已经被共享事实应用过（可能来自写后的完整读）：不重复 set。
+    if (visionChainKey(current.visionModels) === visionChainKey(receipt)) return;
+    set({ view: { ...current, visionModels: receipt }, error: null });
   },
 }));
 
