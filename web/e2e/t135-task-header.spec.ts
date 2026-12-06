@@ -205,7 +205,16 @@ const PROBE = () => {
     const taskId = typeof body.taskId === 'string' ? body.taskId : null;
     const requestView = typeof body.view === 'string' ? body.view : null;
     state.inFlight += 1;
-    state.requests.push({ taskId, view: requestView, costCents: null, tokens: null, at: now() });
+    state.requests.push({
+      taskId,
+      view: requestView,
+      costCents: null,
+      tokens: null,
+      lastSeq: null,
+      statsCostUsd: null,
+      statsUnpriced: null,
+      at: now(),
+    });
     try {
       const response = await originalFetch.call(window, input, init);
       // .15c 的观察法：包生产响应的 json()，页面代码自己解析时才记一笔。
@@ -215,13 +224,18 @@ const PROBE = () => {
         const value = await pageJson();
         const read = value as {
           view?: string | null;
+          lastSeq?: number;
           task?: { usage?: { costCents?: number | null; tokens?: number } | null };
+          stats?: { costUsd?: number | null; unpriced?: boolean } | null;
         };
         state.parsed.push({
           taskId,
           view: read.view ?? requestView,
           costCents: read.task?.usage?.costCents ?? null,
           tokens: read.task?.usage?.tokens ?? null,
+          lastSeq: read.lastSeq ?? null,
+          statsCostUsd: read.stats?.costUsd ?? null,
+          statsUnpriced: read.stats?.unpriced ?? null,
           at: now(),
         });
         return value;
@@ -238,6 +252,11 @@ type ReadFact = {
   view: string | null;
   costCents: number | null;
   tokens: number | null;
+  /** 回包自带的正式日志末端；请求级观察为 null。 */
+  lastSeq: number | null;
+  /** 回包 stats 的花费（美元）；只有完整读有。 */
+  statsCostUsd: number | null;
+  statsUnpriced: boolean | null;
   at: number;
 };
 
@@ -483,6 +502,41 @@ async function finishWriteTask(
     timeout: 30_000,
   });
   return taskId;
+}
+
+/**
+ * 正常入口派一件写任务，等到结果卡出现但**先不点接受**。
+ * 账本夹具在结果卡之前记一条 rejected；接受前它必须还在用。
+ */
+async function createReportedTask(
+  page: Page,
+  fixture: { baseUrl: string; directBaseUrl: string; token: string },
+  request: APIRequestContext,
+): Promise<{ taskId: string; card: Locator }> {
+  const beforeIds = new Set((await workTasks(request, fixture)).map((task) => task.id));
+  await page.goto(urlOf(fixture, '#kind'));
+  await sendKind(page, '查一下');
+  await expect
+    .poll(
+      async () => (await workTasks(request, fixture)).find((task) => !beforeIds.has(task.id))?.id ?? '',
+      { timeout: 20_000 },
+    )
+    .not.toBe('');
+  const taskId = (await workTasks(request, fixture)).find((task) => !beforeIds.has(task.id))!.id;
+  await expect
+    .poll(async () => (await workFact(request, fixture, taskId))?.running === true, {
+      timeout: 20_000,
+    })
+    .toBe(true);
+  const card = page.locator('[data-kind="task-result"]').last();
+  await expect(card).toBeVisible({ timeout: 60_000 });
+  await waitTaskTurnSettled(fixture.dataDir);
+  await expect
+    .poll(async () => (await workFact(request, fixture, taskId))?.running === false, {
+      timeout: 30_000,
+    })
+    .toBe(true);
+  return { taskId, card };
 }
 
 async function openFinishedRow(
@@ -1061,6 +1115,456 @@ test('任务对话：别的任务的 changed 不触发本页完整读', async ({
       pageReads: pageReads.length,
       otherIdFrames: otherFrames,
     }));
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('任务账本：外部接受结果后，在用叙述条转历史（同页与重开）', async ({ page, request }) => {
+  test.setTimeout(240_000);
+  const fixture = await startKernelFixture({ t135TaskHeader: true });
+  try {
+    const { taskId, card } = await createReportedTask(page, fixture, request);
+    // 真服务回执：接受前这条叙述还在用，历史为空。
+    const before = await taskRead(request, fixture, taskId);
+    expect(before.task.accepted).toBe(false);
+    expect(before.ledger.notes, '接受前有一条在用叙述').toHaveLength(1);
+    expect(before.ledger.history, '接受前没有历史').toHaveLength(0);
+    expect((before.ledger.notes[0] as { text: string }).text).toContain('缓存不可行');
+
+    // 第二个标签页打开任务对话；接受从另一个页面的结果卡点。
+    const taskPage = await page.context().newPage();
+    await taskPage.addInitScript(PROBE);
+    await taskPage.goto(urlOf(fixture, '#taskchat:' + taskId));
+    await expect(taskPage.locator('[data-pane="task-conversation"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    // 页面已经接上根 WS：接受后的同 id 头部投影要能被这页收到。
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(taskPage)).frames.some((frame) => frame.type === 'ready'),
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    await expect.poll(async () => (await probeSnapshot(taskPage)).inFlight, { timeout: 20_000 }).toBe(0);
+    const ledger = taskPage.locator('[data-kind="task-ledger"]');
+    await expect(ledger).toBeVisible({ timeout: 30_000 });
+    await ledger.locator('[data-kind="task-ledger-toggle"]').click();
+    await expect(ledger.locator('[data-kind="ledger-rejected"]')).toContainText('缓存不可行');
+    await taskPage.evaluate(() => {
+      (window as unknown as { __t135NoReload: string }).__t135NoReload = 'kept';
+    });
+    const mark = await probeSnapshot(taskPage);
+
+    // 真服务、真结果卡：接受会关掉全部在用叙述条，但不写会话事件、金额也不变。
+    await card.getByRole('button', { name: '接受', exact: true }).click();
+    await expect(card.locator('[data-kind="task-accepted"]')).toHaveText(/你接受了/, {
+      timeout: 30_000,
+    });
+    await expect
+      .poll(async () => (await taskRead(request, fixture, taskId)).task.accepted, {
+        timeout: 20_000,
+      })
+      .toBe(true);
+    const after = await taskRead(request, fixture, taskId);
+    expect(after.ledger.notes, '服务账本：接受后没有在用条目').toHaveLength(0);
+    expect(after.ledger.history, '服务账本：条目进历史').toHaveLength(1);
+    expect((after.ledger.history[0] as { closedWhy?: string }).closedWhy).toBe('任务已关闭');
+
+    // 已打开的页不重挂：账本跟着同 id 通知换成正式读回的账本。
+    await expect(ledger.locator('[data-kind="ledger-rejected"]')).toHaveCount(0);
+    const historyToggle = ledger.locator('[data-kind="ledger-history-toggle"]');
+    await expect(historyToggle).toContainText('历史 1 条');
+    await historyToggle.click();
+    await expect(ledger.locator('[data-kind="ledger-history"]')).toContainText('缓存不可行');
+    await expect(ledger.locator('[data-kind="ledger-history"]')).toContainText('任务已关闭');
+    expect(
+      await taskPage.evaluate(() => (window as unknown as { __t135NoReload?: string }).__t135NoReload),
+    ).toBe('kept');
+
+    const reads = (await probeSnapshot(taskPage)).requests
+      .slice(mark.requests.length)
+      .filter((read) => read.taskId === taskId);
+    const headerReads = reads.filter((read) => read.view === 'header').length;
+    const fullReads = reads.filter((read) => read.view == null).length;
+    // 普通改归属仍是只投影（前一条用例）；接受这条确实变了账本，才允许一次正式读回。
+    expect(headerReads, '同 id 通知仍先走共享头部投影').toBeGreaterThan(0);
+    expect(fullReads, '接受后用正式 task-read 换账本').toBeGreaterThan(0);
+    console.log(
+      'task-header accept ledger',
+      JSON.stringify({
+        beforeNotes: before.ledger.notes.length,
+        afterNotes: after.ledger.notes.length,
+        afterHistory: after.ledger.history.length,
+        headerReads,
+        fullReads,
+      }),
+    );
+
+    await taskPage.setViewportSize({ width: 1440, height: 900 });
+    await d190Shot(taskPage, ledger, 'd190-task-ledger-history-1440.png');
+    await taskPage.setViewportSize({ width: 640, height: 900 });
+    await d190Shot(taskPage, ledger, 'd190-task-ledger-history-640.png');
+
+    // 重开：从正式 task-read 读回同一份账本，不是靠上一页内存。
+    await taskPage.reload();
+    await expect(taskPage.locator('[data-pane="task-conversation"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    const again = taskPage.locator('[data-kind="task-ledger"]');
+    await expect(again).toBeVisible({ timeout: 30_000 });
+    await again.locator('[data-kind="task-ledger-toggle"]').click();
+    await expect(again.locator('[data-kind="ledger-rejected"]')).toHaveCount(0);
+    const againHistory = again.locator('[data-kind="ledger-history-toggle"]');
+    await expect(againHistory).toContainText('历史 1 条');
+    await againHistory.click();
+    await expect(again.locator('[data-kind="ledger-history"]')).toContainText('缓存不可行');
+    await expect(again.locator('[data-kind="ledger-history"]')).toContainText('任务已关闭');
+    await taskPage.close();
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('任务正文：旧末页在途、新投影先到时，分隔与统计补齐（重开一致）', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(240_000);
+  const fixture = await startKernelFixture({ t135TaskHeader: true });
+  try {
+    const taskId = await finishWriteTask(page, fixture, request);
+    await waitTaskTurnSettled(fixture.dataDir);
+    await page.addInitScript(PROBE);
+
+    let held = 0;
+    let heldLastSeq: number | null = null;
+    let heldCents: number | null = null;
+    let heldSeen: () => void = () => {};
+    const heldSeenPromise = new Promise<void>((resolve) => {
+      heldSeen = resolve;
+    });
+    let releaseHeld: (() => void) | null = null;
+    const heldGate = new Promise<void>((resolve) => {
+      releaseHeld = resolve;
+    });
+    await page.route('**/api', async (route) => {
+      const post = route.request().postData();
+      let body: { method?: string; view?: string; taskId?: string } | null = null;
+      try {
+        body = post ? (JSON.parse(post) as { method?: string; view?: string; taskId?: string }) : null;
+      } catch {
+        body = null;
+      }
+      if (held === 0 && body?.method === 'task-read' && body.view == null && body.taskId === taskId) {
+        // 真服务先算好这份写前末页，只把送达扣在浏览器侧；回包原样放行。
+        const response = await route.fetch();
+        const status = response.status();
+        const headers = response.headers();
+        const payload = await response.text();
+        const value = JSON.parse(payload) as ReadResponse;
+        heldLastSeq = value.lastSeq;
+        heldCents = value.task.usage?.costCents ?? null;
+        held += 1;
+        heldSeen();
+        await heldGate;
+        await route.fulfill({ status, headers, body: payload });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(urlOf(fixture, '#taskchat:' + taskId));
+    await heldSeenPromise;
+    expect(held, '扣住首屏那条完整读（末页）').toBe(1);
+    // 投影走根 WS：等它真的连上再写，避免把「页面还没订阅」当成产品缺口。
+    await expect
+      .poll(async () => (await probeSnapshot(page)).frames.some((frame) => frame.type === 'ready'), {
+        timeout: 20_000,
+      })
+      .toBe(true);
+
+    const before = await taskRead(request, fixture, taskId);
+    const beforeFacts = await taskSessionFacts(fixture.dataDir);
+    const price = await flashPrice();
+    const beforeCents = before.task.usage?.costCents;
+    expect(beforeCents).not.toBeNull();
+    expect(heldCents, '扣住的回包是写前金额').toBe(beforeCents);
+    expect(heldLastSeq, '扣住的是写前日志末端').toBe(before.lastSeq);
+
+    const userEvent = findUserEvent(before, '先只看新闻归档');
+    expect(userEvent, '任务会话里有用户自己说的那句话').toBeTruthy();
+    const rewind = await apiJson(request, fixture.directBaseUrl, fixture.token, {
+      method: 'rewind',
+      action: 'summarize-from',
+      fromSeq: userEvent!.seq,
+      taskId,
+    });
+    expect(rewind.applied, '结束后的总结要有写入回执').toBeTruthy();
+    const afterFacts = await waitForSummary(fixture.dataDir, beforeFacts.summaries.length + 1);
+    const after = await taskRead(request, fixture, taskId);
+    const afterCents = after.task.usage?.costCents;
+    expect(afterCents).not.toBeNull();
+    const exact = exactSummaryIncrement({
+      before: beforeFacts,
+      after: afterFacts,
+      price,
+      beforeCents: beforeCents!,
+      afterCents: afterCents!,
+      beforeTokens: before.task.usage!.tokens,
+      afterTokens: after.task.usage!.tokens,
+      attempts: after.task.attempts,
+    });
+    const afterUsageText = '花费 ' + money(exact.afterCents);
+    expect(after.lastSeq, '总结事件推进正式日志末端').toBeGreaterThan(before.lastSeq);
+
+    // 新投影先到：金额和正式 lastSeq 都已在共享事实里，而旧末页还扣着。
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).parsed.filter(
+            (read) =>
+              read.view === 'header' &&
+              read.costCents === exact.afterCents &&
+              read.lastSeq === after.lastSeq,
+          ).length,
+        { timeout: 30_000 },
+      )
+      .toBeGreaterThan(0);
+    await expect(page.locator('[data-kind="task-loading"]')).toBeVisible();
+    expect((await probeSnapshot(page)).inFlight, '旧完整读还扣在浏览器侧').toBeGreaterThan(0);
+    await page.evaluate(() => {
+      (window as unknown as { __t135NoReload: string }).__t135NoReload = 'kept';
+    });
+
+    releaseHeld?.();
+    releaseHeld = null;
+    const conversation = page.locator('[data-pane="task-conversation"]');
+    await expect(conversation).toBeVisible({ timeout: 30_000 });
+    // 旧包落地之后，页面按正式 lastSeq 补一次正文（不是拿金额或历史页代签）。
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).parsed.filter(
+            (read) => read.view == null && (read.lastSeq ?? 0) >= after.lastSeq,
+          ).length,
+        { timeout: 30_000 },
+      )
+      .toBeGreaterThan(0);
+    const divider = conversation.locator('[data-kind="compaction"][data-manual="from"]');
+    await expect(divider).toBeVisible({ timeout: 30_000 });
+    expect(after.stats, '写后 task-read 带目录价统计').toBeTruthy();
+    const expectedStatsCost = formatCost(after.stats!.costUsd!, after.stats!.unpriced);
+    const statsCost = page.locator('[data-kind="task-stats"] [data-kind="stats-cost"]');
+    await expect(statsCost).toContainText(expectedStatsCost, { timeout: 30_000 });
+    await expect(page.locator('[data-kind="task-usage"]')).toContainText(afterUsageText);
+    expect(
+      await page.evaluate(() => (window as unknown as { __t135NoReload?: string }).__t135NoReload),
+    ).toBe('kept');
+    const filled = (await probeSnapshot(page)).parsed.filter(
+      (read) => read.view == null && (read.lastSeq ?? 0) >= after.lastSeq,
+    );
+    console.log(
+      'task-header old-page fill',
+      JSON.stringify({
+        heldCents,
+        heldLastSeq,
+        beforeLastSeq: before.lastSeq,
+        afterLastSeq: after.lastSeq,
+        fillReads: filled.length,
+        statsCost: expectedStatsCost,
+        divider: true,
+      }),
+    );
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await d190Shot(page, conversation, 'd190-task-divider-1440.png');
+    await page.setViewportSize({ width: 640, height: 900 });
+    await d190Shot(page, statsCost, 'd190-task-divider-640.png');
+
+    // 重开：同一份日志读回分隔和统计，不靠上一页的补读结果。
+    await page.unroute('**/api');
+    await page.reload();
+    await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.locator('[data-kind="compaction"][data-manual="from"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(
+      page.locator('[data-kind="task-stats"] [data-kind="stats-cost"]'),
+    ).toContainText(expectedStatsCost, { timeout: 30_000 });
+    await expect(page.locator('[data-kind="task-usage"]')).toContainText(afterUsageText);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('任务正文：已打开页的旧末页在途、新投影先到，补分隔/统计', async ({ page, request }) => {
+  test.setTimeout(240_000);
+  const fixture = await startKernelFixture({ t135TaskHeader: true });
+  try {
+    const taskId = await finishWriteTask(page, fixture, request);
+    await waitTaskTurnSettled(fixture.dataDir);
+    await page.addInitScript(PROBE);
+    await page.goto(urlOf(fixture, '#taskchat:' + taskId));
+    const usage = page.locator('[data-kind="task-usage"]');
+    await expect(usage).toBeVisible({ timeout: 30_000 });
+    await expect.poll(async () => (await probeSnapshot(page)).inFlight, { timeout: 20_000 }).toBe(0);
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).taskFrames.filter((frame) => frame.type === 'ready').length,
+        { timeout: 20_000 },
+      )
+      .toBeGreaterThan(0);
+
+    const before = await taskRead(request, fixture, taskId);
+    const beforeFacts = await taskSessionFacts(fixture.dataDir);
+    const price = await flashPrice();
+    const beforeCents = before.task.usage?.costCents;
+    expect(beforeCents).not.toBeNull();
+    const statsCost = page.locator('[data-kind="task-stats"] [data-kind="stats-cost"]');
+    const beforeStatsCost = formatCost(before.stats!.costUsd!, before.stats!.unpriced);
+    await expect(statsCost).toContainText(beforeStatsCost, { timeout: 30_000 });
+
+    // 断开任务 WS：onclose 和重连 onopen 各触发一次 refreshHeader（都是旧末页完整读）。
+    // 根 WS 不动，所以后面的投影仍能到页面。
+    let armed = true;
+    const held: { lastSeq: number | null; cents: number | null }[] = [];
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route('**/api', async (route) => {
+      const post = route.request().postData();
+      let body: { method?: string; view?: string; taskId?: string } | null = null;
+      try {
+        body = post ? (JSON.parse(post) as { method?: string; view?: string; taskId?: string }) : null;
+      } catch {
+        body = null;
+      }
+      if (armed && body?.method === 'task-read' && body.view == null && body.taskId === taskId) {
+        const response = await route.fetch();
+        const status = response.status();
+        const headers = response.headers();
+        const payload = await response.text();
+        const value = JSON.parse(payload) as ReadResponse;
+        held.push({
+          lastSeq: value.lastSeq,
+          cents: value.task.usage?.costCents ?? null,
+        });
+        await gate;
+        await route.fulfill({ status, headers, body: payload });
+        return;
+      }
+      await route.continue();
+    });
+    const taskFrameMark = (await probeSnapshot(page)).taskFrames.length;
+    await page.evaluate(() => {
+      (window as unknown as { __aiosCloseTask: () => void }).__aiosCloseTask();
+    });
+    await expect.poll(async () => held.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
+    // 重连真的开了：第二条 refreshHeader 的入口存在（不是只扣到 onclose 那条）。
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).taskFrames
+            .slice(taskFrameMark)
+            .filter((frame) => frame.type === 'ready').length,
+        { timeout: 20_000 },
+      )
+      .toBeGreaterThan(0);
+    for (const fact of held) {
+      expect(fact.lastSeq, '扣住的是写前日志末端').toBe(before.lastSeq);
+      expect(fact.cents, '扣住的回包是写前金额').toBe(beforeCents);
+    }
+    const heldBeforeWrite = held.length;
+
+    const userEvent = findUserEvent(before, '先只看新闻归档');
+    expect(userEvent, '任务会话里有用户自己说的那句话').toBeTruthy();
+    const rewind = await apiJson(request, fixture.directBaseUrl, fixture.token, {
+      method: 'rewind',
+      action: 'summarize-from',
+      fromSeq: userEvent!.seq,
+      taskId,
+    });
+    expect(rewind.applied, '结束后的总结要有写入回执').toBeTruthy();
+    const afterFacts = await waitForSummary(fixture.dataDir, beforeFacts.summaries.length + 1);
+    const after = await taskRead(request, fixture, taskId);
+    const afterCents = after.task.usage?.costCents;
+    expect(afterCents).not.toBeNull();
+    const exact = exactSummaryIncrement({
+      before: beforeFacts,
+      after: afterFacts,
+      price,
+      beforeCents: beforeCents!,
+      afterCents: afterCents!,
+      beforeTokens: before.task.usage!.tokens,
+      afterTokens: after.task.usage!.tokens,
+      attempts: after.task.attempts,
+    });
+    const afterUsageText = '花费 ' + money(exact.afterCents);
+    expect(after.lastSeq).toBeGreaterThan(before.lastSeq);
+
+    // 新投影先到（金额和正式 lastSeq 都已到页面），旧末页仍扣着。
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).parsed.filter(
+            (read) =>
+              read.view === 'header' &&
+              read.costCents === exact.afterCents &&
+              read.lastSeq === after.lastSeq,
+          ).length,
+        { timeout: 30_000 },
+      )
+      .toBeGreaterThan(0);
+    await expect(usage).toContainText(afterUsageText, { timeout: 30_000 });
+
+    // 放行写前旧包；页面只应把它当作旧正文，补读追上统计/分隔。
+    armed = false;
+    release?.();
+    release = null;
+    const expectedStatsCost = formatCost(after.stats!.costUsd!, after.stats!.unpriced);
+    await expect
+      .poll(
+        async () =>
+          (await probeSnapshot(page)).parsed.filter(
+            (read) => read.view == null && read.statsCostUsd === after.stats!.costUsd,
+          ).length,
+        { timeout: 30_000 },
+      )
+      .toBeGreaterThan(0);
+    const divider = page.locator('[data-kind="compaction"][data-manual="from"]');
+    await expect(divider).toBeVisible({ timeout: 30_000 });
+    await expect(statsCost).toContainText(expectedStatsCost, { timeout: 30_000 });
+    await expect(usage).toContainText(afterUsageText);
+    console.log(
+      'task-header refreshed old tail',
+      JSON.stringify({
+        heldBeforeWrite,
+        heldLastSeqs: held.map((fact) => fact.lastSeq),
+        beforeLastSeq: before.lastSeq,
+        afterLastSeq: after.lastSeq,
+        statsCost: expectedStatsCost,
+        divider: true,
+      }),
+    );
+
+    await page.unroute('**/api');
+    await page.reload();
+    await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.locator('[data-kind="compaction"][data-manual="from"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(
+      page.locator('[data-kind="task-stats"] [data-kind="stats-cost"]'),
+    ).toContainText(expectedStatsCost, { timeout: 30_000 });
+    await expect(page.locator('[data-kind="task-usage"]')).toContainText(afterUsageText);
   } finally {
     await fixture.close();
   }
