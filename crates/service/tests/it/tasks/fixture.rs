@@ -659,6 +659,10 @@ pub(super) fn fail_append_after(
             }
             fired.store(true, Ordering::SeqCst);
             if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "注入故意不处理 set_len 失败：真失败时测试在断言处红，不会静默"
+                )]
                 let _ = file.set_len(MAX_LOG_BYTES);
             }
         })
