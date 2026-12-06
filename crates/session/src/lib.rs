@@ -16,9 +16,9 @@ pub use error::SessionError;
 pub use event::{
     AbortCause, CardDecision, CardDecisionPhase, ContextBlock, ContextBlockItem, ContextBlocks,
     ContextParts, Event, EventKind, FORMAT_VERSION, InboxOutcome, InboxTarget, JobToolCallData,
-    LlmFailure, MIN_READ_VERSION, ModelSelection, RetryId, RetryMode, SessionHeader, ShadowedRange,
-    SurfaceOp, TodoItem, TodoStatus, ToolError, TurnEndReason, active_model_selection, is_rewound,
-    last_model_selection, last_todos, rewound_ranges,
+    LlmFailure, MIN_READ_VERSION, ModelSelection, RetryId, RetryMode, RoundSelection,
+    SessionHeader, ShadowedRange, SurfaceOp, TodoItem, TodoStatus, ToolError, TurnEndReason,
+    active_model_selection, is_rewound, last_model_selection, last_todos, rewound_ranges,
 };
 pub use id::SessionId;
 pub use projection::{

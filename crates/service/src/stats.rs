@@ -350,22 +350,16 @@ pub fn session_stats(
         effort_wanted: current.effort_wanted.clone(),
         ..SessionStats::default()
     };
-    // 逐轮取「当时生效的连接」：session/model 只算 pending，到下一个 TurnStart 才生效
-    // （T012.7 允许轮中 select；本轮后续请求仍是旧连接，T012.8 审计）。
-    let mut round_connection = current.connection.clone();
-    let mut round_model = current.model.clone();
-    let mut pending_selection: Option<(String, String)> = None;
+    // 逐轮取「当时生效的连接」：session/model 只算 pending，到下一个 TurnStart 才生效；
+    // 轮中切换留给下一轮，本轮后续请求仍是旧连接。推进只有 session::RoundSelection
+    // 一份，这里只读它推进到的当前值。
+    let mut round = session::RoundSelection::with_base(current.clone());
     let mut cost = 0.0_f64;
     let mut priced = 0_u64;
     for event in events {
+        round.advance(event);
         match &event.kind {
-            EventKind::TurnStart { .. } => {
-                stats.turns += 1;
-                if let Some((connection, model)) = pending_selection.take() {
-                    round_connection = connection;
-                    round_model = model;
-                }
-            }
+            EventKind::TurnStart { .. } => stats.turns += 1,
             EventKind::StepStart { .. } => stats.steps += 1,
             EventKind::CompactionSummary {
                 connection,
@@ -382,7 +376,9 @@ pub fn session_stats(
                     catalog,
                     UsageRow {
                         // 旧事件没有 connection，按这一轮对话连接算。
-                        connection: connection.as_deref().unwrap_or(round_connection.as_str()),
+                        connection: connection
+                            .as_deref()
+                            .unwrap_or(round.active().unwrap_or(current).connection.as_str()),
                         model: compaction_model,
                         usage,
                     },
@@ -406,11 +402,6 @@ pub fn session_stats(
                         usage,
                     },
                 );
-            }
-            EventKind::SessionModel {
-                connection, model, ..
-            } => {
-                pending_selection = Some((connection.clone(), model.clone()));
             }
             EventKind::ToolResult {
                 meta: Some(meta), ..
@@ -451,6 +442,7 @@ pub fn session_stats(
                 let Some(usage) = usage_from_attempt_stream(stream) else {
                     continue;
                 };
+                let active = round.active().unwrap_or(current);
                 add_usage_to_stats(
                     &mut stats,
                     &mut cost,
@@ -458,8 +450,8 @@ pub fn session_stats(
                     connections,
                     catalog,
                     UsageRow {
-                        connection: &round_connection,
-                        model: &round_model,
+                        connection: &active.connection,
+                        model: &active.model,
                         usage: &usage,
                     },
                 );
@@ -470,13 +462,14 @@ pub fn session_stats(
                 stats.output_tokens += usage.output_tokens.unwrap_or(0);
                 stats.cache_read_tokens += usage.cache_read_input_tokens.unwrap_or(0);
                 stats.cache_write_tokens += usage.cache_creation_input_tokens.unwrap_or(0);
+                let active = round.active().unwrap_or(current);
                 let model_name = match &message.source {
                     model::MessageSource::Model { model, .. } => model.clone(),
-                    _ => round_model.clone(),
+                    _ => active.model.clone(),
                 };
                 let connection = connections
                     .iter()
-                    .find(|connection| connection.id == round_connection);
+                    .find(|connection| connection.id == active.connection);
                 match connection
                     .and_then(|connection| effective_price(connection, catalog, &model_name))
                 {
