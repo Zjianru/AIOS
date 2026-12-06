@@ -14,6 +14,8 @@ import {
 import {
   dreamAmountOf,
   groupCostSum,
+  isKindGroup,
+  isPersonalGroup,
   kindAmountOf,
   personalAmountOf,
   todayAmountOf,
@@ -94,6 +96,19 @@ assert.deepEqual(kindAmountOf(groups), { costUsd: 1, unpriced: false, seen: true
 assert.deepEqual(dreamAmountOf(groups), { costUsd: 2, unpriced: false, seen: true });
 assert.deepEqual(personalAmountOf(groups), { costUsd: 3, unpriced: false, seen: true });
 assert.equal(groupCostSum(groups), 6);
+
+// 同名项目：项目叫「Kind 对话」也靠 projectId 认项目，不能被 KPI 当成 Kind。
+const sameName = [
+  { label: 'Kind 对话', projectId: 'p-kind', isDream: false, costUsd: 4, unpriced: 0 },
+  { label: 'Kind 对话', isDream: false, costUsd: 1, unpriced: 0 },
+  { label: '个人', isDream: false, costUsd: 3, unpriced: 0 },
+];
+assert.equal(isKindGroup(sameName[0]), false, '有 projectId 就是项目，不是 Kind');
+assert.equal(isKindGroup(sameName[1]), true, '只有无项目、非做梦的「Kind 对话」才是 Kind');
+assert.equal(isPersonalGroup(sameName[0]), false, '同名项目不是个人');
+assert.equal(isPersonalGroup(sameName[2]), true);
+assert.deepEqual(kindAmountOf(sameName), { costUsd: 1, unpriced: false, seen: true });
+assert.deepEqual(personalAmountOf(sameName), { costUsd: 3, unpriced: false, seen: true });
 const days = [{ day: '2026-12-05', costUsd: 6, unpriced: 0, groups }];
 const today = todayAmountOf(days, '2026-12-05');
 // 今天合计读的是 day.costUsd（已含做梦一次），不是把 1+2+3 再加一遍成 12。

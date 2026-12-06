@@ -2067,6 +2067,103 @@ mod bucket_tests {
                 .any(|row| row.key == "deepseek-flash" && row.project_id.as_deref() == Some("p2"))
         );
     }
+
+    /// 项目名可以叫「Kind 对话」；读面必须靠 projectId 区分，不能把项目组当 Kind。
+    #[test]
+    fn a_project_named_like_kind_stays_a_project_group() {
+        let now = 1_700_000_000_000_u64;
+        let mut agg = Agg {
+            connections: Vec::new(),
+            catalog: model::catalog::snapshot(),
+            models: Vec::new(),
+            tools: Vec::new(),
+            commands: Vec::new(),
+            tasks: Vec::new(),
+            anomalies: Vec::new(),
+            days: BTreeMap::new(),
+            project_labels: HashMap::from([("p-kind".to_owned(), "Kind 对话".to_owned())]),
+        };
+        let selection = session::ModelSelection {
+            connection: "deepseek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            effort_wanted: "high".to_owned(),
+        };
+        let assistant = |seq: u64, time: u64| {
+            session::Event::new(
+                seq,
+                time,
+                EventKind::AssistantMessage {
+                    turn: 1,
+                    step: 1,
+                    message: Message::assistant(
+                        vec![model::ContentBlock::text("ok")],
+                        "deepseek",
+                        "deepseek-flash",
+                    ),
+                    stream: Vec::new(),
+                    usage: Some(model::Usage {
+                        input_tokens: Some(100),
+                        output_tokens: Some(10),
+                        reasoning_tokens: None,
+                        cache_read_input_tokens: Some(0),
+                        cache_creation_input_tokens: Some(0),
+                    }),
+                    interrupted: None,
+                    effort: None,
+                    effort_wanted: None,
+                    request_at: Some(time),
+                    context_parts: None,
+                },
+            )
+        };
+        let mut rings = MonitorRings::default();
+        agg.add_events(
+            &[assistant(1, now)],
+            Some("task-project"),
+            &CostGroup::Project("p-kind".to_owned()),
+            &selection,
+            chrono_tz::UTC,
+            &mut rings,
+        );
+        agg.add_events(
+            &[assistant(2, now + 1)],
+            None,
+            &CostGroup::Kind,
+            &selection,
+            chrono_tz::UTC,
+            &mut rings,
+        );
+
+        let day = agg.days.values().next().expect("同一天一根柱");
+        assert_eq!(day.groups.len(), 2, "同名项目与 Kind 各一组，不能并成一组");
+        let project = day
+            .groups
+            .iter()
+            .find(|group| group.project_id.as_deref() == Some("p-kind"))
+            .expect("同名项目组还在");
+        assert_eq!(project.label, "Kind 对话");
+        assert!(!project.is_dream);
+        let kind = day
+            .groups
+            .iter()
+            .find(|group| group.project_id.is_none())
+            .expect("真正的 Kind 组");
+        assert_eq!(kind.label, "Kind 对话");
+        assert!(!kind.is_dream);
+
+        let project_row = agg
+            .models
+            .iter()
+            .find(|row| row.project_id.as_deref() == Some("p-kind"))
+            .expect("项目模型行");
+        assert!(!project_row.is_kind, "同名项目的模型行不是 Kind");
+        let kind_row = agg
+            .models
+            .iter()
+            .find(|row| row.project_id.is_none() && row.is_kind)
+            .expect("Kind 模型行");
+        assert_eq!(kind_row.key, "deepseek-flash");
+    }
 }
 
 #[cfg(test)]

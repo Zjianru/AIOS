@@ -1544,3 +1544,34 @@ pub(crate) fn actions() -> Vec<std::sync::Arc<dyn ActionKind>> {
         std::sync::Arc::new(ModelTestAction::new()),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DoD 12：刷新卡拉的是 models.dev 目录，不是页面「获取可用模型」的厂商列表；
+    /// 卡片写清单飞和失败留上一份，不冒充厂商询问。
+    #[test]
+    fn catalog_refresh_card_defaults_to_models_dev_single_flight() {
+        let action = CatalogRefreshAction::new();
+        assert_eq!(action.endpoint(), model::catalog::MODELS_DEV_URL);
+        let dir = tempfile::tempdir().expect("数据目录");
+        let details = action.details(&json!({})).expect("刷新参数");
+        let env = ActionEnv {
+            data_dir: dir.path(),
+            identity: None,
+            events: &[],
+            conversation: None,
+        };
+        let facts = action.describe(&details, &env).expect("刷新卡事实");
+        let text = facts
+            .iter()
+            .map(|fact| format!("{} {}", fact.name, fact.value))
+            .collect::<Vec<_>>()
+            .join("；");
+        assert!(text.contains("https://models.dev/api.json"), "{text}");
+        assert!(text.contains("同一时间只拉一次"), "{text}");
+        assert!(text.contains("失败留上一份"), "{text}");
+        assert!(!text.contains("获取可用模型"), "刷新卡不说厂商询问：{text}");
+    }
+}

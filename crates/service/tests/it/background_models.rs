@@ -988,6 +988,43 @@ async fn wait_card(data: &Path, kind: &str) -> session::Event {
     found.expect("等到了卡")
 }
 
+async fn send_image(host: &RootHost, request_id: &str) {
+    let put = host
+        .dispatch(Call::AttachmentPut(AttachmentPutRequest {
+            name: "shot.png".to_owned(),
+            // 每次内容不同，附件 id 才不同；同一张图第二次发给的是同一附件，不会重复描述。
+            data: base64::engine::general_purpose::STANDARD.encode(format!("png-{request_id}")),
+        }))
+        .await
+        .expect("put");
+    let id = serde_json::to_value(&put).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.dispatch(Call::Send(SendRequest {
+        request_id: request_id.to_owned(),
+        content: "看一下".to_owned(),
+        delivery: DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: vec![SendAttachment {
+            id,
+            name: "shot.png".to_owned(),
+            bytes: 9,
+            mime: Some("image/png".to_owned()),
+            sent_as: None,
+        }],
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    }))
+    .await
+    .expect("发图");
+}
+
 async fn update_chain(host: &RootHost, rows: Vec<VisionModelRefView>) {
     let response = host
         .dispatch(Call::SettingsUpdate(SettingsUpdateRequest {
@@ -1129,6 +1166,150 @@ async fn vision_links_use_their_own_effort_and_output_limit() {
     assert_eq!(body["max_tokens"], 4096);
     assert!(body.get("thinking").is_none(), "不思考的模型不发档：{body}");
     assert!(body.get("output_config").is_none(), "{body}");
+    host.shutdown().await;
+}
+
+/// DoD 7：改看图档和输出上限后，下一次「自动描述」真用新值；没改的仍是
+/// low/1024。走发图触发的正式自动描述，不是「测试看图」按钮。
+#[tokio::test]
+async fn vision_automatic_description_uses_changed_effort_and_limit() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse(&crate::common::text_sse("看到了")))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![row("MiniMax-M3.1-Flash")],
+    );
+    save_connection(
+        dir.path(),
+        "v1",
+        "vision-a",
+        &server.uri(),
+        vec![vision_row("vision-a", None)],
+    );
+    save_connection(
+        dir.path(),
+        "v2",
+        "vision-b",
+        &server.uri(),
+        vec![vision_row("vision-b", None)],
+    );
+    // 主模型用不支持看图的 deepseek-flash，发图才会触发自动描述（和真实缺省一致）。
+    let mut root_options = crate::common::options(dir.path());
+    root_options.model.base_url = server.uri();
+    let host = crate::common::open(root_options).await;
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "v1".to_owned(),
+            model: "vision-a".to_owned(),
+            ..Default::default()
+        }],
+    )
+    .await;
+
+    // 缺省：自动描述用 low / 1024，不带思考。
+    send_image(&host, "auto-default").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    let requests = server.received_requests().await.expect("请求记录");
+    let first = requests
+        .iter()
+        .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+        .filter(|body| body["model"] == "vision-a")
+        .last()
+        .expect("自动描述请求");
+    assert_eq!(first["max_tokens"], 1024);
+    assert!(first.get("thinking").is_none(), "缺省不发思考：{first}");
+
+    // 改成 high / 4096：下一次自动描述用新上限、真发 high 和预算。
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "v1".to_owned(),
+            model: "vision-a".to_owned(),
+            effort: Some("high".to_owned()),
+            max_tokens: Some(4096),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let setting = host
+        .dispatch(Call::ModelSettings(ModelSettingsRequest {}))
+        .await
+        .expect("读模型设置");
+    let service::Response::ModelSettings(setting) = setting else {
+        panic!("不是模型设置");
+    };
+    assert_eq!(
+        setting.vision_models[0].max_tokens,
+        Some(4096),
+        "读面要看到改后的看图上限"
+    );
+    assert_eq!(setting.vision_models[0].effort.as_deref(), Some("high"));
+    send_image(&host, "auto-changed").await;
+    crate::common::wait_turns(&host, dir.path(), 2).await;
+    let requests = server.received_requests().await.expect("请求记录");
+    let second = requests
+        .iter()
+        .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+        .filter(|body| body["model"] == "vision-a")
+        .last()
+        .expect("改档后的自动描述请求");
+    assert_eq!(second["max_tokens"], 4096, "改后的输出上限真进请求");
+    assert_eq!(second["thinking"]["type"], "enabled");
+    assert_eq!(second["thinking"]["budget_tokens"], 3072);
+    assert_eq!(second["output_config"]["effort"], "high");
+
+    // 换另一个没改过的看图模型：仍是 low / 1024，不被上一个模型的新值带走。
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "v2".to_owned(),
+            model: "vision-b".to_owned(),
+            ..Default::default()
+        }],
+    )
+    .await;
+    send_image(&host, "auto-unchanged").await;
+    crate::common::wait_turns(&host, dir.path(), 3).await;
+    let requests = server.received_requests().await.expect("请求记录");
+    let third = requests
+        .iter()
+        .filter_map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).ok())
+        .filter(|body| body["model"] == "vision-b")
+        .last()
+        .expect("未改模型的自动描述请求");
+    assert_eq!(third["max_tokens"], 1024);
+    assert!(third.get("thinking").is_none(), "没改的仍不发思考：{third}");
+
+    let seen: Vec<(String, Option<String>)> = crate::common::read_root_events(dir.path())
+        .into_iter()
+        .filter_map(|event| match &event.kind {
+            session::EventKind::BackgroundUsage {
+                purpose,
+                model,
+                effort,
+                ..
+            } if purpose == "vision" => Some((model.clone(), effort.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("vision-a".to_owned(), Some("low".to_owned())),
+            ("vision-a".to_owned(), Some("high".to_owned())),
+            ("vision-b".to_owned(), Some("low".to_owned())),
+        ],
+        "三次自动描述各记自己的实际模型和档"
+    );
     host.shutdown().await;
 }
 

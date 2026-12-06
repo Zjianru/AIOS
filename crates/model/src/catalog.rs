@@ -1527,6 +1527,107 @@ mod tests {
         );
     }
 
+    /// 真空正文（0 字节）也走正式刷新：不写缓存、上一份留着、事件带原因。
+    #[tokio::test]
+    async fn truly_empty_body_is_unexpected_and_keeps_previous() {
+        let _reset = ResetGlobals::new();
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = TempDir::new("empty-body-zero");
+        let now = SystemTime::now();
+        write_cache(dir.path(), SAMPLE, now - Duration::from_secs(48 * 60 * 60)).unwrap();
+        assert_eq!(bootstrap_global(dir.path()), CatalogSource::Cache);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(Vec::new()))
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let events = capture_events();
+        let outcome = refresh_with(dir.path(), &url, now, CatalogOperation::Refresh).await;
+        assert!(outcome.attempted, "这是一次真的拉取");
+        assert!(!outcome.changed);
+        assert_eq!(outcome.source, CatalogSource::Cache, "失败后来源还是上一份");
+        let error = outcome.error.expect("有原因");
+        assert!(error.contains("unexpected payload"), "{error}");
+        assert_eq!(
+            std::fs::read(cache_path(dir.path())).unwrap(),
+            SAMPLE,
+            "真空正文不覆盖上一份缓存"
+        );
+        assert_eq!(
+            global()
+                .expect("目录还在")
+                .model("minimax-cn", "MiniMax-M4")
+                .map(|model| model.id.as_str()),
+            Some("MiniMax-M4"),
+            "模型列表照常可用"
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].source, CatalogSource::Cache);
+        assert!(
+            events[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("unexpected payload")
+        );
+    }
+
+    /// 正式刷新等到 30 秒超时：上一份目录和模型列表都在，事件带原因。
+    /// 用暂停时钟推进到超时，不走 HTTP helper 的短超时（spec: 超时 30 秒）。
+    #[tokio::test(start_paused = true)]
+    async fn timeout_through_refresh_keeps_previous_and_logs_reason() {
+        let _reset = ResetGlobals::new();
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dir = TempDir::new("timeout-refresh");
+        let now = SystemTime::now();
+        write_cache(dir.path(), SAMPLE, now - Duration::from_secs(48 * 60 * 60)).unwrap();
+        assert_eq!(bootstrap_global(dir.path()), CatalogSource::Cache);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(SAMPLE.to_vec())
+                    .set_delay(FETCH_TIMEOUT + Duration::from_secs(1)),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/api.json", server.uri());
+        let events = capture_events();
+        let outcome = refresh_with(dir.path(), &url, now, CatalogOperation::Refresh).await;
+        assert!(outcome.attempted, "超时也是一次真的拉取");
+        assert!(!outcome.changed);
+        assert_eq!(outcome.source, CatalogSource::Cache, "超时后来源是上一份");
+        let error = outcome.error.expect("有超时原因");
+        assert!(error.contains("请求失败"), "{error}");
+        assert_eq!(
+            std::fs::read(cache_path(dir.path())).unwrap(),
+            SAMPLE,
+            "超时不覆盖上一份缓存"
+        );
+        assert_eq!(
+            global()
+                .expect("目录还在")
+                .model("minimax-cn", "MiniMax-M4")
+                .map(|model| model.id.as_str()),
+            Some("MiniMax-M4"),
+            "超时后模型列表照常可用"
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].source, CatalogSource::Cache);
+        assert!(events[0].error.as_deref().unwrap().contains("请求失败"));
+    }
+
     /// 内容没变：只更新 mtime，不换目录对象。
     #[tokio::test]
     async fn unchanged_payload_only_touches_mtime() {
