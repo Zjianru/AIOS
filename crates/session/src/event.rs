@@ -632,12 +632,13 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<ContextParts>,
     },
-    /// 一次后台调用（D220）：看图自动描述这类没有自己会话的请求，
+    /// 一次后台调用（D220）：看图自动描述、压缩前日记这类没有自己会话的请求，
     /// 把实际用量记在触发它的会话里，会话统计/任务卡从同一份日志读。
-    /// 压缩有自己的 compaction/summary；做梦没有触发会话，记在 dream_run。
+    /// 压缩摘要另有 compaction/summary；做梦没有触发会话，记在 dream_run。
     #[serde(rename = "background/usage")]
     BackgroundUsage {
-        /// 用途：vision（压缩/做梦各有自己的记录）。
+        /// 用途：vision（看图自动描述）、compaction（压缩前日记；压缩摘要在
+        /// compaction/summary，做梦在自己的记录里）。
         purpose: String,
         /// 实际请求用的连接 id。
         connection: String,
@@ -779,6 +780,39 @@ pub fn last_model_selection(events: &[Event]) -> Option<ModelSelection> {
         }),
         _ => None,
     })
+}
+
+/// 日志里当前这一轮实际生效的模型选择。
+///
+/// session/model 只在下一次 turn/start 生效（轮中切换是给下一轮用的，本轮请求仍按冻结值）；
+/// 还没有任何 turn/start 时，最新一次选择就是下一次请求会用的那份。
+pub fn active_model_selection(events: &[Event]) -> Option<ModelSelection> {
+    let mut active = None;
+    let mut pending = None;
+    let mut turned = false;
+    for event in events {
+        match &event.kind {
+            EventKind::TurnStart { .. } => {
+                turned = true;
+                if let Some(next) = pending.take() {
+                    active = Some(next);
+                }
+            }
+            EventKind::SessionModel {
+                connection,
+                model,
+                effort_wanted,
+            } => {
+                pending = Some(ModelSelection {
+                    connection: connection.clone(),
+                    model: model.clone(),
+                    effort_wanted: effort_wanted.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    if turned { active } else { pending }
 }
 
 impl EventKind {

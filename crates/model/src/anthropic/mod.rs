@@ -138,6 +138,29 @@ impl DeepSeek {
         clone
     }
 
+    /// 只用于一次不在轮内的手动请求（空闲手动压缩的摘要）：按下一轮应生效的模型、档和
+    /// 这次解析发。克隆自己的冻结值，不改本实例的轮内状态；前缀与主请求相同，仍可命中缓存。
+    pub fn one_shot(
+        &self,
+        model: String,
+        effort: Effort,
+        resolution: Option<ModelResolution>,
+    ) -> Self {
+        let mut clone = self.clone();
+        clone.config.model = model;
+        clone.config.effort = effort;
+        clone.next_model = Arc::new(Mutex::new(None));
+        clone.turn_model = Arc::new(Mutex::new(None));
+        clone.next_effort = Arc::new(Mutex::new(None));
+        clone.turn_effort = Arc::new(Mutex::new(None));
+        clone.next_resolution = Arc::new(Mutex::new(None));
+        clone.turn_resolution = Arc::new(Mutex::new(resolution));
+        clone.next_context_window = Arc::new(Mutex::new(None));
+        clone.turn_context_window = Arc::new(Mutex::new(None));
+        clone.step_output_limit = Arc::new(Mutex::new(None));
+        clone
+    }
+
     /// 这一轮实际发的档和用户要的档（日志用；与实际请求一致）。
     ///
     /// P2：本轮模型以 begin_turn 冻结的为准（与请求体一致）；学到「关不掉思考」后，
@@ -191,6 +214,16 @@ impl DeepSeek {
             .ok()
             .and_then(|current| current.clone())
             .unwrap_or_else(|| self.config.model.clone())
+    }
+
+    /// 下一轮要用的档（set_effort 之后、begin_turn 之前以它为准）。
+    pub fn planned_effort(&self) -> Effort {
+        self.next_effort
+            .lock()
+            .ok()
+            .and_then(|current| current.clone())
+            .map(Effort::new)
+            .unwrap_or_else(|| self.config.effort.clone())
     }
 
     /// 本轮冻结的模型（begin_turn 之后的实际请求模型；没有冻结时用 config）。

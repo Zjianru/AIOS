@@ -331,6 +331,15 @@ impl LoopAccess for Inner {
         }
     }
 
+    fn manual_compaction_model(&self) -> Option<model::DeepSeek> {
+        let resolution = self.resolve_turn_resolution();
+        Some(self.model.one_shot(
+            self.model.planned_model(),
+            self.model.planned_effort(),
+            resolution,
+        ))
+    }
+
     fn pre_compaction(&self) -> Option<&crate::PreCompactionHook> {
         self.pre_compaction.as_ref()
     }

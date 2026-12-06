@@ -1508,3 +1508,119 @@ async fn a_page_save_that_clears_a_field_drops_its_author() {
         "作者标记跟着清掉"
     );
 }
+
+/// 同一个连接、空闲时换模型和档，紧接着手动压缩：摘要按下一轮要生效的模型/档/解析发，
+/// 正式 compaction/summary 也记实际模型，不用装配时的旧值。
+#[tokio::test]
+async fn an_idle_manual_compaction_uses_the_selection_pending_for_the_next_turn() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse("第一轮"),
+            sse("压缩摘要"),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let identity = dir.path().join("identity.txt");
+    Keyring::open(dir.path(), Some(&identity))
+        .expect("keyring")
+        .save_connection(NewConnection {
+            id: "custom".to_owned(),
+            name: "custom".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            endpoint: server.uri(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("deepseek".to_owned()),
+            models: Some(vec![row("deepseek-flash"), row("deepseek-v4-pro")]),
+            auth_header: None,
+        })
+        .expect("保存连接");
+    // 会话第一次打开用 deepseek-flash；这里只改工厂的缺省模型，不碰被测的下一次选择。
+    let data_dir = dir.path().to_path_buf();
+    let base_url = server.uri();
+    let factory: ModelFactory = Arc::new(move |selection| {
+        let model = selection
+            .map(|selection| selection.model.clone())
+            .unwrap_or_else(|| "deepseek-flash".to_owned());
+        Ok((
+            "custom".to_owned(),
+            DeepSeekConfig {
+                provider: "custom".to_owned(),
+                base_url: base_url.clone(),
+                model,
+                max_tokens: 32_000,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                effort: Effort::new("high"),
+                tool_update: None,
+                supports_images: false,
+            },
+            Some(
+                Arc::new(crate::common::TestCredential::new(&data_dir, "custom"))
+                    as Arc<dyn model::CredentialSource>,
+            ),
+        ))
+    });
+    let mut options = options(dir.path(), &server.uri());
+    options.model_factory = Some(factory);
+    let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
+    send(&host, "first", "第一句").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    host.wait_agent_idle().await;
+
+    host.dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+        connection: Some("custom".to_owned()),
+        model: Some("deepseek-v4-pro".to_owned()),
+        effort_wanted: Some("low".to_owned()),
+    }))
+    .await
+    .expect("换模型和档");
+    let compact = host
+        .dispatch(Call::Compact(service::CompactRequest {
+            command_id: Some("manual-compact".to_owned()),
+        }))
+        .await
+        .expect("手动压缩");
+    let service::Response::Compact(compacted) = compact else {
+        panic!("不是手动压缩回执");
+    };
+    assert!(compacted.compacted.is_some(), "有历史可压");
+
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 2, "第一轮 + 手动压缩摘要");
+    let summary: serde_json::Value = serde_json::from_slice(&requests[1].body).expect("摘要请求体");
+    assert!(
+        serde_json::to_string(&summary)
+            .expect("请求体")
+            .contains("compaction engine"),
+        "第二次是摘要请求"
+    );
+    assert_eq!(
+        summary["model"], "deepseek-v4-pro",
+        "摘要按下一轮要生效的模型发：{summary}"
+    );
+    assert_eq!(
+        summary["output_config"]["effort"], "low",
+        "档也按下一轮要生效的发：{summary}"
+    );
+    assert_eq!(
+        summary["thinking"]["budget_tokens"], 4096,
+        "low 档的实际预算：{summary}"
+    );
+
+    let events = crate::common::read_root_events(dir.path());
+    let (model, usage) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::CompactionSummary { model, usage, .. } => {
+                Some((model.clone(), usage.clone()))
+            }
+            _ => None,
+        })
+        .expect("压缩摘要事件");
+    assert_eq!(model, "deepseek-v4-pro", "正式事件记实际使用的模型");
+    assert_eq!(usage.expect("摘要有用量").input_tokens, Some(50));
+    host.shutdown().await;
+}

@@ -29,7 +29,7 @@ export function seedT135Dream(dataDir, { latestFailed = false } = {}) {
     );
     DELETE FROM dream_run;
     INSERT INTO dream_run (id, started_at, ended_at, outcome, model, usage_json, report_json, error)
-      VALUES ('dream-ok', ${okStarted}, ${okStarted + 3000}, 'done', 'deepseek-flash', ${quote(usage)}, '{"effort":"high","purpose":"dream"}', '');
+      VALUES ('dream-ok', ${okStarted}, ${okStarted + 3000}, 'done', 'deepseek-flash', ${quote(usage)}, '{"effort":"high","purpose":"dream","connection":"deepseek"}', '');
     INSERT INTO dream_run (id, started_at, ended_at, outcome, model, usage_json, report_json, error)
       VALUES ('dream-fail', ${failStarted}, ${failStarted + 1000}, 'failed', 'MiniMax-M2.7', '{}', '{"effort":"high","purpose":"dream"}', ${quote(vendorError)});
     INSERT OR REPLACE INTO kv (key, value) VALUES ('dream.enabled', 'true');

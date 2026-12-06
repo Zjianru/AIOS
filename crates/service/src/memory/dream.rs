@@ -178,6 +178,14 @@ pub struct DreamRuntime {
     changed_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
+/// 一次做梦跑完的事实：会话、可计用量、实际档和实际连接（计价归属）。
+struct DreamRunOutcome {
+    session_id: String,
+    usage_json: String,
+    effort: String,
+    connection: String,
+}
+
 impl DreamRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -529,23 +537,24 @@ impl DreamRuntime {
             .await;
         let ended = store.now();
         match result {
-            Ok((session_id, usage_json, effort)) => {
+            Ok(outcome) => {
                 let changes = store
                     .dream_changes(&run_id)
                     .map_err(|error| error.to_string())?;
                 let report = json!({
                     "run_id": run_id,
-                    "session_id": session_id,
+                    "session_id": outcome.session_id,
                     "applied": changes.len(),
                     "skipped": Vec::<String>::new(),
                     "max_seq": max_seq,
                     "purpose": "dream",
                     "model": choice.model.clone(),
-                    "effort": effort,
+                    "effort": outcome.effort,
+                    "connection": outcome.connection,
                 })
                 .to_string();
                 store
-                    .finish_dream_run(&run_id, ended, "done", &report, &usage_json, "")
+                    .finish_dream_run(&run_id, ended, "done", &report, &outcome.usage_json, "")
                     .map_err(|error| error.to_string())?;
                 store
                     .update_dream_settings(&memory::types::DreamSettingsPatch {
@@ -667,7 +676,7 @@ impl DreamRuntime {
         root_events: &[session::Event],
         settings: &memory::types::DreamSettings,
         choice: &DreamChoice,
-    ) -> Result<(String, String, String), String> {
+    ) -> Result<DreamRunOutcome, String> {
         // 指定了连接/模型就按指定的构造；任何一步用不了都返回原因（失败卡写它），不换回 Kind。
         let (model_config, credentials, agent_config, actual_connection) = match choice.mode {
             crate::settings::BackgroundMode::Follow => {
@@ -714,7 +723,7 @@ impl DreamRuntime {
                 ),
                 (
                     "aios.model.connection".to_owned(),
-                    serde_json::json!(actual_connection),
+                    serde_json::json!(&actual_connection),
                 ),
                 (
                     "aios.model.model".to_owned(),
@@ -776,7 +785,12 @@ impl DreamRuntime {
         if invalid_exhausted.load(Ordering::SeqCst) {
             return Err("做梦改动连续 3 次没过校验，保留上一版".to_owned());
         }
-        Ok((session_id, usage_json, actual_effort))
+        Ok(DreamRunOutcome {
+            session_id,
+            usage_json,
+            effort: actual_effort,
+            connection: actual_connection,
+        })
     }
 
     fn dream_tools(
