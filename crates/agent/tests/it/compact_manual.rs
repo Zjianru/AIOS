@@ -836,3 +836,77 @@ async fn repeated_compaction_keeps_four_fixed_blocks_for_thin_agent() {
         }
     }
 }
+
+#[tokio::test]
+async fn manual_compact_uses_the_model_and_effort_pending_for_the_next_request() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(FINAL_TEXT_SSE.to_owned()),
+        ],
+    )
+    .await;
+    let harness = setup(&server, ToolSet::builtin(), 0.000001).await;
+    harness
+        .agent
+        .send(UserMessage::text("TEXT-OLD manual"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    wait_idle(&harness.agent, 20).await;
+
+    // 同一连接、空闲时把下一轮的模型/档换成别的；手动压缩是下一次出站，不能再用装配值。
+    harness
+        .agent
+        .select(&session::ModelSelection {
+            connection: "deepseek".to_owned(),
+            model: "deepseek-v4-pro".to_owned(),
+            effort_wanted: "low".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        harness.agent.compact(None),
+    )
+    .await
+    .is_ok();
+    assert!(done, "/compact 不能挂住");
+
+    let requests = server.received_requests().await.unwrap();
+    let bodies = bodies(&requests);
+    assert_eq!(bodies.len(), 2, "第一轮 + 手动压缩摘要");
+    assert!(
+        bodies[1].contains("compaction engine"),
+        "第二次请求是摘要请求"
+    );
+    let summary: serde_json::Value = serde_json::from_str(&bodies[1]).expect("摘要请求体");
+    assert_eq!(
+        summary["model"], "deepseek-v4-pro",
+        "空闲手动压缩按下一轮要生效的模型发，不用装配时的旧模型"
+    );
+    assert_eq!(
+        summary["output_config"]["effort"], "low",
+        "档也按下一轮要生效的发：{summary}"
+    );
+    assert_eq!(
+        summary["thinking"]["budget_tokens"], 4096,
+        "low 档的实际预算：{summary}"
+    );
+
+    let store = SessionStore::open_read_only(harness.data_dir.path(), &harness.id).unwrap();
+    let summary_model = store
+        .events()
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::CompactionSummary { model, .. } => Some(model.clone()),
+            _ => None,
+        })
+        .expect("压缩摘要事件");
+    assert_eq!(
+        summary_model, "deepseek-v4-pro",
+        "正式事件记实际使用的模型，不记旧值"
+    );
+}

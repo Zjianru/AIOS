@@ -51,6 +51,53 @@ fn session_model_event_shape_and_last_selection() {
     assert_eq!(crate::last_model_selection(&[parsed]).unwrap(), last);
 }
 
+/// 当前轮实际选择：session/model 要等下一次 turn/start 才生效；轮中切换不算本轮，
+/// 日志里没有轮前选择时按未知，不拿轮中的新选择冒充本轮。
+#[test]
+fn active_model_selection_waits_for_the_next_turn() {
+    let select = |seq: u64, connection: &str| {
+        crate::Event::new(
+            seq,
+            seq,
+            EventKind::SessionModel {
+                connection: connection.to_owned(),
+                model: "m".to_owned(),
+                effort_wanted: "high".to_owned(),
+            },
+        )
+    };
+    let turn = |seq: u64, turn: u64| crate::Event::new(seq, seq, EventKind::TurnStart { turn });
+    let active = |events: Vec<crate::Event>| {
+        crate::active_model_selection(&events).map(|selection| selection.connection)
+    };
+
+    assert_eq!(
+        active(vec![select(1, "a")]).as_deref(),
+        Some("a"),
+        "还没有 turn"
+    );
+    assert_eq!(
+        active(vec![select(1, "a"), turn(2, 1)]).as_deref(),
+        Some("a"),
+        "轮开始前的选择生效"
+    );
+    assert_eq!(
+        active(vec![select(1, "a"), turn(2, 1), select(3, "b")]).as_deref(),
+        Some("a"),
+        "轮中切换留给下一轮"
+    );
+    assert_eq!(
+        active(vec![select(1, "a"), turn(2, 1), select(3, "b"), turn(4, 2)]).as_deref(),
+        Some("b"),
+        "下一次 turn/start 才换成 b"
+    );
+    assert_eq!(
+        active(vec![turn(1, 1), select(2, "b")]),
+        None,
+        "没有轮前选择就是未知，不拿轮中的新选择冒充本轮"
+    );
+}
+
 /// 设置里屏蔽了正在跑的一轮时，turn/end 以 hook 原因收尾；日志往返后原因不丢。
 #[test]
 fn hook_abort_cause_roundtrips_through_the_log() {

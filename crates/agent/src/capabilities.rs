@@ -142,6 +142,11 @@ pub(crate) trait LoopAccess: Send + Sync {
     }
     /// 压缩请求发出去前报实际模型/档；默认不报（服务装配时覆盖）。
     fn compaction_request_started(&self, _model: &str, _effort: &str) {}
+    /// 空闲手动压缩这一次摘要要用的客户端：按下一轮应生效的模型、档和当前解析造一份，
+    /// 不改共享客户端的轮内冻结值。None = 没有专用客户端（低层宿主不提供每轮解析）。
+    fn manual_compaction_model(&self) -> Option<DeepSeek> {
+        None
+    }
     /// 压缩前记一笔的钩子；默认没有。
     fn pre_compaction(&self) -> Option<&crate::PreCompactionHook> {
         None

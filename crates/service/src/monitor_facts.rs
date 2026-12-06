@@ -176,6 +176,7 @@ pub(crate) fn snapshot(
             }
             let cost = stats::dream_usage_cost_in(
                 &run.usage_json,
+                &run.report_json,
                 &agg.connections,
                 &agg.catalog,
                 &run.model,
@@ -1255,7 +1256,9 @@ mod tests {
                         started_at,
                         ended_at: started_at,
                         outcome: "done".to_owned(),
-                        report_json: serde_json::json!({"effort": "high"}).to_string(),
+                        report_json:
+                            serde_json::json!({"effort": "high", "connection": "dream-conn"})
+                                .to_string(),
                         usage_json: serde_json::json!({
                             "inputTokens": 1_000_000u64,
                             "outputTokens": 0u64,

@@ -1579,3 +1579,123 @@ async fn compaction_ops_log_has_purpose_and_the_actual_model_and_effort() {
         assert!(line.contains(needle), "{needle} 不在：{line}");
     }
 }
+
+fn priced_row(id: &str, input_micros: f64, output_micros: f64) -> ModelRow {
+    ModelRow {
+        price_input: Some(input_micros),
+        price_output: Some(output_micros),
+        ..row(id)
+    }
+}
+
+/// 同名模型的两条连接价格不同：做梦记录实际用的连接，记忆页和监控都按那条连接算，
+/// 不从「后来还有哪些连接」里挑第一个同名模型。
+#[tokio::test]
+async fn a_dream_run_is_priced_by_the_connection_it_actually_used() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse(&crate::common::text_sse("整理完了")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "dream-a",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![priced_row("MiniMax-M2.7", 2.0, 3.0)],
+    );
+    save_connection(
+        dir.path(),
+        "dream-b",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![priced_row("MiniMax-M2.7", 10.0, 30.0)],
+    );
+    seed_dream(dir.path(), true, 1);
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    set_background(
+        &host,
+        None,
+        Some(choice("model", "dream-b", "MiniMax-M2.7", "high")),
+    )
+    .await;
+
+    assert_eq!(host.dream_now().expect("马上整理"), "开始整理");
+    crate::common::wait_for("做梦检查收尾", || host.dream_checks_settled()).await;
+    let runs = wait_runs(dir.path(), 1).await;
+    let run = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("一次做梦");
+    assert_eq!(run.outcome, "done", "{}", run.error);
+
+    let report: serde_json::Value =
+        serde_json::from_str(&run.report_json).expect("做梦报告是 JSON");
+    assert_eq!(
+        report["connection"], "dream-b",
+        "做梦记录要存实际用的连接：{}",
+        run.report_json
+    );
+    let usage: model::Usage = serde_json::from_str(&run.usage_json).expect("做梦用量");
+    let expected = (usage.input_tokens.unwrap_or(0) as f64 * 10.0
+        + usage.output_tokens.unwrap_or(0) as f64 * 30.0)
+        / 1_000_000.0;
+    let first_connection_price = (usage.input_tokens.unwrap_or(0) as f64 * 2.0
+        + usage.output_tokens.unwrap_or(0) as f64 * 3.0)
+        / 1_000_000.0;
+    assert!(expected > first_connection_price, "两条连接价格要能区分");
+
+    // 记忆页：同一条做梦记录的花费。
+    let read = host
+        .dispatch(Call::MemoryRead(service::MemoryReadRequest::default()))
+        .await
+        .expect("读记忆页");
+    let service::Response::MemoryRead(read) = read else {
+        panic!("不是记忆页读");
+    };
+    let page_run = read
+        .dream
+        .runs
+        .iter()
+        .find(|item| item.id == run.id)
+        .expect("记忆页有这次做梦");
+    let page_cost = page_run.cost_usd.expect("记忆页有价格");
+    assert!(
+        (page_cost - expected).abs() < 1e-9,
+        "记忆页按实际连接 dream-b 计价：{page_cost} != {expected}"
+    );
+    assert!(
+        (page_cost - first_connection_price).abs() > 1e-9,
+        "不能按第一条同名模型的连接计价"
+    );
+
+    // 监控页：做梦那一行是同一个数。
+    let snapshot = host
+        .dispatch(Call::MonitorSnapshot(MonitorSnapshotRequest {
+            range: MonitorRange::Today,
+            timezone: "Asia/Shanghai".to_owned(),
+        }))
+        .await
+        .expect("监控快照");
+    let service::Response::MonitorSnapshot(snapshot) = snapshot else {
+        panic!("不是监控快照");
+    };
+    let row = snapshot
+        .models
+        .iter()
+        .find(|row| row.is_dream)
+        .expect("监控有做梦一行");
+    let monitor_cost = row.cost_usd.expect("监控有价格");
+    assert!(
+        (monitor_cost - expected).abs() < 1e-9,
+        "监控按实际连接 dream-b 计价：{monitor_cost} != {expected}"
+    );
+    host.shutdown().await;
+}

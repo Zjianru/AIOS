@@ -180,11 +180,14 @@ fn stream_frame_time(record: &model::AssistantStreamRecord) -> Option<u64> {
     }
 }
 
-/// 做梦记录的实际花费：记录里没有触发会话，按 usage_json + 记录里的模型找连接，
-/// 找不到带这个模型的连接就按第一条（和旧监控口径相同），价格仍按生效价现算。
-/// 记忆页和监控页都调这一个，保证同一条记录算出同一个数。
+/// 做梦记录的实际花费：按记录里存的实际连接给 usage_json 计价。
+///
+/// 不按同名模型去当前连接列表里猜一条：旧记录没有连接、或那条连接已经不在了，就是未知
+/// （None / 页面标无价格），不拿别的连接或第一条顶替。记忆页和监控页都调这一个，
+/// 保证同一条记录算出同一个数。
 pub fn dream_usage_cost_in(
     usage_json: &str,
+    report_json: &str,
     connections: &[ConnectionInfo],
     catalog: &CatalogSnapshot,
     model: &str,
@@ -193,15 +196,11 @@ pub fn dream_usage_cost_in(
     if usage.is_empty() {
         return None;
     }
+    let report: serde_json::Value = serde_json::from_str(report_json).ok()?;
+    let connection_id = report.get("connection")?.as_str()?;
     let connection = connections
         .iter()
-        .find(|connection| {
-            connection
-                .models
-                .as_ref()
-                .is_some_and(|rows| rows.iter().any(|row| row.id == model))
-        })
-        .or_else(|| connections.first())?;
+        .find(|connection| connection.id == connection_id)?;
     let price = effective_price(connection, catalog, model)?;
     usage_cost_usd(&usage, &price)
 }
@@ -1223,17 +1222,54 @@ mod tests {
     }
 
     #[test]
-    fn dream_usage_cost_is_background_only() {
-        let connections = [connection(Some(2.0))];
+    fn dream_usage_cost_uses_the_connection_stored_with_the_run() {
+        let connections = [
+            connection_with_model("dream-a", "deepseek-flash", Some(2.0)),
+            connection_with_model("dream-b", "deepseek-flash", Some(10.0)),
+        ];
+        let usage = r#"{"inputTokens":1000000,"outputTokens":0}"#;
         let cost = dream_usage_cost_in(
-            r#"{"inputTokens":1000000,"outputTokens":0}"#,
+            usage,
+            r#"{"connection":"dream-b"}"#,
             &connections,
             &catalog(),
             "deepseek-flash",
         );
-        assert!((cost.unwrap() - 2.0).abs() < 1e-9);
         assert!(
-            dream_usage_cost_in("{bad", &connections, &catalog(), "deepseek-flash").is_none(),
+            (cost.unwrap() - 10.0).abs() < 1e-9,
+            "按记录里的实际连接 dream-b 计价"
+        );
+        assert!(
+            dream_usage_cost_in(
+                usage,
+                r#"{"purpose":"dream"}"#,
+                &connections,
+                &catalog(),
+                "deepseek-flash"
+            )
+            .is_none(),
+            "旧记录没有连接：未知，不按同名模型猜第一条"
+        );
+        assert!(
+            dream_usage_cost_in(
+                usage,
+                r#"{"connection":"gone"}"#,
+                &connections,
+                &catalog(),
+                "deepseek-flash"
+            )
+            .is_none(),
+            "记录里的连接不在了：未知"
+        );
+        assert!(
+            dream_usage_cost_in(
+                "{bad",
+                r#"{"connection":"dream-a"}"#,
+                &connections,
+                &catalog(),
+                "deepseek-flash"
+            )
+            .is_none(),
             "坏 usage 不当 0"
         );
     }

@@ -211,6 +211,15 @@ pub(crate) fn select_split(messages: &[Message], retain_tokens: u64) -> Option<u
     if split > 1 { Some(split) } else { None }
 }
 
+/// 摘要请求用哪份模型选择。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SummarySelection {
+    /// 轮内冻结的模型/档（自动压缩、溢出恢复、回退总结）。
+    FrozenTurn,
+    /// 下一轮应生效的模型/档与解析（空闲手动压缩）。
+    Pending,
+}
+
 /// 摘要请求的产物：安全文本摘要、模型原始输出块、用量；
 /// connection 是压缩指定了别的连接时的实际连接（跟对话为 None）。
 struct SummaryOutcome {
@@ -303,7 +312,16 @@ pub(crate) async fn compact_if_needed(
         // prune 只换 tool/result 内容、不改派生节点数；按修剪后的内容重新选区间。
         let messages = derive_messages(host);
         let split = select_split(&messages, retain_tokens).unwrap_or(pre_split);
-        let result = compact_once(host, Some(turn), None, trigger, split, &policy).await?;
+        let result = compact_once(
+            host,
+            Some(turn),
+            None,
+            trigger,
+            split,
+            SummarySelection::FrozenTurn,
+            &policy,
+        )
+        .await?;
         outcome = Some(result);
         if force || measure(host) < budget.threshold_tokens {
             return Ok(outcome);
@@ -343,6 +361,7 @@ pub(crate) async fn compact_now(
         source_command_id,
         CompactionTrigger::Manual,
         split,
+        SummarySelection::Pending,
         &policy,
     )
     .await?;
@@ -361,6 +380,7 @@ async fn compact_once(
     source_command_id: Option<String>,
     trigger: CompactionTrigger,
     split: usize,
+    summary_selection: SummarySelection,
     policy: &CompactionPolicy,
 ) -> Result<CompactionOutcome, AgentError> {
     let (derived, selected) = {
@@ -391,6 +411,7 @@ async fn compact_once(
         shadowed_seqs,
         prefix,
         Some(1),
+        summary_selection,
         policy,
     )
     .await?;
@@ -415,6 +436,7 @@ async fn compact_transaction(
     shadowed_seqs: Vec<u64>,
     summary_input: Vec<Message>,
     expected_start_index: Option<usize>,
+    summary_selection: SummarySelection,
     policy: &CompactionPolicy,
 ) -> Result<(CompactionOutcome, u64), AgentError> {
     if shadowed_seqs.is_empty() {
@@ -460,38 +482,45 @@ async fn compact_transaction(
     } else {
         COMPACTION_INSTRUCTION
     };
-    let summary =
-        match summarize(host, &summary_input, policy.summary_max_tokens, instruction).await {
-            Ok(summary) => summary,
-            Err(error) => {
-                let message = error.to_string();
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "压缩已失败，补记 compaction/end 失败不覆盖原错误"
-                )]
-                let _ = host
-                    .append(&[EventKind::CompactionEnd {
-                        compaction_id: compaction_id.clone(),
-                        source_command_id: source_command_id.clone(),
-                        turn,
-                        error: Some(message.clone()),
-                    }])
-                    .await;
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
-                )]
-                let _ = host.events().send(AgentEvent::CompactionEnded {
-                    compaction_id,
-                    error: Some(message),
-                });
-                return Err(manual_error(
-                    trigger,
-                    ManualCompactionErrorCode::Summary,
-                    error,
-                ));
-            }
-        };
+    let summary = match summarize(
+        host,
+        &summary_input,
+        policy.summary_max_tokens,
+        instruction,
+        summary_selection,
+    )
+    .await
+    {
+        Ok(summary) => summary,
+        Err(error) => {
+            let message = error.to_string();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "压缩已失败，补记 compaction/end 失败不覆盖原错误"
+            )]
+            let _ = host
+                .append(&[EventKind::CompactionEnd {
+                    compaction_id: compaction_id.clone(),
+                    source_command_id: source_command_id.clone(),
+                    turn,
+                    error: Some(message.clone()),
+                }])
+                .await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
+            )]
+            let _ = host.events().send(AgentEvent::CompactionEnded {
+                compaction_id,
+                error: Some(message),
+            });
+            return Err(manual_error(
+                trigger,
+                ManualCompactionErrorCode::Summary,
+                error,
+            ));
+        }
+    };
     // 摘要事件记实际发请求的 provider/model/连接：指定了别的压缩模型时不能记成对话模型。
     let provider = summary.provider.clone();
     let model = summary.model.clone();
@@ -830,6 +859,7 @@ pub(crate) async fn rewind_summarize_from(
         seqs,
         messages,
         None,
+        SummarySelection::FrozenTurn,
         &host.compaction_policy(),
     )
     .await?;
@@ -898,6 +928,7 @@ pub(crate) async fn rewind_summarize_up_to(
         seqs,
         messages,
         None,
+        SummarySelection::FrozenTurn,
         &host.compaction_policy(),
     )
     .await?;
@@ -998,19 +1029,61 @@ async fn pre_compaction_diary(
     let diary_model = specified
         .as_ref()
         .map_or_else(|| host.model(), |specified| &specified.client);
+    let connection = match &specified {
+        Some(specified) => Some(specified.connection.clone()),
+        None => {
+            let store = host.session().lock().expect("agent 会话锁被毒化");
+            session::active_model_selection(store.events()).map(|selection| selection.connection)
+        }
+    };
+    let (_, actual_effort) = diary_model.effort_state();
+    let model = diary_model.current_model();
     let mut stream = diary_model.stream(&input, &tool_request, &cancel).await?;
     let mut text = String::new();
+    let mut usage: Option<Usage> = None;
+    let mut stream_error = None;
     while let Some(chunk) = stream.next().await {
         match chunk {
             Ok(StreamChunk::TextDelta { text: delta, .. }) => text.push_str(&delta),
-            Ok(StreamChunk::Usage { .. })
-            | Ok(StreamChunk::Finish { .. })
+            Ok(StreamChunk::Usage { usage: reported }) => {
+                if !reported.is_empty() {
+                    usage = Some(reported);
+                }
+            }
+            Ok(StreamChunk::Finish { .. })
             | Ok(StreamChunk::BlockStart { .. })
             | Ok(StreamChunk::ReasoningDelta { .. })
             | Ok(StreamChunk::ToolCallDelta { .. })
             | Ok(StreamChunk::BlockEnd { .. }) => {}
-            Err(error) => return Err(AgentError::Model(error)),
+            Err(error) => {
+                stream_error = Some(error);
+                break;
+            }
         }
+    }
+    // 日记请求已经出站：厂商报了多少用量就记多少。文本是否交给钩子、钩子是否成功，
+    // 都不改变这笔已发生的花费；它和摘要各记一条，不合并、不重复。
+    if let Some(usage) = usage {
+        match connection {
+            Some(connection) => {
+                let event = EventKind::BackgroundUsage {
+                    purpose: "compaction".to_owned(),
+                    connection,
+                    model,
+                    effort: Some(actual_effort),
+                    usage,
+                };
+                if let Err(error) = host.append(std::slice::from_ref(&event)).await {
+                    crate::warn::warn(format!("压缩前日记的用量没写进会话：{error}"));
+                }
+            }
+            None => {
+                crate::warn::warn("压缩前日记的用量没入账：会话日志里没有可用的模型选择，不猜连接")
+            }
+        }
+    }
+    if let Some(error) = stream_error {
+        return Err(AgentError::Model(error));
     }
     Ok(text.trim().to_owned())
 }
@@ -1020,6 +1093,7 @@ async fn summarize(
     prefix: &[Message],
     max_tokens: u32,
     instruction: &str,
+    selection: SummarySelection,
 ) -> Result<SummaryOutcome, AgentError> {
     let mut input = crate::tool_pairing::sanitize(prefix.to_vec());
     input.push(Message::user_text(instruction));
@@ -1030,10 +1104,15 @@ async fn summarize(
         std::sync::Arc::new(tokio::sync::Notify::new()),
     );
     // 摘要请求跟这段对话当前的模型/档（同一前缀、共用缓存）；设置指定了别的就用它。
+    // 空闲手动压缩没有轮内冻结值可跟，按下一轮应生效的模型/档与解析发。
     let specified = compaction_model(host)?;
+    let pending = match selection {
+        SummarySelection::FrozenTurn => None,
+        SummarySelection::Pending => host.manual_compaction_model(),
+    };
     let (summary_model, connection) = match &specified {
         Some(specified) => (&specified.client, Some(specified.connection.clone())),
-        None => (host.model(), None),
+        None => (pending.as_ref().unwrap_or_else(|| host.model()), None),
     };
     let (_, actual_effort) = summary_model.effort_state();
     host.compaction_request_started(&summary_model.current_model(), &actual_effort);

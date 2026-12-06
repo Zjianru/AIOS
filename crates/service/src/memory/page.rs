@@ -115,8 +115,13 @@ fn dream_view(memory: &MemoryRuntime, dream: Option<&Arc<DreamRuntime>>) -> Memo
             .map(|change| dream_change_view(store, change))
             .collect();
         let usage = serde_json::from_str::<model::Usage>(&run.usage_json).ok();
-        let cost_usd =
-            crate::stats::dream_usage_cost_in(&run.usage_json, &connections, &catalog, &run.model);
+        let cost_usd = crate::stats::dream_usage_cost_in(
+            &run.usage_json,
+            &run.report_json,
+            &connections,
+            &catalog,
+            &run.model,
+        );
         let effort = serde_json::from_str::<serde_json::Value>(&run.report_json)
             .ok()
             .and_then(|report| {
