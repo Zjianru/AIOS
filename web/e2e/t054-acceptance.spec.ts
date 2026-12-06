@@ -573,7 +573,15 @@ async function d190Shot(page: Page, target: Locator, name: string): Promise<void
 }
 
 interface LedgerRead {
-  task: { accepted: boolean; requirement: string };
+  lastSeq: number;
+  events: { type: string }[];
+  task: {
+    accepted: boolean;
+    running: boolean;
+    requirement: string;
+    reportedAt?: number | null;
+    report?: { attempt: number } | null;
+  };
   ledger: {
     notes: { text: string }[];
     history: { text: string; closedWhy?: string }[];
@@ -590,8 +598,143 @@ async function readLedger(
   return (await response.json()) as LedgerRead;
 }
 
+type PageTaskRead = {
+  taskId: string;
+  lastSeq: number;
+  lastEvent: string | null;
+  accepted: boolean;
+  running: boolean;
+  reportedAt: number | null;
+  reportAttempt: number | null;
+  notes: number;
+  history: number;
+};
+
+type PageReadWant = {
+  taskId: string;
+  minLastSeq?: number;
+  accepted?: boolean;
+  minHistory?: number;
+  lastEvent?: string;
+  timeoutMs?: number;
+};
+
+/**
+ * 页面正式读探针：只包页面自己的完整 task-read 回包解析，回包原样交还页面，
+ * 不 clone、不代解析、不改产品。记录的是一页正式读真的读到哪个末端、哪份账本、
+ * 哪一轮接受身份——固定等待证不了「在途完整读已结束」，这个点能。
+ */
+const TASK_READ_PROBE = () => {
+  type Waiter = {
+    want: PageReadWant;
+    resolve: (fact: PageTaskRead) => void;
+    timer: number;
+  };
+  const state = { reads: [] as PageTaskRead[], waiters: [] as Waiter[] };
+  const holder = window as unknown as {
+    __t13514vTaskReads: typeof state;
+    __t13514vWaitTaskRead: (want: PageReadWant) => Promise<PageTaskRead>;
+  };
+  holder.__t13514vTaskReads = state;
+  const matches = (fact: PageTaskRead, want: PageReadWant) =>
+    fact.taskId === want.taskId &&
+    (want.minLastSeq === undefined || fact.lastSeq >= want.minLastSeq) &&
+    (want.accepted === undefined || fact.accepted === want.accepted) &&
+    (want.minHistory === undefined || fact.history >= want.minHistory) &&
+    (want.lastEvent === undefined || fact.lastEvent === want.lastEvent);
+  const settle = () => {
+    for (const waiter of [...state.waiters]) {
+      const hit = state.reads.find((fact) => matches(fact, waiter.want));
+      if (!hit) continue;
+      state.waiters = state.waiters.filter((entry) => entry !== waiter);
+      window.clearTimeout(waiter.timer);
+      waiter.resolve(hit);
+    }
+  };
+  holder.__t13514vWaitTaskRead = (want) =>
+    new Promise<PageTaskRead>((resolve, reject) => {
+      const hit = state.reads.find((fact) => matches(fact, want));
+      if (hit) {
+        resolve(hit);
+        return;
+      }
+      const waiter: Waiter = {
+        want,
+        resolve,
+        timer: window.setTimeout(() => {
+          state.waiters = state.waiters.filter((entry) => entry !== waiter);
+          reject(new Error('等不到页面的正式读：' + JSON.stringify(want)));
+        }, want.timeoutMs ?? 30_000),
+      };
+      state.waiters.push(waiter);
+    });
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    let body: { method?: unknown; taskId?: unknown; view?: unknown } | null = null;
+    try {
+      body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    } catch {
+      body = null;
+    }
+    // 只记完整读：头部投影不带账本，和这里要证的账本换新无关。
+    if (body?.method !== 'task-read' || body.view === 'header') {
+      return originalFetch(input, init);
+    }
+    const taskId = typeof body.taskId === 'string' ? body.taskId : '';
+    const response = await originalFetch(input, init);
+    // 页面自己解析回包时才算这一读完成。
+    const pageJson = response.json.bind(response);
+    response.json = async () => {
+      const value = await pageJson();
+      const read = value as {
+        lastSeq?: number;
+        events?: { type?: string }[];
+        task?: {
+          accepted?: boolean;
+          running?: boolean;
+          reportedAt?: number | null;
+          report?: { attempt?: number } | null;
+        };
+        ledger?: { notes?: unknown[]; history?: unknown[] };
+      };
+      const events = Array.isArray(read.events) ? read.events : [];
+      const fact: PageTaskRead = {
+        taskId,
+        lastSeq: typeof read.lastSeq === 'number' ? read.lastSeq : 0,
+        lastEvent: events.length > 0 ? String(events[events.length - 1]?.type ?? '') : null,
+        accepted: read.task?.accepted === true,
+        running: read.task?.running === true,
+        reportedAt: typeof read.task?.reportedAt === 'number' ? read.task.reportedAt : null,
+        reportAttempt:
+          typeof read.task?.report?.attempt === 'number' ? read.task.report.attempt : null,
+        notes: read.ledger?.notes?.length ?? 0,
+        history: read.ledger?.history?.length ?? 0,
+      };
+      state.reads.push(fact);
+      settle();
+      return value;
+    };
+    return response;
+  }) as typeof window.fetch;
+};
+
+async function waitPageTaskRead(page: Page, want: PageReadWant): Promise<PageTaskRead> {
+  return page.evaluate((criteria) => {
+    const holder = window as unknown as {
+      __t13514vWaitTaskRead?: (value: PageReadWant) => Promise<PageTaskRead>;
+    };
+    if (!holder.__t13514vWaitTaskRead) throw new Error('页面正式读探针没装上');
+    return holder.__t13514vWaitTaskRead(criteria);
+  }, want);
+}
+
+/** 页面这一读看到的接受身份：报告 Attempt + 报告时间（和页面自己的接受判据同一份事实）。 */
+const pageAcceptanceOf = (read: PageTaskRead): string =>
+  String(read.reportAttempt ?? '') + ':' + String(read.reportedAt ?? 0);
+
 test('已关闭的任务改要求后再接受：新一版账本跟着换（同页与重开）', async ({ page, request }) => {
   test.setTimeout(300_000);
+  await page.context().addInitScript(TASK_READ_PROBE);
   const fixture = await startKernelFixture({ t054: 'reaccept' });
   try {
     await page.goto(urlOf(fixture));
@@ -638,16 +781,20 @@ test('已关闭的任务改要求后再接受：新一版账本跟着换（同�
     await expect(second.locator('[data-kind="task-accepted"]')).toHaveText(/你接受了/, {
       timeout: 30_000,
     });
-    await expect
-      .poll(
-        async () => {
-          const read = await readLedger(request, fixture, taskId);
-          return read.task.accepted && read.ledger.history.length;
-        },
-        { timeout: 20_000 },
-      )
-      .toBe(2);
+    // 接受的真回执带回一页页面自己的正式读；等这一读完成再取服务事实，不按固定间隔重查。
+    const firstApplied = await waitPageTaskRead(taskPage, {
+      taskId,
+      accepted: true,
+      minHistory: 2,
+    });
+    expect(firstApplied.reportAttempt, '第一次接受绑第 2 次 Attempt 的报告').toBe(2);
     const firstAccepted = await readLedger(request, fixture, taskId);
+    // 第一次接受发生在这轮收尾之前也可能：正式的接受读不必是最后一个末端，
+    // 只要服务现状不比它旧（后面第二接受前另有正文收轮屏障）。
+    expect(firstAccepted.lastSeq, '服务现状不比页面接受读旧').toBeGreaterThanOrEqual(
+      firstApplied.lastSeq,
+    );
+    expect(firstAccepted.task.accepted, '服务也认这次接受').toBe(true);
     expect(firstAccepted.ledger.notes, '第一次接受关掉两条在用').toHaveLength(0);
     expect(firstAccepted.ledger.history.map((note) => note.text).sort()).toEqual(
       ['缓存不可行，改手工', '空标题直接丢，不补域名'].sort(),
@@ -678,26 +825,43 @@ test('已关闭的任务改要求后再接受：新一版账本跟着换（同�
     expect(thirdLedger.task.accepted, '第 3 版结果还没接受').toBe(false);
     expect(thirdLedger.ledger.notes.map((note) => note.text)).toEqual(['按域名归并会误合，不用']);
     expect(thirdLedger.ledger.history).toHaveLength(2);
-    // 等这一轮正文也落到页面上（三句收尾 + turn/end 的正式读跑完）：再接受时不能靠
-    // 「正文还有缺口」顺手带一次完整读把账本带新，只留下接受身份这一条路。
+    // 正文收轮：三句收尾已经上屏，再等页面自己的正式读把 turn/end 和这份账本读回来
+    // （回包是生产 task-read，解析由页面完成）。这一读结束之后再接受：账本再换只可能
+    // 由新的接受身份引发，不会靠「正文还有缺口」的完整读顺带带新。
     await expect(taskPage.getByText('好。', { exact: true })).toHaveCount(3, { timeout: 30_000 });
-    await taskPage.waitForTimeout(800);
+    const bodySettled = await waitPageTaskRead(taskPage, {
+      taskId,
+      accepted: false,
+      minHistory: 2,
+      minLastSeq: thirdLedger.lastSeq,
+      lastEvent: 'turn/end',
+    });
+    const settledRead = await readLedger(request, fixture, taskId);
+    expect(settledRead.lastSeq, '页面正式读与任务读同一末端').toBe(bodySettled.lastSeq);
+    expect(settledRead.events.at(-1)?.type, '正文读到 turn/end').toBe('turn/end');
+    expect(settledRead.ledger.notes, '第三版叙述条在用').toHaveLength(1);
+    expect(settledRead.task.accepted, '第三版还没接受').toBe(false);
 
     // 再接受一次：页面上一轮已经应用过 accepted；新一轮接受换了报告身份，账本要再换一次。
     await third.getByRole('button', { name: '接受', exact: true }).click();
     await expect(third.locator('[data-kind="task-accepted"]')).toHaveText(/你接受了/, {
       timeout: 30_000,
     });
-    await expect
-      .poll(
-        async () => {
-          const read = await readLedger(request, fixture, taskId);
-          return read.task.accepted && read.ledger.history.length;
-        },
-        { timeout: 30_000 },
-      )
-      .toBe(3);
+    // 这次接受带回的页面正式读：接受身份换成第 3 次 Attempt 的报告，正文末端和上一读
+    // 一样（接受不写会话日志）——账本换新只能由新的接受身份解释。
+    const secondApplied = await waitPageTaskRead(taskPage, {
+      taskId,
+      accepted: true,
+      minHistory: 3,
+      minLastSeq: bodySettled.lastSeq,
+    });
+    expect(secondApplied.lastSeq, '接受不带来新正文').toBe(bodySettled.lastSeq);
+    expect(secondApplied.reportAttempt, '第二次接受绑第 3 次 Attempt 的报告').toBe(3);
+    expect(pageAcceptanceOf(secondApplied), '第二次接受换了正式身份').not.toBe(
+      pageAcceptanceOf(firstApplied),
+    );
     const applied = await readLedger(request, fixture, taskId);
+    expect(applied.lastSeq, '页面正式读与任务读同一末端').toBe(secondApplied.lastSeq);
     expect(applied.ledger.notes, '第 3 版叙述条也关账').toHaveLength(0);
     expect(applied.ledger.history.map((note) => note.text).sort()).toEqual(
       ['缓存不可行，改手工', '空标题直接丢，不补域名', '按域名归并会误合，不用'].sort(),
@@ -761,6 +925,11 @@ test('已关闭的任务改要求后再接受：新一版账本跟着换（同�
         thirdReportNotes: thirdLedger.ledger.notes.length,
         secondAcceptNotes: applied.ledger.notes.length,
         secondAcceptHistory: applied.ledger.history.length,
+        firstAcceptIdentity: pageAcceptanceOf(firstApplied),
+        secondAcceptIdentity: pageAcceptanceOf(secondApplied),
+        pageBodyLastSeq: bodySettled.lastSeq,
+        pageBodyLastEvent: bodySettled.lastEvent,
+        secondAcceptLastSeq: secondApplied.lastSeq,
         acceptances: settled.acceptances?.length,
         versions: settled.acceptances?.map((acceptance) => acceptance.version),
       }),

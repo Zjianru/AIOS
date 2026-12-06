@@ -74,31 +74,49 @@ function taskRows(fixture: KernelFixture): RawTask[] {
   }
 }
 
-async function waitForTask(
-  request: Parameters<typeof apiPost>[0],
-  fixture: KernelFixture,
-  title: string,
-): Promise<string> {
-  let found = '';
-  for (let attempt = 0; attempt < 600; attempt += 1) {
-    found = taskRows(fixture).find((row) => row.title === title)?.id ?? '';
-    if (found) return found;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+/** 任务会话最后一条完整落盘事件的类型（尾部半行不算）。 */
+async function lastSessionEventType(file: string): Promise<string> {
+  const lines = (await readFile(file, 'utf8')).split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (line === '') continue;
+    try {
+      return String((JSON.parse(line) as { type?: string }).type ?? '');
+    } catch {
+      // 尾部这一行还没写完：往上看。
+    }
   }
-  throw new Error('等不到任务：' + title);
+  return '';
 }
 
-async function waitForReported(
+/**
+ * 等任务真的交完报告并收轮。
+ *
+ * 结果卡由 task-report 正式回执派生（真通知）；卡到 ready 时报告已落库。收轮等
+ * 任务会话最后一条 turn/end（真生产事件），再做一次正式 task-read 认报告与末端。
+ * 不按固定间隔重查任务库或 task-read。
+ */
+async function waitForFinishedTask(
+  page: Page,
   request: Parameters<typeof apiPost>[0],
   fixture: KernelFixture,
-  taskId: string,
-): Promise<number> {
-  for (let attempt = 0; attempt < 600; attempt += 1) {
-    const read = await taskRead(request, fixture, taskId);
-    if (read.task.reportedAt != null && !read.task.running) return read.lastSeq;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error('等不到任务交报告：' + taskId);
+): Promise<{ taskId: string; lastSeq: number; sessionFile: string }> {
+  const card = page.locator('[data-kind="task-result"]').last();
+  await expect(card).toBeVisible({ timeout: 60_000 });
+  await expect(card.locator('[data-kind="task-title"]')).toContainText('查一下新闻归档');
+  await expect(card).toHaveAttribute('data-state', 'ready', { timeout: 60_000 });
+  const taskId = taskRows(fixture).find(
+    (task) => task.title === '查一下新闻归档里重复链接的判重规则和影响范围',
+  )?.id;
+  if (!taskId) throw new Error('结果卡到了，任务行还没落库');
+  const sessionFile = sessionFileOf(fixture, taskId);
+  await expect
+    .poll(async () => lastSessionEventType(sessionFile), { timeout: 30_000 })
+    .toBe('turn/end');
+  const read = await taskRead(request, fixture, taskId);
+  expect(read.task.reportedAt, '正式报告已落库').not.toBeNull();
+  expect(read.task.running, '收轮后任务不在跑').toBe(false);
+  return { taskId, lastSeq: read.lastSeq, sessionFile };
 }
 
 function sessionFileOf(fixture: KernelFixture, taskId: string): string {
@@ -223,13 +241,7 @@ test('已结束任务：普通同 id 改归属不重读关闭的会话日志（a
   try {
     await page.goto(urlOf(fixture));
     await sendKind(page, '查一下');
-    const taskId = await waitForTask(
-      request,
-      fixture,
-      '查一下新闻归档里重复链接的判重规则和影响范围',
-    );
-    const lastSeq = await waitForReported(request, fixture, taskId);
-    const sessionFile = sessionFileOf(fixture, taskId);
+    const { taskId, lastSeq, sessionFile } = await waitForFinishedTask(page, request, fixture);
 
     // 切成静态页再去开任务 WS：Kind 页的 root WS 和任务页都不在，避免页面自己的
     // header 投影读把探针拨动；这里量的是 ws_task_session 这条分支。
