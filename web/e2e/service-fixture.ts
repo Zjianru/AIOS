@@ -7,6 +7,13 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  awaitHandshake,
+  registerCleanup,
+  type FifoExit,
+  type FifoWriter,
+  writeFifo,
+} from './support/fifo-gate';
 import type { FixtureOptions } from './support/options';
 import { startReplay } from './support/replay';
 import { seedT064Calendar } from './fixtures/t064-seed.mjs';
@@ -412,6 +419,13 @@ export async function apiPostTo(
   });
 }
 
+/** 真实内核夹具登记的 FIFO 写端：close 与信号取消都等它退出再删 dataDir。 */
+export interface FixtureFifoControl {
+  releaseFifo(fifoPath: string, text?: string, timeoutMs?: number): Promise<FifoExit>;
+  /** close 的逐步事实（顺序证据）；AIOS_FIXTURE_TRACE=1 时才同时打到 stderr。 */
+  closeJournal: readonly string[];
+}
+
 export interface KernelFixture {
   baseUrl: string;
   /** 不经页面与服务之间代理的服务地址；代理断开时写服务端用。 */
@@ -447,7 +461,7 @@ export interface KernelFixture {
 /** 接缝 5：假 DeepSeek 脚本回放 + 真 aios-dev serve（页面也由它同源托管）。 */
 export async function startKernelFixture(
   options: FixtureOptions = {},
-): Promise<KernelFixture> {
+): Promise<KernelFixture & FixtureFifoControl> {
   const dataDir = await mkdtemp(path.join(tmpdir(), 'aios-t007-'));
   if (options.t1104) {
     await copyFile(
@@ -1596,6 +1610,75 @@ export async function startKernelFixture(
   if (options.proxy) {
     baseUrl = 'http://127.0.0.1:' + String(await startProxy(0));
   }
+  // 本实例的写端由夹具登记：正常 close 与 SIGINT/SIGTERM 都先等写端退出再删 dataDir。
+  // 只有真用过 FIFO 的用例才登记信号清理，其它 spec 的行为不变。
+  const ownedWriters = new Set<FifoWriter>();
+  const closeJournal: string[] = [];
+  let disposePromise: Promise<void> | null = null;
+  let unregisterSignalCleanup: (() => void) | null = null;
+  const trace = (line: string): void => {
+    closeJournal.push(line);
+    if (process.env.AIOS_FIXTURE_TRACE === '1') console.error('[fixture] ' + line);
+  };
+  const settleOwnedWriters = async (): Promise<void> => {
+    const pending = [...ownedWriters];
+    if (pending.length === 0) return;
+    trace('close.writers-pending=' + String(pending.length));
+    const exits = await Promise.all(pending.map((writer) => writer.cancel()));
+    ownedWriters.clear();
+    trace(
+      'close.writers-settled=' +
+        pending
+          .map(
+            (writer, index) =>
+              String(writer.pid) +
+              ':code=' +
+              String(exits[index].code) +
+              ',signal=' +
+              String(exits[index].signal),
+          )
+          .join(','),
+    );
+  };
+  const dispose = (): Promise<void> => {
+    if (!disposePromise) {
+      disposePromise = (async () => {
+        // 写端可能还等在 FIFO 上；先等它退出，再动 dataDir。
+        await settleOwnedWriters();
+        await dropProxy();
+        exaServer?.close();
+        fetchServer?.close();
+        holder?.kill('SIGTERM');
+        child.kill('SIGTERM');
+        replay.child.kill('SIGTERM');
+        for (const extra of extraReplayChildren) extra.kill('SIGTERM');
+        // 等子进程真的退出再删目录，避免 rmdir ENOTEMPTY 把测试判红。
+        const waitExit = async (proc: ReturnType<typeof spawn> | undefined) => {
+          if (!proc || proc.exitCode !== null) return;
+          await new Promise<void>((resolve) => {
+            proc.once('exit', () => resolve());
+            setTimeout(resolve, 2_000);
+          });
+        };
+        await Promise.all([
+          waitExit(holder ?? undefined),
+          waitExit(child),
+          waitExit(replay.child),
+          ...extraReplayChildren.map(waitExit),
+        ]);
+        await rm(dataDir, { recursive: true, force: true });
+        if (paths) await rm(paths.outside, { recursive: true, force: true });
+        trace('close.dataDir-removed=true');
+        unregisterSignalCleanup?.();
+        unregisterSignalCleanup = null;
+      })();
+    }
+    return disposePromise;
+  };
+  const ensureSignalCleanup = (): void => {
+    if (unregisterSignalCleanup) return;
+    unregisterSignalCleanup = registerCleanup(() => dispose());
+  };
   return {
     ...parsed,
     baseUrl,
@@ -1631,31 +1714,23 @@ export async function startKernelFixture(
     restoreProxy,
     restart,
     switchReplay,
-    close: async () => {
-      await dropProxy();
-      exaServer?.close();
-      fetchServer?.close();
-      holder?.kill('SIGTERM');
-      child.kill('SIGTERM');
-      replay.child.kill('SIGTERM');
-      for (const extra of extraReplayChildren) extra.kill('SIGTERM');
-      // 等子进程真的退出再删目录，避免 rmdir ENOTEMPTY 把测试判红。
-      const waitExit = async (process: ChildProcess | undefined) => {
-        if (!process || process.exitCode !== null) return;
-        await new Promise<void>((resolve) => {
-          process.once('exit', () => resolve());
-          setTimeout(resolve, 2_000);
-        });
-      };
-      await Promise.all([
-        waitExit(holder),
-        waitExit(child),
-        waitExit(replay.child),
-        ...extraReplayChildren.map(waitExit),
-      ]);
-      await rm(dataDir, { recursive: true, force: true });
-      if (paths) await rm(paths.outside, { recursive: true, force: true });
+    releaseFifo: async (fifoPath, text = 'go\n', timeoutMs = 5000) => {
+      ensureSignalCleanup();
+      const writer = writeFifo(fifoPath, text, timeoutMs);
+      ownedWriters.add(writer);
+      try {
+        const exit = await awaitHandshake(fifoPath, writer);
+        trace('writer-exit pid=' + String(writer.pid) + ' code=' + String(exit.code));
+        return exit;
+      } catch (error) {
+        trace('writer-failed pid=' + String(writer.pid) + ' ' + String((error as Error).message));
+        throw error;
+      } finally {
+        ownedWriters.delete(writer);
+      }
     },
+    closeJournal,
+    close: () => dispose(),
   };
 }
 

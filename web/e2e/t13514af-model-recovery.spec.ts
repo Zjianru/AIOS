@@ -1,9 +1,10 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
-  apiPost, createFifo, releaseFifo, startKernelFixture, type KernelFixture,
+  apiPost, createFifo, startKernelFixture, type KernelFixture,
 } from './service-fixture';
 import { splicedRpcIds, watchTaskWire, type TaskWire } from './support/task-wire';
 
@@ -327,7 +328,7 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
     await sayAndWait(taskWire, page, pane, taskId, USER_LINE);
     await sayAndWait(taskWire, page, pane, taskId, SECOND_LINE);
     // 两句的正式投递都到了才放行夹具；写端成功写入且 exit 0 才算读端到了。
-    await releaseFifo(gate, 'ok\n', 30_000);
+    await fixture.releaseFifo(gate, 'ok\n', 30_000);
     // 这条测试连接握着的宿主也放掉；恢复前只留页面自己那条连接。
     await taskWire.close();
 
@@ -424,4 +425,60 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
   } finally {
     await fixture.close();
   }
+});
+
+test('gate 工具先失败：releaseFifo 不握手，close 仍收口', async ({ page, request }) => {
+  test.setTimeout(180_000);
+  const fixture = await startKernelFixture({
+    t13514af: true,
+    vendorModels: ['MiniMax-M4', 'MiniMax-M5'],
+  });
+  let removed = false;
+  try {
+    // 真实任务带着 bash gate 工具；这次不打开 bash，工具在开门前就被产品拒绝。
+    const gate = path.join(fixture.dataDir, '.aios-gate-fifo');
+    await createFifo(gate);
+    await saveConnection(fixture, request, 'custom', MODEL, [{ id: MODEL }]);
+    await setPaused(fixture, request, true);
+    const dispatched = waitDispatchedTaskId(page);
+    await sendKind(page, fixture, USER_LINE);
+    const taskId = await dispatched;
+    await setPaused(fixture, request, false);
+
+    // 正式信号：真实任务的 gate 那次 bash 调用以 TOOL_NOT_FOUND 失败，读端没打开。
+    await expect
+      .poll(
+        async () => {
+          const read = await taskRead(fixture, request, taskId);
+          const failed = read.events.find(
+            (event) =>
+              event.type === 'tool/result' &&
+              event.data?.message?.toolCallId === 'call-t132-hold',
+          );
+          return failed?.data?.error?.code ?? null;
+        },
+        { timeout: 60_000 },
+      )
+      .toBe('TOOL_NOT_FOUND');
+    await expect
+      .poll(async () => (await taskRead(fixture, request, taskId)).task.running, {
+        timeout: 60_000,
+      })
+      .toBe(false);
+
+    // 门工具已经失败：写端等不到读端，按没握手收口。
+    const rejected = await fixture.releaseFifo(gate, 'go\n', 500).then(
+      () => null,
+      (error: Error) => error,
+    );
+    expect(rejected, 'gate 工具先失败时 releaseFifo 不能握手').not.toBeNull();
+    expect(rejected?.message).toMatch(/没握手/);
+    expect(rejected?.message, '写端被 SIGKILL 回收').toMatch(/signal=SIGKILL/);
+    console.log('[gate-fail] release=' + String(rejected?.message));
+  } finally {
+    await fixture.close();
+    removed = !existsSync(fixture.dataDir);
+  }
+  console.log('[gate-fail] dataDir removed=' + String(removed));
+  expect(removed, 'close 收口后 dataDir 已删').toBe(true);
 });

@@ -4,7 +4,7 @@ import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
-  apiPost, createFifo, releaseFifo, startKernelFixture, type KernelFixture,
+  apiPost, createFifo, startKernelFixture, type KernelFixture,
 } from './service-fixture';
 
 /**
@@ -833,7 +833,7 @@ test('运行中任务卡：压缩摘要金额当场进卡（不看结束摘要�
 
     // 放行第一条管道：写端成功写入且退出 0 才算读端到了；同一件任务继续，
     // 攒大上下文后自动压缩，再停在第二条管道。
-    await releaseFifo(gate, 'go\n', 30_000);
+    await fixture.releaseFifo(gate, 'go\n', 30_000);
     const summaryFrame = await monitor.waitFor(
       (frame) =>
         frame.type === 'task-event' &&
@@ -911,7 +911,7 @@ test('运行中任务卡：压缩摘要金额当场进卡（不看结束摘要�
       (frame) => frame.type === 'task-changed' && frame.taskId === taskId,
     ).length;
     // 放行第二条管道：写端等读端打开，exit 0 才说明任务真的到了这条门。
-    await releaseFifo(hold, 'ok\n', 30_000);
+    await fixture.releaseFifo(hold, 'ok\n', 30_000);
     await monitor.waitFor(
       () =>
         monitor.frames.filter(
