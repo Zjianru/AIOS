@@ -445,16 +445,25 @@ test('@ 菜单：ArrowDown/ArrowUp 换项、Escape 关闭', async ({ page, reque
     const value = await box.inputValue();
     const expected = secondPath.includes(' ') ? '@"' + secondPath + '"' : '@' + secondPath;
     expect(value).toBe(expected);
-    // 插引用后组件在下一帧才把光标放到路径末尾；fill('@') 是「全选 + insertText」两步，
-    // 若那一帧夹在两步之间，'@' 会追加成 @path@，@ 菜单就不会开（T135.9 d 首跑红现场）。
-    // 等光标落到插入值末尾这个可观察状态，再填第二下；不数时长。
-    await expect
-      .poll(() => box.evaluate((element) => (element as HTMLTextAreaElement).selectionStart))
-      .toBe(expected.length);
-    // Esc 关菜单。
+    // 插引用后组件在下一帧的 rAF 里才 focus + setSelectionRange；fill('@') 是「全选 + insertText」
+    // 两步，若那一帧夹在两步之间，'@' 会追加成 @path@，@ 菜单就不会开（T135.9 d 首跑红现场）。
+    // React 写 textarea.value 时 Chrome 已把两端光标放到新值末尾，selectionStart 在那一帧还没跑时
+    // 就已经等于 expected.length，不能拿它当完成信号。等两帧：同一帧队列按注册顺序执行，插入时
+    // 注册的 pickReference rAF 一定先于这个屏障；屏障返回即它已跑完，再 fill 就不会被收选区。
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    await expect(box).toBeFocused();
+    expect(
+      await box.evaluate((element) => {
+        const textarea = element as HTMLTextAreaElement;
+        return [textarea.selectionStart, textarea.selectionEnd];
+      }),
+    ).toEqual([expected.length, expected.length]);
     await box.fill('@');
     await expect(box).toHaveValue('@');
     await expect(menu).toBeVisible({ timeout: 5_000 });
+    // Esc 关菜单。
     await box.press('Escape');
     await expect(menu).toHaveCount(0);
   } finally {
