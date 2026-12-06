@@ -13,7 +13,6 @@ import { Switch } from '@/components/ui/switch';
 import {
   screenPermission, updateSettings, visionPackageStatus, visionPackageUninstall, visionTest,
 } from '@/data/service';
-import { mapVisionModels } from '@/data/keyring';
 import type {
   ModelSettingsView, ModelRow, ResolvedModelView, VisionModelRefView,
 } from '@/data/keyring';
@@ -253,17 +252,18 @@ function ChainRow({
         </div>
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-1">
-        <Btn kind="quiet" disabled={test.kind === 'testing'} onClick={onTest}>
+        <Btn kind="quiet" disabled={test.kind === 'testing' || saving} onClick={onTest}>
           {test.kind === 'testing' ? '正在测试…' : test.kind === 'idle' ? '测试看图' : '重新测试'}
         </Btn>
-        <Btn kind="quiet" className="px-1.5" disabled={index === 0} aria-label="往前挪" title="往前挪：先试它" onClick={() => onMove(-1)}>
+        <Btn kind="quiet" className="px-1.5" disabled={index === 0 || saving} aria-label="往前挪" title="往前挪：先试它" onClick={() => onMove(-1)}>
           <ArrowUp className="size-3.5" />
         </Btn>
-        <Btn kind="quiet" className="px-1.5" disabled={index === count - 1} aria-label="往后挪" title="往后挪" onClick={() => onMove(1)}>
+        <Btn kind="quiet" className="px-1.5" disabled={index === count - 1 || saving} aria-label="往后挪" title="往后挪" onClick={() => onMove(1)}>
           <ArrowDown className="size-3.5" />
         </Btn>
         <Btn
           kind="danger"
+          disabled={saving}
           onClick={() => {
             onRemove();
             toast(count === 1 ? '看图模型清空了：主模型看不了图时，Kind 会照实说看不到' : '看图模型移除了一个');
@@ -458,8 +458,10 @@ function ScreenRow({ view, onChanged }: { view: ModelSettingsView; onChanged: ()
 }
 
 export function VisionSection({ view, onChanged }: { view: ModelSettingsView; onChanged: () => void }) {
-  const beginVisionWrite = useModelSettingsStore((state) => state.beginVisionWrite);
-  const applyVisionReceipt = useModelSettingsStore((state) => state.applyVisionReceipt);
+  const beginWrite = useModelSettingsStore((state) => state.beginWrite);
+  const settleWrite = useModelSettingsStore((state) => state.settleWrite);
+  // 正式读读不到时共享事实不能当新底稿：链上的写操作先别放开，等下一次同步成功。
+  const loadError = useModelSettingsStore((state) => state.error);
   const [tests, setTests] = useState<Record<string, TestState>>({});
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -474,16 +476,23 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
-    beginVisionWrite();
+    // 写前作废在途旧读；写后的正式读才是下一笔的底稿。
+    beginWrite();
     try {
-      // 写面只发这一笔要改的行/字段；回执才是写后的正式链，直接并进共享事实。
-      // 不拿页面本地那份（可能被晚到的旧读盖过）整表回写。
-      const receipt = await updateSettings({ visionModels: rows });
-      applyVisionReceipt(mapVisionModels(receipt.visionModels));
+      // 写面只发这一笔要改的行/字段；写回执不并进共享事实（和别处的写入没有
+      // 共同排序），等一份写后正式读真正应用再放开控件。
+      await updateSettings({ visionModels: rows });
+      const settled = await settleWrite();
+      if (!settled) {
+        toast.error('这笔保存已经写进去了，但没读到最新设置；先别接着改，等设置同步或刷新页面。');
+        return;
+      }
       notifyVisionSettings();
       onChanged();
     } catch (error) {
       toast.error((error as Error).message);
+      // 写失败也可能已经在服务端落地（例如回包丢了）：同样等一份正式读再放开。
+      await settleWrite();
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -560,7 +569,7 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
               count={chain.length}
               test={tests[link.connection + '/' + link.model] ?? { kind: 'idle' }}
               resolved={resolvedBy.get(link.connection + '/' + link.model)}
-              saving={saving}
+              saving={saving || loadError !== null}
               onTest={() => void test(link)}
               onMove={(delta) => {
                 const next = [...chain];
@@ -582,6 +591,7 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
                 onChange={(event) => setPicked(event.target.value)}
                 className={cn(inputClass, 'flex-1')}
                 aria-label="选一个能看图的模型"
+                disabled={saving || loadError !== null}
               >
                 {addOptions.map(({ connection, row }) => (
                   <option key={connection.id + '/' + row.id} value={connection.id + '/' + row.id}>
@@ -592,6 +602,7 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
               <Btn
                 kind={empty ? 'primary' : 'plain'}
                 className="inline-flex items-center gap-1"
+                disabled={saving || loadError !== null}
                 onClick={() => {
                   const pickedOption = addOptions.find(({ connection, row }) => connection.id + '/' + row.id === value);
                   if (!pickedOption) return;
@@ -619,6 +630,11 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
           </div>
         </div>
       </div>
+      {loadError ? (
+        <p className="mt-1.5 text-1 leading-4 text-wait" data-kind="vision-stale">
+          读不到最新设置：先别接着改，等它同步好或刷新页面。
+        </p>
+      ) : null}
       <p className="mt-1.5 text-1 leading-4 text-ink-3">
         按顺序试：前一个被限流就换下一个，它先歇 60 秒（服务商说了等多久就照它的）。这一轮都不行，Kind 说这一轮看不了图，不换说法重试。同一张图转述过一次就记住，不重复花钱。
       </p>
