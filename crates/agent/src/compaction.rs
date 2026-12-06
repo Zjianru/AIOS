@@ -1104,7 +1104,8 @@ async fn summarize(
         std::sync::Arc::new(tokio::sync::Notify::new()),
     );
     // 摘要请求跟这段对话当前的模型/档（同一前缀、共用缓存）；设置指定了别的就用它。
-    // 空闲手动压缩没有轮内冻结值可跟，按下一轮应生效的模型/档与解析发。
+    // 空闲手动压缩没有轮内冻结值可跟，按下一轮应生效的模型/档与解析发。请求记在哪个
+    // 连接上要照实写进事件：空闲换到异价连接、不新开一轮就压缩时，读面不能拿旧连接价。
     let specified = compaction_model(host)?;
     let pending = match selection {
         SummarySelection::FrozenTurn => None,
@@ -1112,10 +1113,14 @@ async fn summarize(
     };
     let (summary_model, connection) = match &specified {
         Some(specified) => (&specified.client, Some(specified.connection.clone())),
-        None => (pending.as_ref().unwrap_or_else(|| host.model()), None),
+        None => {
+            let summary_model = pending.as_ref().unwrap_or_else(|| host.model());
+            (summary_model, summary_connection(host, selection))
+        }
     };
+    let model_name = summary_model.current_model();
     let (_, actual_effort) = summary_model.effort_state();
-    host.compaction_request_started(&summary_model.current_model(), &actual_effort);
+    host.compaction_request_started(&model_name, &actual_effort);
     let mut stream = summary_model
         .stream_with_max_tokens(&input, &tool_request, &cancel, Some(max_tokens))
         .await?;
@@ -1135,12 +1140,30 @@ async fn summarize(
             | Ok(StreamChunk::ReasoningDelta { .. })
             | Ok(StreamChunk::ToolCallDelta { .. })
             | Ok(StreamChunk::BlockEnd { .. }) => {}
-            Err(error) => return Err(AgentError::Model(error)),
+            Err(error) => {
+                record_failed_summary_usage(
+                    host,
+                    connection.as_deref(),
+                    &model_name,
+                    &actual_effort,
+                    &usage,
+                )
+                .await;
+                return Err(AgentError::Model(error));
+            }
         }
     }
     if let Some(reason) = finish
         && reason == model::FinishReason::MaxTokens
     {
+        record_failed_summary_usage(
+            host,
+            connection.as_deref(),
+            &model_name,
+            &actual_effort,
+            &usage,
+        )
+        .await;
         return Err(AgentError::Model(model::ModelError::new(
             ErrorCode::InvalidRequest,
             "summarization truncated at the token cap (incomplete checkpoint)".to_owned(),
@@ -1148,6 +1171,14 @@ async fn summarize(
     }
     let text = text.trim().to_owned();
     if text.is_empty() {
+        record_failed_summary_usage(
+            host,
+            connection.as_deref(),
+            &model_name,
+            &actual_effort,
+            &usage,
+        )
+        .await;
         return Err(AgentError::Model(model::ModelError::new(
             ErrorCode::EmptyResponse,
             "压缩请求没有返回摘要文本".to_owned(),
@@ -1162,6 +1193,49 @@ async fn summarize(
         model: summary_model.current_model(),
         connection,
     })
+}
+
+/// 这次摘要请求记账的连接：服务按根选择/任务冻结的连接注入；低层宿主没有时退回
+/// 日志里的选择（空闲手动压缩看最近一次选择，自动压缩看本轮生效的那一次）。
+fn summary_connection(host: &dyn LoopAccess, selection: SummarySelection) -> Option<String> {
+    if let Some(connection) = host.model_connection() {
+        return Some(connection.to_owned());
+    }
+    let store = host.session().lock().expect("agent 会话锁被毒化");
+    let selected = match selection {
+        SummarySelection::FrozenTurn => session::active_model_selection(store.events()),
+        SummarySelection::Pending => session::last_model_selection(store.events()),
+    };
+    selected.map(|selection| selection.connection)
+}
+
+/// 摘要请求已经出站、厂商报了用量，随后流错/截断/空正文失败：这笔钱已经发生，
+/// 用既有的后台用量事件记在原会话里（不新造账）。没有用量不造；不知道连接时
+/// 只报警，不猜一个连接去记账。
+async fn record_failed_summary_usage(
+    host: &dyn LoopAccess,
+    connection: Option<&str>,
+    model: &str,
+    effort: &str,
+    usage: &Option<Usage>,
+) {
+    let Some(usage) = usage.as_ref().filter(|usage| !usage.is_empty()) else {
+        return;
+    };
+    let Some(connection) = connection else {
+        crate::warn::warn("摘要失败前的用量没入账：不知道这段对话用的是哪个连接，不猜");
+        return;
+    };
+    let event = EventKind::BackgroundUsage {
+        purpose: "compaction".to_owned(),
+        connection: connection.to_owned(),
+        model: model.to_owned(),
+        effort: Some(effort.to_owned()),
+        usage: usage.clone(),
+    };
+    if let Err(error) = host.append(std::slice::from_ref(&event)).await {
+        crate::warn::warn(format!("摘要失败前的用量没写进会话：{error}"));
+    }
 }
 
 #[cfg(test)]

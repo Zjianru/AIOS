@@ -602,7 +602,7 @@ pub(super) fn request_body_with(
 
 /// 这一轮先定输出上限：显式请求（摘要）> 调用方算好的上限 > 装配值；有解析时不超过
 /// 解析出的模型上限，没有解析时按目录上限收（旧调用方）。
-fn request_limit(
+pub(crate) fn request_limit(
     config: &DeepSeekConfig,
     resolution: &ModelResolution,
     explicit: Option<u32>,

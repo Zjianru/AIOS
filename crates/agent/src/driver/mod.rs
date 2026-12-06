@@ -92,6 +92,8 @@ pub(crate) struct Inner {
     pub(crate) model: DeepSeek,
     /// 服务注入的每轮解析；None = 沿用装配配置的窗口。
     model_resolver: Option<model::resolve::ModelResolver>,
+    /// 这段会话记账的连接（服务按根选择/任务冻结的连接填）；None = 退回日志里的选择。
+    model_connection: Option<String>,
     /// 本轮冻结的解析；输出上限按它算，begin_turn 时换掉。
     turn_resolution: Mutex<Option<model::resolve::ModelResolution>>,
     pub(crate) tools: ToolSet,
@@ -159,6 +161,9 @@ impl LoopAccess for Inner {
     }
     fn cwd(&self) -> &Path {
         &self.cwd
+    }
+    fn model_connection(&self) -> Option<&str> {
+        self.model_connection.as_deref()
     }
     fn compaction_profile(&self) -> crate::CompactionProfile {
         self.compaction_profile
@@ -554,6 +559,7 @@ impl Inner {
             stop_after_report: AtomicBool::new(false),
             model,
             model_resolver: config.model_resolver.clone(),
+            model_connection: config.model_connection.clone(),
             turn_resolution: Mutex::new(None),
             tools,
             image_notes: Mutex::new(None),

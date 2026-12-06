@@ -21,14 +21,24 @@ struct Harness {
 }
 
 async fn setup(server: &MockServer, tools: ToolSet, retain_ratio: f64) -> Harness {
+    setup_with_connection(server, tools, retain_ratio, None).await
+}
+
+async fn setup_with_connection(
+    server: &MockServer,
+    tools: ToolSet,
+    retain_ratio: f64,
+    connection: Option<&str>,
+) -> Harness {
     let data_dir = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let store = SessionStore::create(data_dir.path(), cwd.path()).unwrap();
     let id = store.id().clone();
-    let config = AgentConfig {
+    let mut config = AgentConfig {
         compaction_retain_ratio: retain_ratio,
         ..isolated_config(data_dir.path())
     };
+    config.model_connection = connection.map(str::to_owned);
     let model_config = model::DeepSeekConfig {
         context_window: 1_000_000,
         max_tokens: 2048,
@@ -908,5 +918,182 @@ async fn manual_compact_uses_the_model_and_effort_pending_for_the_next_request()
     assert_eq!(
         summary_model, "deepseek-v4-pro",
         "正式事件记实际使用的模型，不记旧值"
+    );
+}
+
+/// 只报用量、没有正文的 SSE：流正常结束（只有思考块，没有文字），摘要因空正文失败。
+const USAGE_ONLY_SSE: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_usage_only","type":"message","role":"assistant","model":"deepseek-flash","content":[],"usage":{"input_tokens":131,"output_tokens":23}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"想一想"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":23}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+/// 不报用量、也没有正文的 SSE：摘要失败但这次没有可记的量。
+const NO_USAGE_EMPTY_SSE: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_no_usage","type":"message","role":"assistant","model":"deepseek-flash","content":[]}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+#[tokio::test]
+async fn pending_summary_records_the_connection_it_actually_used() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(FINAL_TEXT_SSE.to_owned()),
+        ],
+    )
+    .await;
+    let harness = setup_with_connection(&server, ToolSet::builtin(), 0.000001, Some("bg-b")).await;
+    harness
+        .agent
+        .send(UserMessage::text("TEXT-OLD manual"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    wait_idle(&harness.agent, 20).await;
+
+    harness.agent.compact(None).await.expect("空闲压缩要成功");
+    let events = harness.agent.session_events_from(0);
+    let summary_connection = events.iter().find_map(|event| match &event.kind {
+        session::EventKind::CompactionSummary { connection, .. } => Some(connection.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        summary_connection,
+        Some(Some("bg-b".to_owned())),
+        "空闲手动压缩不新开一轮，事件也要记实际连接，读面不能沿用旧连接的价"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_summary_keeps_the_usage_reported_before_the_failure() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(USAGE_ONLY_SSE.to_owned()),
+        ],
+    )
+    .await;
+    let harness = setup_with_connection(&server, ToolSet::builtin(), 0.000001, Some("bg-b")).await;
+    harness
+        .agent
+        .send(UserMessage::text("TEXT-OLD manual"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    wait_idle(&harness.agent, 20).await;
+
+    let error = harness
+        .agent
+        .compact(None)
+        .await
+        .expect_err("空正文摘要要照实失败");
+    assert!(
+        error.to_string().contains("EMPTY_RESPONSE")
+            || error.to_string().contains("没有返回摘要文本"),
+        "照实报摘要失败：{error}"
+    );
+
+    let events = harness.agent.session_events_from(0);
+    let usage = events.iter().find_map(|event| match &event.kind {
+        session::EventKind::BackgroundUsage {
+            purpose,
+            connection,
+            model,
+            effort,
+            usage,
+        } if purpose == "compaction" => Some((
+            connection.clone(),
+            model.clone(),
+            effort.clone(),
+            usage.clone(),
+        )),
+        _ => None,
+    });
+    let (connection, model, effort, usage) = usage.expect("失败前已收到的用量要记进原会话");
+    assert_eq!(connection, "bg-b", "用摘要实际出站的连接记账");
+    assert_eq!(model, "deepseek-flash");
+    assert_eq!(effort.as_deref(), Some("high"));
+    assert_eq!(usage.input_tokens, Some(131));
+    assert_eq!(usage.output_tokens, Some(23));
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::CompactionEnd { error: Some(_), .. }
+        )),
+        "失败照实写进 compaction/end"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::CompactionSummary { usage: Some(_), .. }
+        )),
+        "失败摘要不造 summary 事件"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_summary_without_usage_does_not_invent_one() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(NO_USAGE_EMPTY_SSE.to_owned()),
+        ],
+    )
+    .await;
+    let harness = setup_with_connection(&server, ToolSet::builtin(), 0.000001, Some("bg-b")).await;
+    harness
+        .agent
+        .send(UserMessage::text("TEXT-OLD manual"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    wait_idle(&harness.agent, 20).await;
+
+    harness
+        .agent
+        .compact(None)
+        .await
+        .expect_err("空正文摘要要照实失败");
+    let events = harness.agent.session_events_from(0);
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::BackgroundUsage {
+                purpose,
+                ..
+            } if purpose == "compaction"
+        )),
+        "没有用量不造一条后台用量"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::CompactionSummary { usage: Some(_), .. }
+        )),
+        "失败摘要不造 summary 事件"
     );
 }

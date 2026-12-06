@@ -486,6 +486,7 @@ fn model_with_keyring(
         std::sync::Arc::new(service::model_settings_cache::ModelSettingsCache::new());
     agent_config.model_resolver =
         Some(model_settings.resolver(data_dir, common.identity.as_deref(), &connection.id));
+    agent_config.model_connection = Some(connection.id.clone());
     deepseek_config.model = model;
     deepseek_config.provider =
         model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);

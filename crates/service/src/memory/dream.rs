@@ -186,6 +186,29 @@ struct DreamRunOutcome {
     connection: String,
 }
 
+/// 一次做梦失败的原因，外加已经发生的事实：厂商已报的用量、实际档/连接和会话。
+/// 失败卡照实写原因，用量不丢（D220）；没收到用量时 usage_json 是 "{}"，不造 0。
+struct DreamRunFailure {
+    error: String,
+    usage_json: String,
+    effort: Option<String>,
+    connection: Option<String>,
+    session_id: Option<String>,
+}
+
+impl DreamRunFailure {
+    /// 还没解析出连接/模型就失败：只留这次想用的连接/档，没有用量。
+    fn before_request(error: String, choice: &DreamChoice) -> Self {
+        Self {
+            error,
+            usage_json: "{}".to_owned(),
+            effort: choice.effort.clone(),
+            connection: choice.connection.clone(),
+            session_id: None,
+        }
+    }
+}
+
 impl DreamRuntime {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -574,25 +597,34 @@ impl DreamRuntime {
                     skipped: Vec::new(),
                 })
             }
-            Err(error) => {
+            Err(failure) => {
+                // 失败照实写原因，同时保留这次已经出站、厂商已报的用量和实际连接：
+                // 失败不会让已经发生的花费消失（D220）；没有用量写 "{}"，不造 0。
                 let report = json!({
                     "run_id": run_id,
-                    "error": error,
+                    "error": failure.error.clone(),
                     "purpose": "dream",
                     "model": choice.model.clone(),
-                    "effort": choice.effort.clone(),
+                    "effort": failure.effort.clone(),
+                    "connection": failure.connection,
+                    "session_id": failure.session_id,
                 })
                 .to_string();
-                if let Err(write) =
-                    store.finish_dream_run(&run_id, ended, "failed", &report, "{}", &error)
-                {
+                if let Err(write) = store.finish_dream_run(
+                    &run_id,
+                    ended,
+                    "failed",
+                    &report,
+                    &failure.usage_json,
+                    &failure.error,
+                ) {
                     eprintln!("做梦失败记录没写进库：{write}");
                 }
                 if let Err(card) = self.append_card("dream_failed", &run_id).await {
                     eprintln!("做梦失败卡没写进根会话：{card}");
                 }
                 self.notify_changed();
-                Err(error)
+                Err(failure.error)
             }
         }
     }
@@ -667,6 +699,7 @@ impl DreamRuntime {
             self.identity.as_deref(),
             connection,
         ));
+        config.model_connection = Some(connection.to_owned());
         config
     }
 
@@ -676,11 +709,13 @@ impl DreamRuntime {
         root_events: &[session::Event],
         settings: &memory::types::DreamSettings,
         choice: &DreamChoice,
-    ) -> Result<DreamRunOutcome, String> {
+    ) -> Result<DreamRunOutcome, DreamRunFailure> {
         // 指定了连接/模型就按指定的构造；任何一步用不了都返回原因（失败卡写它），不换回 Kind。
         let (model_config, credentials, agent_config, actual_connection) = match choice.mode {
             crate::settings::BackgroundMode::Follow => {
-                let (connection, model_config, credentials, _) = self.resolve_model()?;
+                let (connection, model_config, credentials, _) = self
+                    .resolve_model()
+                    .map_err(|error| DreamRunFailure::before_request(error, choice))?;
                 (
                     model_config,
                     credentials,
@@ -697,7 +732,8 @@ impl DreamRuntime {
                     &choice.model,
                     choice.effort.as_deref(),
                     None,
-                )?;
+                )
+                .map_err(|error| DreamRunFailure::before_request(error, choice))?;
                 let config = self.dream_agent_config(&resolved.connection);
                 (
                     resolved.config,
@@ -708,7 +744,10 @@ impl DreamRuntime {
             }
         };
         let Some(credentials) = credentials else {
-            return Err("没有可用的凭证".to_owned());
+            return Err(DreamRunFailure::before_request(
+                "没有可用的凭证".to_owned(),
+                choice,
+            ));
         };
         // 运维日志写用途和实际会用的连接/模型/档（D220）：解析后才知道缺省档，所以放在这里。
         let actual_model = model_config.model.clone();
@@ -736,6 +775,15 @@ impl DreamRuntime {
             ],
             json!({"cause": "一次做梦", "result": "用途 dream；模型和档按这次实际解析"}),
         );
+        // 解析之后失败的路径：已经知道这次用的连接/档，失败时把已收到的用量一起带走。
+        let failure =
+            |error: String, usage_json: String, session_id: Option<String>| DreamRunFailure {
+                error,
+                usage_json,
+                effort: Some(actual_effort.clone()),
+                connection: Some(actual_connection.clone()),
+                session_id,
+            };
         let invalid_exhausted = Arc::new(AtomicBool::new(false));
         let extra_tools = self.dream_tools(run_id, settings, Arc::clone(&invalid_exhausted));
         let agent = agent::Agent::open(agent::AgentOpenOptions {
@@ -765,25 +813,37 @@ impl DreamRuntime {
             policy_prompt: Some(DREAM_POLICY.to_owned()),
         })
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| failure(error.to_string(), "{}".to_owned(), None))?;
         let session_id = agent.id().as_str().to_owned();
         let host = ServiceHost::new(agent);
         let prompt = initial_prompt(settings, root_events);
         host.send(service_send(&format!("dream-run:{run_id}"), prompt))
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                failure(error.to_string(), "{}".to_owned(), Some(session_id.clone()))
+            })?;
         let idle =
             tokio::time::timeout(std::time::Duration::from_secs(300), host.agent().idle()).await;
         let events = host.agent().session_events_from(0);
         let usage_json = sum_usage(&events);
         host.shutdown().await;
-        idle.map_err(|_| "做梦超时".to_owned())?;
+        idle.map_err(|_| {
+            failure(
+                "做梦超时".to_owned(),
+                usage_json.clone(),
+                Some(session_id.clone()),
+            )
+        })?;
         // 模型没走完/出错时，会话里会有 turn/end error：当成失败，让失败卡写原因。
         if let Some(error) = turn_failure(&events) {
-            return Err(error);
+            return Err(failure(error, usage_json, Some(session_id)));
         }
         if invalid_exhausted.load(Ordering::SeqCst) {
-            return Err("做梦改动连续 3 次没过校验，保留上一版".to_owned());
+            return Err(failure(
+                "做梦改动连续 3 次没过校验，保留上一版".to_owned(),
+                usage_json,
+                Some(session_id),
+            ));
         }
         Ok(DreamRunOutcome {
             session_id,
@@ -872,17 +932,23 @@ fn sum_usage(events: &[session::Event]) -> String {
     let mut output = 0u64;
     let mut cache_read = 0u64;
     let mut cache_write = 0u64;
+    let mut seen = false;
     for event in events {
         if let session::EventKind::AssistantMessage {
             usage: Some(usage), ..
         } = &event.kind
         {
+            seen = true;
             input = input.saturating_add(usage.input_tokens.unwrap_or(0));
             output = output.saturating_add(usage.output_tokens.unwrap_or(0));
             cache_read = cache_read.saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
             cache_write =
                 cache_write.saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
         }
+    }
+    // 一次用量都没报：存 "{}"（没有用量），不写五项 0 装成「花了 0」。
+    if !seen {
+        return "{}".to_owned();
     }
     json!({
         "inputTokens": input,

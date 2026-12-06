@@ -152,6 +152,7 @@ async fn accepts_valid_non_default_values() {
         compaction_request_observer: None,
         plugin_switches: None,
         model_resolver: None,
+        model_connection: None,
         max_parallel_tool_calls: 2,
         compaction_threshold_ratio: 0.5,
         compaction_retain_ratio: 0.1,

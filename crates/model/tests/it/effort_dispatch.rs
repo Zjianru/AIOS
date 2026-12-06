@@ -13,6 +13,21 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use crate::common::{SequenceResponder, test_credential};
 
+/// 按一次请求的有效输出上限算实发档：≤2048 不发思考字段，实际是 none；
+/// 4096 才真发配置的档。后台读面（看图等）据此记实际事实。
+#[test]
+fn sent_effort_is_none_when_the_output_limit_skips_thinking() {
+    let client = DeepSeek::with_catalog_resolution(
+        config("http://127.0.0.1:1", "deepseek-flash"),
+        test_credential(),
+    )
+    .expect("构造");
+    client.begin_turn();
+    assert_eq!(client.sent_effort(1024), "none", "≤2048 不发思考");
+    assert_eq!(client.sent_effort(2048), "none", "边界 2048 也不发");
+    assert_eq!(client.sent_effort(4096), "high", "4096 真发配置的 high");
+}
+
 const TEXT_SSE: &str = concat!(
     "event: message_start\n",
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"m\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",

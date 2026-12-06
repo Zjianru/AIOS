@@ -427,6 +427,7 @@ pub(crate) async fn open_root_session_with_settings(
             options.identity.as_deref(),
             &connection,
         ));
+        options.config.model_connection.get_or_insert(connection);
     }
     let state_path = RootSession::state_path(&options.data_dir);
     // 根会话独有的工具：`aios_query` 读服务里已存的数据，`propose_action` 出确认卡，

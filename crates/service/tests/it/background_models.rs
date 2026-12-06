@@ -1304,11 +1304,11 @@ async fn vision_automatic_description_uses_changed_effort_and_limit() {
     assert_eq!(
         seen,
         vec![
-            ("vision-a".to_owned(), Some("low".to_owned())),
+            ("vision-a".to_owned(), Some("none".to_owned())),
             ("vision-a".to_owned(), Some("high".to_owned())),
-            ("vision-b".to_owned(), Some("low".to_owned())),
+            ("vision-b".to_owned(), Some("none".to_owned())),
         ],
-        "三次自动描述各记自己的实际模型和档"
+        "三次自动描述各记自己的实际模型和实发档：1024 上限时不发思考，档是 none"
     );
     host.shutdown().await;
 }
@@ -1413,7 +1413,11 @@ async fn a_vision_description_counts_in_the_triggering_session_and_monitor() {
         .expect("看图自动描述要记一条后台用量");
     assert_eq!(background.0, "vision");
     assert_eq!(background.1, "vision-model");
-    assert_eq!(background.2.as_deref(), Some("low"));
+    assert_eq!(
+        background.2.as_deref(),
+        Some("none"),
+        "缺省 1024 不发思考：实发档不是配置里的 low"
+    );
     let expected = (50.0 * 2.0 + 3.0 * 2.0) / 1e6;
 
     let status = host
@@ -1470,7 +1474,7 @@ async fn a_vision_description_counts_in_the_triggering_session_and_monitor() {
         .lines()
         .find(|line| line.contains("aios.background.vision"))
         .expect("vision 运维日志");
-    for needle in ["vision-model", "\"low\"", "aios.background.purpose"] {
+    for needle in ["vision-model", "\"none\"", "aios.background.purpose"] {
         assert!(line.contains(needle), "{needle} 不在：{line}");
     }
 }
@@ -1877,6 +1881,413 @@ async fn a_dream_run_is_priced_by_the_connection_it_actually_used() {
     assert!(
         (monitor_cost - expected).abs() < 1e-9,
         "监控按实际连接 dream-b 计价：{monitor_cost} != {expected}"
+    );
+    host.shutdown().await;
+}
+
+fn sse_event(event: &str, data: serde_json::Value) -> String {
+    format!("event: {event}\ndata: {data}\n\n")
+}
+
+/// 一次工具调用、带用量的 SSE：做梦第一步正常结束（有量），后续请求再失败。
+fn dream_tool_call_sse(id: &str, name: &str) -> String {
+    let mut body = String::new();
+    body.push_str(&sse_event(
+        "message_start",
+        serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg-dream-tool",
+                "type": "message",
+                "role": "assistant",
+                "model": "MiniMax-M2.7",
+                "content": [],
+                "usage": {"input_tokens": 10, "output_tokens": 1}
+            }
+        }),
+    ));
+    body.push_str(&sse_event(
+        "content_block_start",
+        serde_json::json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}
+        }),
+    ));
+    body.push_str(&sse_event(
+        "content_block_delta",
+        serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{}"}
+        }),
+    ));
+    body.push_str(&sse_event(
+        "content_block_stop",
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+    ));
+    body.push_str(&sse_event(
+        "message_delta",
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 1}
+        }),
+    ));
+    body.push_str(&sse_event(
+        "message_stop",
+        serde_json::json!({"type": "message_stop"}),
+    ));
+    body
+}
+
+/// 看图只报用量、没有正文的 SSE：自动描述会失败，但这次请求已经花了钱。
+fn vision_usage_only_sse() -> String {
+    let mut body = String::new();
+    body.push_str(&sse_event(
+        "message_start",
+        serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg-vision-empty",
+                "type": "message",
+                "role": "assistant",
+                "model": "vision-model",
+                "content": [],
+                "usage": {"input_tokens": 50, "output_tokens": 3}
+            }
+        }),
+    ));
+    body.push_str(&sse_event(
+        "content_block_start",
+        serde_json::json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""}
+        }),
+    ));
+    body.push_str(&sse_event(
+        "content_block_delta",
+        serde_json::json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "想一想"}
+        }),
+    ));
+    body.push_str(&sse_event(
+        "content_block_stop",
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+    ));
+    body.push_str(&sse_event(
+        "message_delta",
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 3}
+        }),
+    ));
+    body.push_str(&sse_event(
+        "message_stop",
+        serde_json::json!({"type": "message_stop"}),
+    ));
+    body
+}
+
+/// 看图自动描述失败但厂商已报用量：失败旁注照实写，用量仍记进触发它的会话。
+#[tokio::test]
+async fn a_failed_vision_description_keeps_the_usage_it_reported() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&vision_usage_only_sse()),
+            sse(&crate::common::text_sse("看到了")),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut options = crate::common::options(dir.path());
+    options.model.base_url = server.uri();
+    let host = crate::common::open(options).await;
+    host.dispatch(Call::ConnectionSave(service::ConnectionSaveRequest {
+        id: "vision".to_owned(),
+        name: "Vision".to_owned(),
+        model: "vision-model".to_owned(),
+        endpoint: server.uri(),
+        api_key: "test-key".to_owned(),
+        preset: Some("custom".to_owned()),
+        models: Some(vec![ModelRow {
+            input: Some(vec!["text".to_owned(), "image".to_owned()]),
+            price_input: Some(2.0),
+            ..vision_row("vision-model", None)
+        }]),
+        auth_header: None,
+    }))
+    .await
+    .expect("保存看图连接");
+    update_chain(
+        &host,
+        vec![VisionModelRefView {
+            connection: "vision".to_owned(),
+            model: "vision-model".to_owned(),
+            ..Default::default()
+        }],
+    )
+    .await;
+    let put = host
+        .dispatch(Call::AttachmentPut(AttachmentPutRequest {
+            name: "shot.png".to_owned(),
+            data: "cG5nLWJ5dGVz".to_owned(),
+        }))
+        .await
+        .expect("put");
+    let id = serde_json::to_value(&put).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    host.dispatch(Call::Send(SendRequest {
+        request_id: "vision-failed-usage".to_owned(),
+        content: "看一下".to_owned(),
+        delivery: DeliveryMode::FollowUp,
+        pastes: Vec::new(),
+        attachments: vec![SendAttachment {
+            id,
+            name: "shot.png".to_owned(),
+            bytes: 9,
+            mime: Some("image/png".to_owned()),
+            sent_as: None,
+        }],
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+        canvas: None,
+        result_card: None,
+        result_cards: Vec::new(),
+        canvases: Vec::new(),
+        source: None,
+    }))
+    .await
+    .expect("发图");
+    let events = crate::common::wait_turns(&host, dir.path(), 1).await;
+    let background = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::BackgroundUsage {
+                purpose,
+                connection,
+                model,
+                effort,
+                usage,
+            } if purpose == "vision" => Some((
+                connection.clone(),
+                model.clone(),
+                effort.clone(),
+                usage.clone(),
+            )),
+            _ => None,
+        })
+        .expect("失败前已收到的看图用量要入账");
+    assert_eq!(background.0, "vision", "用实际连接记账");
+    assert_eq!(background.1, "vision-model");
+    assert_eq!(
+        background.2.as_deref(),
+        Some("none"),
+        "1024 上限不发思考：实发档不是配置里的 low"
+    );
+    assert_eq!(background.3.input_tokens, Some(50));
+    assert_eq!(background.3.output_tokens, Some(3));
+
+    let status = host
+        .dispatch(Call::Status(StatusRequest {}))
+        .await
+        .expect("状态");
+    let service::Response::Status(status) = status else {
+        panic!("不是状态");
+    };
+    let stats = status.stats.expect("根会话统计");
+    let expected = (50.0 * 2.0 + 3.0 * 2.0) / 1_000_000.0;
+    assert!(
+        (stats.cost_usd.unwrap_or_default() - expected).abs() < 1e-12,
+        "失败前已收到的看图用量按字面价算：{:?}",
+        stats.cost_usd
+    );
+    host.shutdown().await;
+}
+
+/// 做梦失败但之前已经收到厂商的用量：失败记录保留用量和实际连接，记忆页/监控照价算。
+#[tokio::test]
+async fn a_failed_dream_keeps_the_usage_it_reported() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&dream_tool_call_sse("call-dream-read", "memory_read")),
+            ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error": {"message": "上游拒绝"}})),
+        ]))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "dream-fail",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![priced_row("MiniMax-M2.7", 2.0, 3.0)],
+    );
+    seed_dream(dir.path(), true, 1);
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    set_background(
+        &host,
+        None,
+        Some(choice("model", "dream-fail", "MiniMax-M2.7", "high")),
+    )
+    .await;
+    assert_eq!(host.dream_now().expect("马上整理"), "开始整理");
+    crate::common::wait_for("做梦检查收尾", || host.dream_checks_settled()).await;
+
+    let runs = wait_runs(dir.path(), 1).await;
+    let run = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("一次做梦");
+    assert_eq!(run.outcome, "failed", "失败照实记：{}", run.error);
+    assert!(!run.error.is_empty(), "失败原因照实写");
+    let report: serde_json::Value =
+        serde_json::from_str(&run.report_json).expect("做梦报告是 JSON");
+    assert_eq!(
+        report["connection"], "dream-fail",
+        "失败记录也要留这次实际用的连接：{}",
+        run.report_json
+    );
+    assert_eq!(report["effort"], "high");
+    let usage: model::Usage = serde_json::from_str(&run.usage_json).expect("失败前的用量要留下");
+    assert_eq!(usage.input_tokens, Some(10), "已经出站并报过的输入量不丢");
+    assert_eq!(usage.output_tokens, Some(1));
+
+    let expected = (10.0 * 2.0 + 1.0 * 3.0) / 1_000_000.0;
+    let read = host
+        .dispatch(Call::MemoryRead(service::MemoryReadRequest::default()))
+        .await
+        .expect("读记忆页");
+    let service::Response::MemoryRead(read) = read else {
+        panic!("不是记忆页读");
+    };
+    let page_run = read
+        .dream
+        .runs
+        .iter()
+        .find(|item| item.id == run.id)
+        .expect("记忆页有这次失败的做梦");
+    let page_cost = page_run.cost_usd.expect("失败记录也按已报用量计价");
+    assert!(
+        (page_cost - expected).abs() < 1e-9,
+        "记忆页按失败前的用量和实际连接算：{page_cost} != {expected}"
+    );
+
+    let snapshot = host
+        .dispatch(Call::MonitorSnapshot(MonitorSnapshotRequest {
+            range: MonitorRange::Today,
+            timezone: "Asia/Shanghai".to_owned(),
+        }))
+        .await
+        .expect("监控快照");
+    let service::Response::MonitorSnapshot(snapshot) = snapshot else {
+        panic!("不是监控快照");
+    };
+    let row = snapshot
+        .models
+        .iter()
+        .find(|row| row.is_dream)
+        .expect("失败但有用量：监控要有做梦的一行");
+    let monitor_cost = row.cost_usd.expect("监控有价格");
+    assert!(
+        (monitor_cost - expected).abs() < 1e-9,
+        "监控同一份记录：{monitor_cost} != {expected}"
+    );
+    host.shutdown().await;
+}
+
+/// 做梦在收到任何用量前失败：失败记录写 "{}"，记忆页没有价格、监控不出 0 的行。
+#[tokio::test]
+async fn a_failed_dream_without_usage_does_not_invent_a_zero() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error": {"message": "上游拒绝"}})),
+        )
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "dream-fail",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![priced_row("MiniMax-M2.7", 2.0, 3.0)],
+    );
+    seed_dream(dir.path(), true, 1);
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    set_background(
+        &host,
+        None,
+        Some(choice("model", "dream-fail", "MiniMax-M2.7", "high")),
+    )
+    .await;
+    assert_eq!(host.dream_now().expect("马上整理"), "开始整理");
+    crate::common::wait_for("做梦检查收尾", || host.dream_checks_settled()).await;
+
+    let runs = wait_runs(dir.path(), 1).await;
+    let run = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("一次做梦");
+    assert_eq!(run.outcome, "failed");
+    assert_eq!(run.usage_json, "{}", "没有用量不造五项 0");
+
+    let read = host
+        .dispatch(Call::MemoryRead(service::MemoryReadRequest::default()))
+        .await
+        .expect("读记忆页");
+    let service::Response::MemoryRead(read) = read else {
+        panic!("不是记忆页读");
+    };
+    let page_run = read
+        .dream
+        .runs
+        .iter()
+        .find(|item| item.id == run.id)
+        .expect("记忆页有这次失败的做梦");
+    assert!(
+        page_run.cost_usd.is_none(),
+        "没有用量就没有价格：{:?}",
+        page_run.cost_usd
+    );
+
+    let snapshot = host
+        .dispatch(Call::MonitorSnapshot(MonitorSnapshotRequest {
+            range: MonitorRange::Today,
+            timezone: "Asia/Shanghai".to_owned(),
+        }))
+        .await
+        .expect("监控快照");
+    let service::Response::MonitorSnapshot(snapshot) = snapshot else {
+        panic!("不是监控快照");
+    };
+    assert!(
+        !snapshot.models.iter().any(|row| row.is_dream),
+        "没有用量的失败不装成 0 的一行：{:?}",
+        snapshot.models
     );
     host.shutdown().await;
 }

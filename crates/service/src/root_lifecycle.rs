@@ -180,6 +180,8 @@ impl RootHost {
                 options.identity.as_deref(),
                 &selection.connection,
             ));
+            // 这段会话的请求记在这个连接上：压缩/摘要的用量事实要能用自己的连接定价。
+            options.config.model_connection = Some(selection.connection.clone());
         }
         // 压缩请求的模型来源：每次压缩前重读后台设置；没指定就是跟着这段对话。
         options.config.compaction_model = Some(crate::background_models::compaction_model_source(
@@ -1188,6 +1190,7 @@ impl RootHost {
                 options.identity.as_deref(),
                 &selection.connection,
             ));
+            options.config.model_connection = Some(selection.connection.clone());
         }
         let window = if options.model_factory.is_some() {
             explicit_context_window(&options.model)
@@ -1575,17 +1578,17 @@ impl RootHost {
             // 看图自动描述算进触发它的会话：实际用量写一条后台事实，会话统计/任务卡
             // 和监控都从这份日志读（D220）。
             if let Some(prepared) = &prepared {
-                for usage in &prepared.usages {
-                    let Some(amount) = usage.usage.clone() else {
+                for spend in &prepared.usages {
+                    let Some(amount) = spend.usage.clone() else {
                         continue;
                     };
                     if let Err(error) = host
                         .agent()
                         .append_event(session::EventKind::BackgroundUsage {
                             purpose: "vision".to_owned(),
-                            connection: usage.connection.clone(),
-                            model: usage.model.clone(),
-                            effort: Some(usage.effort.clone()),
+                            connection: spend.connection.clone(),
+                            model: spend.model.clone(),
+                            effort: Some(spend.effort.clone()),
                             usage: amount,
                         })
                         .await
