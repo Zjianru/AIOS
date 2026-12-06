@@ -2,8 +2,8 @@
 //!
 //! 写端打开 FIFO 会一直等到读端出现，所以「写入成功且退出码 0」才叫握手：
 //! 读端已经到了，放行那一行已经被读走。失败或信号退出（超时、取消、无读端）
-//! 都不是放行。所有子进程与隔离目录都登记，收到 SIGINT/SIGTERM 时先杀写端、
-//! 再同步清目录，测试取消时不留孤儿。
+//! 都不是放行。所有子进程与隔离目录都登记，收到 SIGINT/SIGTERM 时先等写端真的
+//! 退出，再跑登记的清理（含 fixture 的 dataDir），测试取消时不留孤儿。
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { rmSync } from 'node:fs';
@@ -33,6 +33,7 @@ export interface IsolatedFifo {
 
 const writers = new Set<ChildProcess>();
 const dirs = new Set<string>();
+const cleanups = new Set<() => Promise<void> | void>();
 let cleanupInstalled = false;
 
 function killWriters(): void {
@@ -57,20 +58,46 @@ function removeDirs(): void {
   dirs.clear();
 }
 
+let shuttingDown = false;
+
+/** 信号收口：先等写端退出，再跑登记的清理，最后删隔离目录。 */
+async function shutdown(code: number): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  await settleWriters();
+  for (const cleanup of [...cleanups]) {
+    try {
+      await cleanup();
+    } catch {
+      // 退出路径上尽力而为。
+    }
+  }
+  removeDirs();
+  process.exit(code);
+}
+
 function installCleanup(): void {
   if (cleanupInstalled) return;
   cleanupInstalled = true;
   process.once('exit', () => {
+    // exit 处理器不能 await：只做同步兜底，等写端退出由信号路径负责。
     killWriters();
     removeDirs();
   });
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.once(signal, () => {
-      killWriters();
-      removeDirs();
-      process.exit(signal === 'SIGINT' ? 130 : 143);
+      void shutdown(signal === 'SIGINT' ? 130 : 143);
     });
   }
+}
+
+/** 登记一个信号收口时的异步清理；返回注销函数。 */
+export function registerCleanup(cleanup: () => Promise<void> | void): () => void {
+  installCleanup();
+  cleanups.add(cleanup);
+  return () => {
+    cleanups.delete(cleanup);
+  };
 }
 
 /** 测试先建一个 FIFO：脚本里的 `mkfifo ... || true` 变成无害的重复名。 */
@@ -142,19 +169,24 @@ export function writeFifo(fifoPath: string, text = 'go\n', timeoutMs = 5000): Fi
   };
 }
 
-/** 放行一次：成功写入且退出 0 才算握手，否则报出退出码/信号。 */
-export async function releaseFifo(
-  fifoPath: string,
-  text = 'go\n',
-  timeoutMs = 5000,
-): Promise<FifoExit> {
-  const exit = await writeFifo(fifoPath, text, timeoutMs).done;
+/** 等一个写端收口：成功写入且退出 0 才算握手，否则报出退出码/信号。 */
+export async function awaitHandshake(fifoPath: string, writer: FifoWriter): Promise<FifoExit> {
+  const exit = await writer.done;
   if (exit.code !== 0) {
     throw new Error(
       `FIFO 放行没握手（${fifoPath}）：code=${String(exit.code)} signal=${String(exit.signal)}`,
     );
   }
   return exit;
+}
+
+/** 放行一次：成功写入且退出 0 才算握手，否则报出退出码/信号。 */
+export async function releaseFifo(
+  fifoPath: string,
+  text = 'go\n',
+  timeoutMs = 5000,
+): Promise<FifoExit> {
+  return awaitHandshake(fifoPath, writeFifo(fifoPath, text, timeoutMs));
 }
 
 /** 等所有在跑写端收口，再清隔离目录。 */

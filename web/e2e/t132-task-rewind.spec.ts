@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  apiPost, createFifo, releaseFifo, startKernelFixture, type KernelFixture,
+  apiPost, createFifo, startKernelFixture, type KernelFixture,
 } from './service-fixture';
 import { splicedRpcIds, watchTaskWire } from './support/task-wire';
 
@@ -194,7 +194,7 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
     );
     // 收到这次输入的正式投递后放行夹具：写端等读端打开，成功写入且 exit 0
     // 才说明任务真的到了这条门；不等 tool/call、不扫历史。
-    await releaseFifo(gate, 'ok\n', 30_000);
+    await fixture.releaseFifo(gate, 'ok\n', 30_000);
     // 这条测试连接不留给恢复：它握着任务会话宿主，页面自己那口放开后会退不了。
     await taskWire.close();
     await expect(
