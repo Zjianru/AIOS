@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
-import { waitForTaskSay } from './support/task-inbox';
+import { splicedRpcIds, watchTaskWire, type TaskWire } from './support/task-wire';
 
 /**
  * T135.14af：只删模型行、连接和钥匙还在时，已结束任务的纯恢复照旧；
@@ -131,6 +131,41 @@ async function openTask(page: Page, fixture: KernelFixture, taskId: string) {
   await expect(page.locator('[data-kind="task-full-title"]')).toHaveText(TITLE, {
     timeout: 30_000,
   });
+}
+
+/** 在任务页说一句；按页面自己这声 task-say 的 inputId 等目标 WS 的投递。 */
+async function sayAndWait(
+  taskWire: TaskWire,
+  page: Page,
+  pane: ReturnType<typeof taskPane>,
+  taskId: string,
+  line: string,
+): Promise<void> {
+  const sayDone = page.waitForResponse((response) => {
+    if (!response.url().endsWith('/api')) return false;
+    let body: { method?: string; taskId?: string; text?: string } | null = null;
+    try {
+      body = response.request().postDataJSON() as {
+        method?: string;
+        taskId?: string;
+        text?: string;
+      };
+    } catch {
+      return false;
+    }
+    return body?.method === 'task-say' && body.taskId === taskId && body.text === line;
+  });
+  await input(page).fill(line);
+  await input(page).press('Enter');
+  await expect(
+    pane.locator('[data-kind="task-queued"]').filter({ hasText: line }),
+  ).toHaveCount(1, { timeout: 20_000 });
+  const sayReply = await sayDone;
+  const inputId = ((await sayReply.json()) as { inputId: string }).inputId;
+  await taskWire.waitFor(
+    (event) => splicedRpcIds(event).includes('task-say:' + inputId),
+    '任务收到这句（task-say:' + inputId + '）',
+  );
 }
 
 interface TaskHead {
@@ -281,23 +316,15 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
     await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
       timeout: 30_000,
     });
+    // 独立任务 WS（lastSeq=0）：按每声 task-say 的 inputId 等这次输入的投递。
+    const taskWire = await watchTaskWire(page, taskId);
     // 两句都先经正式 task-say 进任务；第二句只给「总结到这里为止」做前文。
-    await input(page).fill(USER_LINE);
-    await input(page).press('Enter');
-    await expect(
-      pane.locator('[data-kind="task-queued"]').filter({ hasText: USER_LINE }),
-    ).toHaveCount(1, { timeout: 20_000 });
-    await input(page).fill(SECOND_LINE);
-    await input(page).press('Enter');
-    await expect(
-      pane.locator('[data-kind="task-queued"]').filter({ hasText: SECOND_LINE }),
-    ).toHaveCount(1, { timeout: 20_000 });
-
-    // 等任务会话真的把两句收进 inbox（agent/inbox/spliced 带 task-say 和原文），
-    // 再放删除。这里不放 12 秒窗口：目标没收到，删除就不该被放行。
-    await waitForTaskSay(fixture, USER_LINE);
-    await waitForTaskSay(fixture, SECOND_LINE);
-    await writeFile(path.join(fixture.dataDir, 't13514-delete-ok'), 'ok\n');
+    await sayAndWait(taskWire, page, pane, taskId, USER_LINE);
+    await sayAndWait(taskWire, page, pane, taskId, SECOND_LINE);
+    // 两句的正式投递都到了才放行夹具；夹具在 FIFO 上等，超时只停、不执行删除。
+    await writeFile(path.join(fixture.dataDir, '.aios-gate-fifo'), 'ok\n');
+    // 这条测试连接握着的宿主也放掉；恢复前只留页面自己那条连接。
+    await taskWire.close();
 
     // 同一轮里的两条用户话在页面上只渲染最后一条；第一条仍是回退候选（rewind list 读日志）。
     await expect(

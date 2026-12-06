@@ -236,7 +236,7 @@ function t13514ahTaskCardScripts(): {
       JSON.stringify({
         description: '等测试发信号',
         command:
-          "mkfifo .aios-gate-fifo 2>/dev/null || true; printf 'ready\n' > .aios-gate-ready; read -r line < .aios-gate-fifo; printf 'gate released\n' > gate-output.txt",
+          "mkfifo .aios-gate-fifo 2>/dev/null || true; read -r line < .aios-gate-fifo; printf 'gate released\n' > gate-output.txt",
         timeoutMs: 30_000,
       }),
       t0 + 200,
@@ -263,7 +263,7 @@ function t13514ahTaskCardScripts(): {
       JSON.stringify({
         description: '压缩后停住等第二次信号',
         command:
-          "mkfifo .aios-hold-fifo 2>/dev/null || true; printf 'holding\n' > .aios-hold-ready; read -r line < .aios-hold-fifo",
+          "mkfifo .aios-hold-fifo 2>/dev/null || true; read -r line < .aios-hold-fifo",
         timeoutMs: 30_000,
       }),
       t0 + 400,

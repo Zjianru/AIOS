@@ -2,7 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
-import { waitForTaskSay } from './support/task-inbox';
+import { splicedRpcIds, watchTaskWire } from './support/task-wire';
 
 /**
  * T132.8：任务对话的双 Esc 连文件一起退。
@@ -163,12 +163,46 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
       .toBeGreaterThan(0);
     expect(fullReads.length, '首屏只有一次完整读，开跑靠 live 帧接上').toBe(1);
 
+    // 独立任务 WS（lastSeq=0）：按 task-say 的 inputId 等这次输入的投递，不扫日志。
+    const taskWire = await watchTaskWire(page, taskId);
+
     // 在跑时在任务对话里说一句：这句落在第 1 轮里，就是恢复要退到的地方。
+    // 先接住页面自己这声 task-say 的正式回执拿 inputId；投递队列里那条用户消息的
+    // rpcId 就是 task-say:<inputId>，按这个身份等目标 WS，而不是按原文扫所有日志。
+    const sayDone = page.waitForResponse((response) => {
+      if (!response.url().endsWith('/api')) return false;
+      let body: { method?: string; taskId?: string; text?: string } | null = null;
+      try {
+        body = response.request().postDataJSON() as { method?: string; taskId?: string; text?: string };
+      } catch {
+        return false;
+      }
+      return body?.method === 'task-say' && body.taskId === taskId && body.text === USER_LINE;
+    });
     await input(page).fill(USER_LINE);
     await input(page).press('Enter');
-    // 目标任务会话真的收进 inbox 后才放删除；不再靠回放里的固定等待。
-    await waitForTaskSay(fixture, USER_LINE);
-    await writeFile(path.join(fixture.dataDir, 't13514-delete-ok'), 'ok\n');
+    const sayReply = await sayDone;
+    const inputId = ((await sayReply.json()) as { inputId: string }).inputId;
+    await taskWire.waitFor(
+      (event) => splicedRpcIds(event).includes('task-say:' + inputId),
+      '任务收到这句（task-say:' + inputId + '）',
+    );
+    // 等目标 WS 上这次 gate 命令的 tool/call 出现，再放行 FIFO；不是固定等待。
+    await expect
+      .poll(
+        () =>
+          taskFrames.some(
+            (frame) =>
+              frame.includes('"type":"tool/call"') &&
+              frame.includes('.aios-gate-fifo'),
+          ),
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    // 收到这次输入的正式投递后再放行夹具；夹具在 FIFO 上等，超时只停、不执行删除。
+    await writeFile(path.join(fixture.dataDir, '.aios-gate-fifo'), 'ok\n');
+    // 这条测试连接不留给恢复：它握着任务会话宿主，页面自己那口放开后会退不了。
+    await taskWire.close();
     await expect(
       pane.locator('[data-kind="user-bubble"]').filter({ hasText: USER_LINE }),
     ).toHaveCount(1, { timeout: 20_000 });
@@ -201,7 +235,6 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
         { timeout: 30_000 },
       )
       .toBe(false);
-
     // 双 Esc → 选那句 → 恢复对话和文件。
     await doubleEsc(page);
     const row = menu(page).locator('[data-kind="rewind-row"]').filter({ hasText: USER_LINE }).first();
