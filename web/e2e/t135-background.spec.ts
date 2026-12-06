@@ -92,6 +92,8 @@ interface PageReadState {
   writeParsed: number;
   oldEffort: string | null;
   writeModel: string | null;
+  /** 页面真正解析过的后台读面，按「模型/档」计数（晚到读验收用）。 */
+  compactionParsed: Record<string, number>;
 }
 
 /**
@@ -107,6 +109,7 @@ async function installReadObserver(page: Page): Promise<void> {
       writeParsed: 0,
       oldEffort: null as string | null,
       writeModel: null as string | null,
+      compactionParsed: {} as Record<string, number>,
     };
     (window as unknown as { __t13513pReads: typeof state }).__t13513pReads = state;
     const originalFetch = window.fetch.bind(window);
@@ -139,13 +142,19 @@ async function installReadObserver(page: Page): Promise<void> {
         response.json = async () => {
           try {
             const value = await parsed();
-            if (settingsRead && state.oldEffort !== null) {
+            if (settingsRead) {
               const choice = (value as {
                 backgroundModels?: {
                   compaction?: { model?: string | null; effort?: string | null };
                 };
               }).backgroundModels?.compaction;
-              if (choice?.model === 'deepseek-v4-pro' && choice.effort === state.oldEffort) {
+              if (choice) {
+                const key = (choice.model ?? '') + '/' + (choice.effort ?? '');
+                state.compactionParsed[key] = (state.compactionParsed[key] ?? 0) + 1;
+              }
+              if (state.oldEffort !== null
+                && choice?.model === 'deepseek-v4-pro'
+                && choice.effort === state.oldEffort) {
                 state.oldParsed += 1;
               }
             }
@@ -173,6 +182,16 @@ async function pageReadState(page: Page): Promise<PageReadState> {
   return page.evaluate(
     () =>
       (window as unknown as { __t13513pReads: PageReadState }).__t13513pReads,
+  );
+}
+
+/** 页面代码真正解析过的后台读面计数：只认 compaction 的「模型/档」。 */
+async function parsedCompaction(page: Page, key: string): Promise<number> {
+  return page.evaluate(
+    (wanted) =>
+      (window as unknown as { __t13513pReads: PageReadState }).__t13513pReads
+        .compactionParsed[wanted] ?? 0,
+    key,
   );
 }
 
@@ -686,6 +705,173 @@ test('后台用的模型：同值撤回后，旧写回执晚到不盖回', async
   } finally {
     releaseWrite();
     releaseHeldReads();
+    await page.unroute('**/api').catch(() => {});
+    await fixture.close();
+  }
+});
+
+test('后台用的模型：改回 A 时页面没看见中间 B，旧写回执晚到不盖回', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture();
+  let releaseWrite = () => {};
+  let releaseHeldBRead = () => {};
+  let releasePostRead = () => {};
+  try {
+    await setupModels(fixture, request);
+    // 页面打开时这一项是 A=「flash / low」。
+    const baseline = await apiPost(request, fixture, {
+      method: 'background-models-update',
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'low' },
+    });
+    expect(baseline.ok(), await baseline.text()).toBe(true);
+
+    await installReadObserver(page);
+    await openModelSettings(page, fixture);
+    const compact = page.locator(
+      '[data-settings="background-models"] [data-settings="background-compact"]',
+    );
+    const modelSelect = compact.locator('[data-settings="background-model"]');
+    const effortSelect = compact.locator('[data-settings="background-effort"]');
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash', { timeout: 20_000 });
+    await expect(effortSelect).toHaveValue('low');
+    await observeReads(page, { writeModel: 'deepseek-v4-pro' });
+
+    // 页面正常入口写 B=v4-pro/low：回执扣在浏览器这一侧；写后第一次设置读
+    // （回包是 B）也扣住，让页面始终没机会显示中间值 B。
+    let heldWrite = false;
+    let openWriteGate = () => {};
+    const writeGate = new Promise<void>((resolve) => { openWriteGate = resolve; });
+    releaseWrite = () => openWriteGate();
+    let holdBRead = false;
+    let heldBRead = 0;
+    let openBReadGate = () => {};
+    const bReadGate = new Promise<void>((resolve) => { openBReadGate = resolve; });
+    releaseHeldBRead = () => openBReadGate();
+    // 旧回执放行后，页面自己发起的正式读也扣住；否则一次读会把回退瞬间抹掉。
+    let holdPostRead = false;
+    const postReadBodies: string[] = [];
+    let openPostReadGate = () => {};
+    const postReadGate = new Promise<void>((resolve) => { openPostReadGate = resolve; });
+    releasePostRead = () => openPostReadGate();
+    await page.route('**/api', async (route) => {
+      let body: { method?: string; compaction?: { model?: string | null } } = {};
+      try {
+        body = JSON.parse(route.request().postData() ?? '{}') as typeof body;
+      } catch {
+        body = {};
+      }
+      if (
+        body.method === 'background-models-update'
+        && body.compaction?.model === 'deepseek-v4-pro'
+        && !heldWrite
+      ) {
+        heldWrite = true;
+        const response = await route.fetch();
+        const text = await response.text();
+        await writeGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (body.method === 'model-settings' && holdBRead) {
+        const response = await route.fetch();
+        const text = await response.text();
+        const parsed = JSON.parse(text) as {
+          backgroundModels?: { compaction?: { model?: string | null } };
+        };
+        if (parsed.backgroundModels?.compaction?.model === 'deepseek-v4-pro') {
+          heldBRead += 1;
+          await bReadGate;
+          await route.fulfill({ response, body: text }).catch(() => {});
+          return;
+        }
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (body.method === 'model-settings' && holdPostRead) {
+        const response = await route.fetch();
+        const text = await response.text();
+        postReadBodies.push(text);
+        await postReadGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      await route.continue();
+    });
+
+    // 页面写 B：控制禁用，服务端已应用；B 的读被扣住，页面始终是 A。
+    holdBRead = true;
+    await modelSelect.selectOption('deepseek/deepseek-v4-pro');
+    await expect(modelSelect).toBeDisabled();
+    await expect.poll(() => heldBRead, { timeout: 20_000 }).toBeGreaterThan(0);
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash');
+    await expect(effortSelect).toHaveValue('low');
+
+    // 另一入口把同一用途明确改回 A=flash/low（和写前值相同）。通知刷新代入内核的
+    // 最新 A；页面从来没有看见过 B。
+    const aParsedBefore = await parsedCompaction(page, 'deepseek-flash/low');
+    const reverted = await apiPost(request, fixture, {
+      method: 'background-models-update',
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'low' },
+    });
+    expect(reverted.ok(), await reverted.text()).toBe(true);
+    await expect
+      .poll(async () => parsedCompaction(page, 'deepseek-flash/low'), { timeout: 20_000 })
+      .toBeGreaterThan(aParsedBefore);
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash');
+
+    // 放行旧 B 回执；旧回执之后的正式读扣住，页面若被旧回执写回 B，这里就能看到。
+    holdBRead = false;
+    holdPostRead = true;
+    const writeParsedBefore = (await pageReadState(page)).writeParsed;
+    releaseWrite();
+    await expect
+      .poll(async () => (await pageReadState(page)).writeParsed, { timeout: 10_000 })
+      .toBeGreaterThan(writeParsedBefore);
+    await expect(modelSelect).toBeEnabled();
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash');
+    await expect(effortSelect).toHaveValue('low');
+
+    // 旧回执之后页面自己发一次正式读；扣住的回包必须也是 A，页面与它一致。
+    await expect.poll(() => postReadBodies.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    const postCompaction = (JSON.parse(postReadBodies[0]!) as {
+      backgroundModels?: { compaction?: ChoiceView };
+    }).backgroundModels?.compaction;
+    expect(postCompaction).toMatchObject({
+      mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'low',
+    });
+
+    // 放掉这次正式读：页面仍是 A。
+    const aParsedAfterReceipt = await parsedCompaction(page, 'deepseek-flash/low');
+    releasePostRead();
+    await expect
+      .poll(async () => parsedCompaction(page, 'deepseek-flash/low'), { timeout: 20_000 })
+      .toBeGreaterThan(aParsedAfterReceipt);
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash');
+
+    // 最后放掉扣住的 B 读：页面真的解析了这份晚到的 B，但仍不能盖回。
+    const bParsedBefore = await parsedCompaction(page, 'deepseek-v4-pro/low');
+    releaseHeldBRead();
+    await expect
+      .poll(async () => parsedCompaction(page, 'deepseek-v4-pro/low'), { timeout: 10_000 })
+      .toBeGreaterThan(bParsedBefore);
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash');
+    await expect(effortSelect).toHaveValue('low');
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 10_000 })
+      .toBe(0);
+
+    // 页面和一次正式读一致：服务里也是 A。
+    const formal = await settingsOf(fixture, request);
+    expect(formal.backgroundModels?.compaction).toMatchObject({
+      mode: 'model',
+      connection: 'deepseek',
+      model: 'deepseek-flash',
+      effort: 'low',
+    });
+  } finally {
+    releaseWrite();
+    releaseHeldBRead();
+    releasePostRead();
     await page.unroute('**/api').catch(() => {});
     await fixture.close();
   }
