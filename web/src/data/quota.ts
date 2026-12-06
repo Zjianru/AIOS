@@ -20,37 +20,48 @@ interface Entry {
 const entries = new Map<string, Entry>();
 const inflight = new Map<string, Promise<ConnectionQuotaResponse>>();
 
-export function cachedQuota(id: string): Entry | undefined {
-  return entries.get(id);
+/**
+ * 缓存按「连接配置身份」分开：同 ID 换了地址/预设/密钥后，旧结果和在途请求
+ * 都属于上一份配置，不能拿来回答当前配置。
+ */
+function scopedKey(id: string, identity: string): string {
+  return id + '\u0000' + identity;
+}
+
+export function cachedQuota(id: string, identity: string): Entry | undefined {
+  return entries.get(scopedKey(id, identity));
 }
 
 /**
  * 查一次（或复用缓存）。force 是用户点了「刷新」：不等最小间隔，立即打厂商接口。
  * 自动查询（打开编辑器）传 false，缓存新鲜或刚查过就直接用上次结果。
+ * identity 是当前连接配置的身份；换了身份就是另一个缓存槽和另一条在途请求。
  */
 export async function loadQuota(
   id: string,
+  identity: string,
   { force = false }: { force?: boolean } = {},
 ): Promise<ConnectionQuotaResponse> {
-  const cached = entries.get(id);
+  const key = scopedKey(id, identity);
+  const cached = entries.get(key);
   if (cached && !force) {
     const now = Date.now();
     if (now - cached.attemptedAt < QUOTA_MIN_INTERVAL_MS || now - cached.at < QUOTA_CACHE_TTL_MS) {
       return cached.quota;
     }
   }
-  const pending = inflight.get(id);
+  const pending = inflight.get(key);
   if (pending) return pending;
   const attemptedAt = Date.now();
   const request = fetchConnectionQuota(id)
     .then((quota) => {
-      entries.set(id, { quota, at: Date.now(), attemptedAt });
+      entries.set(key, { quota, at: Date.now(), attemptedAt });
       return quota;
     })
     .finally(() => {
-      inflight.delete(id);
+      inflight.delete(key);
     });
-  inflight.set(id, request);
+  inflight.set(key, request);
   return request;
 }
 
