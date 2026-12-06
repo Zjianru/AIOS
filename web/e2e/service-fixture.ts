@@ -1137,6 +1137,11 @@ export async function startKernelFixture(
       ? dataDir
       : options.home
     : dataDir;
+  if (options.serveTmpDir) {
+    // 只坏 serve 的临时目录：ops 端点目录另指到数据目录，启动本身不受影响。
+    serviceEnv.TMPDIR = options.serveTmpDir;
+    serviceEnv.AIOS_RUNTIME_DIR = path.join(dataDir, 'runtime');
+  }
   // 旧假模型回放脚本里的 task_accept 还写相对 write_scope；只在这个 e2e 进程里兼容展开，
   // 真 key 夹具和产品路径不设这个变量。
   serviceEnv.AIOS_E2E_LEGACY_WRITE_SCOPE = '1';

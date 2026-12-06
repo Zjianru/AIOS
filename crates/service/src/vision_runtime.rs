@@ -277,9 +277,10 @@ impl VisionRuntime {
         image: &DescribeImage,
     ) -> Result<u64, DescribeFailure> {
         // 只看模型回了文字会把 image omitted 当正常：先确认图真的能进请求。
+        // 本机图读不出来不是模型拒图；归到错误态，页面才不谎称图片被模型拒绝。
         if !model::image_block_ready(image.mime.as_deref(), image.path.as_deref()) {
-            return Err(DescribeFailure::UnsupportedContent(
-                "测试图没有可发送的图片字节；临时文件不可读或类型不支持".to_owned(),
+            return Err(DescribeFailure::Other(
+                "测试图在本机读不出来或类型不支持；没有向模型发请求。".to_owned(),
             ));
         }
         let started = std::time::Instant::now();
@@ -1263,7 +1264,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_backend_refuses_an_image_that_cannot_be_sent() {
+    async fn test_backend_local_image_failures_are_not_model_rejections() {
         let dir = tempfile::tempdir().unwrap();
         let present = dir.path().join("pic.png");
         std::fs::write(&present, b"png-bytes").unwrap();
@@ -1294,9 +1295,14 @@ mod tests {
                 prompt: None,
             };
             let error = runtime.test_backend(&row, &image).await.expect_err(label);
-            assert!(
-                matches!(error, DescribeFailure::UnsupportedContent(_)),
-                "{label}: {error:?}"
+            let DescribeFailure::Other(message) = &error else {
+                panic!("{label}: 本机预检失败不能当成模型拒图：{error:?}");
+            };
+            assert!(message.contains("没有向模型发请求"), "{label}: {message}");
+            assert_eq!(
+                Failure::from(&error).kind,
+                FailureKind::Other,
+                "{label}: 本机失败走 Other 接缝"
             );
             assert_eq!(
                 describer.calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -1304,5 +1310,48 @@ mod tests {
                 "{label}: 图发不出去就不调模型"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_backend_model_text_only_stays_unsupported_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("pic.png");
+        std::fs::write(&image_path, b"png-bytes").unwrap();
+        let row = vision::VisionModelRef {
+            connection: "a".to_owned(),
+            model: "m1".to_owned(),
+            ..Default::default()
+        };
+        let describer = queue(vec![Err(DescribeFailure::UnsupportedContent(
+            "只认文字".to_owned(),
+        ))]);
+        let runtime =
+            VisionRuntime::with_describer(dir.path().to_path_buf(), None, describer.clone());
+        let image = DescribeImage {
+            attachment_id: "sha256:a".to_owned(),
+            name: "pic.png".to_owned(),
+            mime: Some("image/png".to_owned()),
+            path: Some(image_path.to_string_lossy().into_owned()),
+            bytes: b"png-bytes".to_vec(),
+            prompt: None,
+        };
+        let error = runtime
+            .test_backend(&row, &image)
+            .await
+            .expect_err("模型拒图");
+        assert!(
+            matches!(&error, DescribeFailure::UnsupportedContent(message) if message == "只认文字"),
+            "{error:?}"
+        );
+        assert_eq!(
+            Failure::from(&error).kind,
+            FailureKind::UnsupportedContent,
+            "模型拒图仍走 text-only 分类"
+        );
+        assert_eq!(
+            describer.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "模型拒图是请求真的发出去之后才有的"
+        );
     }
 }
