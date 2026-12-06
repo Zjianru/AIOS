@@ -98,6 +98,96 @@ fn active_model_selection_waits_for_the_next_turn() {
     );
 }
 
+fn model_event(seq: u64, connection: &str) -> crate::Event {
+    crate::Event::new(
+        seq,
+        seq,
+        EventKind::SessionModel {
+            connection: connection.to_owned(),
+            model: format!("{connection}-model"),
+            effort_wanted: "high".to_owned(),
+        },
+    )
+}
+
+fn turn_event(seq: u64, turn: u64) -> crate::Event {
+    crate::Event::new(seq, seq, EventKind::TurnStart { turn })
+}
+
+fn round_base(connection: &str) -> crate::ModelSelection {
+    crate::ModelSelection {
+        connection: connection.to_owned(),
+        model: format!("{connection}-model"),
+        effort_wanted: "high".to_owned(),
+    }
+}
+
+/// 轮内选型推进：还没开轮时 session/model 只挂起，起点选择仍是当前轮；原样事件留着
+/// 给范围切片接回去。
+#[test]
+fn round_selection_holds_a_pending_choice_until_the_next_turn() {
+    let base = round_base("a");
+    let mut round = crate::RoundSelection::with_base(base.clone());
+    round.advance(&model_event(1, "b"));
+    assert_eq!(
+        round.active().expect("with_base 有生效值"),
+        &base,
+        "开轮前仍按起点选择"
+    );
+    let pending = round.pending().expect("挂起的 session/model");
+    assert!(
+        matches!(
+            &pending.kind,
+            EventKind::SessionModel { connection, .. } if connection == "b"
+        ),
+        "挂起的是原样 session/model 事件：{:?}",
+        pending.kind
+    );
+}
+
+/// turn/start 结算挂起的选择；生效后 pending 清空。
+#[test]
+fn round_selection_takes_effect_at_the_next_turn() {
+    let base = round_base("a");
+    let mut round = crate::RoundSelection::with_base(base.clone());
+    round.advance(&model_event(1, "b"));
+    round.advance(&turn_event(2, 1));
+    assert_eq!(
+        round.active().expect("with_base 有生效值").connection,
+        "b",
+        "turn/start 让上一轮的选择生效"
+    );
+    assert!(round.pending().is_none(), "生效后不再挂起");
+}
+
+/// 每个 turn/start 各自结算；轮中切换只留给下一轮，空 turn 不会清掉上一份。
+#[test]
+fn round_selection_switches_only_at_turn_boundaries() {
+    let base = round_base("a");
+    let mut round = crate::RoundSelection::with_base(base.clone());
+    round.advance(&model_event(1, "b"));
+    round.advance(&turn_event(2, 1));
+    assert_eq!(round.active().expect("with_base 有生效值").connection, "b");
+    round.advance(&model_event(3, "c"));
+    assert_eq!(
+        round.active().expect("with_base 有生效值").connection,
+        "b",
+        "轮中切换不算本轮"
+    );
+    round.advance(&turn_event(4, 2));
+    assert_eq!(
+        round.active().expect("with_base 有生效值").connection,
+        "c",
+        "下一轮才换成 c"
+    );
+    round.advance(&turn_event(5, 3));
+    assert_eq!(
+        round.active().expect("with_base 有生效值").connection,
+        "c",
+        "没有挂起时保持上一轮"
+    );
+}
+
 /// 设置里屏蔽了正在跑的一轮时，turn/end 以 hook 原因收尾；日志往返后原因不丢。
 #[test]
 fn hook_abort_cause_roundtrips_through_the_log() {

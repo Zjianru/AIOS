@@ -782,37 +782,97 @@ pub fn last_model_selection(events: &[Event]) -> Option<ModelSelection> {
     })
 }
 
+/// 按日志顺序推进「一轮的选型」：`session/model` 先挂起，到下一个 `turn/start` 才生效。
+///
+/// 轮内冻结只有这一份推进：当前轮读、会话统计、监控的范围起点与范围回放都走它。
+/// 起点之前已经生效的选择用 `with_base` 带上；还没有 `turn/start` 时，最新一次选择
+/// 就是下一次请求会用的那份。
+#[derive(Debug, Clone, Default)]
+pub struct RoundSelection {
+    /// 已经生效的选择；`with_base` 之前没有值。
+    active: Option<ModelSelection>,
+    /// 最近一条还没被 `turn/start` 应用的 `session/model`（原样事件，范围切片要接回去）。
+    pending: Option<Event>,
+    /// 是否已经出现过 `turn/start`。
+    turned: bool,
+}
+
+impl RoundSelection {
+    /// 从日志开头读，没有已知的起点。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 从一条已经生效的选择开始推进（会话统计、监控回放）。
+    pub fn with_base(base: ModelSelection) -> Self {
+        Self {
+            active: Some(base),
+            ..Self::default()
+        }
+    }
+
+    /// 推进一条事件；只认 `turn/start` 和 `session/model`，其余事件不改变状态。
+    pub fn advance(&mut self, event: &Event) {
+        match &event.kind {
+            EventKind::TurnStart { .. } => {
+                self.turned = true;
+                let pending = self.pending.take();
+                if let Some(selection) = pending.as_ref().and_then(selection_of) {
+                    self.active = Some(selection);
+                }
+            }
+            EventKind::SessionModel { .. } => self.pending = Some(event.clone()),
+            _ => {}
+        }
+    }
+
+    /// 已经生效的选择；用 `with_base` 构造时一定有值。
+    pub fn active(&self) -> Option<&ModelSelection> {
+        self.active.as_ref()
+    }
+
+    /// 最近一条还没生效的 `session/model`（原样事件，给范围切片接回去用）。
+    pub fn pending(&self) -> Option<&Event> {
+        self.pending.as_ref()
+    }
+
+    /// 日志读到这一刻的生效选择：开过轮取轮内生效值；还没开轮取最新一次选择。
+    pub fn effective(&self) -> Option<ModelSelection> {
+        if self.turned {
+            self.active.clone()
+        } else {
+            self.pending.as_ref().and_then(selection_of)
+        }
+    }
+}
+
+/// `session/model` 事件里的选择；别的类型返回 None。
+fn selection_of(event: &Event) -> Option<ModelSelection> {
+    let EventKind::SessionModel {
+        connection,
+        model,
+        effort_wanted,
+    } = &event.kind
+    else {
+        return None;
+    };
+    Some(ModelSelection {
+        connection: connection.clone(),
+        model: model.clone(),
+        effort_wanted: effort_wanted.clone(),
+    })
+}
+
 /// 日志里当前这一轮实际生效的模型选择。
 ///
 /// session/model 只在下一次 turn/start 生效（轮中切换是给下一轮用的，本轮请求仍按冻结值）；
 /// 还没有任何 turn/start 时，最新一次选择就是下一次请求会用的那份。
 pub fn active_model_selection(events: &[Event]) -> Option<ModelSelection> {
-    let mut active = None;
-    let mut pending = None;
-    let mut turned = false;
+    let mut round = RoundSelection::new();
     for event in events {
-        match &event.kind {
-            EventKind::TurnStart { .. } => {
-                turned = true;
-                if let Some(next) = pending.take() {
-                    active = Some(next);
-                }
-            }
-            EventKind::SessionModel {
-                connection,
-                model,
-                effort_wanted,
-            } => {
-                pending = Some(ModelSelection {
-                    connection: connection.clone(),
-                    model: model.clone(),
-                    effort_wanted: effort_wanted.clone(),
-                });
-            }
-            _ => {}
-        }
+        round.advance(event);
     }
-    if turned { active } else { pending }
+    round.effective()
 }
 
 impl EventKind {

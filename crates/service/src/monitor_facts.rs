@@ -59,8 +59,9 @@ impl CostGroup {
 /// 范围起点这一刻的轮内计价身份。
 ///
 /// 日期裁的是「哪些用量算账」，不裁「这笔用量是谁定的价」：起点前最后一条
-/// `session/model` 决定范围内第一次请求按哪个连接/模型算。和 `session_stats` 同一套
-/// 轮内冻结语义：`session/model` 只算待生效，到下一个 `turn/start` 才生效。
+/// `session/model` 决定范围内第一次请求按哪个连接/模型算。轮内冻结用
+/// `session::RoundSelection` 同一份推进：`session/model` 只算待生效，到下一个
+/// `turn/start` 才生效。
 struct RoundStart {
     /// 起点这一刻已经生效的连接/模型。
     selection: session::ModelSelection,
@@ -70,36 +71,20 @@ struct RoundStart {
 
 impl RoundStart {
     fn at(events: &[session::Event], start: u64, base: &session::ModelSelection) -> Self {
-        let mut round = Self {
-            selection: base.clone(),
-            pending: None,
-        };
+        let mut round = session::RoundSelection::with_base(base.clone());
         for event in events {
-            if event.time >= start {
-                continue;
-            }
-            match &event.kind {
-                EventKind::TurnStart { .. } => {
-                    if let Some(EventKind::SessionModel {
-                        connection,
-                        model,
-                        effort_wanted,
-                    }) = round.pending.take().map(|pending| pending.kind)
-                    {
-                        round.selection.connection = connection;
-                        round.selection.model = model;
-                        round.selection.effort_wanted = effort_wanted;
-                    }
-                }
-                EventKind::SessionModel { .. } => round.pending = Some(event.clone()),
-                _ => {}
+            if event.time < start {
+                round.advance(event);
             }
         }
-        round
+        Self {
+            selection: round.active().unwrap_or(base).clone(),
+            pending: round.pending().cloned(),
+        }
     }
 
     /// 范围内的切片，前面接上起点前还挂着的选择。这条事件没有用量，不会多算一笔账；
-    /// `session_stats` 和 `add_events` 拿到同一份切片，轮内冻结各自走同一套。
+    /// `session_stats` 和 `add_events` 拿到同一份切片，轮内冻结走同一份 `RoundSelection`。
     fn in_range(&self, events: Vec<session::Event>) -> Vec<session::Event> {
         match &self.pending {
             Some(pending) => std::iter::once(pending.clone()).chain(events).collect(),
@@ -523,33 +508,23 @@ impl Agg {
     ) {
         let project_id = group.project_id().map(str::to_owned);
         // 按会话日志切换连接：session/model 到下一个 TurnStart 才生效，和 session_stats 同口径。
-        let mut round_connection = selection.connection.clone();
-        let mut round_model = selection.model.clone();
-        let mut pending_selection: Option<(String, String)> = None;
+        // 推进只有 session::RoundSelection 一份。
+        let mut round = session::RoundSelection::with_base(selection.clone());
         for event in events {
+            round.advance(event);
             match &event.kind {
                 EventKind::StepStart { .. } => {}
-                EventKind::TurnStart { .. } => {
-                    if let Some((connection, model)) = pending_selection.take() {
-                        round_connection = connection;
-                        round_model = model;
-                    }
-                }
-                EventKind::SessionModel {
-                    connection, model, ..
-                } => {
-                    pending_selection = Some((connection.clone(), model.clone()));
-                }
                 EventKind::AssistantMessage {
                     message,
                     usage: Some(usage),
                     ..
                 } => {
+                    let active = round.active().unwrap_or(selection);
                     let model_name = match &message.source {
                         model::MessageSource::Model { model, .. } => model.clone(),
-                        _ => round_model.clone(),
+                        _ => active.model.clone(),
                     };
-                    let cost = self.price(&round_connection, &model_name, usage);
+                    let cost = self.price(&active.connection, &model_name, usage);
                     self.add_usage(&model_name, usage, cost, group, false);
                     self.add_day_usage(tz, event.time, usage, cost, group);
                 }
@@ -559,8 +534,9 @@ impl Agg {
                     let Some(usage) = stats::usage_from_attempt_stream(stream) else {
                         continue;
                     };
-                    let cost = self.price(&round_connection, &round_model, &usage);
-                    self.add_usage(&round_model, &usage, cost, group, false);
+                    let active = round.active().unwrap_or(selection);
+                    let cost = self.price(&active.connection, &active.model, &usage);
+                    self.add_usage(&active.model, &usage, cost, group, false);
                     self.add_day_usage(tz, event.time, &usage, cost, group);
                 }
                 EventKind::CompactionSummary {
@@ -570,7 +546,9 @@ impl Agg {
                     ..
                 } => {
                     // 压缩指定了别的连接时按事件里的连接；旧事件退回这一轮对话连接。
-                    let connection = connection.as_deref().unwrap_or(round_connection.as_str());
+                    let connection = connection
+                        .as_deref()
+                        .unwrap_or(round.active().unwrap_or(selection).connection.as_str());
                     let cost = self.price(connection, compaction_model, usage);
                     self.add_usage(compaction_model, usage, cost, group, false);
                     self.add_day_usage(tz, event.time, usage, cost, group);
