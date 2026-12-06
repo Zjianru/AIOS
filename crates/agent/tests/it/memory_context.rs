@@ -10,7 +10,7 @@ use crate::common::{
 use agent::{Agent, Delivery, Deps, MemoryContext};
 use model::UserMessage;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
 async fn memory_context_is_injected_once_then_replaced_when_identity_changes() {
@@ -768,5 +768,125 @@ async fn flashback_is_injected_once_with_ids_and_not_repeated() {
             .iter()
             .any(|ids| ids.contains(&"mem-old".to_owned())),
         "回忆 id 也进本轮送达账"
+    );
+}
+
+/// 压缩前日记和摘要是两次真实出站请求：日记的用量要作为一条后台用量写进会话日志
+/// （与会话统计同一个读面），摘要仍记在 compaction/summary，两者不合并、也不重复。
+fn usage_sse(input: u64, output: u64, text: &str) -> String {
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_usage\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-flash\",\"content\":[],\"usage\":{{\"input_tokens\":{input},\"output_tokens\":1}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":{output}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// 按请求体分辨三种请求：日记 / 摘要 / 普通对话，各回一份固定用量。
+struct CompactionUsageResponder;
+
+impl wiremock::Respond for CompactionUsageResponder {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let body = String::from_utf8_lossy(&request.body);
+        let sse = if body.contains("整理成一条简短日记") {
+            usage_sse(83, 17, "日记：先给结论")
+        } else if body.contains("compaction engine") {
+            usage_sse(131, 23, "压缩摘要")
+        } else {
+            usage_sse(50, 3, "好")
+        };
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(sse)
+    }
+}
+
+#[tokio::test]
+async fn auto_compaction_diary_usage_is_written_as_background_usage() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(CompactionUsageResponder)
+        .mount(&server)
+        .await;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let store = session::SessionStore::create(data_dir.path(), project.path()).unwrap();
+    let id = store.id().clone();
+    let mut model = model_config(&server.uri());
+    model.context_window = 200;
+    let config = agent::AgentConfig {
+        compaction_threshold_ratio: 0.01,
+        compaction_retain_ratio: 0.0,
+        compaction_headroom_tokens: 1,
+        pre_compaction_instruction: Some("整理成一条简短日记".to_owned()),
+        pre_compaction: Some(Arc::new(|_: agent::PreCompactionDiary| {
+            Box::pin(async { Ok(()) })
+        })),
+        ..isolated_config(data_dir.path())
+    };
+    let agent = Agent::create(
+        config,
+        Deps {
+            model: model::DeepSeek::with_catalog_resolution(model, test_credential()).unwrap(),
+            tools: tools::ToolSet::builtin(),
+            store,
+        },
+    )
+    .await
+    .unwrap();
+    // 选择先落成日志事实：日记跟这段对话，入账的连接从同一份 session/model 读。
+    agent
+        .select(&session::ModelSelection {
+            connection: "deepseek".to_owned(),
+            model: "deepseek-flash".to_owned(),
+            effort_wanted: "high".to_owned(),
+        })
+        .await
+        .unwrap();
+    for index in 0..3 {
+        agent
+            .send(
+                UserMessage::text(format!("第 {index} 段足够长的历史，触发压缩前日记。")),
+                Delivery::FollowUp,
+            )
+            .await
+            .unwrap();
+        agent.idle().await;
+    }
+
+    let log = session::SessionStore::open_read_only(data_dir.path(), &id).unwrap();
+    let mut diary_usage = Vec::new();
+    let mut summary_usage = Vec::new();
+    for event in log.events() {
+        match &event.kind {
+            session::EventKind::BackgroundUsage {
+                purpose,
+                connection,
+                model,
+                usage,
+                ..
+            } if purpose == "compaction" => {
+                assert_eq!(connection, "deepseek", "日记跟这段对话的连接");
+                assert_eq!(model, "deepseek-flash", "日记用这段对话实际模型");
+                diary_usage.push(usage.clone());
+            }
+            session::EventKind::CompactionSummary {
+                usage: Some(usage), ..
+            } => summary_usage.push(usage.clone()),
+            _ => {}
+        }
+    }
+    assert!(
+        !diary_usage.is_empty(),
+        "压缩前日记已出站，就要有后台用量事实；不能只把日记文本交给钩子"
+    );
+    for usage in &diary_usage {
+        assert_eq!(usage.input_tokens, Some(83), "日记输入用量照厂商回包");
+        assert_eq!(usage.output_tokens, Some(17), "日记输出用量照厂商回包");
+    }
+    assert!(
+        summary_usage
+            .iter()
+            .any(|usage| usage.input_tokens == Some(131) && usage.output_tokens == Some(23)),
+        "摘要用量另记一条，不混进日记：{summary_usage:?}"
     );
 }
