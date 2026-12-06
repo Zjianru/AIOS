@@ -468,42 +468,69 @@ async fn ws_task_session(socket: &mut WebSocket, state: &AppState, task_id: &str
     let TaskStream {
         session_id: _,
         follow,
-        live,
+        mut live,
         mut changed,
     } = stream;
-    let last = last_seq.max(follow.last_seq);
+    let mut last = last_seq.max(follow.last_seq);
     for frame in opening_frames(&info, follow) {
         if !send_frame(socket, &frame).await {
             return;
         }
     }
-    let Some(live) = live else {
+    loop {
+        if let Some(current) = live.take() {
+            let TaskLive {
+                host,
+                events,
+                agent_events,
+            } = current;
+            let source = FollowSource::Task(&host);
+            live_loop(socket, &source, events, agent_events, Some(changed), last).await;
+            return;
+        }
         // 任务没在跑：只补齐；任务事实变化仍可推送，连接留到页面离开。
-        loop {
-            tokio::select! {
-                changed_message = changed.recv() => match changed_message {
-                    Ok(task_id) => {
-                        if !send_frame(socket, &Frame::TaskChanged { task_id }).await {
+        // 同一个任务的变化可能就是真宿主刚登记（attempts 先落、running_for 后挂）：
+        // 重新打开任务流拿到 live 时，就在这条已有连接上按 last 补齐再转 live，
+        // 不需要页面猜「open/历史帧」或为普通改归属拆连接。
+        tokio::select! {
+            changed_message = changed.recv() => match changed_message {
+                Ok(changed_task) => {
+                    if !send_frame(socket, &Frame::TaskChanged { task_id: changed_task.clone() }).await {
+                        return;
+                    }
+                    if changed_task != task_id {
+                        continue;
+                    }
+                    let Ok(stream) = state.host.task_stream(task_id, last).await else {
+                        continue;
+                    };
+                    let TaskStream {
+                        session_id: _,
+                        follow: catch_up,
+                        live: next,
+                        changed: _,
+                    } = stream;
+                    for event in catch_up.events {
+                        if event.seq <= last {
+                            continue;
+                        }
+                        last = event.seq;
+                        if !send_frame(socket, &Frame::Event { event }).await {
                             return;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => return,
-                },
-                incoming = socket.recv() => match incoming {
-                    Some(Ok(message)) if !matches!(message, Message::Close(_)) => continue,
-                    _ => return,
-                },
-            }
+                    last = last.max(catch_up.last_seq);
+                    live = next;
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(message)) if !matches!(message, Message::Close(_)) => continue,
+                _ => return,
+            },
         }
-    };
-    let TaskLive {
-        host,
-        events,
-        agent_events,
-    } = live;
-    let source = FollowSource::Task(&host);
-    live_loop(socket, &source, events, agent_events, Some(changed), last).await;
+    }
 }
 
 /// 根会话的连接：ready → 补齐（lastSeq 之后）→ live（seq 去重；Lagged 时重新 follow 补齐）。
