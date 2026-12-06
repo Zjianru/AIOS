@@ -2,6 +2,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { waitForTaskSay } from './support/task-inbox';
 
 /**
  * T132.8：任务对话的双 Esc 连文件一起退。
@@ -128,7 +129,7 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
       }
     });
 
-    // 打开任务对话；ThinAgent 第一步停 12 秒，给用户说话留出时间。
+    // 打开任务对话；ThinAgent 第一步等任务会话收到用户那句的投递回执再放行删除。
     await page.goto(urlOf(fixture, '#taskchat:' + taskId));
     const pane = taskPane(page);
     await expect(pane.locator('[data-kind="task-full-title"]')).toHaveText(TITLE, {
@@ -165,6 +166,9 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
     // 在跑时在任务对话里说一句：这句落在第 1 轮里，就是恢复要退到的地方。
     await input(page).fill(USER_LINE);
     await input(page).press('Enter');
+    // 目标任务会话真的收进 inbox 后才放删除；不再靠回放里的固定等待。
+    await waitForTaskSay(fixture, USER_LINE);
+    await writeFile(path.join(fixture.dataDir, 't13514-delete-ok'), 'ok\n');
     await expect(
       pane.locator('[data-kind="user-bubble"]').filter({ hasText: USER_LINE }),
     ).toHaveCount(1, { timeout: 20_000 });

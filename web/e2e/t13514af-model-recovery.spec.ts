@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { waitForTaskSay } from './support/task-inbox';
 
 /**
  * T135.14af：只删模型行、连接和钥匙还在时，已结束任务的纯恢复照旧；
@@ -14,6 +15,8 @@ import { apiPost, startKernelFixture, type KernelFixture } from './service-fixtu
 
 const TITLE = '模型行删了也能恢复';
 const USER_LINE = '把 sub 删掉，然后我退回这一步之前';
+/** 第二句只用来让「总结到这里为止」有前文可选；恢复目标仍是第一句。 */
+const SECOND_LINE = '再看一眼 nested.bin';
 const MODEL = 'MiniMax-M5';
 
 type AnyJson = Record<string, any>;
@@ -134,19 +137,92 @@ interface TaskHead {
   attempts: number;
   running: boolean;
   stopped: boolean;
-  report?: { state?: string } | null;
+  missing?: string[];
+  reportedAt?: number | null;
+  report?: {
+    state?: string;
+    origin?: string;
+    summary?: string;
+    attempt?: number;
+  } | null;
+}
+
+interface TaskSnapshot {
+  task: TaskHead;
+  /** 当前 Attempt 会话日志末端；总结被拒不该在会话里写任何事件。 */
+  lastSeq: number;
+  events: AnyJson[];
 }
 
 async function taskRead(
   fixture: KernelFixture,
   request: APIRequestContext,
   taskId: string,
-): Promise<TaskHead> {
-  const response = await call<{ task: TaskHead }>(fixture, request, {
-    method: 'task-read',
-    taskId,
-  });
-  return response.task;
+): Promise<TaskSnapshot> {
+  const response = await call<{ task: TaskHead; lastSeq: number; events?: AnyJson[] }>(
+    fixture,
+    request,
+    {
+      method: 'task-read',
+      taskId,
+    },
+  );
+  return { task: response.task, lastSeq: response.lastSeq, events: response.events ?? [] };
+}
+
+/** 页面可见的 task-say 用户原话；同一轮两条只渲染最后一条，但日志两条都在。 */
+function visibleUserLines(snapshot: TaskSnapshot): string[] {
+  return snapshot.events
+    .filter(
+      (event) =>
+        event.type === 'user/message' &&
+        String(event.data?.message?.source?.rpcId ?? '').startsWith('task-say:'),
+    )
+    .map((event) => {
+      const content = (event.data?.message?.content ?? []) as AnyJson[];
+      return content.map((block) => String(block?.text ?? '')).join('');
+    });
+}
+
+/** 两种总结被拒后，原会话、报告身份、状态和现有 Attempt 都要原样。 */
+function expectTaskFactsUnchanged(before: TaskSnapshot, after: TaskSnapshot): void {
+  expect(after.task.report).toEqual(before.task.report);
+  expect(after.task.reportedAt).toBe(before.task.reportedAt);
+  expect(after.task.attempts).toBe(before.task.attempts);
+  expect(after.task.running).toBe(false);
+  expect(after.task.stopped).toBe(false);
+  expect(after.task.report?.attempt).toBe(before.task.report?.attempt);
+  expect(after.lastSeq).toBe(before.lastSeq);
+}
+
+async function expectSummaryRejected(
+  page: Page,
+  fixture: KernelFixture,
+  request: APIRequestContext,
+  taskId: string,
+  line: string,
+  action: 'summarize-from' | 'summarize-up-to',
+  before: TaskSnapshot,
+  requestMark: number,
+): Promise<void> {
+  await doubleEsc(page);
+  const row = menu(page).locator('[data-kind="rewind-row"]').filter({ hasText: line }).first();
+  await expect(row).toHaveCount(1);
+  await row.click();
+  await expect(menu(page)).toHaveAttribute('data-phase', 'actions');
+  const button = menu(page).locator('[data-kind="rewind-action"][data-action="' + action + '"]');
+  await expect(button).not.toHaveAttribute('aria-disabled', 'true');
+  await button.click();
+  await expect(page.locator('[data-kind="rewind-notice"]')).toContainText(
+    '不在连接 custom 的可用列表里',
+    { timeout: 20_000 },
+  );
+  // 真实任务页状态仍是原来那个，没因为被拒开新 Attempt 或收起对话。
+  await expect(taskPane(page).locator('[data-kind="task-state"]')).toHaveText(/待你核|有结果/);
+  expectTaskFactsUnchanged(before, await taskRead(fixture, request, taskId));
+  expect((await requests(fixture, request)).length).toBe(requestMark);
+  await page.keyboard.press('Escape');
+  await expect(menu(page)).toHaveCount(0);
 }
 
 async function doubleEsc(page: Page): Promise<void> {
@@ -205,10 +281,27 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
     await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
       timeout: 30_000,
     });
+    // 两句都先经正式 task-say 进任务；第二句只给「总结到这里为止」做前文。
     await input(page).fill(USER_LINE);
     await input(page).press('Enter');
     await expect(
-      pane.locator('[data-kind="user-bubble"]').filter({ hasText: USER_LINE }),
+      pane.locator('[data-kind="task-queued"]').filter({ hasText: USER_LINE }),
+    ).toHaveCount(1, { timeout: 20_000 });
+    await input(page).fill(SECOND_LINE);
+    await input(page).press('Enter');
+    await expect(
+      pane.locator('[data-kind="task-queued"]').filter({ hasText: SECOND_LINE }),
+    ).toHaveCount(1, { timeout: 20_000 });
+
+    // 等任务会话真的把两句收进 inbox（agent/inbox/spliced 带 task-say 和原文），
+    // 再放删除。这里不放 12 秒窗口：目标没收到，删除就不该被放行。
+    await waitForTaskSay(fixture, USER_LINE);
+    await waitForTaskSay(fixture, SECOND_LINE);
+    await writeFile(path.join(fixture.dataDir, 't13514-delete-ok'), 'ok\n');
+
+    // 同一轮里的两条用户话在页面上只渲染最后一条；第一条仍是回退候选（rewind list 读日志）。
+    await expect(
+      pane.locator('[data-kind="user-bubble"]').filter({ hasText: SECOND_LINE }),
     ).toHaveCount(1, { timeout: 20_000 });
     await expect(pane.locator('[data-kind="task-state"]')).toHaveText(/待你核|有结果/, {
       timeout: 90_000,
@@ -224,34 +317,39 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
     await expect(pane.locator('[data-kind="task-state"]')).toHaveText(/待你核|有结果/);
 
     const before = await taskRead(fixture, request, taskId);
-    expect(before.running).toBe(false);
+    expect(before.task.running).toBe(false);
+    const beforeLines = visibleUserLines(before);
+    expect(beforeLines.some((line) => line.includes(USER_LINE))).toBe(true);
+    expect(beforeLines.some((line) => line.includes(SECOND_LINE))).toBe(true);
     const requestMark = (await requests(fixture, request)).length;
     const m5Mark = modelRequests(await requests(fixture, request), MODEL).length;
 
     // 只删模型行，连接和钥匙还在。
     await updateConnection(fixture, request, 'custom', 'MiniMax-M4', [{ id: 'MiniMax-M4' }]);
 
-    // 总结要模型：照实拒绝，不出站；菜单还开着，原因写在红条里。
-    await doubleEsc(page);
-    const row = menu(page)
-      .locator('[data-kind="rewind-row"]')
-      .filter({ hasText: USER_LINE })
-      .first();
-    await expect(row).toHaveCount(1);
-    await row.click();
-    await expect(menu(page)).toHaveAttribute('data-phase', 'actions');
-    await menu(page)
-      .locator('[data-kind="rewind-action"][data-action="summarize-from"]')
-      .click();
-    await expect(page.locator('[data-kind="rewind-notice"]')).toContainText(
-      '不在连接 custom 的可用列表里',
-      { timeout: 20_000 },
+    // 总结要模型：两种总结都照实拒绝，不出站；核原会话、报告身份、状态和现有 Attempt。
+    await expectSummaryRejected(
+      page,
+      fixture,
+      request,
+      taskId,
+      USER_LINE,
+      'summarize-from',
+      before,
+      requestMark,
     );
-    expect((await requests(fixture, request)).length).toBe(requestMark);
-    await page.keyboard.press('Escape');
-    await expect(menu(page)).toHaveCount(0);
+    await expectSummaryRejected(
+      page,
+      fixture,
+      request,
+      taskId,
+      SECOND_LINE,
+      'summarize-up-to',
+      before,
+      requestMark,
+    );
 
-    // 纯恢复不调模型：文件逐字节回来，原 Attempt/状态不变，对话收起。
+    // 纯恢复不调模型：文件逐字节回来，原 Attempt/状态/报告不变，对话收起。
     await doubleEsc(page);
     await menu(page)
       .locator('[data-kind="rewind-row"]')
@@ -264,12 +362,18 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
     expect(await readFile(path.join(sub, 'a.txt'), 'utf8')).toBe('one\n');
     expect([...(await readFile(path.join(sub, 'nested.bin')))]).toEqual([0, 1, 2, 255]);
     await expect(
-      pane.locator('[data-kind="user-bubble"]').filter({ hasText: USER_LINE }),
+      pane.locator('[data-kind="user-bubble"]').filter({ hasText: SECOND_LINE }),
     ).toHaveCount(0, { timeout: 20_000 });
     const after = await taskRead(fixture, request, taskId);
-    expect(after.attempts).toBe(before.attempts);
-    expect(after.running).toBe(false);
-    expect(after.stopped).toBe(false);
+    // 目标那句和它后面的第二句都从页面可见会话里收起；日志里仍有，故按 task-read 的可见事件核。
+    const afterLines = visibleUserLines(after);
+    expect(afterLines.some((line) => line.includes(USER_LINE))).toBe(false);
+    expect(afterLines.some((line) => line.includes(SECOND_LINE))).toBe(false);
+    expect(after.task.attempts).toBe(before.task.attempts);
+    expect(after.task.running).toBe(false);
+    expect(after.task.stopped).toBe(false);
+    expect(after.task.report).toEqual(before.task.report);
+    expect(after.task.reportedAt).toBe(before.task.reportedAt);
     expect((await requests(fixture, request)).length).toBe(requestMark);
 
     // 开跑要模型：再说一句只能停，不向被删的模型出站。
@@ -280,7 +384,7 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
     });
     // 卡住的正式读：缺项写实际原因；被删的模型收不到新请求。
     const afterStart = await taskRead(fixture, request, taskId);
-    expect((afterStart.missing ?? []).join('；')).toContain(MODEL);
+    expect((afterStart.task.missing ?? []).join('；')).toContain(MODEL);
     expect(modelRequests(await requests(fixture, request), MODEL).length).toBe(m5Mark);
 
     await d190(page, 't13514af-recovery');

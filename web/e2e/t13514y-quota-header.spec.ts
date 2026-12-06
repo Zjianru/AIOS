@@ -259,6 +259,17 @@ async function trackQuota(page: Page) {
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind';
 
+/// 同一发正式回包被页面消费后，等两帧绘制：让这次回包的采用/丢弃已经提交到行头，
+/// 再核金额；不拿另一次点击（展开编辑）代替这次回包的完成。
+async function settleQuotaRender(page: Page): Promise<void> {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+}
+
 async function openSettings(page: Page) {
   await page.getByRole('button', { name: '设置', exact: true }).click();
   await expect(page.locator('[data-settings="model"]')).toBeVisible({ timeout: 20_000 });
@@ -461,11 +472,13 @@ test('同 ID 换地址后行头改查新地址，旧在途迟到回包不覆盖�
     expect(oldVendor.releaseBalance()).toBe(1);
     const late = await quota.waitForRead(3);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // 展开是完成信号：这次渲染带上所有已到的状态；旧回包若盖回，行头会变 110。
-    await row.getByRole('button', { name: '编辑', exact: true }).click();
-    await expect(editor).toBeVisible();
+    // 同一发回包被消费后等两帧：采用/丢弃已提交再核；不点编辑代替。
+    await settleQuotaRender(page);
     await expect(quotaBalance(row)).toContainText('CNY 25.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
+    // 展开编辑仍不另查（这不再是迟到回包的完成信号）。
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(editor).toBeVisible();
     await expect(editor.locator('[data-settings="quota"]')).toHaveCount(0);
     await row.getByRole('button', { name: '收起', exact: true }).click();
     await expect(editor).toHaveCount(0);
@@ -535,11 +548,13 @@ test('同 ID 换密钥后行头按新密钥重查，旧在途迟到回包不覆�
     expect(vendor.releaseBalance('test-key')).toBe(1);
     const late = await quota.waitForRead(3);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // 展开是完成信号：这次渲染带上所有已到的状态；旧回包若盖回，行头会变 110。
-    await row.getByRole('button', { name: '编辑', exact: true }).click();
-    await expect(editor).toBeVisible();
+    // 同一发回包被消费后等两帧：采用/丢弃已提交再核；不点编辑代替。
+    await settleQuotaRender(page);
     await expect(quotaBalance(row)).toContainText('CNY 25.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
+    // 展开编辑仍不另查。
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(editor).toBeVisible();
     await row.getByRole('button', { name: '收起', exact: true }).click();
     await expect(editor).toHaveCount(0);
     expect(quota.requests()).toBe(3);
@@ -676,11 +691,13 @@ test('同 ID 配置 A→B→A 按正式读最新值，旧 110 迟到不覆盖', 
     expect(vendorA.releaseBalance()).toBe(1);
     const late = await quota.waitForRead(4);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // 展开是完成信号：这次渲染带上所有已到的状态；旧回包若盖回，行头会变 110。
-    await row.getByRole('button', { name: '编辑', exact: true }).click();
-    await expect(editor).toBeVisible();
+    // 同一发回包被消费后等两帧：采用/丢弃已提交再核；不点编辑代替。
+    await settleQuotaRender(page);
     await expect(quotaBalance(row)).toContainText('CNY 55.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
+    // 展开编辑仍不另查（这不再是迟到回包的完成信号）。
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(editor).toBeVisible();
     // 同一身份内展开/收起仍走缓存，不另查；请求账正好是四次生命周期各一发。
     await row.getByRole('button', { name: '收起', exact: true }).click();
     await expect(editor).toHaveCount(0);

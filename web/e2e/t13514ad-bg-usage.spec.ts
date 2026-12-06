@@ -329,33 +329,25 @@ test('做梦：记录实际连接，记忆页和监控按那条连接计价', as
       method: 'background-models-update',
       dream: { mode: 'model', connection: 'dream-b', model: 'MiniMax-M2.7', effort: 'high' },
     });
-    const before = await call<{ dream: { runs: AnyJson[] } }>(fixture, request, {
+    // 记忆页只收 memory/changed；点页面自己的「开始整理」，等这次运行真的结束。
+    await page.goto(urlOf(fixture, '#memory'));
+    await expect(page.locator('[data-kind="memory-page"]')).toBeVisible({ timeout: 30_000 });
+    const runs = page.locator('[data-kind="dream-run"]');
+    await expect(runs).toHaveCount(2, { timeout: 30_000 });
+
+    await page.locator('[data-action="dream-now"]').click();
+    await expect(runs).toHaveCount(3, { timeout: 120_000 });
+    await expect(runs.first()).toContainText('整理完了');
+    const runId = await runs.first().getAttribute('data-run-id');
+    expect(runId, '本次运行标识').toBeTruthy();
+
+    // 只读一次：按页面拿到的本次 run id 取正式记录；不再 poll memory-read。
+    const read = await call<{ dream: { runs: AnyJson[] } }>(fixture, request, {
       method: 'memory-read',
     });
-    const beforeRuns = before.dream.runs.length;
-    const started = await call<{ message: string }>(fixture, request, {
-      method: 'memory-action',
-      action: { kind: 'dream-now' },
-    });
-    expect(started.message).toBe('开始整理');
-
-    let run: AnyJson | undefined;
-    await expect
-      .poll(
-        async () => {
-          const read = await call<{ dream: { runs: AnyJson[] } }>(fixture, request, {
-            method: 'memory-read',
-          });
-          run = read.dream.runs.find(
-            (item) =>
-              item.model === 'MiniMax-M2.7' && item.outcome !== 'running' && item.costUsd != null,
-          );
-          return run ? String(run.outcome) : 'running';
-        },
-        { timeout: 120_000 },
-      )
-      .toBe('done');
+    const run = read.dream.runs.find((item) => item.id === runId);
     expect(run, '这次做梦记录').toBeTruthy();
+    expect(run!.outcome).toBe('done');
     const report = JSON.parse(String(run!.reportJson)) as AnyJson;
     expect(report.connection).toBe('dream-b');
     const dreamRequests = vendor.requests.length;
@@ -371,7 +363,6 @@ test('做梦：记录实际连接，记忆页和监控按那条连接计价', as
     const row = snapshot.models.find((item) => item.isDream && item.key === 'MiniMax-M2.7');
     expect(row, '监控有这次做梦的一行').toBeTruthy();
     expect(Number(row!.costUsd)).toBeCloseTo(pageCost, 12);
-    expect(beforeRuns).toBeGreaterThanOrEqual(1);
 
     // D190：页面只显示读面。做梦卡是范围合计，记忆页那一次是本次花费。
     const shownRun = '$' + pageCost.toFixed(3);
