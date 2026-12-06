@@ -22,6 +22,10 @@ type Vendor = {
   releasePlan: () => number;
   /** 开关之后的请求是否挂起，由测试决定什么时候放行。 */
   setHold: (hold: { balance?: boolean; plan?: boolean }) => void;
+  /** 改默认余额（按 key 覆盖的回包不受影响）。 */
+  setBalance: (value: string) => void;
+  /** 只放行最新到达的那条挂起余额回包。 */
+  releaseLatestBalance: () => number;
   setPlan: (interval: number, weekly: number) => void;
   /** /user/balance 收到的密钥顺序（Authorization Bearer 或 x-api-key）。 */
   balanceKeys: () => string[];
@@ -31,11 +35,14 @@ type Vendor = {
 async function startVendor(options: {
   balance?: string;
   balanceByKey?: Record<string, string>;
+  /** 厂商回包的币种；默认 CNY，换币种用例原样显示它。 */
+  currency?: string;
   plan?: { interval: number; weekly: number };
   holdBalance?: boolean;
   holdPlan?: boolean;
 }): Promise<Vendor> {
-  const balance: string | null = options.balance ?? null;
+  let balance: string | null = options.balance ?? null;
+  const currency = options.currency ?? 'CNY';
   let plan = options.plan ?? null;
   let holdBalance = options.holdBalance ?? false;
   let holdPlan = options.holdPlan ?? false;
@@ -75,7 +82,7 @@ async function startVendor(options: {
       reply(response, 404, '{}');
       return;
     }
-    reply(response, 200, JSON.stringify({ balance_infos: [{ currency: 'CNY', total_balance: value }] }));
+    reply(response, 200, JSON.stringify({ balance_infos: [{ currency, total_balance: value }] }));
   };
   const sendPlan = (response: ServerResponse) => {
     if (plan === null) {
@@ -153,6 +160,13 @@ async function startVendor(options: {
       heldBalance.push(...keep);
       return released;
     },
+    releaseLatestBalance: () => {
+      const item = heldBalance.pop();
+      if (!item) return 0;
+      sendBalance(item.response, item.key);
+      return 1;
+    },
+    setBalance: (value) => { balance = value; },
     releasePlan: () => {
       const held = heldPlan.splice(0);
       for (const response of held) sendPlan(response);
@@ -521,6 +535,134 @@ test('撤销密钥后行头额度消失，同 ID 重加后按新密钥重查', a
     expect(vendor.balanceKeys()[1]).toBe('sk-e2e-14z-readd');
     vendor.releaseBalance();
     await expect(quotaBalance(row)).toContainText('CNY 25.00', { timeout: 10_000 });
+    expect(quota.requests()).toBe(2);
+  } finally {
+    await vendor.close();
+    await fixture.close();
+  }
+});
+
+/// 同 ID 的配置 A→B→A：每次正式保存都是一份新身份，回到 A 必须按正式读最新值重查。
+/// 旧身份那发 110 迟到时不能盖回 55；币种用各自回包原样显示；展开不另查。
+test('同 ID 配置 A→B→A 按正式读最新值，旧 110 迟到不覆盖', async ({ page, request }) => {
+  const fixture = await startKernelFixture();
+  const vendorA = await startVendor({ balance: '110.00', currency: 'CNY', holdBalance: true });
+  const vendorB = await startVendor({ balance: '25.00', currency: 'USD', holdBalance: true });
+  try {
+    const updated = await apiPost(request, fixture, {
+      method: 'connection-update',
+      id: 'deepseek',
+      endpoint: vendorA.url,
+      model: 'deepseek-flash',
+    });
+    expect(updated.ok()).toBeTruthy();
+
+    const quota = trackQuota(page);
+    await page.goto(urlOf(fixture));
+    await openSettings(page);
+    const row = page.locator('[data-connection="deepseek"]');
+    const editor = page.locator('[data-settings="editor"]');
+    const custom = () => editor.getByText('自定义设置', { exact: true });
+
+    // A 第一次：正式读 110。
+    await vendorA.waitForBalance(1);
+    await expect(quotaSpinner(row)).toBeVisible();
+    vendorA.releaseBalance();
+    await expect(quotaBalance(row)).toContainText('CNY 110.00', { timeout: 10_000 });
+    expect(quota.requests()).toBe(1);
+
+    // 旧 A 的第二次查询扣在途：它会在 A→B→A 之后才回 110，不能代签后来的 A。
+    await row.getByRole('button', { name: '刷新', exact: true }).click();
+    await vendorA.waitForBalance(2);
+    await expect(quotaSpinner(row)).toBeVisible();
+
+    // 正式保存 B：行头立刻换成 B 的身份，旧 110 先撤下。
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(editor).toBeVisible();
+    await custom().click();
+    await editor.locator('[data-settings="endpoint"]').fill(vendorB.url);
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    await expect(quotaSpinner(row)).toBeVisible();
+    expect((await quotaBalance(row).allTextContents()).join('\n')).not.toContain('110.00');
+    await vendorB.waitForBalance(1);
+    vendorB.releaseBalance();
+    await expect(quotaBalance(row)).toContainText('USD 25.00', { timeout: 10_000 });
+
+    // A 的余额已经变成 55；再正式保存回 A，这次必须重查，不能拿第一次的 110。
+    vendorA.setBalance('55.00');
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(editor).toBeVisible();
+    await custom().click();
+    await editor.locator('[data-settings="endpoint"]').fill(vendorA.url);
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    await expect(row).not.toContainText('110.00');
+    await expect(quotaSpinner(row)).toBeVisible();
+    expect((await quotaBalance(row).allTextContents()).join('\n')).not.toContain('USD');
+    await vendorA.waitForBalance(3);
+    vendorA.releaseLatestBalance();
+    await expect(quotaBalance(row)).toContainText('CNY 55.00', { timeout: 10_000 });
+
+    // 旧 A 的 110 现在才到；它属于旧身份，不能把新身份的 55 盖回去。
+    vendorA.releaseBalance();
+    await quota.waitForResponses(4);
+    await expect(quotaBalance(row)).toContainText('CNY 55.00');
+    await expect(quotaBalance(row)).not.toContainText('110.00');
+
+    // 同一身份内展开/收起仍走缓存，不另查；请求账正好是四次生命周期各一发。
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(editor).toBeVisible();
+    await row.getByRole('button', { name: '收起', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    expect(quota.requests()).toBe(4);
+    expect(vendorA.balanceRequests()).toBe(3);
+    expect(vendorB.balanceRequests()).toBe(1);
+
+    // 行头必须等于正式读：放掉挂起，直读 connection-quota 同是 CNY 55。
+    vendorA.setHold({ balance: false });
+    const read = await apiPost(request, fixture, { method: 'connection-quota', id: 'deepseek' });
+    expect(read.ok()).toBeTruthy();
+    const body = await read.json();
+    expect(body.balance).toEqual({ currency: 'CNY', amount: 55 });
+    await expect(quotaBalance(row)).toContainText('CNY 55.00');
+    expect(vendorA.balanceRequests()).toBe(4);
+  } finally {
+    await vendorB.close();
+    await vendorA.close();
+    await fixture.close();
+  }
+});
+
+/// 设置分节切走再切回会重挂模型设置：重挂是一份新身份，行头必须重读当前余额，不拿旧缓存。
+test('设置分节重挂后行头按新身份重读余额', async ({ page, request }) => {
+  const fixture = await startKernelFixture();
+  const vendor = await startVendor({ balance: '110.00' });
+  try {
+    const updated = await apiPost(request, fixture, {
+      method: 'connection-update',
+      id: 'deepseek',
+      endpoint: vendor.url,
+      model: 'deepseek-flash',
+    });
+    expect(updated.ok()).toBeTruthy();
+
+    const quota = trackQuota(page);
+    await page.goto(urlOf(fixture));
+    await openSettings(page);
+    const row = page.locator('[data-connection="deepseek"]');
+    await expect(quotaBalance(row)).toContainText('CNY 110.00', { timeout: 10_000 });
+    expect(quota.requests()).toBe(1);
+
+    // 厂商余额变了，页面没有保存动作；切到「执行」再回「模型与连接」重挂。
+    vendor.setBalance('55.00');
+    await page.getByRole('button', { name: '执行', exact: true }).click();
+    await expect(page.locator('[data-settings="model"]')).toHaveCount(0);
+    await page.getByRole('button', { name: '模型与连接', exact: true }).click();
+    await expect(page.locator('[data-settings="model"]')).toBeVisible({ timeout: 20_000 });
+
+    await expect(quotaBalance(row)).toContainText('CNY 55.00', { timeout: 10_000 });
+    expect(vendor.balanceRequests()).toBe(2);
     expect(quota.requests()).toBe(2);
   } finally {
     await vendor.close();
