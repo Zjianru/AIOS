@@ -6,7 +6,7 @@
  * 读面只认 model-settings 的 backgroundModels 和记忆页的 runs[]，页面不自己解析模型。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { go } from '@/app/navigate';
 import { cn } from '@/lib/utils';
@@ -195,11 +195,12 @@ export function BackgroundModelsSection({ view, onChanged }: {
   onChanged: () => void;
 }) {
   const beginWrite = useModelSettingsStore((state) => state.beginWrite);
-  const settleWrite = useModelSettingsStore((state) => state.settleWrite);
   // 正式读读不到时共享事实不能当新底稿：控件先别放开，等下一次同步成功。
   const loadError = useModelSettingsStore((state) => state.error);
   const [memory, setMemory] = useState<MemoryReadResponse | null>(null);
-  const [busy, setBusy] = useState<Use | null>(null);
+  // 两个用途各记各的进行中：一个回包或 finally 不能清掉另一个。
+  const [busy, setBusy] = useState<Record<Use, boolean>>({ compaction: false, dream: false });
+  const busyRef = useRef<Record<Use, boolean>>({ compaction: false, dream: false });
   const loadMemory = useCallback(async () => {
     try {
       setMemory(await memoryRead());
@@ -220,15 +221,18 @@ export function BackgroundModelsSection({ view, onChanged }: {
     latest?.outcome === 'failed' && latest.error ? latest : undefined;
 
   const choose = async (use: Use, input: BackgroundChoiceInput, say: string) => {
-    // 写前作废在途旧读；写后的正式读才是下一笔的底稿。
-    beginWrite();
-    setBusy(use);
+    if (busyRef.current[use]) return;
+    // 同范围即刻锁定；另一个用途有自己的正式底稿，可以交叉开始。
+    const attempt = beginWrite(use);
+    if (!attempt) return;
+    busyRef.current[use] = true;
+    setBusy((current) => ({ ...current, [use]: true }));
     try {
       const request: BackgroundModelsUpdateRequest = { [use]: input };
       // 写回执不并进共享事实：它和别处的写入没有共同排序，拿它判新旧会反盖。
       // 等一份写后正式读真正应用再放开控件；读不到就不放，下一笔也不会拿旧底稿写。
       await backgroundModelsUpdate(request);
-      const settled = await settleWrite();
+      const settled = await attempt.finish();
       if (!settled) {
         toast.error('这笔保存已经写进去了，但没读到最新设置；先别接着改，等设置同步或刷新页面。');
         return;
@@ -239,9 +243,13 @@ export function BackgroundModelsSection({ view, onChanged }: {
     } catch (error) {
       toast.error((error as Error).message);
       // 写失败也可能已经在服务端落地（例如回包丢了）：同样等一份正式读再放开。
-      await settleWrite();
+      const settled = await attempt.finish();
+      if (!settled) {
+        toast.error('写没确认成功，也没读到最新设置：先别接着改，等同步好或刷新页面。');
+      }
     } finally {
-      setBusy(null);
+      busyRef.current[use] = false;
+      setBusy((current) => ({ ...current, [use]: false }));
     }
   };
 
@@ -288,7 +296,7 @@ export function BackgroundModelsSection({ view, onChanged }: {
           pickedHint="指定的模型用不上这段对话的缓存。"
           choice={view.backgroundModels.compaction}
           options={options}
-          busy={busy === 'compaction' || loadError !== null}
+          busy={busy.compaction || loadError !== null}
           onChoose={(input, say) => void choose('compaction', input, say)}
         />
         <UseRow
@@ -299,7 +307,7 @@ export function BackgroundModelsSection({ view, onChanged }: {
           pickedHint="做梦整理笔记时用这个模型。"
           choice={view.backgroundModels.dream}
           options={options}
-          busy={busy === 'dream' || loadError !== null}
+          busy={busy.dream || loadError !== null}
           onChoose={(input, say) => void choose('dream', input, say)}
           failure={failure}
           footer={dreamFooter}

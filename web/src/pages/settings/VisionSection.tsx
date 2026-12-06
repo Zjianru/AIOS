@@ -459,7 +459,6 @@ function ScreenRow({ view, onChanged }: { view: ModelSettingsView; onChanged: ()
 
 export function VisionSection({ view, onChanged }: { view: ModelSettingsView; onChanged: () => void }) {
   const beginWrite = useModelSettingsStore((state) => state.beginWrite);
-  const settleWrite = useModelSettingsStore((state) => state.settleWrite);
   // 正式读读不到时共享事实不能当新底稿：链上的写操作先别放开，等下一次同步成功。
   const loadError = useModelSettingsStore((state) => state.error);
   const [tests, setTests] = useState<Record<string, TestState>>({});
@@ -474,15 +473,16 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
   );
   const save = async (rows: VisionModelRefView[]) => {
     if (savingRef.current) return;
+    // 整条看图链一个写范围：移除、移动、加行、改档/上限和测试入口一起锁。
+    const attempt = beginWrite('vision');
+    if (!attempt) return;
     savingRef.current = true;
     setSaving(true);
-    // 写前作废在途旧读；写后的正式读才是下一笔的底稿。
-    beginWrite();
     try {
       // 写面只发这一笔要改的行/字段；写回执不并进共享事实（和别处的写入没有
       // 共同排序），等一份写后正式读真正应用再放开控件。
       await updateSettings({ visionModels: rows });
-      const settled = await settleWrite();
+      const settled = await attempt.finish();
       if (!settled) {
         toast.error('这笔保存已经写进去了，但没读到最新设置；先别接着改，等设置同步或刷新页面。');
         return;
@@ -492,7 +492,10 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
     } catch (error) {
       toast.error((error as Error).message);
       // 写失败也可能已经在服务端落地（例如回包丢了）：同样等一份正式读再放开。
-      await settleWrite();
+      const settled = await attempt.finish();
+      if (!settled) {
+        toast.error('写没确认成功，也没读到最新设置：先别接着改，等同步好或刷新页面。');
+      }
     } finally {
       savingRef.current = false;
       setSaving(false);

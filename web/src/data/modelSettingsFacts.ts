@@ -14,88 +14,180 @@ import type {
 import { matchDisabled } from '@/data/disabled';
 import { subscribeRootFrames } from '@/data/liveRoot';
 
+/** 互相独立的写范围：压缩、做梦、整条看图链。 */
+export type SettingsWriteScope = 'compaction' | 'dream' | 'vision';
+
+export interface SettingsWriteAttempt {
+  /**
+   * 写命令返回（或结果未知）之后调用。只有一份在这次调用之后发起、并且
+   * 真正应用了的正式 model-settings 才完成它；被作废的读不回来，读失败
+   * 回 null。调用方在它返回之前不要放开依赖新底稿的操作。
+   */
+  finish: () => Promise<ModelSettingsView | null>;
+}
+
 interface ModelSettingsFacts {
   view: ModelSettingsView | null;
   error: string | null;
   refresh: () => Promise<ModelSettingsView | null>;
   /** 写命令返回了新的读面：直接换成这一份，并让在途的旧读面回包作废。 */
   replace: (view: ModelSettingsView) => void;
-  /** 发写命令之前调用：写前已在途的读一律作废，它们不是写后的底稿。 */
-  beginWrite: () => void;
   /**
-   * 写命令已经返回：作废写期间在途的读，等一份写后正式读真正应用完才返回。
-   * 写回执本身不知道和别处的写入谁先谁后，不并进共享事实；调用方在这之前
-   * 不要放开依赖新底稿的操作。返回 null 表示这份正式读没拿到，共享事实
-   * 不能当作新底稿。
+   * 占住一个写范围。同一范围已经有写没完成时返回 null（不排队、不积攒
+   * 日后按旧底稿执行的请求）；正式读失败或还没有底稿时也返回 null。
    */
-  settleWrite: () => Promise<ModelSettingsView | null>;
+  beginWrite: (scope: SettingsWriteScope) => SettingsWriteAttempt | null;
+}
+
+interface ReadRequest {
+  seq: number;
+  start: number;
+  epoch: number;
+  settled: boolean;
+}
+
+interface Waiter {
+  /** 只有 start 不小于它的读才可能完成这个等待。 */
+  after: number;
+  resolve: (view: ModelSettingsView | null) => void;
+}
+
+interface PendingWrite {
+  scope: SettingsWriteScope;
+  returned: boolean;
+  done: Promise<ModelSettingsView | null>;
+  resolveDone: (view: ModelSettingsView | null) => void;
 }
 
 let requestSeq = 0;
-/**
- * 写后失效的代号：读发起时取，回包时比。写命令、settings/changed 或
- * ready 一来就 +1，在途的旧读即使晚到也只能作废。
- */
 let writeEpoch = 0;
-let inflight: Promise<ModelSettingsView | null> | null = null;
-let inflightEpoch = 0;
+/**
+ * 单调事件序号：写命令返回、读发起都从这里取。用序号比谁先谁后，不用
+ * 时间，不让同一毫秒的两次事件互相冒充。
+ */
+let eventSeq = 0;
+/** 最多一个在途读：同一失效期内的读者共用它。 */
+let inflight: ReadRequest | null = null;
+/** 等一份在 after 之后发起、并且真正应用的正式读。 */
+let waiters: Waiter[] = [];
+const openWrites = new Set<PendingWrite>();
 
-/** 让在途旧读作废；下一次 refresh 会重新发起，不复用旧 Promise。 */
 function invalidate(): void {
   writeEpoch += 1;
 }
 
-export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => ({
-  view: null,
-  error: null,
-  refresh: () => {
-    // 同一次失效期内合并并发读；写后代号变了，必须重新发起，不能复用在途旧读。
-    if (inflight && inflightEpoch === writeEpoch) return inflight;
-    const seq = ++requestSeq;
-    const epoch = writeEpoch;
-    set({ error: null });
-    const request: Promise<ModelSettingsView | null> = getModelSettings()
-      .then((view): ModelSettingsView | null | Promise<ModelSettingsView | null> => {
-        if (seq !== requestSeq || epoch !== writeEpoch) {
-          // 被写或新读作废：等最新那次读的结果，不把旧回包交给等的人。
-          return inflight && inflight !== request ? inflight : get().view;
-        }
+function waitFor(after: number): Promise<ModelSettingsView | null> {
+  return new Promise((resolve) => {
+    waiters.push({ after, resolve });
+  });
+}
+
+export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => {
+  function settleWaiters(read: ReadRequest, view: ModelSettingsView | null): void {
+    const ready = waiters.filter((waiter) => waiter.after <= read.start);
+    if (!ready.length) return;
+    waiters = waiters.filter((waiter) => waiter.after > read.start);
+    for (const waiter of ready) waiter.resolve(view);
+  }
+
+  function beginRead(): ReadRequest {
+    const read: ReadRequest = {
+      seq: ++requestSeq,
+      start: ++eventSeq,
+      epoch: writeEpoch,
+      settled: false,
+    };
+    inflight = read;
+    getModelSettings()
+      .then((view) => {
+        // 被新的写/通知/ready 或更新的读作废：这份回包既不进共享事实，
+        // 也不完成任何等待。
+        if (read.seq !== requestSeq || read.epoch !== writeEpoch) return;
+        read.settled = true;
         set({ view, error: null });
-        return view;
+        settleWaiters(read, view);
       })
-      .catch((reason: unknown): ModelSettingsView | null | Promise<ModelSettingsView | null> => {
-        if (seq === requestSeq && epoch === writeEpoch) {
-          set({ error: reason instanceof Error ? reason.message : String(reason) });
-          return null;
-        }
-        return inflight && inflight !== request ? inflight : get().view;
+      .catch((reason: unknown) => {
+        if (read.seq !== requestSeq || read.epoch !== writeEpoch) return;
+        read.settled = true;
+        set({ error: reason instanceof Error ? reason.message : String(reason) });
+        settleWaiters(read, null);
       })
       .finally(() => {
-        if (inflight === request) inflight = null;
+        if (inflight === read) inflight = null;
       });
-    inflight = request;
-    inflightEpoch = epoch;
-    return request;
-  },
-  replace: (view) => {
-    // 这是另一个写命令落地后的整份读面，直接换成它并让在途旧读作废。
-    invalidate();
-    requestSeq += 1;
-    inflight = null;
-    set({ view, error: null });
-  },
-  beginWrite: () => {
-    // 请求马上发出：写前已经在途的读一律作废，它们既不能交给等读的人，
-    // 也不能成为下一笔的底稿。
-    invalidate();
-  },
-  settleWrite: () => {
-    // 写回执只说明「这一笔写完了」，和别处的写入没有共同排序；不并回执，
-    // 作废写期间的在途读，再取一份写后正式读，等它真正应用。
-    invalidate();
-    return get().refresh();
-  },
-}));
+    return read;
+  }
+
+  /**
+   * 没有能自己发起写后读的在途写时，由共享读面补一次；绝不反复查。
+   * 有在途写时等它返回后自己发起，通知/ready 各自会发起。
+   */
+  function ensurePostRead(): void {
+    if (inflight && inflight.epoch === writeEpoch && !inflight.settled) return;
+    let pending = waiters.length > 0;
+    let writing = false;
+    for (const write of openWrites) {
+      if (write.returned) pending = true;
+      else writing = true;
+    }
+    if (!pending || writing) return;
+    beginRead();
+  }
+
+  return {
+    view: null,
+    error: null,
+    refresh: () => {
+      // 同一失效期内在途的读：等它（或它之后的有效读）真正应用，不拿旧
+      // 视图充数。已经结束的读不再复用，调用方要的是一次新的正式读。
+      if (inflight && inflight.epoch === writeEpoch && !inflight.settled) {
+        return waitFor(inflight.start);
+      }
+      return waitFor(beginRead().start);
+    },
+    replace: (view) => {
+      // 另一个写命令落地的整份读面：可以显示，但它不是这批写自己的正式
+      // 后读，不能完成等待中的写；错误状态也只能由真正应用的读清掉。
+      invalidate();
+      set({ view });
+      ensurePostRead();
+    },
+    beginWrite: (scope) => {
+      const current = get();
+      if (current.view === null || current.error !== null) return null;
+      for (const write of openWrites) {
+        if (write.scope === scope) return null;
+      }
+      invalidate();
+      let resolveDone!: (view: ModelSettingsView | null) => void;
+      const done = new Promise<ModelSettingsView | null>((resolve) => {
+        resolveDone = resolve;
+      });
+      const pending: PendingWrite = { scope, returned: false, done, resolveDone };
+      openWrites.add(pending);
+      return {
+        finish: () => {
+          if (pending.returned) return pending.done;
+          pending.returned = true;
+          invalidate();
+          const recorded = ++eventSeq;
+          waiters.push({
+            after: recorded,
+            resolve: (view) => {
+              openWrites.delete(pending);
+              pending.resolveDone(view);
+            },
+          });
+          // 写命令已经返回，先前在途的读都覆盖不了它；从这一刻之后发起
+          // 的正式读才是它的后读。
+          beginRead();
+          return pending.done;
+        },
+      };
+    },
+  };
+});
 
 /** 这些设置键会改模型设置读面；其余键不重读。 */
 function changesModelSettings(keys: string[]): boolean {
@@ -123,7 +215,7 @@ function watch(): () => void {
       if (!changesModelSettings(keys)) return;
       // 通知只说明「设置变了」，不带用途、也不和页面看见的值绑定，不能拿来
       // 当保存日志或排序；作废旧读后重取，等一份正式读应用。写后的开放信号
-      // 走 settleWrite，不靠这里数通知。
+      // 走 finish，不靠这里数通知。
       invalidate();
       void useModelSettingsStore.getState().refresh();
     });
