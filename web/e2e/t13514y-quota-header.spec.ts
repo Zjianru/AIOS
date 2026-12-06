@@ -1,69 +1,131 @@
-import { test, expect } from '@playwright/test';
-import { createServer } from 'node:http';
+import { test, expect, type Locator, type Page, type Request, type Response } from '@playwright/test';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { apiPost, startKernelFixture } from './service-fixture';
 
 /// 连接行头显示余额/套餐余量：只读现有正式 connection-quota，展开编辑不另显示、不另查。
 /// 厂商侧是本地 HTTP 边界：真 serve 进程按正式地址请求它，测试只数厂商收到的请求、改它的回包。
+/// 回包用「请求到达 → 断言转圈 → 受控放行」核，不用固定等待去撞时间窗。
+
+type Held = { response: ServerResponse; key: string };
 
 type Vendor = {
   url: string;
   balanceRequests: () => number;
   planRequests: () => number;
-  setBalance: (value: string) => void;
+  /** 等到第 n 个 /user/balance 请求真的到达。 */
+  waitForBalance: (at?: number) => Promise<void>;
+  /** 等到第 n 个 /v1/token_plan/remains 请求真的到达。 */
+  waitForPlan: (at?: number) => Promise<void>;
+  /** 放行挂起的余额回包；给 key 时只放行那个密钥的。返回放行条数。 */
+  releaseBalance: (key?: string) => number;
+  /** 放行挂起的套餐回包。 */
+  releasePlan: () => number;
+  /** 开关之后的请求是否挂起，由测试决定什么时候放行。 */
+  setHold: (hold: { balance?: boolean; plan?: boolean }) => void;
   setPlan: (interval: number, weekly: number) => void;
+  /** /user/balance 收到的密钥顺序（Authorization Bearer 或 x-api-key）。 */
+  balanceKeys: () => string[];
   close: () => Promise<void>;
 };
 
 async function startVendor(options: {
   balance?: string;
+  balanceByKey?: Record<string, string>;
   plan?: { interval: number; weekly: number };
-  delayMs?: number;
+  holdBalance?: boolean;
+  holdPlan?: boolean;
 }): Promise<Vendor> {
-  let balance = options.balance ?? null;
+  const balance: string | null = options.balance ?? null;
   let plan = options.plan ?? null;
+  let holdBalance = options.holdBalance ?? false;
+  let holdPlan = options.holdPlan ?? false;
   let balanceRequests = 0;
   let planRequests = 0;
-  const delay = options.delayMs ?? 0;
+  const balanceKeys: string[] = [];
+  const heldBalance: Held[] = [];
+  const heldPlan: ServerResponse[] = [];
+  const balanceWaiters: { at: number; resolve: () => void }[] = [];
+  const planWaiters: { at: number; resolve: () => void }[] = [];
+
+  const awaken = (waiters: { at: number; resolve: () => void }[], count: number) => {
+    for (let index = waiters.length - 1; index >= 0; index -= 1) {
+      if (count >= waiters[index].at) {
+        waiters[index].resolve();
+        waiters.splice(index, 1);
+      }
+    }
+  };
+  const waitFor = (
+    waiters: { at: number; resolve: () => void }[],
+    count: number,
+    at: number,
+  ) => {
+    if (count >= at) return Promise.resolve();
+    return new Promise<void>((resolve) => waiters.push({ at, resolve }));
+  };
+  const reply = (response: ServerResponse, status: number, body: string) => {
+    if (response.destroyed) return;
+    response.writeHead(status, { 'content-type': 'application/json' });
+    response.end(body);
+  };
+  const balanceValue = (key: string) => options.balanceByKey?.[key] ?? balance;
+  const sendBalance = (response: ServerResponse, key: string) => {
+    const value = balanceValue(key);
+    if (value === null) {
+      reply(response, 404, '{}');
+      return;
+    }
+    reply(response, 200, JSON.stringify({ balance_infos: [{ currency: 'CNY', total_balance: value }] }));
+  };
+  const sendPlan = (response: ServerResponse) => {
+    if (plan === null) {
+      reply(response, 404, '{}');
+      return;
+    }
+    reply(
+      response,
+      200,
+      JSON.stringify({
+        model_remains: [
+          {
+            model_name: 'general',
+            current_interval_remaining_percent: plan.interval,
+            current_weekly_remaining_percent: plan.weekly,
+          },
+        ],
+        base_resp: { status_code: 0, status_msg: 'success' },
+      }),
+    );
+  };
+  const keyOf = (request: IncomingMessage) => {
+    const authorization = String(request.headers.authorization ?? '');
+    if (authorization.startsWith('Bearer ')) return authorization.slice('Bearer '.length);
+    return String(request.headers['x-api-key'] ?? '');
+  };
+
   const server = createServer((request, response) => {
     const url = request.url ?? '';
-    const reply = (body: string, status = 200) => {
-      const send = () => {
-        response.writeHead(status, { 'content-type': 'application/json' });
-        response.end(body);
-      };
-      if (delay > 0) setTimeout(send, delay);
-      else send();
-    };
     if (url.includes('/user/balance')) {
       balanceRequests += 1;
-      if (balance === null) {
-        reply('{}', 404);
-      } else {
-        reply(JSON.stringify({ balance_infos: [{ currency: 'CNY', total_balance: balance }] }));
-      }
+      const key = keyOf(request);
+      balanceKeys.push(key);
+      awaken(balanceWaiters, balanceRequests);
+      if (holdBalance) heldBalance.push({ response, key });
+      else sendBalance(response, key);
       return;
     }
     if (url.includes('/v1/token_plan/remains')) {
       planRequests += 1;
-      if (plan === null) {
-        reply('{}', 404);
-      } else {
-        reply(
-          JSON.stringify({
-            model_remains: [
-              {
-                model_name: 'general',
-                current_interval_remaining_percent: plan.interval,
-                current_weekly_remaining_percent: plan.weekly,
-              },
-            ],
-            base_resp: { status_code: 0, status_msg: 'success' },
-          }),
-        );
-      }
+      awaken(planWaiters, planRequests);
+      if (holdPlan) heldPlan.push(response);
+      else sendPlan(response);
       return;
     }
-    reply('{}', 404);
+    if (url.includes('/v1/models')) {
+      reply(response, 200, JSON.stringify({ data: [] }));
+      return;
+    }
+    reply(response, 404, '{}');
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
@@ -75,27 +137,93 @@ async function startVendor(options: {
     url: 'http://127.0.0.1:' + String(address.port),
     balanceRequests: () => balanceRequests,
     planRequests: () => planRequests,
-    setBalance: (value) => { balance = value; },
+    waitForBalance: (at = 1) => waitFor(balanceWaiters, balanceRequests, at),
+    waitForPlan: (at = 1) => waitFor(planWaiters, planRequests, at),
+    releaseBalance: (key) => {
+      const keep: Held[] = [];
+      let released = 0;
+      for (const item of heldBalance.splice(0)) {
+        if (key === undefined || item.key === key) {
+          sendBalance(item.response, item.key);
+          released += 1;
+        } else {
+          keep.push(item);
+        }
+      }
+      heldBalance.push(...keep);
+      return released;
+    },
+    releasePlan: () => {
+      const held = heldPlan.splice(0);
+      for (const response of held) sendPlan(response);
+      return held.length;
+    },
+    setHold: (hold) => {
+      if (hold.balance !== undefined) holdBalance = hold.balance;
+      if (hold.plan !== undefined) holdPlan = hold.plan;
+    },
     setPlan: (interval, weekly) => { plan = { interval, weekly }; },
+    balanceKeys: () => [...balanceKeys],
     close: () =>
-      new Promise<void>((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve())),
-      ),
+      new Promise<void>((resolve, reject) => {
+        for (const item of heldBalance.splice(0)) item.response.destroy();
+        for (const response of heldPlan.splice(0)) response.destroy();
+        server.closeAllConnections();
+        server.close((error) => (error ? reject(error) : resolve()));
+      }),
+  };
+}
+
+/// 页面发出的正式 connection-quota 请求；展开编辑不另查时要和厂商请求一起核。
+function trackQuota(page: Page) {
+  const quotaRequests = new Set<Request>();
+  const responses: Response[] = [];
+  const waiters: { at: number; resolve: () => void }[] = [];
+  page.on('request', (request) => {
+    if (!request.url().endsWith('/api')) return;
+    let body: unknown;
+    try {
+      body = request.postDataJSON();
+    } catch {
+      return;
+    }
+    if ((body as { method?: string } | null)?.method !== 'connection-quota') return;
+    quotaRequests.add(request);
+  });
+  page.on('response', (response) => {
+    if (!quotaRequests.has(response.request())) return;
+    responses.push(response);
+    for (let index = waiters.length - 1; index >= 0; index -= 1) {
+      if (responses.length >= waiters[index].at) {
+        waiters[index].resolve();
+        waiters.splice(index, 1);
+      }
+    }
+  });
+  return {
+    requests: () => quotaRequests.size,
+    waitForResponses: (at: number) => {
+      if (responses.length >= at) return Promise.resolve();
+      return new Promise<void>((resolve) => waiters.push({ at, resolve }));
+    },
   };
 }
 
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind';
 
-async function openSettings(page: import('@playwright/test').Page) {
+async function openSettings(page: Page) {
   await page.getByRole('button', { name: '设置', exact: true }).click();
   await expect(page.locator('[data-settings="model"]')).toBeVisible({ timeout: 20_000 });
 }
 
+const quotaBalance = (row: Locator) => row.locator('[data-settings="quota-balance"]');
+const quotaSpinner = (row: Locator) => row.locator('[data-settings="quota-spinner"]');
+
 /// 正例：未展开的行就显示厂商币种余额；展开编辑不再出现第二份 quota，也不再多打厂商。
 test('行头显示真实余额，展开编辑不重复显示、不重复查', async ({ page, request }) => {
   const fixture = await startKernelFixture();
-  const vendor = await startVendor({ balance: '110.00', delayMs: 1_000 });
+  const vendor = await startVendor({ balance: '110.00', holdBalance: true });
   try {
     const updated = await apiPost(request, fixture, {
       method: 'connection-update',
@@ -105,35 +233,41 @@ test('行头显示真实余额，展开编辑不重复显示、不重复查', as
     });
     expect(updated.ok()).toBeTruthy();
 
+    const quota = trackQuota(page);
     await page.goto(urlOf(fixture));
     await openSettings(page);
     const row = page.locator('[data-connection="deepseek"]');
 
-    // 没有点「编辑」：查询中行头转圈，随后显示正式回包的值（厂商币种原样）。
-    await expect(row.locator('[data-settings="quota-spinner"]')).toBeVisible();
-    await expect(row.locator('[data-settings="quota-balance"]')).toContainText('CNY 110.00', {
-      timeout: 10_000,
-    });
+    // 没有点「编辑」：厂商收到请求后行头转圈；放行后才显示正式回包的值（厂商币种原样）。
+    await vendor.waitForBalance(1);
+    await expect(quotaSpinner(row)).toBeVisible();
+    vendor.releaseBalance();
+    await expect(quotaBalance(row)).toContainText('CNY 110.00', { timeout: 10_000 });
     expect(vendor.balanceRequests()).toBe(1);
+    expect(quota.requests()).toBe(1);
     // 更新时间读正式回包的 checkedAt，照原型放在悬停说明里。
-    await expect(row.locator('[data-settings="quota-balance"]')).toHaveAttribute('title', /查的/);
+    await expect(quotaBalance(row)).toHaveAttribute('title', /查的/);
     // D90：行头只有正式配额刷新，没有「验证」。
     await expect(row.getByRole('button', { name: '验证', exact: true })).toHaveCount(0);
 
     // 展开编辑：编辑区不出现 quota 段，也不再发厂商请求。
+    // 收起/再展开是完成信号；页面正式请求和厂商请求都不增，不用固定等待。
     await row.getByRole('button', { name: '编辑', exact: true }).click();
     const editor = page.locator('[data-settings="editor"]');
     await expect(editor).toBeVisible();
     await expect(editor.locator('[data-settings="quota"]')).toHaveCount(0);
-    await expect(row.locator('[data-settings="quota-balance"]')).toContainText('CNY 110.00');
-    await page.waitForTimeout(300);
+    await expect(quotaBalance(row)).toContainText('CNY 110.00');
+    await row.getByRole('button', { name: '收起', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    expect(quota.requests()).toBe(1);
     expect(vendor.balanceRequests()).toBe(1);
 
     // 收起再展开也还是同一份缓存，不再查。
-    await row.getByRole('button', { name: '收起', exact: true }).click();
     await row.getByRole('button', { name: '编辑', exact: true }).click();
     await expect(editor).toBeVisible();
-    await page.waitForTimeout(300);
+    await row.getByRole('button', { name: '收起', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    expect(quota.requests()).toBe(1);
     expect(vendor.balanceRequests()).toBe(1);
   } finally {
     await vendor.close();
@@ -145,7 +279,7 @@ test('行头显示真实余额，展开编辑不重复显示、不重复查', as
 /// 原型窗口带的「重置时间」在内核没有正式字段，这里不显示、不造值。
 test('行头显示套餐两个已知窗口，刷新立即重查并更新', async ({ page, request }) => {
   const fixture = await startKernelFixture();
-  const vendor = await startVendor({ plan: { interval: 72, weekly: 41 }, delayMs: 400 });
+  const vendor = await startVendor({ plan: { interval: 72, weekly: 41 }, holdPlan: true });
   try {
     const saved = await apiPost(request, fixture, {
       method: 'connection-save',
@@ -162,6 +296,9 @@ test('行头显示套餐两个已知窗口，刷新立即重查并更新', async
     await page.goto(urlOf(fixture));
     await openSettings(page);
     const row = page.locator('[data-connection="minimax-cn"]');
+    await vendor.waitForPlan(1);
+    await expect(quotaSpinner(row)).toBeVisible();
+    vendor.releasePlan();
     await expect(row).toContainText('5 小时剩 72%', { timeout: 10_000 });
     await expect(row).toContainText('本周剩 41%');
     expect(vendor.planRequests()).toBe(1);
@@ -170,7 +307,9 @@ test('行头显示套餐两个已知窗口，刷新立即重查并更新', async
     // 厂商回新值后点行头「刷新」：force 立即重查，不等最小间隔；低于 20% 照原型用等待色。
     vendor.setPlan(15, 88);
     await row.getByRole('button', { name: '刷新', exact: true }).click();
-    await expect(row.locator('[data-settings="quota-spinner"]')).toBeVisible();
+    await vendor.waitForPlan(2);
+    await expect(quotaSpinner(row)).toBeVisible();
+    vendor.releasePlan();
     await expect(row).toContainText('5 小时剩 15%', { timeout: 10_000 });
     await expect(row).toContainText('本周剩 88%');
     expect(vendor.planRequests()).toBe(2);
@@ -212,6 +351,177 @@ test('查不到余额/余量时行头照实写，不造值', async ({ page, requ
     // 自定义地址不按主机名猜厂商，正式读面不该打厂商。
     expect(vendor.balanceRequests()).toBe(0);
     expect(vendor.planRequests()).toBe(0);
+  } finally {
+    await vendor.close();
+    await fixture.close();
+  }
+});
+
+/// 同 ID 换地址：行头先显示旧地址的值；换到新地址后必须转圈并改查新地址。
+/// 旧地址那条在途回包迟到，不能把新地址的值盖回去；展开编辑也不再另查。
+test('同 ID 换地址后行头改查新地址，旧在途迟到回包不覆盖，展开不另查', async ({ page, request }) => {
+  const fixture = await startKernelFixture();
+  const oldVendor = await startVendor({ balance: '110.00', holdBalance: true });
+  const newVendor = await startVendor({ balance: '25.00', holdBalance: true });
+  try {
+    const updated = await apiPost(request, fixture, {
+      method: 'connection-update',
+      id: 'deepseek',
+      endpoint: oldVendor.url,
+      model: 'deepseek-flash',
+    });
+    expect(updated.ok()).toBeTruthy();
+
+    const quota = trackQuota(page);
+    await page.goto(urlOf(fixture));
+    await openSettings(page);
+    const row = page.locator('[data-connection="deepseek"]');
+
+    await oldVendor.waitForBalance(1);
+    await expect(quotaSpinner(row)).toBeVisible();
+    oldVendor.releaseBalance();
+    await expect(quotaBalance(row)).toContainText('CNY 110.00', { timeout: 10_000 });
+    expect(quota.requests()).toBe(1);
+
+    // 旧地址的第二发留在途：换地址后它才回来，不能代签新地址。
+    oldVendor.setHold({ balance: true });
+    await row.getByRole('button', { name: '刷新', exact: true }).click();
+    await oldVendor.waitForBalance(2);
+    await expect(quotaSpinner(row)).toBeVisible();
+
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    const editor = page.locator('[data-settings="editor"]');
+    await expect(editor).toBeVisible();
+    await editor.getByText('自定义设置', { exact: true }).click();
+    await editor.locator('[data-settings="endpoint"]').fill(newVendor.url);
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+
+    // 旧值不能继续挂在行头；新地址的请求真的到达后才放行新值。
+    await expect(quotaSpinner(row)).toBeVisible();
+    expect((await quotaBalance(row).allTextContents()).join('\n')).not.toContain('110.00');
+    await newVendor.waitForBalance(1);
+    expect(oldVendor.balanceRequests()).toBe(2); // 换地址没有拿旧地址再查
+    newVendor.releaseBalance();
+    await expect(quotaBalance(row)).toContainText('CNY 25.00', { timeout: 10_000 });
+
+    // 旧地址第 2 发现在才回；页面两条正式回包都到齐后再核行头。
+    oldVendor.releaseBalance();
+    await quota.waitForResponses(3);
+    await expect(quotaBalance(row)).toContainText('CNY 25.00');
+    await expect(quotaBalance(row)).not.toContainText('110.00');
+
+    // 展开编辑：不再发页面正式请求，也不再打厂商。
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    await expect(editor).toBeVisible();
+    await expect(editor.locator('[data-settings="quota"]')).toHaveCount(0);
+    await row.getByRole('button', { name: '收起', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    expect(quota.requests()).toBe(3);
+    expect(newVendor.balanceRequests()).toBe(1);
+  } finally {
+    await newVendor.close();
+    await oldVendor.close();
+    await fixture.close();
+  }
+});
+
+/// 同 ID 换密钥：旧密钥的结果不能继续显示；新密钥必须重新走正式读口。
+/// 旧密钥那条在途回包迟到，不能把新密钥的结果盖回去。
+test('同 ID 换密钥后行头按新密钥重查，旧在途迟到回包不覆盖', async ({ page, request }) => {
+  const fixture = await startKernelFixture();
+  const vendor = await startVendor({
+    balanceByKey: { 'test-key': '110.00', 'sk-e2e-14z-new': '25.00' },
+    holdBalance: true,
+  });
+  try {
+    const updated = await apiPost(request, fixture, {
+      method: 'connection-update',
+      id: 'deepseek',
+      endpoint: vendor.url,
+      model: 'deepseek-flash',
+    });
+    expect(updated.ok()).toBeTruthy();
+
+    const quota = trackQuota(page);
+    await page.goto(urlOf(fixture));
+    await openSettings(page);
+    const row = page.locator('[data-connection="deepseek"]');
+
+    await vendor.waitForBalance(1);
+    await expect(quotaSpinner(row)).toBeVisible();
+    vendor.releaseBalance();
+    await expect(quotaBalance(row)).toContainText('CNY 110.00', { timeout: 10_000 });
+    expect(vendor.balanceKeys()).toEqual(['test-key']);
+
+    // 页面里换密钥：新密钥必须重新走正式读口，旧值先撤下、行头转圈。
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    const editor = page.locator('[data-settings="editor"]');
+    await expect(editor).toBeVisible();
+    await editor.locator('#key-deepseek').fill('sk-e2e-14z-new');
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+
+    await expect(quotaSpinner(row)).toBeVisible();
+    expect((await quotaBalance(row).allTextContents()).join('\n')).not.toContain('110.00');
+    await vendor.waitForBalance(2);
+    expect(vendor.balanceKeys()[1]).toBe('sk-e2e-14z-new');
+    vendor.releaseBalance('sk-e2e-14z-new');
+    await expect(quotaBalance(row)).toContainText('CNY 25.00', { timeout: 10_000 });
+    await expect(quotaBalance(row)).not.toContainText('110.00');
+    expect(quota.requests()).toBe(2);
+  } finally {
+    await vendor.close();
+    await fixture.close();
+  }
+});
+
+/// 撤销/重加：撤销后行头额度立刻消失、不另查；同一个 ID 重新填密钥后按新密钥重查。
+test('撤销密钥后行头额度消失，同 ID 重加后按新密钥重查', async ({ page, request }) => {
+  const fixture = await startKernelFixture();
+  const vendor = await startVendor({
+    balanceByKey: { 'test-key': '110.00', 'sk-e2e-14z-readd': '25.00' },
+    holdBalance: true,
+  });
+  try {
+    const updated = await apiPost(request, fixture, {
+      method: 'connection-update',
+      id: 'deepseek',
+      endpoint: vendor.url,
+      model: 'deepseek-flash',
+    });
+    expect(updated.ok()).toBeTruthy();
+
+    const quota = trackQuota(page);
+    await page.goto(urlOf(fixture));
+    await openSettings(page);
+    const row = page.locator('[data-connection="deepseek"]');
+    await vendor.waitForBalance(1);
+    await expect(quotaSpinner(row)).toBeVisible();
+    vendor.releaseBalance();
+    await expect(quotaBalance(row)).toContainText('CNY 110.00', { timeout: 10_000 });
+    expect(quota.requests()).toBe(1);
+
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    const editor = page.locator('[data-settings="editor"]');
+    await expect(editor).toBeVisible();
+    await editor.getByRole('button', { name: '撤销密钥', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '撤销', exact: true }).click();
+    await expect(quotaBalance(row)).toHaveCount(0);
+    expect(quota.requests()).toBe(1);
+
+    vendor.setHold({ balance: true });
+    await editor.locator('#key-deepseek').fill('sk-e2e-14z-readd');
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+
+    // 重加后不能再拿撤销前的缓存顶上；新密钥的请求到达并放行后才显示新值。
+    await expect(quotaSpinner(row)).toBeVisible();
+    await vendor.waitForBalance(2);
+    expect(vendor.balanceKeys()[1]).toBe('sk-e2e-14z-readd');
+    vendor.releaseBalance();
+    await expect(quotaBalance(row)).toContainText('CNY 25.00', { timeout: 10_000 });
+    expect(quota.requests()).toBe(2);
   } finally {
     await vendor.close();
     await fixture.close();
