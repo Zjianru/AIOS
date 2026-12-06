@@ -590,3 +590,123 @@ async fn an_old_task_row_without_model_sources_still_runs_on_its_frozen_model() 
     assert_eq!(request["model"], "deepseek-old", "旧任务照旧用冻结模型");
     fixture.host.shutdown().await;
 }
+
+/// 生产装配的样子：请求的连接不在 Keyring 里时按启动参数回到 deepseek。
+///
+/// 任务开跑不能接受这份回退——连接没了就停在任务包，卡上写原因。
+fn falling_back_factory(data: PathBuf, base_url: String) -> ModelFactory {
+    Arc::new(move |wanted: Option<&session::ModelSelection>| {
+        let identity = data.join("identity.txt");
+        let keyring = Keyring::open(&data, Some(&identity)).map_err(|error| error.to_string())?;
+        let view = keyring.view();
+        let connection = wanted
+            .map(|selection| selection.connection.clone())
+            .filter(|id| {
+                view.connections
+                    .iter()
+                    .any(|connection| &connection.id == id)
+            })
+            .unwrap_or_else(|| "deepseek".to_owned());
+        Ok((
+            connection,
+            DeepSeekConfig {
+                provider: "custom".to_owned(),
+                base_url: base_url.clone(),
+                model: "deepseek-flash".to_owned(),
+                max_tokens: 2048,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                effort: Effort::new("high"),
+                tool_update: None,
+                supports_images: false,
+            },
+            Some(crate::common::test_credential(&data)),
+        ))
+    })
+}
+
+#[tokio::test]
+async fn a_task_does_not_accept_the_factorys_fallback_after_its_connection_is_deleted() {
+    let server = MockServer::start().await;
+    let router = Router::new();
+    mount(&server, &router).await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    save_connection(data.path(), &["MiniMax-M5"]);
+    let data_dir = data.path().to_path_buf();
+    let identity = data_dir.join("identity.txt");
+    let base_url = server.uri();
+    let host = open_host_with(&server, data.path(), cwd.path(), |options| {
+        options.identity = Some(identity);
+        options.credentials = None;
+        options.model_factory = Some(falling_back_factory(data_dir, base_url));
+    })
+    .await;
+    let runtime = host.task_runtime().expect("runtime");
+    runtime.set_pump_paused(true);
+
+    let title = "连接没了不能换模型";
+    router.push_kind(crate::common::tool_use_sse(
+        0,
+        "call-accept-fallback",
+        "task_accept",
+        &model_args("custom", "MiniMax-M5", "high", title).to_string(),
+    ));
+    router.push_kind(crate::common::text_sse("已派出"));
+    host.dispatch(Call::Send(send(&host, "kind-fallback-1", title)))
+        .await
+        .expect("发送");
+    let store = tasks_store(data.path());
+    wait_until("任务出现", || {
+        store
+            .all_tasks()
+            .is_ok_and(|tasks| tasks.iter().any(|task| task.title == title))
+    })
+    .await;
+    let task = store
+        .all_tasks()
+        .unwrap()
+        .into_iter()
+        .find(|task| task.title == title)
+        .unwrap();
+
+    host.dispatch(Call::ConnectionDelete(service::ConnectionDeleteRequest {
+        id: "custom".to_owned(),
+    }))
+    .await
+    .expect("删连接");
+    // 若真按回退的模型开跑，这条脚本会让它跑成 ready；断言的期望值是 blocked。
+    router.push_thin_for_title(
+        title,
+        report_sse(1, "call-fallback-report", "ready", "不该跑到这里", None),
+    );
+    router.push_thin_for_title(title, crate::common::text_sse("done"));
+    runtime.set_pump_paused(false);
+    wait_until("任务有了结果", || {
+        store
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .is_some_and(|task| task.latest_report().is_some())
+    })
+    .await;
+    let stopped = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        stopped.latest_report().expect("一份报告").state,
+        ReportState::Blocked,
+        "连接没了不能拿回退的模型跑成"
+    );
+    assert_eq!(stopped.model.model, "MiniMax-M5", "任务仍记指定模型");
+    assert!(
+        stopped
+            .missing
+            .iter()
+            .any(|item| item.as_str().contains("连接 custom 不存在")),
+        "缺项写实际原因：{:?}",
+        stopped.missing
+    );
+    assert!(
+        router.bodies(true).iter().all(|body| !body.contains(title)),
+        "连接没了不能拿回退的模型出站"
+    );
+    host.shutdown().await;
+}

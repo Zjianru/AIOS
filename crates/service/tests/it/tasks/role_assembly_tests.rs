@@ -53,6 +53,42 @@ fn new_role(name: &str, how: &str) -> team::NewRole {
     }
 }
 
+fn role_model_row(id: &str) -> credentials::ModelRow {
+    credentials::ModelRow {
+        id: id.to_owned(),
+        name: None,
+        context_window: None,
+        max_tokens: None,
+        price_input: None,
+        price_output: None,
+        price_cache_read: None,
+        price_cache_write: None,
+        input: None,
+        reasoning_kind: None,
+        efforts: None,
+        effort_table: None,
+        overrides_by: Default::default(),
+    }
+}
+
+/// 角色的连接/模型在 Keyring 里真实存在：开跑前按同一份可用事实核。
+fn save_role_model_connection(data: &Path) {
+    let identity = data.join("identity.txt");
+    let keyring = credentials::Keyring::open(data, Some(&identity)).expect("keyring");
+    keyring
+        .save_connection(credentials::NewConnection {
+            id: "deepseek".to_owned(),
+            name: "DeepSeek".to_owned(),
+            model: "role-model".to_owned(),
+            endpoint: "https://example.invalid".to_owned(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("deepseek".to_owned()),
+            models: Some(vec![role_model_row("role-model")]),
+            auth_header: None,
+        })
+        .expect("保存角色模型连接");
+}
+
 fn has_tool(body: &str, name: &str) -> bool {
     body.contains(&format!("\"name\":\"{name}\""))
 }
@@ -127,6 +163,7 @@ async fn a_role_task_assembles_the_frozen_version_and_a_new_dispatch_uses_the_ne
         r#"{"exec":{"bash":true}}"#,
     )
     .unwrap();
+    save_role_model_connection(data.path());
     let role_store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
     let receipt = role_store
         .onboard("role-assembly-1", new_role("小禾", "先找一手页面"), 1_000)
@@ -465,6 +502,7 @@ async fn a_revised_role_is_used_by_the_next_attempt_of_the_same_task() {
     let skill_dir = data.path().join("skills").join("demo");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), skill_content()).unwrap();
+    save_role_model_connection(data.path());
     let role_store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
     let receipt = role_store
         .onboard("role-attempt-v1", new_role("小禾", "先找一手页面"), 1_000)
@@ -655,6 +693,7 @@ async fn a_running_attempt_keeps_its_request_prefix_after_a_revision() {
     let skill_dir = data.path().join("skills").join("demo");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(skill_dir.join("SKILL.md"), skill_content()).unwrap();
+    save_role_model_connection(data.path());
     let role_store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
     let receipt = role_store
         .onboard("role-prefix-v1", new_role("小禾", "先找一手页面"), 1_000)

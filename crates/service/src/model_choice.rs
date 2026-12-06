@@ -1,12 +1,13 @@
 //! 派活时解析任务用哪一份模型（连接/模型/档）并核对能不能用。
 //!
 //! 顺序：派工时写明的 → 角色那一版 → 派的那一刻 Kind 的选择。三项各按这个顺序取，
-//! 取完把来源记在任务上，任务头照这份显示。写了才核对（存在、没屏蔽、档在表里），
-//! 不对就拒，不建任务；没写的值不在这里拦，照旧由开跑/请求层处理。
+//! 取完把来源记在任务上，任务头照这份显示。派工时写明的才核对（存在、没屏蔽、档在表里），
+//! 不对就拒，不建任务；开跑前再用同一份可用事实核最终选择（含角色继承的冻结值），
+//! 不可用就停在任务包、卡上写原因。
 
 use std::path::Path;
 
-use credentials::Keyring;
+use credentials::{ConnectionInfo, Keyring};
 use team::RoleModel;
 
 use crate::model_settings_cache::ModelSettingsCache;
@@ -108,21 +109,8 @@ pub(crate) fn validate(
         .iter()
         .find(|connection| connection.id == connection_id)
         .ok_or_else(|| format!("连接 {connection_id} 不存在；先到设置 › 模型与连接里添加"))?;
-    let models = crate::models::selectable_models(data_dir, connection, cache);
-    if !models.iter().any(|info| info.id == model_id) {
-        let names: Vec<&str> = models
-            .iter()
-            .take(20)
-            .map(|info| info.id.as_str())
-            .collect();
-        let hint = if names.is_empty() {
-            "这个连接现在没有可选的模型；先到设置 › 模型与连接里添加或刷新目录".to_owned()
-        } else {
-            format!("可选的是：{}", names.join("、"))
-        };
-        return Err(format!(
-            "模型 {model_id} 不在连接 {connection_id} 的可用列表里；{hint}"
-        ));
+    if let Some(problem) = model_list_problem(data_dir, connection, model_id, cache) {
+        return Err(problem);
     }
     crate::disabled::admit(data_dir, connection_id, model_id)
         .map_err(|error| format!("模型 {model_id} 现在用不了：{error}"))?;
@@ -151,6 +139,36 @@ pub(crate) fn validate(
         }
     }
     Ok(())
+}
+
+/// 模型不在这个连接的可选列表里时给人看的原因；在列表里返回 None。
+///
+/// 列表按连接现在的形态算：显式勾的行，或「跟着厂商走」时存下的厂商列表/内置目录。
+/// 目录没有这个模型的参数不算不存在——只要它在列表里就能用。
+pub(crate) fn model_list_problem(
+    data_dir: &Path,
+    connection: &ConnectionInfo,
+    model_id: &str,
+    cache: &ModelSettingsCache,
+) -> Option<String> {
+    let models = crate::models::selectable_models(data_dir, connection, cache);
+    if models.iter().any(|info| info.id == model_id) {
+        return None;
+    }
+    let names: Vec<&str> = models
+        .iter()
+        .take(20)
+        .map(|info| info.id.as_str())
+        .collect();
+    let hint = if names.is_empty() {
+        "这个连接现在没有可选的模型；先到设置 › 模型与连接里添加或刷新目录".to_owned()
+    } else {
+        format!("可选的是：{}", names.join("、"))
+    };
+    Some(format!(
+        "模型 {model_id} 不在连接 {} 的可用列表里；{hint}",
+        connection.id
+    ))
 }
 
 /// 写了任一项就核对最终解析出来的这一份；没写返 Ok。
@@ -402,5 +420,81 @@ mod tests {
             &resolved.choice,
         )
         .expect("没写不核");
+    }
+
+    #[test]
+    fn follow_vendor_models_come_from_the_stored_list_and_unknown_params_still_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("identity.txt");
+        let keyring = Keyring::open(dir.path(), Some(&identity)).expect("keyring");
+        keyring
+            .save_connection(NewConnection {
+                id: "follow".to_owned(),
+                name: "follow".to_owned(),
+                model: "ignored".to_owned(),
+                endpoint: "https://example.invalid".to_owned(),
+                api_key: "sk-test".to_owned(),
+                preset: Some("deepseek".to_owned()),
+                models: Some(Vec::new()),
+                auth_header: None,
+            })
+            .expect("save connection");
+        let info = |id: &str| model::catalog::ModelInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            context_window: None,
+            max_tokens: None,
+            price_input: None,
+            price_output: None,
+            price_cache_read: None,
+            price_cache_write: None,
+            thinks: false,
+            efforts: Vec::new(),
+            tool_update: None,
+            input: Vec::new(),
+        };
+        model::catalog::save_live(
+            dir.path(),
+            "follow",
+            1,
+            vec![info("vendor-model"), info("vendor-unknown")],
+        )
+        .expect("存厂商列表");
+        let cache = ModelSettingsCache::new();
+        // 显式空表 = 跟厂商走：列表里的模型可选，没目录参数的也不当成不存在。
+        validate(
+            dir.path(),
+            Some(&identity),
+            &cache,
+            "follow",
+            "vendor-model",
+            None,
+        )
+        .expect("厂商列表里的模型");
+        validate(
+            dir.path(),
+            Some(&identity),
+            &cache,
+            "follow",
+            "vendor-unknown",
+            None,
+        )
+        .expect("目录没有参数的模型仍在厂商列表里");
+
+        model::catalog::save_live(dir.path(), "follow", 2, vec![info("vendor-other")])
+            .expect("换厂商列表");
+        let removed = validate(
+            dir.path(),
+            Some(&identity),
+            &cache,
+            "follow",
+            "vendor-model",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            removed.contains("不在连接 follow 的可用列表里"),
+            "{removed}"
+        );
     }
 }

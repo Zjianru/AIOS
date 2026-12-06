@@ -129,6 +129,17 @@ fn choice_view(
                 if problem.is_none() && !connection.key_saved {
                     problem = Some(format!("指定的连接 {connection_id} 没有存密钥"));
                 }
+                if problem.is_none()
+                    && !model_id.trim().is_empty()
+                    && let Some(reason) = crate::model_choice::model_list_problem(
+                        data_dir,
+                        connection,
+                        &model_id,
+                        model_settings,
+                    )
+                {
+                    problem = Some(reason);
+                }
             }
             None => {
                 if problem.is_none() {

@@ -11,10 +11,10 @@ use memory::types::DreamSettingsPatch;
 use model::{DEFAULT_CONTEXT_WINDOW, DeepSeekConfig, Effort};
 use service::{
     AttachmentPutRequest, BackgroundChoiceInput, BackgroundModelsUpdateRequest,
-    BackgroundModelsView, Call, ConnectionDeleteRequest, DeliveryMode, ModelFactory,
-    ModelSettingsRequest, ModelSettingsUpdateRequest, MonitorRange, MonitorSnapshotRequest,
-    RootHost, RootSessionOptions, SendAttachment, SendRequest, SessionModelSelectRequest,
-    SettingsUpdateRequest, StatusRequest, VisionModelRefView,
+    BackgroundModelsView, Call, ConnectionDeleteRequest, ConnectionUpdateRequest, DeliveryMode,
+    ModelFactory, ModelSettingsRequest, ModelSettingsUpdateRequest, MonitorRange,
+    MonitorSnapshotRequest, RootHost, RootSessionOptions, SendAttachment, SendRequest,
+    SessionModelSelectRequest, SettingsUpdateRequest, StatusRequest, VisionModelRefView,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -803,6 +803,114 @@ async fn a_specified_dream_model_runs_and_a_deleted_one_fails_with_the_reason() 
     // 没有回退成 Kind 的模型再跑一次。
     let requests = server.received_requests().await.expect("请求记录");
     assert_eq!(requests.len(), 2, "Kind 一轮 + 指定模型那次做梦");
+    host.shutdown().await;
+}
+
+/// 连接还在、只把指定的模型从可用列表里移除：同一份可用事实判不可用，
+/// 失败卡写原因，不发那次后台请求，也不换回 Kind 的模型。
+#[tokio::test]
+async fn a_specified_dream_model_removed_from_the_connection_fails_without_an_attempt() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::text_sse("好")),
+            sse(&crate::common::text_sse("整理完了")),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![row("MiniMax-M3.1-Flash")],
+    );
+    save_connection(
+        dir.path(),
+        "dream-conn",
+        "MiniMax-M2.7",
+        &server.uri(),
+        vec![row("MiniMax-M2.7")],
+    );
+    seed_dream(dir.path(), true, 1);
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    crate::common::wait_for("启动的做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    set_background(
+        &host,
+        None,
+        Some(choice("model", "dream-conn", "MiniMax-M2.7", "high")),
+    )
+    .await;
+    send(&host, "dream-remove-user", "今天先这样").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    let runs = wait_runs(dir.path(), 1).await;
+    let first = runs
+        .iter()
+        .find(|run| run.outcome != "running")
+        .expect("一次做梦");
+    assert_eq!(first.outcome, "done", "{}", first.error);
+
+    host.dispatch(Call::ConnectionUpdate(service::ConnectionUpdateRequest {
+        id: "dream-conn".to_owned(),
+        endpoint: server.uri(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        preset: None,
+        models: Some(vec![row("MiniMax-M3.1-Flash")]),
+        auth_header: None,
+    }))
+    .await
+    .expect("改连接");
+    let read = read_background(&host).await;
+    assert!(
+        read.dream
+            .problem
+            .as_deref()
+            .is_some_and(|problem| problem.contains("不在连接 dream-conn 的可用列表里")),
+        "读面也写同一份可用事实：{:?}",
+        read.dream.problem
+    );
+    due_again(dir.path());
+    host.dream_now().expect("马上整理");
+    crate::common::wait_for("第二次做梦检查收尾", || {
+        host.dream_checks_settled()
+    })
+    .await;
+    let runs = wait_runs(dir.path(), 2).await;
+    let failed = runs
+        .iter()
+        .find(|run| run.outcome == "failed")
+        .expect("失败的那次");
+    assert_eq!(failed.model, "MiniMax-M2.7", "失败也记指定模型");
+    assert!(
+        failed.error.contains("不在连接 dream-conn 的可用列表里"),
+        "失败卡写实际原因：{}",
+        failed.error
+    );
+    let failed_report: serde_json::Value =
+        serde_json::from_str(&failed.report_json).expect("失败报告 JSON");
+    assert_eq!(failed_report["purpose"], "dream");
+    assert_eq!(failed_report["model"], "MiniMax-M2.7");
+    // 指定模型那次不能发出去，也不能换成 Kind 的模型顶上。
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 2, "Kind 一轮 + 指定模型成功那次");
+    let models = bodies(&requests)
+        .into_iter()
+        .map(|body| body["model"].as_str().unwrap_or("").to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        models
+            .iter()
+            .filter(|model| model.as_str() == "MiniMax-M2.7")
+            .count(),
+        1,
+        "指定的模型只成功发过一次，移除后不再发也不换别的：{models:?}"
+    );
     host.shutdown().await;
 }
 

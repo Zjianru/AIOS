@@ -265,4 +265,7 @@ export interface FixtureOptions {
  /// ：程序门夹具。Kind 提一张带程序门命令的图；ThinAgent 只交被把关任务的结果，
  /// 门由程序跑命令。
   t057?: 'pass' | 'fail' | 'timeout';
+  /// T135.14ab：Kind 派一件写明连接/模型（custom/MiniMax-M5）的调查任务；
+  /// 同一份路由也回后台做梦的文本。
+  t13514ab?: boolean;
 }

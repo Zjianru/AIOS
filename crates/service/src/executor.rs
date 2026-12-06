@@ -4521,8 +4521,27 @@ impl TaskRuntime {
         config.model = selection.model.clone();
         config.effort = Effort::new(selection.effort_wanted.clone());
         let credentials = if let Some(factory) = &self.options.model_factory {
+            // 开跑前按这一刻的连接/模型可用事实核任务冻结的（或角色继承的）选择：
+            // 连接被删、模型从连接里移除时不出站，把原因写回任务卡，不回退到 Kind/别的模型。
+            // 根会话打开/重开不走这一段，保留它原有的恢复语义。
+            if let Err(reason) = crate::model_choice::validate(
+                &self.data_dir,
+                self.options.identity.as_deref(),
+                &self.model_settings,
+                &selection.connection,
+                &selection.model,
+                None,
+            ) {
+                return Err(vec![missing_item(format!("模型连接：{reason}"))]);
+            }
             match factory(Some(&selection)) {
-                Ok((_connection, resolved, credentials)) => {
+                Ok((connection, resolved, credentials)) => {
+                    if connection != selection.connection || resolved.model != selection.model {
+                        return Err(vec![missing_item(format!(
+                            "模型连接：任务指定的是 {}/{}，生产装配实际解析成 {}/{}；不替它换模型",
+                            selection.connection, selection.model, connection, resolved.model
+                        ))]);
+                    }
                     config = resolved;
                     credentials
                 }

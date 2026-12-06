@@ -67,6 +67,13 @@ pub(crate) fn resolve_background_model(
     }
     crate::disabled::admit(data_dir, connection_id, model_id)
         .map_err(|error| format!("这个模型现在用不了：{error}"))?;
+    // 后台明确指定的模型也按连接现在的可选列表核：显式行或跟厂商走的那份列表，
+    // 被移除就照实报原因，不悄悄换成别的模型。
+    if let Some(problem) =
+        crate::model_choice::model_list_problem(data_dir, &connection, model_id, cache)
+    {
+        return Err(problem);
+    }
     let resolution = cache.resolve_from_keyring(data_dir, identity, connection_id, model_id);
     let provider =
         model::catalog::provider_id_for_connection(&connection.preset, &connection.endpoint);
