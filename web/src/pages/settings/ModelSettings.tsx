@@ -552,13 +552,15 @@ function failuresText(failures: ModelSettingFailure[]): string {
   return failures.map((failure) => FIELD_LABEL[failure.field as DraftField] ?? failure.field).join('、');
 }
 
-function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: {
+function ConnectionEditor({ conn, view, conversation, onDone, onView, onCredentialChange, onMask }: {
   conn: ConnectionView;
   view: ModelSettingsView;
   /** 当前这段对话用的模型和已用上下文；窗口警告只对这一段对话的模型显示。 */
   conversation: { connection: string; model: string; used: number } | null;
   onDone: () => void;
   onView: (view: ModelSettingsView) => void;
+  /** 写新密钥之前先换额度身份，别让读面推送先到、旧身份先查一次。 */
+  onCredentialChange?: () => void;
   /** 行上的屏蔽按钮：打开确认框，确认后立即保存（不经过这张卡片的保存）。 */
   onMask: (pattern: string) => void;
 }) {
@@ -673,6 +675,7 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
           // 不让打开时的旧行盖掉 Kind 后来改的设置。
           return stored ? { ...stored, id: row.id } : { ...row, id: row.id };
         });
+        if (withKey) onCredentialChange?.();
         onView(await saveConnectionCard({
           id: conn.id,
           name: conn.name,
@@ -1501,38 +1504,74 @@ function MaskDialog({ pattern, busy, onCancel, onConfirm }: {
   );
 }
 
-/** 行头这一行只读正式 quota；展开编辑不另存一份、也不另查一次。 */
-function useConnectionQuota(conn: ConnectionView) {
-  const [quota, setQuota] = useState<ConnectionQuotaResponse | null>(
-    () => cachedQuota(conn.id)?.quota ?? null,
-  );
-  const [error, setError] = useState<string | null>(null);
-  const [asking, setAsking] = useState(false);
-  const saved = conn.key.saved;
+/** 同一连接 id 换了配置后，行头额度也换了对象：地址、预设、密钥保存时刻。 */
+function quotaIdentity(conn: ConnectionView, revision: number): string {
+  return JSON.stringify([
+    conn.endpoint,
+    conn.preset ?? '',
+    conn.key.saved ? conn.key.savedAt : '',
+    revision,
+  ]);
+}
 
+interface QuotaState {
+  /** 这份结果属于哪个身份；和当前身份不相等时不显示，免得旧值挂在新配置上。 */
+  identity: string;
+  quota: ConnectionQuotaResponse | null;
+  error: string | null;
+  asking: boolean;
+}
+
+/** 行头这一行只读正式 quota；展开编辑不另存一份、也不另查一次。 */
+function useConnectionQuota(conn: ConnectionView, revision: number) {
+  const identity = quotaIdentity(conn, revision);
+  const saved = conn.key.saved;
+  const [state, setState] = useState<QuotaState>(() => ({
+    identity,
+    quota: cachedQuota(conn.id, identity)?.quota ?? null,
+    error: null,
+    asking: false,
+  }));
   const ask = useCallback(async (force: boolean) => {
     if (!saved) return;
-    setAsking(true);
-    setError(null);
+    // 只写当前身份的状态：旧身份的迟到回包到这里时，状态已经换代，直接丢掉。
+    setState((previous) => previous.identity === identity
+      ? { ...previous, asking: true, error: null }
+      : previous);
     try {
-      setQuota(await loadQuota(conn.id, { force }));
+      const quota = await loadQuota(conn.id, identity, { force });
+      setState((previous) => previous.identity === identity
+        ? { identity, quota, error: null, asking: false }
+        : previous);
     } catch (next) {
-      setError((next as Error).message);
-    } finally {
-      setAsking(false);
+      setState((previous) => previous.identity === identity
+        ? { ...previous, error: (next as Error).message, asking: false }
+        : previous);
     }
-  }, [conn.id, saved]);
+  }, [conn.id, identity, saved]);
 
   useEffect(() => {
     if (!saved) {
-      setQuota(null);
-      setError(null);
+      setState({ identity, quota: null, error: null, asking: false });
       return;
     }
+    setState({
+      identity,
+      quota: cachedQuota(conn.id, identity)?.quota ?? null,
+      error: null,
+      asking: true,
+    });
     void ask(false);
-  }, [ask, saved]);
+  }, [ask, saved, conn.id, identity]);
 
-  return { quota, error, asking, ask };
+  // 新身份的结果还没回来时先不显示旧身份的那一份。
+  const current = state.identity === identity ? state : null;
+  return {
+    quota: current?.quota ?? null,
+    error: current?.error ?? null,
+    asking: current ? current.asking : saved,
+    ask,
+  };
 }
 
 /** 行头的余额/套餐余量：只显示正式回包有的字段，没有的字段不补值。 */
@@ -1608,7 +1647,11 @@ function ConnectionRow({ conn, divided, open, broken, view, conversation, onTogg
   onMask: (pattern: string) => void;
 }) {
   const card = cardOf(conn, broken);
-  const { quota, error, asking, ask } = useConnectionQuota(conn);
+  // 同一秒内换密钥时 savedAt 可能不变；本页写新密钥前先显式换一次额度身份。
+  // 用 ref 而不是 state：settings/changed 的读面推送可能比保存回包先到，
+  // 换代要赶在同一次渲染前生效，否则会先用新 savedAt + 旧代查一次、再查第二次。
+  const credentialRevision = useRef(0);
+  const { quota, error, asking, ask } = useConnectionQuota(conn, credentialRevision.current);
   return (
     <div className={cn(divided && 'border-t border-line')} data-connection={conn.id}>
       <div className="flex items-center gap-3 px-4 py-3">
@@ -1650,6 +1693,7 @@ function ConnectionRow({ conn, divided, open, broken, view, conversation, onTogg
           conversation={conversation}
           onDone={onDone}
           onView={onView}
+          onCredentialChange={() => { credentialRevision.current += 1; }}
           onMask={onMask}
         />
       ) : null}
