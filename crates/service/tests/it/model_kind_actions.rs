@@ -38,6 +38,26 @@ struct Fixture {
 }
 
 async fn setup(preset: &str, endpoint: &str, models: Vec<ModelRow>) -> Fixture {
+    setup_with_actions(preset, endpoint, models, None).await
+}
+
+/// 目录卡用例只登记目录刷新一个动作，并把拉取地址换到本地服务；
+/// 产品装配里这个动作确实登记着，由用例里的 `ActionRegistry::settings` 另核。
+async fn setup_with_catalog_url(
+    preset: &str,
+    endpoint: &str,
+    models: Vec<ModelRow>,
+    catalog_url: String,
+) -> Fixture {
+    setup_with_actions(preset, endpoint, models, Some(catalog_url)).await
+}
+
+async fn setup_with_actions(
+    preset: &str,
+    endpoint: &str,
+    models: Vec<ModelRow>,
+    catalog_url: Option<String>,
+) -> Fixture {
     let dir = tempfile::tempdir().expect("临时目录");
     let data_dir = dir.path().to_path_buf();
     let identity = data_dir.join("identity.txt");
@@ -58,10 +78,19 @@ async fn setup(preset: &str, endpoint: &str, models: Vec<ModelRow>) -> Fixture {
     options.identity = Some(identity.clone());
     options.model.base_url = endpoint.to_owned();
     options.model.model = "MiniMax-M3.1-Flash".to_owned();
-    options.actions = Arc::new(ActionRegistry::settings(
-        data_dir.clone(),
-        Some(identity.clone()),
-    ));
+    options.actions = match catalog_url {
+        Some(url) => {
+            let mut actions = ActionRegistry::empty();
+            actions.register(Arc::new(service::actions::CatalogRefreshAction::with_url(
+                url,
+            )));
+            Arc::new(actions)
+        }
+        None => Arc::new(ActionRegistry::settings(
+            data_dir.clone(),
+            Some(identity.clone()),
+        )),
+    };
     let host = service::RootHost::open(options, model::DEFAULT_CONTEXT_WINDOW).await;
     Fixture {
         host,
@@ -818,6 +847,259 @@ async fn catalog_refresh_card_pulls_the_same_single_flight_catalog() {
     );
 }
 
+/// DoD 12：目录刷新走**已登记的确认卡路径**——出卡、点确认前一个目录外呼都没有、
+/// 点完才拉一次，回执和正式读回（Kind 的 `aios_query` topic=models）是同一份目录；
+/// 同一张卡再点不重复拉。单飞沿用目录 owner 的 `single_flight_makes_one_request`，
+/// 这里不另造并发用例。
+#[tokio::test]
+async fn catalog_refresh_registered_card_waits_for_confirm_then_reads_back() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const SAMPLE: &[u8] = include_bytes!("../../../model/tests/test_data/models.dev-20261204.json");
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(SAMPLE.to_vec()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let catalog_url = format!("{}/api.json", server.uri());
+
+    let sse = crate::scripted_sse::ScriptedSseServer::start(vec![
+        crate::scripted_sse::SseScript {
+            frames: crate::common::tool_use_sse(
+                0,
+                "call-skill",
+                "skill",
+                r#"{"name":"aios-settings"}"#,
+            ),
+            hold: false,
+        },
+        crate::scripted_sse::SseScript {
+            frames: crate::common::tool_use_sse(
+                1,
+                "call-propose",
+                "propose_action",
+                &json!({
+                    "title": "刷新目录",
+                    "brief": "点了才拉一次 models.dev；失败留上一份。",
+                    "options": [{
+                        "id": "one",
+                        "action": "catalog_refresh",
+                        "label": "现在刷新",
+                        "description": "拉一次目录，同一时间只拉一次",
+                        "details": {}
+                    }]
+                })
+                .to_string(),
+            ),
+            hold: false,
+        },
+        crate::scripted_sse::SseScript {
+            frames: crate::common::text_sse("卡在下面"),
+            hold: false,
+        },
+    ]);
+    let fixture = setup_with_catalog_url(
+        "minimax-cn",
+        &sse.base_url(),
+        vec![row("MiniMax-M3.1-Flash")],
+        catalog_url.clone(),
+    )
+    .await;
+
+    // 产品装配里动作确实登记着；默认卡写 models.dev 正式地址，不和页面「获取可用模型」混用。
+    let production =
+        ActionRegistry::settings(fixture.data_dir.clone(), Some(fixture.identity.clone()));
+    let registered = production
+        .get("catalog_refresh")
+        .expect("产品装配登记了目录刷新");
+    let no_events: Vec<session::Event> = Vec::new();
+    let production_facts = registered
+        .describe(&json!({}), &env(&fixture, &no_events))
+        .expect("产品刷新卡事实");
+    let production_text = production_facts
+        .iter()
+        .map(|fact| format!("{} {}", fact.name, fact.value))
+        .collect::<Vec<_>>()
+        .join("；");
+    assert!(
+        production_text.contains(model::catalog::MODELS_DEV_URL),
+        "{production_text}"
+    );
+    assert!(
+        production_text.contains("同一时间只拉一次"),
+        "{production_text}"
+    );
+    assert!(
+        !production_text.contains("获取可用模型"),
+        "刷新卡不说厂商询问：{production_text}"
+    );
+
+    // 出卡：一轮结束，卡上的事实就是目录读面和注入的拉取地址。
+    send_text(&fixture.host, "目录好像旧了，刷新一下", 1).await;
+    let events = crate::common::wait_turns(&fixture.host, &fixture.data_dir, 1).await;
+    let card = card_of(&events);
+    let option = &card["options"][0];
+    assert_eq!(option["details"], json!({}));
+    let facts = option["facts"].as_array().expect("卡事实");
+    let fact_text = facts
+        .iter()
+        .map(|fact| {
+            format!(
+                "{} {}",
+                fact["name"].as_str().unwrap_or_default(),
+                fact["value"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("；");
+    assert!(fact_text.contains(&catalog_url), "{fact_text}");
+    assert!(
+        fact_text.contains("同一时间只拉一次") && fact_text.contains("失败留上一份"),
+        "{fact_text}"
+    );
+
+    // 卡上的「目录 N 个厂商，M 个模型」和 Kind 正式读面同源（确认前是内置目录）。
+    let before = query_models(&fixture).await;
+    let providers_before = before["catalog"]["providers"].as_u64().expect("厂商数");
+    let models_before = before["catalog"]["models"].as_u64().expect("模型数");
+    assert!(
+        fact_text.contains(&format!(
+            "{providers_before} 个厂商，{models_before} 个模型"
+        )),
+        "{fact_text} vs {before}"
+    );
+    let builtin = model::catalog::snapshot();
+    let builtin_models: u64 = builtin
+        .providers
+        .values()
+        .map(|provider| provider.models.len() as u64)
+        .sum();
+    assert_eq!(
+        (providers_before, models_before),
+        (builtin.providers.len() as u64, builtin_models),
+        "确认前读的是内置目录"
+    );
+
+    // 确认前：没有目录外呼、没有缓存、没有决定。
+    assert!(
+        server.received_requests().await.expect("请求账").is_empty(),
+        "确认前不能拉目录"
+    );
+    assert!(
+        !model::catalog::cache_path(&fixture.data_dir).exists(),
+        "确认前不写缓存"
+    );
+    assert!(card_decisions(&events).is_empty(), "确认前没有决定");
+
+    // 点确认：走 card_act → reconcile → act，回执说清来源和变化。
+    let response = fixture
+        .host
+        .dispatch(Call::CardAct(service::CardActRequest {
+            call_id: "call-propose".to_owned(),
+            verb: service::CardVerb::Confirm,
+            option: Some("one".to_owned()),
+            note: None,
+            report_id: None,
+        }))
+        .await
+        .expect("点卡");
+    let decision = match response {
+        Response::CardAct(response) => response.decision.expect("有决定"),
+        other => panic!("不是卡片回执：{other:?}"),
+    };
+    assert_eq!(decision.phase, session::CardDecisionPhase::Confirmed);
+    assert_eq!(decision.option.as_deref(), Some("one"));
+    assert_eq!(decision.action.as_deref(), Some("catalog_refresh"));
+    let receipt = decision.data.as_ref().expect("回执数据");
+    assert_eq!(receipt["summary"], "目录刷新了；来源 network");
+    assert_eq!(receipt["result"]["source"], "network");
+    assert_eq!(receipt["result"]["changed"], true);
+    assert_eq!(receipt["result"]["attempted"], true);
+    assert_eq!(receipt["result"]["error"], Value::Null);
+
+    // 确认后：正好一次目录外呼，缓存是新拉的原样字节。
+    assert_eq!(
+        server.received_requests().await.expect("请求账").len(),
+        1,
+        "确认后只拉一次"
+    );
+    assert_eq!(
+        std::fs::read(model::catalog::cache_path(&fixture.data_dir)).expect("缓存"),
+        SAMPLE
+    );
+
+    // 正式读回：Kind 的 aios_query（topic=models）现在是新目录，和卡事实同源。
+    let after = query_models(&fixture).await;
+    let raw: Value = serde_json::from_slice(SAMPLE).expect("样本 JSON");
+    let raw_providers = raw.as_object().expect("对象").len() as u64;
+    let raw_models: u64 = raw
+        .as_object()
+        .expect("对象")
+        .values()
+        .map(|provider| {
+            provider["models"]
+                .as_object()
+                .map_or(0, |models| models.len() as u64)
+        })
+        .sum();
+    let providers_after = after["catalog"]["providers"].as_u64().expect("厂商数");
+    let models_after = after["catalog"]["models"].as_u64().expect("模型数");
+    assert_eq!(
+        (providers_after, models_after),
+        (raw_providers, raw_models),
+        "{after}"
+    );
+    assert_ne!(
+        (providers_before, models_before),
+        (providers_after, models_after),
+        "刷新要换目录"
+    );
+    assert_eq!(
+        after["catalog"]["path"],
+        model::catalog::cache_path(&fixture.data_dir)
+            .display()
+            .to_string()
+    );
+
+    // 回执落在会话日志里（Kind 下一轮读的就是它）。
+    let events = crate::common::read_root_events(&fixture.data_dir);
+    let decisions = card_decisions(&events);
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0].phase, session::CardDecisionPhase::Confirmed);
+    assert_eq!(decisions[0].action.as_deref(), Some("catalog_refresh"));
+
+    // 同一张卡再点：带回原决定，不再拉。
+    let again = fixture
+        .host
+        .dispatch(Call::CardAct(service::CardActRequest {
+            call_id: "call-propose".to_owned(),
+            verb: service::CardVerb::Confirm,
+            option: Some("one".to_owned()),
+            note: None,
+            report_id: None,
+        }))
+        .await
+        .expect("再点卡");
+    let again = match again {
+        Response::CardAct(response) => response.decision.expect("有决定"),
+        other => panic!("不是卡片回执：{other:?}"),
+    };
+    assert_eq!(again.phase, session::CardDecisionPhase::Confirmed);
+    assert_eq!(
+        server.received_requests().await.expect("请求账").len(),
+        1,
+        "重复点击不重复拉"
+    );
+    assert_eq!(
+        card_decisions(&crate::common::read_root_events(&fixture.data_dir)).len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn kind_read_facts_match_the_settings_surface_and_carry_catalog_and_refusals() {
     use service::aios_query::QueryTool;
@@ -997,6 +1279,42 @@ async fn send_text(host: &RootHost, text: &str, serial: u32) {
         .expect("send");
     let value = serde_json::to_value(response).expect("send json");
     assert_eq!(value["accepted"], true, "发送没有被受理：{value}");
+}
+
+fn card_decisions(events: &[session::Event]) -> Vec<session::CardDecision> {
+    events
+        .iter()
+        .filter_map(|event| session::CardDecision::from_event(&event.kind))
+        .collect()
+}
+
+/// Kind 的正式模型读面（aios_query topic=models），和卡片事实同源。
+async fn query_models(fixture: &Fixture) -> Value {
+    use service::aios_query::QueryTool;
+    use tools::{Tool, ToolCall, ToolContext, ToolSessionState};
+    let tool = QueryTool::new(
+        fixture.data_dir.clone(),
+        Some(fixture.identity.clone()),
+        Arc::new(service::model_settings_cache::ModelSettingsCache::new()),
+    );
+    let events = crate::common::read_root_events(&fixture.data_dir);
+    let context = ToolContext::with_session(
+        fixture.data_dir.clone(),
+        Arc::new(ToolSessionState::new(&fixture.data_dir, "root")),
+    )
+    .observing_session(Arc::new(move || events.clone()));
+    let result = tool
+        .execute(
+            ToolCall {
+                id: "query-catalog".to_owned(),
+                name: "aios_query".to_owned(),
+                arguments: json!({"topic": "models"}).to_string(),
+            },
+            &context,
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    serde_json::from_str(&result.content).expect("查询 JSON")
 }
 
 #[tokio::test]
