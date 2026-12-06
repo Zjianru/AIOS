@@ -210,6 +210,12 @@ export function t13514abRouteFile(options: FixtureOptions): string | null {
   return 't13514ab-routes.json';
 }
 
+/** T135.14af：指定 custom/MiniMax-M5 的写任务，跑完删 sub 后报 ready。 */
+export function t13514afRouteFile(options: FixtureOptions): string | null {
+  if (!options.t13514af) return null;
+  return 't13514af-routes.json';
+}
+
 /** T132.8：任务对话删除后双 Esc 恢复文件的回放路由。 */
 export function t132RouteFile(options: FixtureOptions): string | null {
   if (!options.t132Rewind) return null;

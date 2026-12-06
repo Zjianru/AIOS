@@ -268,4 +268,7 @@ export interface FixtureOptions {
   /// T135.14ab：Kind 派一件写明连接/模型（custom/MiniMax-M5）的调查任务；
   /// 同一份路由也回后台做梦的文本。
   t13514ab?: boolean;
+  /// T135.14af：Kind 派一件指定 custom/MiniMax-M5 的写任务（rm 删 sub 后报 ready）；
+  /// 用来验只删模型行、连接还在时纯恢复照旧，需模型的动作照拒。
+  t13514af?: boolean;
 }

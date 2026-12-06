@@ -6,6 +6,7 @@ import { apiPost, startKernelFixture, type KernelFixture } from './service-fixtu
  * 连接「跟厂商走」时以同一份可用列表判断，不把没发现参数的模型当成不存在。
  *
  * 真 serve + 厂商回放；不替换内核回包。删连接/删模型都从正式设置命令走。
+ * 等待用任务页/记忆页自己的通知和真事件；不反复 work/task-read/memory-read。
  */
 
 const TITLE = '模型不可用的任务';
@@ -70,67 +71,6 @@ async function deleteConnection(fixture: KernelFixture, request: APIRequestConte
   await call(fixture, request, { method: 'connection-delete', id });
 }
 
-async function work(fixture: KernelFixture, request: APIRequestContext) {
-  return call<{ tasks: { id: string; title: string; running: boolean; stage: string }[] }>(
-    fixture,
-    request,
-    { method: 'work' },
-  );
-}
-
-async function taskRead(fixture: KernelFixture, request: APIRequestContext, taskId: string) {
-  return call<{
-    task: {
-      id: string;
-      attempts: number;
-      running: boolean;
-      missing?: string[];
-      modelChoice?: AnyJson | null;
-      report?: { state: string; origin: string; summary?: string } | null;
-    };
-  }>(fixture, request, { method: 'task-read', taskId });
-}
-
-async function taskByTitle(
-  fixture: KernelFixture,
-  request: APIRequestContext,
-  title: string,
-  timeout = 60_000,
-) {
-  let taskId = '';
-  await expect
-    .poll(
-      async () => {
-        const fact = (await work(fixture, request)).tasks.find((item) => item.title === title);
-        taskId = fact?.id ?? '';
-        return Boolean(taskId);
-      },
-      { timeout },
-    )
-    .toBe(true);
-  return taskId;
-}
-
-async function waitBlocked(fixture: KernelFixture, request: APIRequestContext, taskId: string) {
-  await expect
-    .poll(
-      async () => (await taskRead(fixture, request, taskId)).task.report?.state ?? 'none',
-      { timeout: 60_000 },
-    )
-    .toBe('blocked');
-  return taskRead(fixture, request, taskId);
-}
-
-async function waitReady(fixture: KernelFixture, request: APIRequestContext, taskId: string) {
-  await expect
-    .poll(
-      async () => (await taskRead(fixture, request, taskId)).task.report?.state ?? 'none',
-      { timeout: 90_000 },
-    )
-    .toBe('ready');
-  return taskRead(fixture, request, taskId);
-}
-
 async function requests(fixture: KernelFixture, request: APIRequestContext) {
   const response = await request.get(fixture.fakeEndpoint + '/__replay/requests');
   expect(response.ok()).toBe(true);
@@ -145,26 +85,99 @@ function modelRequests(bodies: AnyJson[], model: string) {
   return bodies.filter((body) => body.model === model);
 }
 
+function taskPane(page: Page) {
+  return page.locator('[data-pane="task-conversation"]');
+}
+
+const input = (page: Page) => taskPane(page).locator('[data-kind="composer-input"]');
+
 async function sendKind(page: Page, fixture: KernelFixture, text: string) {
   await page.goto(urlOf(fixture, '#kind'));
-  const input = page.getByPlaceholder('和 Kind 说…');
-  await expect(input).toBeVisible({ timeout: 30_000 });
-  await input.fill(text);
+  const field = page.getByPlaceholder('和 Kind 说…');
+  await expect(field).toBeVisible({ timeout: 30_000 });
+  await field.fill(text);
   await page.getByRole('button', { name: '发送', exact: true }).click();
   await expect(page.getByText('派好了。').first()).toBeVisible({ timeout: 30_000 });
 }
 
-async function openTask(page: Page, fixture: KernelFixture, taskId: string) {
+/** 等 Kind 的派出回执（真工具结果），拿任务 id；不轮询 work。 */
+function waitDispatchedTaskId(page: Page): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      page.off('websocket', onWebSocket);
+      reject(new Error('等不到 task_accept 的派出回执'));
+    }, 60_000);
+    const onWebSocket = (socket: WebSocket) => {
+      const url = socket.url();
+      if (url.includes('task=') || url.includes('monitor=')) return;
+      socket.on('framereceived', (event) => {
+        if (settled) return;
+        const match = /已派出任务 ([0-9a-f]+)。/.exec(String(event.payload));
+        if (!match) return;
+        settled = true;
+        clearTimeout(timer);
+        page.off('websocket', onWebSocket);
+        resolve(match[1]);
+      });
+    };
+    page.on('websocket', onWebSocket);
+  });
+}
+
+async function openTask(page: Page, fixture: KernelFixture, taskId: string, title: string) {
   await page.goto(urlOf(fixture, '#taskchat:' + taskId));
-  await expect(page.locator('[data-kind="task-state"]')).toHaveText('没开跑', {
+  await expect(page.locator('[data-kind="task-full-title"]')).toHaveText(title, {
     timeout: 30_000,
   });
-  await expect(page.locator('[data-kind="task-arrangement"]')).toContainText('待安排');
+}
+
+interface TaskHead {
+  attempts: number;
+  running: boolean;
+  stopped: boolean;
+  missing?: string[];
+  modelChoice?: AnyJson | null;
+  report?: { state: string; origin: string; summary?: string } | null;
+}
+
+async function taskRead(
+  fixture: KernelFixture,
+  request: APIRequestContext,
+  taskId: string,
+): Promise<TaskHead> {
+  const response = await call<{ task: TaskHead }>(fixture, request, {
+    method: 'task-read',
+    taskId,
+  });
+  return response.task;
+}
+
+async function expectBlocked(
+  page: Page,
+  fixture: KernelFixture,
+  request: APIRequestContext,
+  taskId: string,
+  reason: string,
+): Promise<TaskHead> {
+  const pane = taskPane(page);
+  await expect(pane.locator('[data-kind="task-state"]')).toHaveText('没开跑', {
+    timeout: 60_000,
+  });
+  // 页头状态是实时信号；再正式读一次任务（重载页面），缺项行才带完整头部。
+  await page.reload();
+  await expect(pane.locator('[data-kind="task-state"]')).toHaveText('没开跑', {
+    timeout: 30_000,
+  });
+  await expect(pane.locator('[data-kind="task-arrangement"]')).toContainText(reason);
+  return taskRead(fixture, request, taskId);
 }
 
 /** D190：同一页宽/窄两档的实际排版；任务页自身不横向溢出。 */
 async function d190(page: Page, name: string) {
-  const pane = page.locator('[data-pane="task-conversation"]');
+  const pane = taskPane(page);
   await expect(pane).toBeVisible();
   expect(await pane.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -183,25 +196,24 @@ test('任务指定的连接被删：不开跑、不出站、卡上写原因', as
   try {
     await saveConnection(fixture, request, 'custom', 'MiniMax-M5', [{ id: 'MiniMax-M5' }]);
     await setPaused(fixture, request, true);
+    const dispatched = waitDispatchedTaskId(page);
     await sendKind(page, fixture, '按指定的模型读一下 hello.txt');
-    const taskId = await taskByTitle(fixture, request, TITLE);
-    expect(thinRequests(await requests(fixture, request))).toHaveLength(0);
+    const taskId = await dispatched;
+    await openTask(page, fixture, taskId, TITLE);
+    await expect(taskPane(page).locator('[data-kind="task-state"]')).toHaveText('等待中');
 
     await deleteConnection(fixture, request, 'custom');
     await setPaused(fixture, request, false);
-    const read = await waitBlocked(fixture, request, taskId);
-    expect(read.task.modelChoice).toMatchObject({
+    const read = await expectBlocked(page, fixture, request, taskId, '连接 custom 不存在');
+    expect(read.modelChoice).toMatchObject({
       connection: 'custom',
       model: 'MiniMax-M5',
       connectionSource: 'specified',
       modelSource: 'specified',
     });
-    const missing = (read.task.missing ?? []).join('；');
+    const missing = (read.missing ?? []).join('；');
     expect(missing).toContain('连接 custom 不存在');
     expect(thinRequests(await requests(fixture, request))).toHaveLength(0);
-
-    await openTask(page, fixture, taskId);
-    await expect(page.locator('[data-kind="task-arrangement"]')).toContainText('连接 custom 不存在');
     await d190(page, 't13514ab-deleted-connection');
   } finally {
     await fixture.close();
@@ -220,14 +232,23 @@ test('任务指定的模型从连接里移除：不开跑、不出站、卡上�
       { id: 'MiniMax-M5' },
     ]);
     await setPaused(fixture, request, true);
+    const dispatched = waitDispatchedTaskId(page);
     await sendKind(page, fixture, '按指定的模型读一下 hello.txt');
-    const taskId = await taskByTitle(fixture, request, TITLE);
+    const taskId = await dispatched;
+    await openTask(page, fixture, taskId, TITLE);
+    await expect(taskPane(page).locator('[data-kind="task-state"]')).toHaveText('等待中');
 
     await updateConnection(fixture, request, 'custom', 'MiniMax-M4', [{ id: 'MiniMax-M4' }]);
     await setPaused(fixture, request, false);
-    const read = await waitBlocked(fixture, request, taskId);
-    expect(read.task.modelChoice).toMatchObject({ connection: 'custom', model: 'MiniMax-M5' });
-    const missing = (read.task.missing ?? []).join('；');
+    const read = await expectBlocked(
+      page,
+      fixture,
+      request,
+      taskId,
+      '模型 MiniMax-M5 不在连接 custom 的可用列表里',
+    );
+    expect(read.modelChoice).toMatchObject({ connection: 'custom', model: 'MiniMax-M5' });
+    const missing = (read.missing ?? []).join('；');
     expect(missing).toContain('模型 MiniMax-M5 不在连接 custom 的可用列表里');
     expect(thinRequests(await requests(fixture, request))).toHaveLength(0);
   } finally {
@@ -262,24 +283,30 @@ test('角色继承的模型不可用：不换 Kind 的模型、不开跑、卡�
       originalWords: '招一个帮我核对资料的人',
     });
     await setPaused(fixture, request, true);
+    const dispatched = waitDispatchedTaskId(page);
     await sendKind(page, fixture, '请派角色任务给第一件（角色 ' + role.roleId + '）');
-    const taskId = await taskByTitle(fixture, request, ROLE_TITLE);
+    const taskId = await dispatched;
+    await openTask(page, fixture, taskId, ROLE_TITLE);
+    await expect(taskPane(page).locator('[data-kind="task-state"]')).toHaveText('等待中');
 
     await updateConnection(fixture, request, 'custom', 'MiniMax-M4', [{ id: 'MiniMax-M4' }]);
     await setPaused(fixture, request, false);
-    const read = await waitBlocked(fixture, request, taskId);
-    expect(read.task.modelChoice).toMatchObject({
+    const read = await expectBlocked(
+      page,
+      fixture,
+      request,
+      taskId,
+      '模型 MiniMax-M5 不在连接 custom 的可用列表里',
+    );
+    expect(read.modelChoice).toMatchObject({
       connection: 'custom',
       model: 'MiniMax-M5',
       connectionSource: 'role',
       modelSource: 'role',
     });
-    const missing = (read.task.missing ?? []).join('；');
+    const missing = (read.missing ?? []).join('；');
     expect(missing).toContain('模型 MiniMax-M5 不在连接 custom 的可用列表里');
     expect(thinRequests(await requests(fixture, request))).toHaveLength(0);
-
-    await openTask(page, fixture, taskId);
-    await expect(page.locator('[data-kind="task-arrangement"]')).toContainText('MiniMax-M5');
   } finally {
     await fixture.close();
   }
@@ -293,23 +320,33 @@ test('跟厂商走：模型只在厂商列表里照常跑；从列表移除后�
   });
   try {
     await saveConnection(fixture, request, 'custom', 'MiniMax-M5', []);
+    await setPaused(fixture, request, true);
+    const dispatched = waitDispatchedTaskId(page);
     await sendKind(page, fixture, '按指定的模型读一下 hello.txt');
-    const taskId = await taskByTitle(fixture, request, TITLE);
-    const first = await waitReady(fixture, request, taskId);
-    expect(first.task.modelChoice).toMatchObject({ connection: 'custom', model: 'MiniMax-M5' });
+    const taskId = await dispatched;
+    await openTask(page, fixture, taskId, TITLE);
+    await expect(taskPane(page).locator('[data-kind="task-state"]')).toHaveText('等待中');
+    await setPaused(fixture, request, false);
+    await expect(taskPane(page).locator('[data-kind="task-state"]')).toHaveText(/有结果|待你核/, {
+      timeout: 90_000,
+    });
+    const first = await taskRead(fixture, request, taskId);
+    expect(first.modelChoice).toMatchObject({ connection: 'custom', model: 'MiniMax-M5' });
     const afterFirst = await requests(fixture, request);
     expect(modelRequests(afterFirst, 'MiniMax-M5').length).toBeGreaterThanOrEqual(1);
 
     // 显式列表里只剩 M4：M5 从「跟厂商走」的可用列表消失，下一次接手不能出站。
     await updateConnection(fixture, request, 'custom', 'MiniMax-M4', [{ id: 'MiniMax-M4' }]);
-    const said = await call<{ newAttempt?: number }>(fixture, request, {
-      method: 'task-say',
+    await input(page).fill('再读一次 hello.txt');
+    await input(page).press('Enter');
+    const read = await expectBlocked(
+      page,
+      fixture,
+      request,
       taskId,
-      text: '再读一次 hello.txt',
-    });
-    expect(said.newAttempt).toBeTruthy();
-    const read = await waitBlocked(fixture, request, taskId);
-    const missing = (read.task.missing ?? []).join('；');
+      '模型 MiniMax-M5 不在连接 custom 的可用列表里',
+    );
+    const missing = (read.missing ?? []).join('；');
     expect(missing).toContain('模型 MiniMax-M5 不在连接 custom 的可用列表里');
     expect(modelRequests(await requests(fixture, request), 'MiniMax-M5')).toHaveLength(
       modelRequests(afterFirst, 'MiniMax-M5').length,
@@ -319,7 +356,7 @@ test('跟厂商走：模型只在厂商列表里照常跑；从列表移除后�
   }
 });
 
-test('后台指定做梦模型被移除：走同一可用列表、失败卡写原因、不出站', async ({ request }) => {
+test('后台指定做梦模型被移除：走同一可用列表、失败卡写原因、不出站', async ({ page, request }) => {
   test.setTimeout(180_000);
   const fixture = await startKernelFixture({ t13514ab: true, t135DreamSeed: true });
   try {
@@ -328,29 +365,16 @@ test('后台指定做梦模型被移除：走同一可用列表、失败卡写�
       method: 'background-models-update',
       dream: { mode: 'model', connection: 'dream-conn', model: DREAM_MODEL, effort: 'high' },
     });
-    const before = await call<{ dream: { runs: AnyJson[] } }>(fixture, request, {
-      method: 'memory-read',
-    });
-    const beforeRuns = before.dream.runs.length;
+    await page.goto(urlOf(fixture, '#memory'));
+    await expect(page.locator('[data-kind="memory-page"]')).toBeVisible({ timeout: 30_000 });
+    const runs = page.locator('[data-kind="dream-run"]');
+    await expect(runs).toHaveCount(2, { timeout: 30_000 });
 
-    const started = await call<{ message: string }>(fixture, request, {
-      method: 'memory-action',
-      action: { kind: 'dream-now' },
-    });
-    expect(started.message).toBe('开始整理');
-    await expect
-      .poll(
-        async () => {
-          const read = await call<{ dream: { runs: AnyJson[] } }>(fixture, request, {
-            method: 'memory-read',
-          });
-          return read.dream.runs.length > beforeRuns
-            ? String(read.dream.runs[0]?.outcome)
-            : 'running';
-        },
-        { timeout: 90_000 },
-      )
-      .toBe('done');
+    // 第一次：模型还在，真跑完；记忆页收到 memory/changed 后重读，第一行是这次。
+    await page.locator('[data-action="dream-now"]').click();
+    await expect(runs).toHaveCount(3, { timeout: 90_000 });
+    await expect(runs.first()).toContainText('整理完了');
+    await expect(runs.first()).toContainText(DREAM_MODEL);
     const done = await call<{ dream: { runs: AnyJson[] } }>(fixture, request, {
       method: 'memory-read',
     });
@@ -359,24 +383,16 @@ test('后台指定做梦模型被移除：走同一可用列表、失败卡写�
     expect(modelRequests(afterDone, DREAM_MODEL)).toHaveLength(1);
     expect(modelRequests(afterDone, 'deepseek-flash')).toHaveLength(0);
 
+    // 第二次：只删模型行，连接还在；做梦照实失败，页面红条写原因。
     await updateConnection(fixture, request, 'dream-conn', 'MiniMax-M4', [{ id: 'MiniMax-M4' }]);
-    const again = await call<{ message: string }>(fixture, request, {
-      method: 'memory-action',
-      action: { kind: 'dream-now' },
-    });
-    expect(again.message).toBe('开始整理');
-    await expect
-      .poll(
-        async () => {
-          const read = await call<{ dream: { runs: AnyJson[] } }>(fixture, request, {
-            method: 'memory-read',
-          });
-          const run = read.dream.runs.find((item) => item.model === DREAM_MODEL && item.outcome !== 'running');
-          return run ? String(run.error) : 'running';
-        },
-        { timeout: 90_000 },
-      )
-      .toContain('不在连接 dream-conn 的可用列表里');
+    await expect(page.locator('[data-action="dream-now"]')).toBeVisible({ timeout: 60_000 });
+    await page.locator('[data-action="dream-now"]').click();
+    await expect(runs).toHaveCount(4, { timeout: 90_000 });
+    await expect(runs.first()).toContainText('没跑成');
+    await expect(runs.first().locator('[data-kind="dream-run-error"]')).toContainText(
+      '不在连接 dream-conn 的可用列表里',
+      { timeout: 30_000 },
+    );
     const failed = await call<{ dream: { runs: AnyJson[] } }>(fixture, request, {
       method: 'memory-read',
     });
