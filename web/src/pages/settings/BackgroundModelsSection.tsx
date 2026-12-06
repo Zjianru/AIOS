@@ -194,6 +194,7 @@ export function BackgroundModelsSection({ view, onChanged }: {
   view: ModelSettingsView;
   onChanged: () => void;
 }) {
+  const beginBackgroundWrite = useModelSettingsStore((state) => state.beginBackgroundWrite);
   const applyBackgroundReceipt = useModelSettingsStore((state) => state.applyBackgroundReceipt);
   const [memory, setMemory] = useState<MemoryReadResponse | null>(null);
   const [busy, setBusy] = useState<Use | null>(null);
@@ -217,12 +218,14 @@ export function BackgroundModelsSection({ view, onChanged }: {
     latest?.outcome === 'failed' && latest.error ? latest : undefined;
 
   const choose = async (use: Use, input: BackgroundChoiceInput, say: string) => {
+    const start = beginBackgroundWrite(use);
     setBusy(use);
     try {
       const request: BackgroundModelsUpdateRequest = { [use]: input };
       // 回执就是写后的后台读面。先并进共享事实，再在 finally 放开控件；
       // 只发起重读而不等它应用就放开，下一次改档会拿旧 picked 把整笔模型+档写回去。
-      applyBackgroundReceipt(use, await backgroundModelsUpdate(request));
+      // 回执晚到时，共享事实按写开始时的值判新旧，不拿旧回执盖别人已经写下的新值。
+      applyBackgroundReceipt(start, await backgroundModelsUpdate(request));
       toast(say, { description: use === 'compaction' ? '下一次压缩就用上' : '下一次做梦就用上' });
       onChanged();
       void loadMemory();
