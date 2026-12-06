@@ -24,6 +24,14 @@ async fn post(url: &str) -> reqwest::Response {
         .expect("连接回放服务")
 }
 
+async fn get(url: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(url)
+        .send()
+        .await
+        .expect("连接回放服务")
+}
+
 #[tokio::test]
 async fn replays_calls_in_order_then_reports_exhaustion() {
     let script = ReplayScript {
@@ -58,6 +66,28 @@ async fn replays_calls_in_order_then_reports_exhaustion() {
     assert_eq!(third.status(), 500, "脚本用完要回 500");
     let body = third.text().await.expect("读用完说明");
     assert!(body.contains("回放脚本已用完"), "缺说明：{body}");
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn quota_queries_do_not_consume_script_calls() {
+    let script = ReplayScript {
+        calls: vec![ReplayCall::Stream(vec![chunk("唯一一段")])],
+        pace_ms: None,
+        routes: Vec::new(),
+    };
+    let server = start_replay_server(script).await.expect("起回放服务");
+    // 设置页行头会自动查 DeepSeek 余额 / MiniMax 套餐余量；这类 GET 不是模型调用。
+    for path in ["/user/balance", "/v1/token_plan/remains"] {
+        let response = get(&format!("{}{path}", server.url())).await;
+        assert_eq!(response.status(), 404, "{path} 要回查不到");
+    }
+    let response = post(&format!("{}/v1/messages", server.url())).await;
+    assert_eq!(response.status(), 200, "额度查询吃掉了模型脚本");
+    assert!(
+        response.text().await.expect("读回放").contains("唯一一段"),
+        "模型请求要拿到脚本第一段"
+    );
     server.shutdown();
 }
 

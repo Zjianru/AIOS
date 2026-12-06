@@ -140,6 +140,13 @@ async fn handle(mut stream: TcpStream, shared: Arc<Mutex<Shared>>) -> std::io::R
         .into_bytes();
         return write_response(&mut stream, 200, "application/json", body).await;
     }
+    // 行头额度查询（DeepSeek /user/balance、MiniMax /v1/token_plan/remains）也从这里走。
+    // 回放脚本只对应模型调用；额度查询一律回「查不到」，不消耗脚本，否则设置页
+    // 一打开就把脚本吃掉，后面的测试请求/下一轮没有调用可用。
+    if path.contains("/user/balance") || path.contains("/v1/token_plan/remains") {
+        let body = br#"{"error":{"message":"fixture has no quota"}}"#.to_vec();
+        return write_response(&mut stream, 404, "application/json", body).await;
+    }
     // T010.2：测试夹具要断言下一轮用的模型；控制端点回最近一次请求的 model。
     // T012.9：测试夹具要断言下一轮请求的思考档；控制端点回最近一次请求的完整 body。
     if path.contains("__replay/hold-thin") {
