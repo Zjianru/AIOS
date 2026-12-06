@@ -160,12 +160,21 @@ async function doubleEsc(page: Page): Promise<void> {
 /** D190：同一页宽/窄两档的实际排版；任务页自身不横向溢出。 */
 async function d190(page: Page, name: string) {
   const pane = taskPane(page);
+  const dir = process.env.AIOS_D190_EVIDENCE;
   await expect(pane).toBeVisible();
   expect(await pane.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
+  const shot = async (suffix: string) => {
+    if (dir) {
+      await mkdir(dir, { recursive: true });
+      await pane.screenshot({ path: path.join(dir, name + '-' + suffix + '.png') });
+      return;
+    }
+    await pane.screenshot({ path: test.info().outputPath(name + '-' + suffix + '.png') });
+  };
   await page.setViewportSize({ width: 1440, height: 900 });
-  await pane.screenshot({ path: test.info().outputPath(name + '-1440.png') });
+  await shot('1440');
   await page.setViewportSize({ width: 640, height: 900 });
-  await pane.screenshot({ path: test.info().outputPath(name + '-640.png') });
+  await shot('640');
   expect(await pane.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(0);
 }
 
