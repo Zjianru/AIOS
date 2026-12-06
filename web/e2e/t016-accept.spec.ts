@@ -149,9 +149,9 @@ test('获取模型列表跟厂商顺序，不按版本重排', async ({ page, re
   }
 });
 
-/// 验收发现 3：余额/套餐余量不再折叠；打开编辑器自动查一次，手动刷新立即查并转圈，
-/// 同一连接在缓存/最小间隔内再打开不重复打厂商接口。
-test('套餐余量常显：打开自动查一次，刷新立即查并转圈', async ({ page, request }) => {
+/// 验收发现 3：余额/套餐余量常显在未展开的连接行；打开设置页自动查一次，
+/// 手动刷新立即查并转圈，展开编辑不重复显示、不重复查。
+test('套餐余量常显在行头：打开自动查一次，刷新立即查并转圈', async ({ page, request }) => {
   const fixture = await startKernelFixture();
   const vendor = await startVendor({ balanceDelayMs: 600 });
   try {
@@ -166,28 +166,29 @@ test('套餐余量常显：打开自动查一次，刷新立即查并转圈', as
     await page.goto(urlOf(fixture));
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await expect(page.locator('[data-settings="model"]')).toBeVisible({ timeout: 20_000 });
-    await page.getByRole('button', { name: '编辑', exact: true }).first().click();
-    const editor = page.locator('[data-settings="editor"]');
-    await expect(editor).toBeVisible();
+    const row = page.locator('[data-connection="deepseek"]');
 
-    // 不点折叠、不点查询：一打开编辑器就自动查，查询中可见转圈。
-    const quota = editor.locator('[data-settings="quota"]');
-    await expect(quota).toBeVisible();
-    await expect(quota.locator('[data-settings="quota-spinner"]')).toBeVisible();
-    await expect(quota).toContainText('CNY 110.00', { timeout: 10_000 });
+    // 不点编辑、不点查询：行头自动查，查询中可见转圈，随后显示正式值。
+    await expect(row.locator('[data-settings="quota-spinner"]')).toBeVisible();
+    await expect(row.locator('[data-settings="quota-balance"]')).toContainText('CNY 110.00', {
+      timeout: 10_000,
+    });
     expect(vendor.balanceRequests()).toBe(1);
 
     // 手动刷新：立即查（不等缓存），同样转圈。
-    await quota.getByRole('button', { name: '刷新' }).click();
-    await expect(quota.locator('[data-settings="quota-spinner"]')).toBeVisible();
+    await row.getByRole('button', { name: '刷新', exact: true }).click();
+    await expect(row.locator('[data-settings="quota-spinner"]')).toBeVisible();
     await expect.poll(() => vendor.balanceRequests(), { timeout: 10_000 }).toBe(2);
-    await expect(quota).toContainText('CNY 110.00', { timeout: 10_000 });
+    await expect(row.locator('[data-settings="quota-balance"]')).toContainText('CNY 110.00', {
+      timeout: 10_000,
+    });
 
-    // 收起再打开：缓存/最小间隔内不重复查。
-    await page.getByRole('button', { name: '收起', exact: true }).click();
-    await page.getByRole('button', { name: '编辑', exact: true }).first().click();
+    // 展开编辑：编辑区不再有第二份 quota，也不再多查。
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
+    const editor = page.locator('[data-settings="editor"]');
     await expect(editor).toBeVisible();
-    await expect(editor.locator('[data-settings="quota"]')).toContainText('CNY 110.00');
+    await expect(editor.locator('[data-settings="quota"]')).toHaveCount(0);
+    await expect(row.locator('[data-settings="quota-balance"]')).toContainText('CNY 110.00');
     await page.waitForTimeout(400);
     expect(vendor.balanceRequests()).toBe(2);
   } finally {

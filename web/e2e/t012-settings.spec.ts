@@ -23,9 +23,12 @@ test('设置页从目录加 MiniMax 连接并保存', async ({ page }) => {
     await add.locator('input:not([type="password"])').first().fill(fixture.fakeEndpoint);
     await add.getByRole('button', { name: '保存', exact: true }).click();
     await expect(page.getByText('MiniMax（国内站）').first()).toBeVisible({ timeout: 20_000 });
+    const row = page.locator('[data-connection="minimax-cn"]');
+    // 余额/余量常显在未展开的行头：假端点查不到就照实写「查不到」，不报错。
+    await expect(row).toContainText('查不到', { timeout: 20_000 });
     // 没勾模型就是跟着厂商走：保存时已拉到 2 个未下线的 MiniMax 模型，小标签照厂商顺序列。
     // 页面本地兜底表不能出现厂商已不列的旧 MiniMax-M2.1-highspeed / M2.x。
-    await page.getByRole('button', { name: '编辑', exact: true }).last().click();
+    await row.getByRole('button', { name: '编辑', exact: true }).click();
     await page.locator('[data-settings="editor"]').getByText('自定义设置').click();
     await expect(page.locator('[data-settings="editor"]')).toContainText('跟着厂商的列表走', {
       timeout: 20_000,
@@ -35,9 +38,6 @@ test('设置页从目录加 MiniMax 连接并保存', async ({ page }) => {
     await expect(vendorModels.first()).toContainText('MiniMax-M3.1-Flash');
     await expect(vendorModels.nth(1)).toContainText('MiniMax-M3');
     await expect(vendorModels.filter({ hasText: 'MiniMax-M2.1-highspeed' })).toHaveCount(0);
-    // 余额/余量常显：打开编辑器自动查（假端点查不到，给「查不到」提示，不报错）。
-    await expect(page.locator('[data-settings="quota"]')).toBeVisible();
-    await expect(page.locator('[data-settings="quota"]')).toContainText('查不到', { timeout: 20_000 });
   } finally {
     await fixture.close();
   }

@@ -57,11 +57,6 @@ import type { CardEnvelope } from '@/lib/cardEnvelope';
 
 /* ───────────────────────── 小部件 ───────────────────────── */
 
-/** 余量结果的时间，只到分钟。 */
-function formatQuotaTime(at: number): string {
-  return new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-}
-
 const inputClass =
   'w-full rounded-btn border border-line-2 bg-content px-2.5 py-1.5 text-3 text-ink outline-none placeholder:text-ink-3 focus:border-ink-3 aria-invalid:border-[var(--fail)]';
 
@@ -580,10 +575,6 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
   const [drafts, setDrafts] = useState<Record<string, DraftValues>>({});
   const [sheet, setSheet] = useState<{ focus?: string; nonce: number } | null>(null);
   const [saveProblem, setSaveProblem] = useState<string | null>(null);
-  const [quota, setQuota] = useState<ConnectionQuotaResponse | null>(() => cachedQuota(conn.id)?.quota ?? null);
-  const [quotaAt, setQuotaAt] = useState<number | null>(() => cachedQuota(conn.id)?.at ?? null);
-  const [quotaError, setQuotaError] = useState<string | null>(null);
-  const [askingQuota, setAskingQuota] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirm, setConfirm] = useState<'revoke' | 'remove' | null>(null);
   const catalog = view.catalog.find((item) => item.id === conn.id);
@@ -609,26 +600,6 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
     };
   });
   const currentResolved = (view.resolvedModels ?? []).filter((entry) => entry.connection === conn.id);
-
-  const askQuota = useCallback(async (force = false) => {
-    setAskingQuota(true);
-    setQuotaError(null);
-    try {
-      setQuota(await loadQuota(conn.id, { force }));
-      setQuotaAt(cachedQuota(conn.id)?.at ?? Date.now());
-    } catch (error) {
-      setQuotaError((error as Error).message);
-    } finally {
-      setAskingQuota(false);
-    }
-  }, [conn.id]);
-
-  // 打开编辑器自动查一次；缓存/最小间隔内再打开直接用上次结果，不重复打厂商接口。
-  // 没保存密钥时查不了，别自动打出一个失败提示。
-  useEffect(() => {
-    if (!conn.key.saved) return;
-    void askQuota(false);
-  }, [askQuota, conn.key.saved]);
 
   const pendingModels = Object.entries(drafts).filter(([modelId, draft]) => {
     const base = initial.resolved.get(modelId);
@@ -799,61 +770,6 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onMask }: 
         conversation={conversation}
         cacheInvalidation={view.cacheInvalidation ?? null}
       />
-      <div className="mt-4 border-t border-line pt-3" data-settings="quota">
-        <div className="flex items-center gap-2">
-          <span className="text-2 text-ink-2">余额与套餐余量</span>
-          <Btn kind="quiet" data-settings="quota-refresh" disabled={askingQuota} onClick={() => void askQuota(true)}>
-            {askingQuota ? (
-              <>
-                <Loader2 data-settings="quota-spinner" className="size-3.5 animate-spin" aria-hidden />
-                正在查询…
-              </>
-            ) : (
-              '刷新'
-            )}
-          </Btn>
-          {quotaAt && !askingQuota ? (
-            <span className="ml-auto text-1 text-ink-3">更新于 {formatQuotaTime(quotaAt)}</span>
-          ) : null}
-        </div>
-        {quotaError ? (
-          <div className="mt-2 text-2 text-fail" data-settings="quota-error">
-            查询失败：{quotaError}
-            <button
-              type="button"
-              className="ml-2 underline hover:text-ink"
-              onClick={() => void askQuota(true)}
-            >
-              重试
-            </button>
-          </div>
-        ) : quota ? (
-          <div className="mt-2 space-y-0.5 text-2 text-ink-2" data-settings="quota-value">
-            {quota.balance ? (
-              <div>
-                余额：
-                <span className="brand-type">
-                  {quota.balance.currency} {quota.balance.amount.toFixed(2)}
-                </span>
-              </div>
-            ) : null}
-            {quota.plan ? (
-              <div>
-                套餐余量：5 小时窗口{' '}
-                <span className="brand-type">{quota.plan.intervalRemainingPercent ?? '—'}%</span> · 每周{' '}
-                <span className="brand-type">{quota.plan.weeklyRemainingPercent ?? '—'}%</span>
-              </div>
-            ) : null}
-            {!quota.balance && !quota.plan ? (
-              <div className="text-ink-3">这个连接查不到余额/余量（只有 DeepSeek 与 MiniMax 官方地址支持）。</div>
-            ) : null}
-          </div>
-        ) : !conn.key.saved ? (
-          <div className="mt-2 text-2 text-ink-3">保存密钥后自动查询余额/余量。</div>
-        ) : (
-          <div className="mt-2 text-2 text-ink-3">正在查询…</div>
-        )}
-      </div>
       {saveProblem ? (
         <div className="mt-3 rounded-btn border border-fail/40 bg-fail-soft/40 px-3 py-2 text-2 leading-5 text-[var(--fail)]" data-settings="save-conflict">
           {saveProblem}
@@ -1585,6 +1501,162 @@ function MaskDialog({ pattern, busy, onCancel, onConfirm }: {
   );
 }
 
+/** 行头这一行只读正式 quota；展开编辑不另存一份、也不另查一次。 */
+function useConnectionQuota(conn: ConnectionView) {
+  const [quota, setQuota] = useState<ConnectionQuotaResponse | null>(
+    () => cachedQuota(conn.id)?.quota ?? null,
+  );
+  const [error, setError] = useState<string | null>(null);
+  const [asking, setAsking] = useState(false);
+  const saved = conn.key.saved;
+
+  const ask = useCallback(async (force: boolean) => {
+    if (!saved) return;
+    setAsking(true);
+    setError(null);
+    try {
+      setQuota(await loadQuota(conn.id, { force }));
+    } catch (next) {
+      setError((next as Error).message);
+    } finally {
+      setAsking(false);
+    }
+  }, [conn.id, saved]);
+
+  useEffect(() => {
+    if (!saved) {
+      setQuota(null);
+      setError(null);
+      return;
+    }
+    void ask(false);
+  }, [ask, saved]);
+
+  return { quota, error, asking, ask };
+}
+
+/** 行头的余额/套餐余量：只显示正式回包有的字段，没有的字段不补值。 */
+function QuotaLine({ quota, error, asking }: {
+  quota: ConnectionQuotaResponse | null;
+  error: string | null;
+  asking: boolean;
+}) {
+  if (error) {
+    return <span className="text-fail" data-settings="quota-error"> · 查询失败：{error}</span>;
+  }
+  if (!quota) {
+    return asking ? <span data-settings="quota-asking"> · 正在查询余额/余量…</span> : null;
+  }
+  const at = formatLocalDateTime(quota.checkedAt);
+  const balance = quota.balance;
+  const plan = quota.plan;
+  const hasPlan = plan?.intervalRemainingPercent != null || plan?.weeklyRemainingPercent != null;
+  if (!balance && !hasPlan) {
+    return (
+      <span data-settings="quota-unknown" title="这个连接查不到余额/余量（只有 DeepSeek 与 MiniMax 官方地址支持）。">
+        {' · 这个连接查不到余额/余量（只有 DeepSeek 与 MiniMax 官方地址支持）。'}
+      </span>
+    );
+  }
+  return (
+    <>
+      {balance ? (
+        <span title={'余额，' + at + ' 查的'} data-settings="quota-balance">
+          {' · 余额 '}
+          <span className="brand-type text-ink-2">
+            {balance.currency} {balance.amount.toFixed(2)}
+          </span>
+        </span>
+      ) : null}
+      {plan?.intervalRemainingPercent != null ? (
+        <span
+          title={'5 小时窗口剩 ' + String(plan.intervalRemainingPercent) + '%，' + at + ' 查的'}
+          data-settings="quota-plan-interval"
+        >
+          {' · 5 小时剩 '}
+          <span className={cn('brand-type', plan.intervalRemainingPercent < 20 ? 'text-wait' : 'text-ink-2')}>
+            {plan.intervalRemainingPercent}%
+          </span>
+        </span>
+      ) : null}
+      {plan?.weeklyRemainingPercent != null ? (
+        <span
+          title={'本周剩 ' + String(plan.weeklyRemainingPercent) + '%，' + at + ' 查的'}
+          data-settings="quota-plan-weekly"
+        >
+          {' · 本周剩 '}
+          <span className={cn('brand-type', plan.weeklyRemainingPercent < 20 ? 'text-wait' : 'text-ink-2')}>
+            {plan.weeklyRemainingPercent}%
+          </span>
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+/** 一行连接：余额/套餐余量在行头；点开编辑只改连接，不再开第二份 quota 查询。 */
+function ConnectionRow({ conn, divided, open, broken, view, conversation, onToggle, onDone, onView, onMask }: {
+  conn: ConnectionView;
+  divided: boolean;
+  open: boolean;
+  broken: boolean;
+  view: ModelSettingsView;
+  conversation: { connection: string; model: string; used: number } | null;
+  onToggle: () => void;
+  onDone: () => void;
+  onView: (view: ModelSettingsView) => void;
+  onMask: (pattern: string) => void;
+}) {
+  const card = cardOf(conn, broken);
+  const { quota, error, asking, ask } = useConnectionQuota(conn);
+  return (
+    <div className={cn(divided && 'border-t border-line')} data-connection={conn.id}>
+      <div className="flex items-center gap-3 px-4 py-3">
+        {card ? <StatusDot card={card} /> : null}
+        <div className="min-w-0">
+          <div className="text-3 text-ink">{conn.name}</div>
+          <div className="mt-0.5 text-1 text-ink-3" data-card-state={card?.state}>
+            {keyStatus(card).text}
+            {conn.key.saved ? <QuotaLine quota={quota} error={error} asking={asking} /> : null}
+          </div>
+        </div>
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {conn.key.saved ? (
+            <Btn
+              kind="quiet"
+              data-settings="quota-refresh"
+              disabled={asking}
+              title="重新查询余额与套餐余量"
+              onClick={() => void ask(true)}
+            >
+              {asking ? (
+                <>
+                  <Loader2 data-settings="quota-spinner" className="size-3.5 animate-spin" aria-hidden />
+                  正在查询…
+                </>
+              ) : (
+                '刷新'
+              )}
+            </Btn>
+          ) : null}
+          <Btn kind="plain" onClick={onToggle}>{open ? '收起' : '编辑'}</Btn>
+        </div>
+      </div>
+      {open ? (
+        <ConnectionEditor
+          key={conn.id}
+          conn={conn}
+          view={view}
+          conversation={conversation}
+          onDone={onDone}
+          onView={onView}
+          onMask={onMask}
+        />
+      ) : null}
+    </div>
+  );
+}
+
 /* ───────────────────────── 整组 ───────────────────────── */
 
 export function ModelSettings() {
@@ -1666,38 +1738,21 @@ export function ModelSettings() {
             <p className="text-2 text-ink-3">还没有接任何模型。接上一个，Kind 才能开始做事。</p>
           ) : (
             <div className="rounded-card border border-line">
-              {rows.map((conn, index) => {
-                const card = cardOf(conn, broken);
-                return (
-                <div key={conn.id} className={cn(index > 0 && 'border-t border-line')} data-connection={conn.id}>
-                  <div className="flex items-center gap-3 px-4 py-3">
-                    {card ? <StatusDot card={card} /> : null}
-                    <div className="min-w-0">
-                      <div className="text-3 text-ink">{conn.name}</div>
-                      <div className="mt-0.5 truncate text-1 text-ink-3" data-card-state={card?.state}>
-                        {keyStatus(card).text}
-                      </div>
-                    </div>
-                    <div className="ml-auto flex shrink-0 items-center gap-1">
-                      <Btn kind="plain" onClick={() => setOpen(open === conn.id ? null : conn.id)}>
-                        {open === conn.id ? '收起' : '编辑'}
-                      </Btn>
-                    </div>
-                  </div>
-                  {open === conn.id ? (
-                    <ConnectionEditor
-                      key={conn.id}
-                      conn={conn}
-                      view={view}
-                      conversation={conversation}
-                      onDone={() => setOpen(null)}
-                      onView={replaceView}
-                      onMask={(pattern) => setMasking(pattern)}
-                    />
-                  ) : null}
-                </div>
-                );
-              })}
+              {rows.map((conn, index) => (
+                <ConnectionRow
+                  key={conn.id}
+                  conn={conn}
+                  divided={index > 0}
+                  open={open === conn.id}
+                  broken={broken}
+                  view={view}
+                  conversation={conversation}
+                  onToggle={() => setOpen(open === conn.id ? null : conn.id)}
+                  onDone={() => setOpen(null)}
+                  onView={replaceView}
+                  onMask={(pattern) => setMasking(pattern)}
+                />
+              ))}
             </div>
           )}
 
