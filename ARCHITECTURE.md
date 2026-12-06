@@ -102,7 +102,7 @@ AIOS 是本地 agent 内核：会话日志是唯一事实来源，loop 只做驱
 - **日志只追加**：SessionStore::append 是唯一追加入口；每批先写后 fsync，失败回滚到写前长度；open_read_only 不改文件；尾行不完整只从读视图丢弃。
 - **单写者**：create/写 open 在会话锁文件上取非阻塞排他锁；第二个写者立刻得到 AlreadyOwned；只读打开不取锁；锁随句柄/进程释放。
 - **每次模型请求从日志派生**：不保留独立消息副本；system/tools/已发消息前缀逐字稳定，供前缀缓存命中。
-- **思考档是模型自己的**：档来自模型目录（models.dev 缓存/快照 + 厂商列表）；要的档与模型档不同时按最近档发（actual≠wanted 时日志两个都记）；压缩摘要用模型的 DefaultEffort。
+- **思考档是模型自己的**：档来自模型目录（models.dev 缓存/快照 + 厂商列表）；要的档与模型档不同时按最近档发（actual≠wanted 时日志两个都记）；压缩摘要默认跟着这段对话当前的模型和档（和对话共用缓存）；后台另设模型/档时按设置（D218、D219）。
 - **会话模型选择**：选择写 session/model（连接/模型/想要的档）是 durable 事实；只从下一轮生效（begin_turn 冻结 model/effort），正在跑的轮不换；重开会话从日志恢复；新会话用 settings.json 的上次选择；跨连接切换在空闲时重建根 agent（运行中只记录选择，不打断本轮）。
 - **学到的连接事实**：适配器在内存里按「连接 × 模型」学关不掉思考/必须思考（400 后本轮立即按最低非关档重发一次，同进程后续请求直接最低档）；按「连接」学通过的鉴权头（两个头一起被拒后各试一次，x-api-key 先、Authorization 后，学到的单头写回连接的 auth_header，之后只发它）。重启后再学一次；学到的状态不落日志。
 - **消息身份稳定**：消息 id 在创建时生成，写入日志、续接读回、派生后保持不变。
@@ -119,7 +119,7 @@ AIOS 是本地 agent 内核：会话日志是唯一事实来源，loop 只做驱
 - **取消与续接**：取消保留可见 text/reasoning 前缀为 interrupted；resume 先修复未收尾的 turn/tool 结果再接受输入。
 - **唤醒不丢**：轮次收尾检查与 settle 之间只有一个显式让出点；Running 时 wake 置 latch，输入不会滞留。
 - **服务对外只有三类值**：Call/Response 是调用面，ServiceEvent 是事件面；seq/type/data 直接来自日志事实，不另造序号；events 按轮对齐预算。
-- **根会话不可用时服务照常起**：ready 帧带 protocolVersion（当前 15；屏蔽的模型用 disabled-models-set/check 与 masked 失败原因表达，只增字段/值）、根状态（ok/unavailable kind+path+line+message）和 context（used/window，页面不推算）。
+- **根会话不可用时服务照常起**：ready 帧带 protocolVersion（当前 71；屏蔽的模型用 disabled-models-set/check 与 masked 失败原因表达，只增字段/值）、根状态（ok/unavailable kind+path+line+message）和 context（used/window，页面不推算）。
 - **Web 是薄适配器 + 信任栅栏**：启动令牌只在 / 与 /connect 换签名 cookie；
   - cookie 绑 hostname+port、HttpOnly/SameSite=Strict/过期；
   - /api、/ws 只认 cookie，Host/Origin 不对 403、未认证 401；
