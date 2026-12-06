@@ -2,6 +2,8 @@
 
 use super::*;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// 假模型按请求体路由：工具表里有 task_accept 的是 Kind，有 task_report 的是 ThinAgent。
 #[derive(Clone)]
 pub(super) struct Router {
@@ -612,6 +614,59 @@ pub(super) async fn open_host_with(
     configure(&mut options);
     let host = RootHost::open(options, DEFAULT_CONTEXT_WINDOW).await;
     host
+}
+
+/// 本机 APFS 允许的最大文件尺寸（2^55-1；2^55 起 ftruncate 就报 EFBIG）。把会话日志
+/// 撑到这里，下一次 O_APPEND 写就是真 EFBIG；store 自己的回滚（set_len(prior)）把长度
+/// 缩回去。注入方式和可行性的测量见这个任务的 evidence/precheck-*.md。
+const MAX_LOG_BYTES: u64 = (1 << 55) - 1;
+
+/// 会话日志写失败注入点：这个事件落盘之后，下一次真实写失败。
+#[derive(Clone, Copy)]
+pub(super) enum LogFailAfter {
+    /// 摘要落盘之后：替换写失败（收尾补记一条带 error 的 end）。
+    Summary,
+    /// 替换（checkpoint）落盘之后：end 写失败（这条事务没有 end）。
+    Replace,
+}
+
+/// 真装配里的写失败注入：产品已有的「追加之后」钩子（RootSessionOptions.append_hook_factory
+/// → AgentOpenOptions.append_hook_factory），在目标事件落盘后把这条会话日志撑到文件系统
+/// 上限。一次性；不改产品、不假 LoopAccess、不手造 events。
+pub(super) fn fail_append_after(
+    target: LogFailAfter,
+    data_dir: &Path,
+) -> session::AppendHookFactory {
+    let data_dir = data_dir.to_path_buf();
+    Arc::new(move |id: &session::SessionId| {
+        let path = data_dir.join("sessions").join(format!("{id}.jsonl"));
+        let fired = Arc::new(AtomicBool::new(false));
+        Arc::new(move |events: &[session::Event]| {
+            if fired.load(Ordering::SeqCst) {
+                return;
+            }
+            let hit = events.iter().any(|event| match target {
+                LogFailAfter::Summary => {
+                    matches!(&event.kind, session::EventKind::CompactionSummary { .. })
+                }
+                LogFailAfter::Replace => {
+                    matches!(&event.kind, session::EventKind::UserMessage { .. })
+                        && matches!(&event.surface_op, Some(session::SurfaceOp::Replace { .. }))
+                }
+            });
+            if !hit {
+                return;
+            }
+            fired.store(true, Ordering::SeqCst);
+            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "注入故意不处理 set_len 失败：真失败时测试在断言处红，不会静默"
+                )]
+                let _ = file.set_len(MAX_LOG_BYTES);
+            }
+        })
+    })
 }
 
 pub(super) fn send(_host: &RootHost, request_id: &str, text: &str) -> SendRequest {

@@ -616,8 +616,14 @@ pub enum AgentEvent {
         trigger: CompactionTrigger,
     },
     /// 一次压缩结束；error 为 Some 表示失败。
+    ///
+    /// `start_seq`/`end_seq` 是这次事务固定的起始与终止界限：end 落盘时就是 end 的 seq，
+    /// end 写失败时是失败前最后一条已落盘事件。消费侧只按这份固定事实读本次已落盘的用量，
+    /// 不要求持久 end 存在（写者发事件时还握着会话，这个界限之后不会再有本次事务的事件）。
     CompactionEnded {
         compaction_id: String,
+        start_seq: u64,
+        end_seq: u64,
         error: Option<String>,
     },
     /// 一个后台任务完成（发；完成通知另外以下一步输入送达）。

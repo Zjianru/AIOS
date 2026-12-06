@@ -352,14 +352,6 @@ async fn a_retained_host_rewinds_files_through_the_task_id() {
 
 const SUMMARY_MARKER: &str = "acting as a compaction engine for this AI coding assistant";
 
-/// 摘要回包：成功但厂商完全没报用量（失败/空用量不算这一笔）。
-fn summary_without_usage(text: &str) -> String {
-    let text = serde_json::json!(text).to_string();
-    format!(
-        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_sum\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-flash\",\"content\":[]}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{text}}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
-    )
-}
-
 /// 结束任务的正式总结：用量落盘后按这次事务自己的区间叫醒任务头一次，同一日志读得回。
 #[tokio::test]
 async fn finished_task_summary_with_usage_notifies_the_task_head_once() {
@@ -416,7 +408,9 @@ async fn finished_task_summary_without_usage_does_not_notify() {
 
     fixture
         .router
-        .push_thin(summary_without_usage("## 无量总结\n- 这一句之后压好了"));
+        .push_thin(crate::common::text_sse_without_usage(
+            "## 无量总结\n- 这一句之后压好了",
+        ));
     rewind_task(
         &fixture,
         task.id.as_str(),
@@ -435,6 +429,87 @@ async fn finished_task_summary_without_usage_does_not_notify() {
         )),
         "总结确实落盘了，只是没有用量"
     );
+}
+
+/// end 写失败（这条事务没有 end）：原错误照回，已落盘的用量读得回，正式通知一次、不双发。
+/// 临时宿主没有监视循环，走的是和运行中同一条「本次固定区间」读法。
+#[tokio::test]
+async fn a_finished_task_summary_that_fails_to_end_keeps_the_error_usage_and_notifies_once() {
+    let fixture = Fixture::with_log_failure(LogFailAfter::Replace).await;
+    let task = finished_task_with_lines(&fixture, &["这一句之后全部总结"]).await;
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "这一句之后全部总结");
+    let mut changed = fixture
+        .host
+        .subscribe_task_changed()
+        .expect("task-changed 通道");
+
+    fixture
+        .router
+        .push_thin(crate::common::text_sse("## 起点总结\n- end 会失败"));
+    let error = rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    )
+    .await
+    .expect_err("end 写失败要按原错误报回");
+    assert!(
+        error.to_string().contains("File too large"),
+        "原错误照回：{error}"
+    );
+    assert_eq!(
+        changed.try_recv().expect("已报用量要叫醒任务头"),
+        task.id.as_str()
+    );
+    assert!(changed.try_recv().is_err(), "同一笔用量只叫醒一次，不双发");
+
+    let after = task_session_events(&fixture, &task);
+    let id = after
+        .iter()
+        .find_map(|event| match &event.kind {
+            session::EventKind::CompactionSummary {
+                compaction_id,
+                usage: Some(usage),
+                ..
+            } if !usage.is_empty() => Some(compaction_id.clone()),
+            _ => None,
+        })
+        .expect("这次摘要的用量在同一会话日志里读得回");
+    assert!(
+        !after.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::CompactionEnd { compaction_id: end, .. } if *end == id
+        )),
+        "end 写失败：这条事务没有 end"
+    );
+}
+
+/// 同一条 end 写失败、但没有用量：价格没有新事实，不通知。
+#[tokio::test]
+async fn a_finished_task_summary_that_fails_to_end_without_usage_does_not_notify() {
+    let fixture = Fixture::with_log_failure(LogFailAfter::Replace).await;
+    let task = finished_task_with_lines(&fixture, &["这一句之后全部总结"]).await;
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "这一句之后全部总结");
+    let mut changed = fixture
+        .host
+        .subscribe_task_changed()
+        .expect("task-changed 通道");
+
+    fixture
+        .router
+        .push_thin(crate::common::text_sse_without_usage("## 无量总结"));
+    rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    )
+    .await
+    .expect_err("end 写失败照回原错误");
+    assert!(changed.try_recv().is_err(), "没有用量不叫醒");
 }
 
 /// 同一句并发两发总结：一发成功写入、一发按正式校验被拒；只有写入的那一发按自己的

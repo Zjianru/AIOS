@@ -39,6 +39,7 @@ mod background_turn_tests;
 mod cancel_entry_tests;
 mod capabilities_tests;
 mod checks_tests;
+mod compaction_early_exit_tests;
 mod dialog_tests;
 mod misc_tests;
 mod model_choice_tests;
@@ -76,6 +77,27 @@ impl Fixture {
         let data = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let host = open_host(&server, data.path(), cwd.path()).await;
+        Self {
+            _server: server,
+            data,
+            cwd,
+            router,
+            host,
+        }
+    }
+
+    /// 会话日志写失败注入的 fixture：目标事件落盘之后，下一次真实写失败。
+    async fn with_log_failure(target: LogFailAfter) -> Self {
+        let server = MockServer::start().await;
+        let router = Router::new();
+        mount(&server, &router).await;
+        let data = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let hook = fail_append_after(target, data.path());
+        let host = open_host_with(&server, data.path(), cwd.path(), |options| {
+            options.append_hook_factory = Some(hook);
+        })
+        .await;
         Self {
             _server: server,
             data,
