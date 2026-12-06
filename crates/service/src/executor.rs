@@ -4686,6 +4686,8 @@ impl TaskRuntime {
             self.options.identity.as_deref(),
             &task.model.connection,
         ));
+        // 这个 Attempt 的请求记在任务冻结的连接上：摘要/失败用量都用同一个连接定价。
+        agent_config.model_connection = Some(task.model.connection.clone());
         agent_config.plugin_switches = Some(tools::plugins::switches_for(&self.data_dir));
         agent_config.tool_keys = crate::root::tool_key_source(&self.options);
         agent_config.write_scope = task.effective_write_scope();
@@ -4940,6 +4942,7 @@ impl TaskRuntime {
             self.options.identity.as_deref(),
             &gate.model.connection,
         ));
+        agent_config.model_connection = Some(gate.model.connection.clone());
         agent_config.extra_write_scope = None;
         agent_config.write_scope = None;
         agent_config.tool_keys = crate::root::tool_key_source(&self.options);
@@ -5216,8 +5219,8 @@ impl TaskRuntime {
         drop(self.changed.send(task_id.as_str().to_owned()));
     }
 
-    /// 压缩摘要已落盘时让头部重读：只认这次压缩、且带用量的摘要事件。
-    /// 摘要失败（没有用量事件）不动已显示的价格。
+    /// 压缩用量已落盘时让头部重读：这次压缩的摘要带用量，或摘要收到用量后失败时
+    /// 写的既有后台用量事实（在 compaction/start 之后）。没有用量的失败不动价格。
     fn notify_compaction_usage(
         &self,
         task_id: &TaskId,
@@ -5227,32 +5230,46 @@ impl TaskRuntime {
         let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
             return;
         };
-        let persisted = store.events().iter().any(|event| {
-            matches!(
-                &event.kind,
-                session::EventKind::CompactionSummary {
-                    compaction_id: id,
-                    usage: Some(_),
-                    ..
-                } if id == compaction_id
-            )
+        let start_seq = store.events().iter().find_map(|event| match &event.kind {
+            session::EventKind::CompactionStart {
+                compaction_id: id, ..
+            } if id == compaction_id => Some(event.seq),
+            _ => None,
+        });
+        let persisted = store.events().iter().any(|event| match &event.kind {
+            session::EventKind::CompactionSummary {
+                compaction_id: id,
+                usage: Some(_),
+                ..
+            } if id == compaction_id => true,
+            // 摘要失败但厂商已报用量：同一个压缩区间里的后台用量事件。
+            session::EventKind::BackgroundUsage { purpose, usage, .. } => {
+                purpose == "compaction"
+                    && !usage.is_empty()
+                    && start_seq.is_some_and(|start| event.seq > start)
+            }
+            _ => false,
         });
         if persisted {
             self.notify_usage_changed(task_id);
         }
     }
 
-    /// 临时宿主的总结没有监视循环：看日志里 since_seq 之后是否真多了一份带用量的摘要。
+    /// 临时宿主的总结没有监视循环：看日志里 since_seq 之后是否真多了带用量的摘要
+    /// （摘要成功），或收到用量后失败的既有后台用量事实。
     fn notify_usage_since(&self, task_id: &TaskId, conversation: &SessionId, since_seq: u64) {
         let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
             return;
         };
         let persisted = store.events().iter().any(|event| {
             event.seq > since_seq
-                && matches!(
-                    &event.kind,
-                    session::EventKind::CompactionSummary { usage: Some(_), .. }
-                )
+                && match &event.kind {
+                    session::EventKind::CompactionSummary { usage: Some(_), .. } => true,
+                    session::EventKind::BackgroundUsage { purpose, usage, .. } => {
+                        purpose == "compaction" && !usage.is_empty()
+                    }
+                    _ => false,
+                }
         });
         if persisted {
             self.notify_usage_changed(task_id);

@@ -21,7 +21,7 @@ impl VisionTools {
         let image = vision::ops::decode(&bytes).map_err(ToolFailure::plain)?;
         let (width, height) = image.dimensions();
         // bbox 是调用方已经知道位置时的本机标注路径；没说位置就必须有看图链。
-        let mut outcomes = Vec::new();
+        let mut spends = Vec::new();
         let bbox = if args.get("bbox").is_some() {
             Self::bbox_normalized(args)?
         } else {
@@ -37,21 +37,31 @@ impl VisionTools {
                 bytes: bytes.clone(),
                 prompt: Some(prompt),
             };
-            let outcome = self
-                .runtime
-                .describe_now(&ask)
-                .await
-                .map_err(Self::describe_failure)?;
-            let parsed = parse_bbox(&outcome.text).ok_or_else(|| {
-                ToolFailure::coded(
-                    "VISION_GROUND_INVALID",
-                    format!(
-                        "看图模型没有给出可用方框。原始输出：{}",
-                        truncate_chars(&outcome.text, 500)
+            let run = self.runtime.describe_now(&ask).await;
+            spends = run.spends;
+            let outcome = match run.outcome {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    return Self::failed_with_usage(
+                        &call.id,
+                        Self::describe_failure(failure),
+                        &spends,
+                    );
+                }
+            };
+            let Some(parsed) = parse_bbox(&outcome.text) else {
+                return Self::failed_with_usage(
+                    &call.id,
+                    ToolFailure::coded(
+                        "VISION_GROUND_INVALID",
+                        format!(
+                            "看图模型没有给出可用方框。原始输出：{}",
+                            truncate_chars(&outcome.text, 500)
+                        ),
                     ),
-                )
-            })?;
-            outcomes.push(outcome);
+                    &spends,
+                );
+            };
             parsed
         };
         let x = bbox[0] * i64::from(width) / 1000;
@@ -60,14 +70,30 @@ impl VisionTools {
         let h = bbox[3] * i64::from(height) / 1000;
         let annotated = vision::ops::annotate(&image, x, y, w, h);
         let crop = vision::ops::crop(&image, x, y, w, h);
-        let annotated_bytes = vision::ops::encode_png(&annotated).map_err(ToolFailure::plain)?;
-        let crop_bytes = vision::ops::encode_png(&crop).map_err(ToolFailure::plain)?;
-        let annotated = self.store_png("ground-annotated.png", &annotated_bytes)?;
-        let crop = self.store_png("ground-crop.png", &crop_bytes)?;
+        let annotated_bytes = match vision::ops::encode_png(&annotated) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Self::failed_with_usage(&call.id, ToolFailure::plain(error), &spends);
+            }
+        };
+        let crop_bytes = match vision::ops::encode_png(&crop) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Self::failed_with_usage(&call.id, ToolFailure::plain(error), &spends);
+            }
+        };
+        let annotated = match self.store_png("ground-annotated.png", &annotated_bytes) {
+            Ok(saved) => saved,
+            Err(failure) => return Self::failed_with_usage(&call.id, failure, &spends),
+        };
+        let crop = match self.store_png("ground-crop.png", &crop_bytes) {
+            Ok(saved) => saved,
+            Err(failure) => return Self::failed_with_usage(&call.id, failure, &spends),
+        };
         let meta = Self::image_meta(&[&annotated, &crop]);
         let mut meta = meta;
         meta["bbox"] = json!([x, y, w, h]);
-        Self::attach_vision_usage(&mut meta, &outcomes);
+        Self::attach_vision_usage(&mut meta, &spends);
         if let Ok(mut last) = self.last_images.lock() {
             *last = vec![annotated.id.clone(), crop.id.clone()];
         }
@@ -115,38 +141,53 @@ impl VisionTools {
             bytes,
             prompt: Some(prompt),
         };
-        let mut outcomes = Vec::new();
-        let first = self
+        let mut spends = Vec::new();
+        let first_run = self
             .runtime
             .describe_now(&ask(prompt.clone(), bytes.clone()))
-            .await
-            .map_err(Self::describe_failure)?;
-        outcomes.push(first);
-        let mut raw = outcomes[0].text.clone();
+            .await;
+        spends.extend(first_run.spends);
+        let first = match first_run.outcome {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                return Self::failed_with_usage(&call.id, Self::describe_failure(failure), &spends);
+            }
+        };
+        let mut raw = first.text.clone();
         let mut elements =
             extract_json(&raw).and_then(|parsed| normalize_detect(&parsed, width, height));
         if elements.is_none() {
             let retry_prompt = format!(
                 "{prompt}\nYour previous answer was invalid or did not satisfy the exact elements/label/box schema. Respond with ONLY the complete JSON object, no prose, no fences."
             );
-            let retry = self
-                .runtime
-                .describe_now(&ask(retry_prompt, bytes))
-                .await
-                .map_err(Self::describe_failure)?;
+            let retry_run = self.runtime.describe_now(&ask(retry_prompt, bytes)).await;
+            spends.extend(retry_run.spends);
+            let retry = match retry_run.outcome {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    return Self::failed_with_usage(
+                        &call.id,
+                        Self::describe_failure(failure),
+                        &spends,
+                    );
+                }
+            };
             raw = retry.text.clone();
-            outcomes.push(retry);
             elements =
                 extract_json(&raw).and_then(|parsed| normalize_detect(&parsed, width, height));
         }
         let Some(elements) = elements else {
-            return Err(ToolFailure::coded(
-                "VISION_DETECT_INVALID",
-                format!(
-                    "看图模型没有给出可用的元素清单。原始输出：{}",
-                    truncate_chars(&raw, 500)
+            return Self::failed_with_usage(
+                &call.id,
+                ToolFailure::coded(
+                    "VISION_DETECT_INVALID",
+                    format!(
+                        "看图模型没有给出可用的元素清单。原始输出：{}",
+                        truncate_chars(&raw, 500)
+                    ),
                 ),
-            ));
+                &spends,
+            );
         };
         let mut text = if elements.is_empty() {
             format!("「{target}」：没有找到可列的元素。")
@@ -186,10 +227,16 @@ impl VisionTools {
                 })
                 .collect();
             let annotated = vision::ops::annotate_numbered(&image, &boxes);
-            let saved = self.store_png(
-                "detect-annotated.png",
-                &vision::ops::encode_png(&annotated).map_err(ToolFailure::plain)?,
-            )?;
+            let encoded = match vision::ops::encode_png(&annotated) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return Self::failed_with_usage(&call.id, ToolFailure::plain(error), &spends);
+                }
+            };
+            let saved = match self.store_png("detect-annotated.png", &encoded) {
+                Ok(saved) => saved,
+                Err(failure) => return Self::failed_with_usage(&call.id, failure, &spends),
+            };
             text.push_str(&format!(
                 "\n标注图附件 id={}；说「第 3 个」时可用 vision_crop 或 vision_describe。",
                 saved.id
@@ -200,7 +247,7 @@ impl VisionTools {
             meta["attachments"] = images["attachments"].clone();
             meta["annotatedAttachmentId"] = json!(saved.id);
         }
-        Self::attach_vision_usage(&mut meta, &outcomes);
+        Self::attach_vision_usage(&mut meta, &spends);
         Ok(ToolResult::success_with_meta(&call.id, text, meta))
     }
 }

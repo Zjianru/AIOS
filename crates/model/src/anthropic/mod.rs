@@ -196,6 +196,23 @@ impl DeepSeek {
         (wanted, actual)
     }
 
+    /// 按这次请求的输出上限算实际会发的档（和 `wire_effort` 同一个判断）。
+    ///
+    /// 不思考的模型、以及有效输出上限 ≤2048 不发思考字段时，「实发档」是没有档，
+    /// 返回 `none`；不能把配置里想要的 low/high 当成真发出去的档记进读面。
+    /// 只给后台请求（看图等）记各自请求的事实用；本轮日志仍看 `effort_state`。
+    pub fn sent_effort(&self, max_tokens: u32) -> String {
+        let Some(resolution) = self.resolution() else {
+            return self.effort_state().1;
+        };
+        let limit = serialize::request_limit(&self.config, &resolution, Some(max_tokens));
+        let (wanted, actual) = self.effort_state();
+        match vendors::wire_effort(&resolution.reasoning, &Effort::new(wanted), limit).thinking {
+            Some(vendors::ThinkingWire::Enabled { .. }) => actual,
+            _ => "none".to_owned(),
+        }
+    }
+
     pub fn config(&self) -> &DeepSeekConfig {
         &self.config
     }

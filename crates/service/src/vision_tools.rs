@@ -11,7 +11,7 @@ use crate::vision_runtime::DescribeImage;
 use serde_json::{Value, json};
 use tools::{Tool, ToolCall, ToolContext, ToolFailure, ToolFuture, ToolResult};
 
-use crate::vision_runtime::{DescribeFailure, DescribeOutcome, VisionRuntime};
+use crate::vision_runtime::{DescribeFailure, VisionRuntime};
 
 pub const SCREEN_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -255,16 +255,17 @@ impl VisionTools {
     }
 
     /// 工具结果里带这次看图请求的实际连接/模型/档和厂商报的用量；会话统计和监控
-    /// 从同一份 tool/result meta 读，不另记一份。
-    fn attach_vision_usage(meta: &mut Value, outcomes: &[DescribeOutcome]) {
-        let entries: Vec<Value> = outcomes
+    /// 从同一份 tool/result meta 读，不另记一份。失败但已出站且有用量的尝试也在这里，
+    /// 失败结果的 meta 同样落盘，已花的钱不丢。
+    fn attach_vision_usage(meta: &mut Value, spends: &[crate::vision_runtime::DescribeSpend]) {
+        let entries: Vec<Value> = spends
             .iter()
-            .filter_map(|outcome| {
-                let usage = outcome.usage.as_ref()?;
+            .filter_map(|spend| {
+                let usage = spend.usage.as_ref()?;
                 Some(json!({
-                    "connection": outcome.connection,
-                    "model": outcome.model,
-                    "effort": outcome.effort,
+                    "connection": spend.connection,
+                    "model": spend.model,
+                    "effort": spend.effort,
                     "usage": usage,
                 }))
             })
@@ -404,14 +405,32 @@ impl VisionTools {
             bytes,
             prompt: None,
         };
-        let outcome = self
-            .runtime
-            .describe_now(&image)
-            .await
-            .map_err(Self::describe_failure)?;
+        let run = self.runtime.describe_now(&image).await;
         let mut meta = json!({ "attachmentId": id, "imageAttachments": [id] });
-        Self::attach_vision_usage(&mut meta, &[outcome.clone()]);
-        Ok(ToolResult::success_with_meta(&call.id, outcome.text, meta))
+        Self::attach_vision_usage(&mut meta, &run.spends);
+        match run.outcome {
+            Ok(outcome) => Ok(ToolResult::success_with_meta(&call.id, outcome.text, meta)),
+            Err(failure) => {
+                // 失败照实报；已有用量的尝试把同一份 visionUsage 挂在错误结果上。
+                Self::failed_with_usage(&call.id, Self::describe_failure(failure), &run.spends)
+            }
+        }
+    }
+
+    /// 看图相关调用已经出站、厂商报过用量、随后工具自身失败（解析不出/后端失败）：
+    /// 失败照实报，用量挂到错误结果的 meta 上；会话统计/监控读同一份 tool/result meta。
+    fn failed_with_usage(
+        call_id: &str,
+        failure: ToolFailure,
+        spends: &[crate::vision_runtime::DescribeSpend],
+    ) -> Result<ToolResult, ToolFailure> {
+        let mut meta = json!({});
+        Self::attach_vision_usage(&mut meta, spends);
+        let mut result = ToolResult::error(call_id, failure);
+        if meta.get("visionUsage").is_some() {
+            result.meta = Some(meta);
+        }
+        Ok(result)
     }
 }
 
@@ -1245,9 +1264,8 @@ mod tests {
             image: &'a crate::vision_runtime::DescribeImage,
         ) -> std::pin::Pin<
             Box<
-                dyn std::future::Future<
-                        Output = Result<crate::vision_runtime::DescribeOutcome, DescribeFailure>,
-                    > + Send
+                dyn std::future::Future<Output = crate::vision_runtime::DescribeAttempt>
+                    + Send
                     + 'a,
             >,
         > {
@@ -1267,13 +1285,18 @@ mod tests {
                 }
             };
             Box::pin(async move {
-                result.map(|text| crate::vision_runtime::DescribeOutcome {
-                    text,
-                    connection: row.connection.clone(),
-                    model: row.model.clone(),
-                    effort: row.effort_or_default().to_owned(),
-                    usage: None,
-                })
+                match result {
+                    Ok(text) => crate::vision_runtime::DescribeAttempt::described(
+                        crate::vision_runtime::DescribeOutcome {
+                            text,
+                            connection: row.connection.clone(),
+                            model: row.model.clone(),
+                            effort: row.effort_or_default().to_owned(),
+                            usage: None,
+                        },
+                    ),
+                    Err(failure) => crate::vision_runtime::DescribeAttempt::failed(failure),
+                }
             })
         }
     }

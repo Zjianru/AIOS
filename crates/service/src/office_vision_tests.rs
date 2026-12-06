@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use tools::{Tool, ToolCall, ToolContext, ToolSessionState};
 
 use crate::vision_runtime::{
-    DescribeFailure, DescribeImage, DescribeOutcome, Describer, VisionRuntime,
+    DescribeAttempt, DescribeImage, DescribeOutcome, Describer, VisionRuntime,
 };
 use crate::vision_tools::{ScreenPermissionProbe, ScreenPermissionState, VisionTools};
 
@@ -32,9 +32,7 @@ impl Describer for PngDescriber {
         &'a self,
         row: &'a vision::VisionModelRef,
         image: &'a DescribeImage,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<DescribeOutcome, DescribeFailure>> + Send + 'a>,
-    > {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DescribeAttempt> + Send + 'a>> {
         Box::pin(async move {
             assert!(
                 image.bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
@@ -49,7 +47,7 @@ impl Describer for PngDescriber {
                 .lock()
                 .expect("夹具 describer 锁被毒化")
                 .push((image.attachment_id.clone(), image.bytes.clone()));
-            Ok(DescribeOutcome::from_text(
+            DescribeAttempt::described(DescribeOutcome::from_text(
                 FIXTURE.to_owned(),
                 row.connection.clone(),
                 row.model.clone(),

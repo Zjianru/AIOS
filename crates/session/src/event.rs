@@ -637,8 +637,8 @@ pub enum EventKind {
     /// 压缩摘要另有 compaction/summary；做梦没有触发会话，记在 dream_run。
     #[serde(rename = "background/usage")]
     BackgroundUsage {
-        /// 用途：vision（看图自动描述）、compaction（压缩前日记；压缩摘要在
-        /// compaction/summary，做梦在自己的记录里）。
+        /// 用途：vision（看图自动描述）、compaction（压缩前日记；摘要成功在
+        /// compaction/summary，摘要已收到用量但随后失败也记这里，做梦在自己的记录里）。
         purpose: String,
         /// 实际请求用的连接 id。
         connection: String,

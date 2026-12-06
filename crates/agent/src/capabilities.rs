@@ -85,6 +85,10 @@ pub(crate) trait LoopAccess: Send + Sync {
     fn tools(&self) -> &ToolSet;
     fn tool_session(&self) -> &Arc<ToolSessionState>;
     fn model(&self) -> &DeepSeek;
+    /// 这段会话记账的连接；None = 不知道（从会话日志里的选择退回，不猜）。
+    fn model_connection(&self) -> Option<&str> {
+        None
+    }
     fn conversation_id(&self) -> &session::SessionId;
     fn cwd(&self) -> &Path;
     fn data_dir(&self) -> &Path;
