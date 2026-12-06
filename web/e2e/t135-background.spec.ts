@@ -2330,6 +2330,18 @@ test('设置分节重挂：两节写回执仍在途时控件和测试看图都�
   // 旧实现重挂后本地 saving/busy 归零，测试看图重新启用并真的发出请求。
   let releaseWrites = () => {};
   const writeGate = new Promise<void>((resolve) => { releaseWrites = resolve; });
+  /** 两份真写回包：服务端应用后原样返回的回执；到包即服务已应用。 */
+  let deliverVisionReceipt: (rows: VisionRow[]) => void = () => {};
+  const visionWriteReceipt = new Promise<VisionRow[]>((resolve) => {
+    deliverVisionReceipt = resolve;
+  });
+  let deliverBackgroundReceipt: (write: BackgroundWrite) => void = () => {};
+  const backgroundWriteReceipt = new Promise<BackgroundWrite>((resolve) => {
+    deliverBackgroundReceipt = resolve;
+  });
+  /** 第一份被扣住的真后读：已经从服务取回，但还没交回页面。 */
+  let deliverHeldRead = () => {};
+  const heldReadArrived = new Promise<void>((resolve) => { deliverHeldRead = resolve; });
   let holdReads = false;
   const heldReads: { route: Route; response: APIResponse }[] = [];
   const visionWrites: VisionRow[][] = [];
@@ -2361,15 +2373,19 @@ test('设置分节重挂：两节写回执仍在途时控件和测试看图都�
       if (body.method === 'settings-update' && Array.isArray(body.visionModels)) {
         visionWrites.push(body.visionModels);
         const response = await route.fetch();
+        const text = await response.text();
+        deliverVisionReceipt((JSON.parse(text) as { visionModels?: VisionRow[] }).visionModels ?? []);
         await writeGate;
-        await route.fulfill({ response }).catch(() => {});
+        await route.fulfill({ response, body: text }).catch(() => {});
         return;
       }
       if (body.method === 'background-models-update') {
         backgroundWrites.push(body);
         const response = await route.fetch();
+        const text = await response.text();
+        deliverBackgroundReceipt(JSON.parse(text) as BackgroundWrite);
         await writeGate;
-        await route.fulfill({ response }).catch(() => {});
+        await route.fulfill({ response, body: text }).catch(() => {});
         return;
       }
       if (holdReads && body.method === 'model-settings') {
@@ -2379,6 +2395,7 @@ test('设置分节重挂：两节写回执仍在途时控件和测试看图都�
           return;
         }
         heldReads.push({ route, response });
+        deliverHeldRead();
         return;
       }
       await route.continue();
@@ -2400,26 +2417,29 @@ test('设置分节重挂：两节写回执仍在途时控件和测试看图都�
     const pick = compact.getByRole('radio').filter({ hasText: '指定一个' });
     await expect(follow).toHaveAttribute('aria-checked', 'true');
 
-    // 第一笔：看图写。服务端先应用；回执扣在页面外，控件在途。
+    const chainOf = (rows: VisionRow[]) =>
+      rows.map((row) => row.connection + '/' + row.model + ':' + row.effort + '/' + row.maxTokens).join(',');
+
+    // 第一笔：看图写。真写回包到即服务端已应用；包先扣在页面外，控件在途。
     await effort.selectOption('high');
-    await expect
-      .poll(async () => {
-        const models = (await settingsOf(fixture, request)).visionModels ?? [];
-        return models.map((row) => row.connection + '/' + row.model + ':' + row.effort + '/' + row.maxTokens).join(',');
-      }, { timeout: 20_000 })
-      .toBe('deepseek/deepseek-flash:high/2048,deepseek/deepseek-v4-pro:high/3072');
-    await expect.poll(() => visionWrites.length, { timeout: 20_000 }).toBe(1);
+    const visionReceiptRows = await visionWriteReceipt;
+    expect(chainOf(visionReceiptRows)).toBe(
+      'deepseek/deepseek-flash:high/2048,deepseek/deepseek-v4-pro:high/3072',
+    );
+    expect(visionWrites).toHaveLength(1);
+    // 信号之后直读一次服务值，不再轮询：读回和真回包是同一组值。
+    expect(chainOf((await settingsOf(fixture, request)).visionModels ?? [])).toBe(
+      'deepseek/deepseek-flash:high/2048,deepseek/deepseek-v4-pro:high/3072',
+    );
     await expect(effort).toBeDisabled();
     await expect(testButton).toBeDisabled();
 
-    // 第二笔：压缩写，另一个独立范围。回执也扣住，两节同时在途。
+    // 第二笔：压缩写，另一个独立范围。真回执也扣住，两节同时在途。
     await pick.click();
-    await expect.poll(() => backgroundWrites.length, { timeout: 20_000 }).toBe(1);
-    await expect
-      .poll(async () => (await settingsOf(fixture, request)).backgroundModels?.compaction.mode, {
-        timeout: 20_000,
-      })
-      .toBe('model');
+    const backgroundReceiptView = await backgroundWriteReceipt;
+    expect(backgroundReceiptView.compaction?.mode).toBe('model');
+    expect(backgroundWrites).toHaveLength(1);
+    expect((await settingsOf(fixture, request)).backgroundModels?.compaction.mode).toBe('model');
     await expect(follow).toBeDisabled();
     await expect(pick).toBeDisabled();
 
@@ -2453,10 +2473,10 @@ test('设置分节重挂：两节写回执仍在途时控件和测试看图都�
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
 
-    // 放行两笔回执：各自发起写后正式读；正式读还没应用，仍不放行。
+    // 放行两笔回执：各自发起写后正式读；第一份真后读刚到、还没交回页面，仍不放行。
     holdReads = true;
     releaseWrites();
-    await expect.poll(() => heldReads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    await heldReadArrived;
     await expect(remountedEffort).toBeDisabled();
     await expect(remountedTest).toBeDisabled();
     await expect(remountedCompact.getByRole('radio').filter({ hasText: '指定一个' })).toBeDisabled();
