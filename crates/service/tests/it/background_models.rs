@@ -2768,3 +2768,182 @@ async fn a_failed_dream_without_usage_does_not_invent_a_zero() {
     );
     host.shutdown().await;
 }
+
+/// 主会话的失败尝试已经出站并报过用量：会话统计、每日分组、模型排行和全站环
+/// 都按同一笔 50/3 记一次；失败仍是失败，没有用量的失败不造 0。
+#[tokio::test]
+async fn failed_attempt_usage_lands_in_session_day_model_and_ring_once() {
+    let server = MockServer::start().await;
+    let empty = sse(&vision_empty_content_sse());
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            // 第一轮：失败一次（厂商已报 50/3）后重试成功（50/3）。
+            empty.clone(),
+            sse(&crate::common::text_sse("收到")),
+            // 第二轮：六次零内容块、每次报 50/3；重试用尽后这一轮照旧失败。
+            empty.clone(),
+            empty.clone(),
+            empty.clone(),
+            empty.clone(),
+            empty.clone(),
+            empty,
+            // 第三轮：没有出站成功，也没有任何用量；不添行、不造 0。
+            ResponseTemplate::new(401).set_body_json(
+                serde_json::json!({"error": {"type": "authentication_error", "message": "没钥匙"}}),
+            ),
+        ]))
+        .expect(9)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(
+        dir.path(),
+        "custom",
+        "MiniMax-M3.1-Flash",
+        &server.uri(),
+        vec![priced_row("MiniMax-M3.1-Flash", 2.0, 3.0)],
+    );
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+    // 这一轮实际生效的选择写成 durable 事实：状态和监控都从会话日志取同一份。
+    host.dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+        connection: Some("custom".to_owned()),
+        model: Some("MiniMax-M3.1-Flash".to_owned()),
+        effort_wanted: Some("medium".to_owned()),
+    }))
+    .await
+    .expect("选模型");
+
+    send(&host, "attempt-usage-1", "第一轮").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+    send(&host, "attempt-usage-2", "第二轮").await;
+    crate::common::wait_turns(&host, dir.path(), 2).await;
+    send(&host, "attempt-usage-3", "第三轮").await;
+    crate::common::wait_turns(&host, dir.path(), 3).await;
+
+    let events = crate::common::read_root_events(dir.path());
+    let attempts: Vec<&session::Event> = events
+        .iter()
+        .filter(|event| matches!(event.kind, session::EventKind::AssistantAttempt { .. }))
+        .collect();
+    assert_eq!(attempts.len(), 7, "第一轮 1 次 + 第二轮 6 次");
+    for attempt in &attempts {
+        let session::EventKind::AssistantAttempt { turn, stream, .. } = &attempt.kind else {
+            unreachable!("刚筛过 AssistantAttempt")
+        };
+        assert!(*turn == 1 || *turn == 2, "失败的尝试都在前两轮：{turn}");
+        let reported = stream
+            .iter()
+            .find_map(|record| match record {
+                model::AssistantStreamRecord::Chunk {
+                    chunk: model::StreamChunk::Usage { usage },
+                    ..
+                } => Some(usage.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("每次厂商边界都报了用量：{attempt:?}"));
+        assert_eq!(reported.input_tokens, Some(50));
+        assert_eq!(reported.output_tokens, Some(3));
+    }
+    let messages = events
+        .iter()
+        .filter(|event| matches!(event.kind, session::EventKind::AssistantMessage { .. }))
+        .count();
+    assert_eq!(messages, 1, "只有第一轮重试成功产出消息");
+    let ends: Vec<session::TurnEndReason> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            session::EventKind::TurnEnd { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends.len(), 3);
+    assert!(matches!(ends[0], session::TurnEndReason::Completed));
+    assert!(
+        matches!(ends[1], session::TurnEndReason::Error { .. }),
+        "重试用尽仍是失败：{:?}",
+        ends[1]
+    );
+    assert!(
+        matches!(ends[2], session::TurnEndReason::Error { .. }),
+        "没有用量也仍是失败：{:?}",
+        ends[2]
+    );
+
+    let expected = (400.0 * 2.0 + 24.0 * 3.0) / 1_000_000.0;
+    let status = host
+        .dispatch(Call::Status(StatusRequest {}))
+        .await
+        .expect("状态");
+    let service::Response::Status(status) = status else {
+        panic!("不是状态")
+    };
+    let stats = status.stats.expect("根会话统计");
+    assert_eq!(stats.input_tokens, 400, "第一轮 100 + 第二轮 300");
+    assert_eq!(stats.output_tokens, 24);
+    assert!(!stats.unpriced);
+    assert!(
+        (stats.cost_usd.expect("有价") - expected).abs() < 1e-12,
+        "会话总额：{:?} != {expected}",
+        stats.cost_usd
+    );
+
+    let snapshot = host
+        .dispatch(Call::MonitorSnapshot(MonitorSnapshotRequest {
+            range: MonitorRange::Today,
+            timezone: "UTC".to_owned(),
+        }))
+        .await
+        .expect("监控快照");
+    let service::Response::MonitorSnapshot(snapshot) = snapshot else {
+        panic!("不是监控快照")
+    };
+    let row = snapshot
+        .models
+        .iter()
+        .find(|row| row.key == "MiniMax-M3.1-Flash" && !row.is_dream)
+        .expect("模型排行一行");
+    assert_eq!(row.requests, 8, "第一轮 2 次 + 第二轮 6 次；不重复");
+    assert_eq!(row.input_tokens, 400);
+    assert_eq!(row.output_tokens, 24);
+    assert!(!row.unpriced);
+    assert!(
+        (row.cost_usd.expect("有价") - expected).abs() < 1e-12,
+        "模型排行：{:?} != {expected}",
+        row.cost_usd
+    );
+    assert_eq!(
+        snapshot.models.len(),
+        1,
+        "没有用量的失败不添 0 行：{:?}",
+        snapshot.models
+    );
+
+    let day = snapshot.days.first().expect("今天一根柱");
+    assert_eq!(day.requests, 8);
+    assert_eq!(day.input_tokens, 400);
+    assert_eq!(day.output_tokens, 24);
+    assert!(
+        (day.cost_usd.expect("有价") - expected).abs() < 1e-12,
+        "每日合计：{:?} != {expected}",
+        day.cost_usd
+    );
+    let group = day
+        .groups
+        .iter()
+        .find(|group| group.label == "Kind 对话")
+        .expect("Kind 组");
+    assert!(
+        (group.cost_usd.expect("有价") - expected).abs() < 1e-12,
+        "每日分组：{:?} != {expected}",
+        group.cost_usd
+    );
+    assert_eq!(group.unpriced, 0);
+    assert_eq!(snapshot.rings.tokens, 424);
+    assert!(
+        (snapshot.rings.cost_usd.expect("有价") - expected).abs() < 1e-12,
+        "全站环金额：{:?} != {expected}",
+        snapshot.rings.cost_usd
+    );
+    host.shutdown().await;
+}

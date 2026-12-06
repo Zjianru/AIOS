@@ -273,6 +273,16 @@ fn accumulate_rings(events: &[session::Event], rings: &mut MonitorRings) {
                         .saturating_add(event.time.saturating_sub(step_at));
                 }
             }
+            // 没有可见消息的失败尝试也可能已经出站并报了用量：token 是同一笔事实，
+            // 和消息一样进环；没有 usage 帧就不动（不造 0）。
+            EventKind::AssistantAttempt { stream, .. } => {
+                if let Some(usage) = stats::usage_from_attempt_stream(stream) {
+                    rings.tokens = rings
+                        .tokens
+                        .saturating_add(usage.input_tokens.unwrap_or(0))
+                        .saturating_add(usage.output_tokens.unwrap_or(0));
+                }
+            }
             EventKind::ToolCall { call_id, name, .. } => {
                 calls.insert(call_id.clone(), (event.time, name == "bash"));
             }
@@ -452,17 +462,21 @@ impl Agg {
         let project_id = group.project_id().map(str::to_owned);
         // 按会话日志切换连接：session/model 到下一个 TurnStart 才生效，和 session_stats 同口径。
         let mut round_connection = selection.connection.clone();
-        let mut pending_connection: Option<String> = None;
+        let mut round_model = selection.model.clone();
+        let mut pending_selection: Option<(String, String)> = None;
         for event in events {
             match &event.kind {
                 EventKind::StepStart { .. } => {}
                 EventKind::TurnStart { .. } => {
-                    if let Some(connection) = pending_connection.take() {
+                    if let Some((connection, model)) = pending_selection.take() {
                         round_connection = connection;
+                        round_model = model;
                     }
                 }
-                EventKind::SessionModel { connection, .. } => {
-                    pending_connection = Some(connection.clone());
+                EventKind::SessionModel {
+                    connection, model, ..
+                } => {
+                    pending_selection = Some((connection.clone(), model.clone()));
                 }
                 EventKind::AssistantMessage {
                     message,
@@ -471,11 +485,21 @@ impl Agg {
                 } => {
                     let model_name = match &message.source {
                         model::MessageSource::Model { model, .. } => model.clone(),
-                        _ => selection.model.clone(),
+                        _ => round_model.clone(),
                     };
                     let cost = self.price(&round_connection, &model_name, usage);
                     self.add_usage(&model_name, usage, cost, group, false);
                     self.add_day_usage(tz, event.time, usage, cost, group);
+                }
+                // 失败/取消的尝试没有可见消息，但流里可能已经有厂商报的用量。和
+                // session_stats 一样按这一轮实际生效的连接/模型记一次；没帧就跳过。
+                EventKind::AssistantAttempt { stream, .. } => {
+                    let Some(usage) = stats::usage_from_attempt_stream(stream) else {
+                        continue;
+                    };
+                    let cost = self.price(&round_connection, &round_model, &usage);
+                    self.add_usage(&round_model, &usage, cost, group, false);
+                    self.add_day_usage(tz, event.time, &usage, cost, group);
                 }
                 EventKind::CompactionSummary {
                     connection,
@@ -2812,6 +2836,176 @@ mod t075_usage_tests {
         let attempt = detail.attempts.first().expect("有一个 Attempt");
         assert_eq!(attempt.cost_usd, None, "没价格不能算 0");
         assert!(attempt.unpriced, "没价格标不标无价");
+    }
+
+    /// `assistant/attempt` 流里厂商已报的用量和消息用量同源：任务合计、每日分组、
+    /// 模型排行、全站环的 token 各算一次；没有用量帧的失败尝试不添行、不造 0。
+    #[test]
+    fn failed_attempt_usage_lands_in_task_day_model_and_ring_once() {
+        let (data, cwd, store) = super::tests::temp_store();
+        let keyring = credentials::Keyring::open(data.path(), None).expect("keyring");
+        keyring
+            .save_connection(credentials::NewConnection {
+                id: "deepseek".to_owned(),
+                name: "DeepSeek".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                endpoint: "https://api.deepseek.com".to_owned(),
+                api_key: "sk-test".to_owned(),
+                preset: Some("deepseek".to_owned()),
+                models: Some(vec![credentials::ModelRow {
+                    id: "deepseek-flash".to_owned(),
+                    name: None,
+                    context_window: None,
+                    max_tokens: None,
+                    price_input: Some(2.0),
+                    price_output: Some(3.0),
+                    price_cache_read: None,
+                    price_cache_write: None,
+                    input: None,
+                    reasoning_kind: None,
+                    efforts: None,
+                    effort_table: None,
+                    overrides_by: Default::default(),
+                }]),
+                auth_header: None,
+            })
+            .expect("存连接");
+        let now = 1_700_000_000_000_i64;
+        let task = store
+            .create_task(
+                tasks::NewTask {
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    authorized: None,
+                    project_id: None,
+                    cwd_source: None,
+                    title: "失败尝试用量".to_owned(),
+                    requirement: "失败也要记账".to_owned(),
+                    dod: "账对得上".to_owned(),
+                    cwd: cwd.path().to_path_buf(),
+                    conversation: tasks::ConversationId::new("kind"),
+                    model: tasks::ModelChoice {
+                        connection: "deepseek".to_owned(),
+                        model: "deepseek-flash".to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    flow: None,
+                },
+                now,
+            )
+            .unwrap();
+        let attempt = store.begin_attempt(&task.id, now).unwrap();
+        let mut session = session::SessionStore::create(data.path(), cwd.path()).unwrap();
+        let failed_usage = |input: u64, output: u64| session::EventKind::AssistantAttempt {
+            turn: 1,
+            step: 1,
+            stream: vec![model::AssistantStreamRecord::Chunk {
+                time: now as u64,
+                chunk: model::StreamChunk::Usage {
+                    usage: usage(input, output),
+                },
+            }],
+            request_at: Some(now as u64),
+            context_parts: None,
+        };
+        session
+            .append(&[
+                session::EventKind::TurnStart { turn: 1 },
+                session::EventKind::StepStart { turn: 1, step: 1 },
+                // 失败一次（厂商已报 50/3），再失败一次但什么都没报；最后一次成功。
+                failed_usage(50, 3),
+                session::EventKind::AssistantAttempt {
+                    turn: 1,
+                    step: 1,
+                    stream: Vec::new(),
+                    request_at: Some(now as u64),
+                    context_parts: None,
+                },
+                assistant(1, 100, 5),
+                session::EventKind::TurnEnd {
+                    turn: 1,
+                    reason: session::TurnEndReason::Completed,
+                },
+            ])
+            .unwrap();
+        store
+            .attach_session(
+                &task.id,
+                attempt,
+                tasks::ConversationId::new(session.id().to_string()),
+            )
+            .unwrap();
+        let snapshot = snapshot(
+            &store,
+            data.path(),
+            MonitorRange::Today,
+            "UTC",
+            &HashMap::new(),
+            &[],
+            &HashMap::new(),
+            3,
+            &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
+        )
+        .unwrap();
+        let expected = (150.0 * 2.0 + 8.0 * 3.0) / 1_000_000.0;
+        let entry = snapshot
+            .tasks
+            .iter()
+            .find(|entry| entry.task_id == task.id.as_str())
+            .expect("任务在快照里");
+        assert_eq!(entry.input_tokens, 150, "50 失败尝试 + 100 成功消息");
+        assert_eq!(entry.output_tokens, 8);
+        assert!(
+            (entry.cost_usd.expect("有价") - expected).abs() < 1e-12,
+            "任务总额：{:?} != {expected}",
+            entry.cost_usd
+        );
+        assert!(!entry.unpriced);
+
+        let row = snapshot
+            .models
+            .iter()
+            .find(|row| row.key == "deepseek-flash" && !row.is_dream)
+            .expect("模型排行一行");
+        assert_eq!(row.requests, 2, "失败一次 + 成功一次；没用量那次不添行");
+        assert_eq!(row.input_tokens, 150);
+        assert_eq!(row.output_tokens, 8);
+        assert!(
+            (row.cost_usd.expect("有价") - expected).abs() < 1e-12,
+            "模型排行：{:?} != {expected}",
+            row.cost_usd
+        );
+        assert!(!row.unpriced);
+
+        let day = snapshot.days.first().expect("今天一根柱");
+        assert_eq!(day.requests, 2, "当天请求数同样不漏不重");
+        assert_eq!(day.input_tokens, 150);
+        assert_eq!(day.output_tokens, 8);
+        assert!(
+            (day.cost_usd.expect("有价") - expected).abs() < 1e-12,
+            "每日合计：{:?} != {expected}",
+            day.cost_usd
+        );
+        let group = day
+            .groups
+            .iter()
+            .find(|group| group.label == "个人")
+            .expect("个人组");
+        assert!(
+            (group.cost_usd.expect("有价") - expected).abs() < 1e-12,
+            "每日分组：{:?} != {expected}",
+            group.cost_usd
+        );
+        assert_eq!(group.unpriced, 0);
+        assert_eq!(snapshot.rings.tokens, 158, "全站环 token：53 + 105");
+        assert!(
+            (snapshot.rings.cost_usd.expect("有价") - expected).abs() < 1e-12,
+            "全站环金额：{:?} != {expected}",
+            snapshot.rings.cost_usd
+        );
     }
 }
 
