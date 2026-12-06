@@ -6,7 +6,7 @@
  * 读面只认 model-settings 的 backgroundModels 和记忆页的 runs[]，页面不自己解析模型。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { go } from '@/app/navigate';
 import { cn } from '@/lib/utils';
@@ -197,10 +197,10 @@ export function BackgroundModelsSection({ view, onChanged }: {
   const beginWrite = useModelSettingsStore((state) => state.beginWrite);
   // 正式读读不到时共享事实不能当新底稿：控件先别放开，等下一次同步成功。
   const loadError = useModelSettingsStore((state) => state.error);
+  // 两个用途各记各的进行中：一个范围完成不能清掉另一个。忙态只认共享写
+  // 范围里仍在途的那一份；分节重挂后也接回同一个范围。
+  const writing = useModelSettingsStore((state) => state.writing);
   const [memory, setMemory] = useState<MemoryReadResponse | null>(null);
-  // 两个用途各记各的进行中：一个回包或 finally 不能清掉另一个。
-  const [busy, setBusy] = useState<Record<Use, boolean>>({ compaction: false, dream: false });
-  const busyRef = useRef<Record<Use, boolean>>({ compaction: false, dream: false });
   const loadMemory = useCallback(async () => {
     try {
       setMemory(await memoryRead());
@@ -221,12 +221,11 @@ export function BackgroundModelsSection({ view, onChanged }: {
     latest?.outcome === 'failed' && latest.error ? latest : undefined;
 
   const choose = async (use: Use, input: BackgroundChoiceInput, say: string) => {
-    if (busyRef.current[use]) return;
-    // 同范围即刻锁定；另一个用途有自己的正式底稿，可以交叉开始。
+    // 同范围即刻锁定；另一个用途有自己的正式底稿，可以交叉开始。是否已经
+    // 在途只认共享范围，不用组件本地的一份忙态。
+    if (useModelSettingsStore.getState().writing[use]) return;
     const attempt = beginWrite(use);
     if (!attempt) return;
-    busyRef.current[use] = true;
-    setBusy((current) => ({ ...current, [use]: true }));
     try {
       const request: BackgroundModelsUpdateRequest = { [use]: input };
       // 写回执不并进共享事实：它和别处的写入没有共同排序，拿它判新旧会反盖。
@@ -247,9 +246,6 @@ export function BackgroundModelsSection({ view, onChanged }: {
       if (!settled) {
         toast.error('写没确认成功，也没读到最新设置：先别接着改，等同步好或刷新页面。');
       }
-    } finally {
-      busyRef.current[use] = false;
-      setBusy((current) => ({ ...current, [use]: false }));
     }
   };
 
@@ -296,7 +292,7 @@ export function BackgroundModelsSection({ view, onChanged }: {
           pickedHint="指定的模型用不上这段对话的缓存。"
           choice={view.backgroundModels.compaction}
           options={options}
-          busy={busy.compaction || loadError !== null}
+          busy={writing.compaction || loadError !== null}
           onChoose={(input, say) => void choose('compaction', input, say)}
         />
         <UseRow
@@ -307,7 +303,7 @@ export function BackgroundModelsSection({ view, onChanged }: {
           pickedHint="做梦整理笔记时用这个模型。"
           choice={view.backgroundModels.dream}
           options={options}
-          busy={busy.dream || loadError !== null}
+          busy={writing.dream || loadError !== null}
           onChoose={(input, say) => void choose('dream', input, say)}
           failure={failure}
           footer={dreamFooter}
