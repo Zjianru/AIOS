@@ -335,7 +335,7 @@ impl TaskRuntime {
             }
         };
         // 任务包只认要求与 DoD；cwd 用新的空目录，候选工作区不在这次 Attempt 里。
-        let prepared = match self.prepare(gate, None) {
+        let prepared = match self.prepare(gate, None, PrepareMode::NeedsModel) {
             Ok(prepared) => prepared,
             Err(missing) => {
                 self.record_missing(gate, missing);

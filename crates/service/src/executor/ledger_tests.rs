@@ -1,17 +1,27 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use credentials::{Keyring, ModelRow, NewConnection};
 use model::{DEFAULT_CONTEXT_WINDOW, Effort};
 use tasks::{NewReport, ReportOrigin, ReportState, TaskPolicy};
 
 use super::*;
-use crate::root::RootSessionOptions;
+use crate::root::{ModelFactory, RootSessionOptions};
 
 fn open_runtime() -> (tempfile::TempDir, Arc<TaskRuntime>) {
     let directory = tempfile::tempdir().unwrap();
-    let options = RootSessionOptions {
+    let runtime = open_runtime_with(directory.path(), |_| {});
+    (directory, runtime)
+}
+
+fn open_runtime_with(
+    directory: &std::path::Path,
+    configure: impl FnOnce(&mut RootSessionOptions),
+) -> Arc<TaskRuntime> {
+    let mut options = RootSessionOptions {
         projects: None,
-        data_dir: directory.path().to_path_buf(),
-        cwd: directory.path().to_path_buf(),
+        data_dir: directory.to_path_buf(),
+        cwd: directory.to_path_buf(),
         model: model::DeepSeekConfig {
             provider: "deepseek".to_owned(),
             base_url: "http://127.0.0.1:1".to_owned(),
@@ -33,6 +43,7 @@ fn open_runtime() -> (tempfile::TempDir, Arc<TaskRuntime>) {
         web_listen: None,
         task_runtime: None,
     };
+    configure(&mut options);
     let runtime = TaskRuntime::new(
         &options,
         Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
@@ -41,7 +52,7 @@ fn open_runtime() -> (tempfile::TempDir, Arc<TaskRuntime>) {
         None,
     )
     .unwrap();
-    (directory, Arc::new(runtime))
+    Arc::new(runtime)
 }
 
 fn new_task(directory: &std::path::Path, constraints: Vec<String>) -> tasks::Task {
@@ -193,7 +204,7 @@ fn prepare_reports_the_ledger_limit_as_a_blocking_missing_item() {
     let (directory, runtime) = open_runtime();
     let long = "要求".repeat(3001);
     let task = new_task(directory.path(), vec![long]);
-    let Err(missing) = runtime.prepare(&task, None) else {
+    let Err(missing) = runtime.prepare(&task, None, PrepareMode::NeedsModel) else {
         panic!("超限账本不该通过 prepare");
     };
     let text = missing
@@ -203,6 +214,110 @@ fn prepare_reports_the_ledger_limit_as_a_blocking_missing_item() {
         .join("｜");
     assert!(text.contains("账本超出上限"), "{text}");
     assert!(text.contains("任务太大，请拆任务"), "{text}");
+}
+
+fn model_row(id: &str) -> ModelRow {
+    ModelRow {
+        id: id.to_owned(),
+        name: Some(id.to_owned()),
+        context_window: Some(200_000),
+        max_tokens: None,
+        price_input: None,
+        price_output: None,
+        price_cache_read: None,
+        price_cache_write: None,
+        input: None,
+        reasoning_kind: Some("effort".to_owned()),
+        efforts: Some(vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+        ]),
+        effort_table: None,
+        overrides_by: Default::default(),
+    }
+}
+
+fn save_connection(data: &std::path::Path, models: &[&str]) {
+    let identity = data.join("identity.txt");
+    let keyring = Keyring::open(data, Some(&identity)).expect("keyring");
+    keyring
+        .save_connection(NewConnection {
+            id: "custom".to_owned(),
+            name: "custom".to_owned(),
+            model: "MiniMax-M4".to_owned(),
+            endpoint: "https://example.invalid".to_owned(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("custom".to_owned()),
+            models: Some(models.iter().map(|id| model_row(id)).collect()),
+            auth_header: None,
+        })
+        .expect("保存连接");
+}
+
+/// 只删模型行、连接和钥匙还在：恢复不核模型，开跑照这一刻的可用列表拒。
+#[test]
+fn recovery_prepare_does_not_need_the_removed_model_row_but_model_actions_do() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path();
+    save_connection(data, &["MiniMax-M4", "MiniMax-M5"]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let factory: ModelFactory = Arc::new(move |selection| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let model = selection
+            .map(|selection| selection.model.clone())
+            .unwrap_or_else(|| "MiniMax-M4".to_owned());
+        Ok((
+            "custom".to_owned(),
+            model::DeepSeekConfig {
+                provider: "custom".to_owned(),
+                base_url: "http://127.0.0.1:1".to_owned(),
+                model,
+                max_tokens: 2048,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                effort: Effort::new("high"),
+                tool_update: None,
+                supports_images: false,
+            },
+            None,
+        ))
+    });
+    let runtime = open_runtime_with(data, |options| {
+        options.identity = Some(data.join("identity.txt"));
+        options.credentials = None;
+        options.model_factory = Some(factory);
+    });
+    let mut task = runtime_store_task(data, Vec::new(), false);
+    task.model = tasks::ModelChoice {
+        connection: "custom".to_owned(),
+        model: "MiniMax-M5".to_owned(),
+        effort_wanted: "high".to_owned(),
+    };
+
+    // 只删模型行，连接和钥匙还在。
+    save_connection(data, &["MiniMax-M4"]);
+
+    let recovery = runtime.prepare(&task, None, PrepareMode::RecoveryOnly);
+    assert!(
+        recovery.is_ok(),
+        "恢复只读会话日志和文件快照，不该被模型行挡住：{:?}",
+        recovery.err()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "恢复不调模型装配");
+
+    let Err(missing) = runtime.prepare(&task, None, PrepareMode::NeedsModel) else {
+        panic!("开跑要模型，模型行删了要拒");
+    };
+    let text = missing
+        .iter()
+        .map(tasks::MissingItem::as_str)
+        .collect::<Vec<_>>()
+        .join("｜");
+    assert!(
+        text.contains("不在连接 custom 的可用列表里"),
+        "缺项写实际原因：{text}"
+    );
 }
 
 fn user_session(directory: &std::path::Path) -> (session::SessionId, ToolContext) {
