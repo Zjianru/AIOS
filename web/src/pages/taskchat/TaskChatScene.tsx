@@ -93,6 +93,14 @@ export function TaskChatScene() {
   const rememberTitle = useTaskChromeStore((state) => state.rememberTitle);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
   const [task, setTask] = useState<TaskReadHeader | null>(null);
+  /**
+   * 当前页头事实的最新一份。帧处理器在 effect 闭包里看不到最后渲染的 state：
+   * 守卫门 id（交付记录跟着门判定重读）和「连上时有没有在跑」都从这里取。
+   */
+  const taskRef = useRef<TaskReadHeader | null>(null);
+  useEffect(() => {
+    taskRef.current = task;
+  }, [task]);
   const [ledger, setLedger] = useState<TaskReadLedger | null>(null);
   const [delivery, setDelivery] = useState<DeliveryRecord | null>(null);
   const [deliveryNonce, setDeliveryNonce] = useState(0);
@@ -173,9 +181,17 @@ export function TaskChatScene() {
     if (!sharedHeader) return;
     setTask((current) => {
       if (!current || current.id !== sharedHeader.id) return current;
+      // running 是读那一刻的「宿主正在跑」，不是终态事实：同一条变化的投影可能比
+      // 页面刚收到的 live turn/start 还晚到，读到的又正是 agent 尚未跑起来的一瞬。
+      // 没有停止/打断/取消这些终态证据时，不用一次「没在跑」把 live 点亮的执行中
+      // 盖回去；报告是历史事实（续跑时旧报告还在），不拿它判这一轮。
+      const terminal =
+        sharedHeader.stopped ||
+        sharedHeader.interrupted ||
+        sharedHeader.cancelledAt != null;
       return {
         ...current,
-        running: sharedHeader.running,
+        running: sharedHeader.running || (current.running && !terminal),
         backgroundRunning: sharedHeader.backgroundRunning,
         stopped: sharedHeader.stopped,
         interrupted: sharedHeader.interrupted,
@@ -210,6 +226,13 @@ export function TaskChatScene() {
     let reconnectAttempt = 0;
     /** 首屏的完整读在连之前就落；第一次连上不再重复拉，之后的重连才是恢复。 */
     let openedOnce = false;
+    /**
+     * 这条任务 WS 连上时任务还没开跑、也还没交终态报告：服务端那次连接只补快照，
+     * 没有挂 live。同一个 id 的 changed 到了（可能就是开跑/续跑）就按最后的 seq
+     * 重开一条接上；收到这一轮的 turn/start 后不再重开。
+     */
+    let socketStartedWithoutLive = false;
+    let reconnectingForLive = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     setPhase('loading');
@@ -272,14 +295,27 @@ export function TaskChatScene() {
       if (frame.type === 'task-changed') {
         // /ws?task= 的 changed 是整库任务 id 的广播（executor 的 changed 通道不按任务筛）：
         // 别的任务、项目变化（空 id）都跟这页无关，不为它们读本页。
-        if (frame.taskId !== taskId) return;
+        if (frame.taskId !== taskId) {
+          // 例外：被这页任务的门（guardingGate）判了。门判定写的是门任务 id，
+          // 交付记录的事实跟着它变；只重读交付记录，不取本页完整读或头部投影。
+          if (frame.taskId && frame.taskId === taskRef.current?.guardingGate?.id) {
+            setDeliveryNonce((value) => value + 1);
+          }
+          return;
+        }
         // 同 id 的头部/金额由共享头部事实失效补读（一条投影），这里不再另发完整读；
         // 完整读只留给确有会话缺口、恢复和翻页。
         setDeliveryNonce((value) => value + 1);
+        // 连上时任务还没开跑、也还没交报告：这条任务 WS 没有 live 订阅（只给快照）。
+        // 同一个 id 的变化可能就是这一轮开跑/续跑了：按最后的 seq 重开一条接上 live，
+        // 事件走原 task-read/原通知；不另发完整读，也不退回双取。
+        if (socketStartedWithoutLive) reconnectForLive();
         return;
       }
       if (frame.type === 'event') {
         const event = frame.event;
+        // 这一轮的 turn/start 到了：live 已经接上，后面同 id 的变化不用再重开。
+        if (event.type === 'turn/start') socketStartedWithoutLive = false;
         // seq=0 是设置变化的合成事件：不在任务日志里，和任务对话无关。
         if (event.seq === 0 || event.seq <= lastSeqRef.current) return;
         lastSeqRef.current = event.seq;
@@ -332,12 +368,23 @@ export function TaskChatScene() {
       });
     };
 
-    const connect = () => {
+    const connect = (skipOpenRefresh = false) => {
       if (disposed) return;
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      // 连上这一刻任务还没开跑、也还没交终态报告：服务端只给快照、不挂 live。
+      // 之后第一次开跑（或用量等待后续跑）时，要靠同 id 的 changed 重开一条接上。
+      // 已交报告/已停/被打断的任务不在这里重开：页面说话会先释放再接，内部改归属
+      // 这些同 id 变化不拿重连换掉原来的 changed 监听。
+      const current = taskRef.current;
+      socketStartedWithoutLive =
+        current !== null &&
+        !current.running &&
+        current.reportedAt == null &&
+        !current.stopped &&
+        !current.interrupted;
       let socket: WebSocket;
       socket = connectTaskSession(taskId, lastSeqRef.current, onFrame, () => {
         // 主动断开时先放行等待的人（发送前要让服务端放开会话写者）。
@@ -359,6 +406,8 @@ export function TaskChatScene() {
       // 断线重连/主动断开后再连才是缺口恢复，照旧重读。窗口里的日志由 lastSeq 补齐，不靠这次读。
       socket.addEventListener('open', () => {
         if (disposed || socketRef.current !== socket) return;
+        reconnectingForLive = false;
+        if (skipOpenRefresh) return;
         if (!openedOnce) {
           openedOnce = true;
           return;
@@ -368,6 +417,20 @@ export function TaskChatScene() {
       connectRef.current = connect;
     };
 
+    /**
+     * 开跑后把「连上时没有 live」的那条任务 WS 重开一次：只重连，不取完整读。
+     * 新连接按 lastSeq 补齐，并给这一轮挂上 live；随后 turn/start 到了就清标记。
+     */
+    const reconnectForLive = () => {
+      if (disposed || reconnectingForLive) return;
+      const previous = socketRef.current;
+      if (!previous) return;
+      reconnectingForLive = true;
+      socketRef.current = null;
+      previous.close();
+      connect(true);
+    };
+
     const headerRead = beginTaskHeaderRead(taskId);
     void taskRead(taskId)
       .then((response) => {
@@ -375,6 +438,8 @@ export function TaskChatScene() {
         const header = settleHeader(taskId, headerRead, response.task);
         if (token !== requestToken.current) return;
         settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
+        // 连接紧跟着这次读：连上时页头事实以这一份为准（帧处理器从这里判断）。
+        taskRef.current = header;
         setTask(header);
         setLedger(response.ledger);
         setTaskTitle(header.title);
@@ -513,6 +578,7 @@ export function TaskChatScene() {
       const header = settleHeader(taskId, headerRead, response.task);
       if (token !== requestToken.current) return;
       settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
+      taskRef.current = header;
       setTask(header);
       setLedger(response.ledger);
       const fresh = response.events.filter((event) => event.seq > lastSeqRef.current);
@@ -715,6 +781,7 @@ export function TaskChatScene() {
       // 这一份完整读带回来的用量就是页面已经拿到的最新事实，缺口读不再重复发。
       settledUsageRef.current = { taskId, key: usageKeyOf(header.usage) };
       if (seq !== headerRequest.current) return;
+      taskRef.current = header;
       setLedger(response.ledger);
       // 重拉不只是页头：断线/关会话后晚落盘的尾巴（最后一句话、turn/end）也在这份里，
       // 按 seq 把缺口并回事件流（和 WS follow 的补齐幂等，重复的自然丢掉）。

@@ -98,10 +98,35 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
     // 开 bash：任务才有 rm 的能力。
     const saved = await apiPost(request, fixture, { method: 'settings-update', bash: true });
     expect(saved.ok()).toBe(true);
+    // 把「页面先开、Attempt 后开跑」钉成固定顺序：暂停时派出，页面连上还没开跑的
+    // 任务 WS 后再开闸。这是首跑红时页面停在旧状态的窗口，不再靠加载速度赌。
+    const paused = await apiPost(request, fixture, { method: 'settings-update', paused: true });
+    expect(paused.ok()).toBe(true);
 
     await page.goto(urlOf(fixture));
     await sendKind(page, USER_LINE);
     const taskId = await taskIdOf(fixture);
+
+    // 探针：任务 WS 的帧 + 本页完整读。开跑那一轮必须是 live 帧送到，
+    // 不能靠页面另发一次完整读（不退回双取）。
+    const taskFrames: string[] = [];
+    page.on('websocket', (socket) => {
+      if (!socket.url().includes('task=')) return;
+      socket.on('framereceived', (event) => taskFrames.push(String(event.payload)));
+    });
+    const fullReads: string[] = [];
+    page.on('request', (request) => {
+      if (!request.url().endsWith('/api')) return;
+      let body: { method?: string; taskId?: string; view?: string } | null = null;
+      try {
+        body = request.postDataJSON() as { method?: string; taskId?: string; view?: string };
+      } catch {
+        return;
+      }
+      if (body?.method === 'task-read' && body.taskId === taskId && body.view == null) {
+        fullReads.push(request.postData() ?? '');
+      }
+    });
 
     // 打开任务对话；ThinAgent 第一步停 12 秒，给用户说话留出时间。
     await page.goto(urlOf(fixture, '#taskchat:' + taskId));
@@ -109,9 +134,33 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
     await expect(pane.locator('[data-kind="task-full-title"]')).toHaveText(TITLE, {
       timeout: 20_000,
     });
+    await expect(pane.locator('[data-kind="task-state"]')).toHaveText('等待中', {
+      timeout: 20_000,
+    });
+    await expect
+      .poll(
+        () => taskFrames.filter((frame) => frame.includes('"type":"ready"')).length,
+        { timeout: 20_000 },
+      )
+      .toBeGreaterThan(0);
+
+    const frameMark = taskFrames.length;
+    const resumed = await apiPost(request, fixture, { method: 'settings-update', paused: false });
+    expect(resumed.ok()).toBe(true);
     await expect(pane.locator('[data-kind="task-state"]')).toHaveText('执行中', {
       timeout: 20_000,
     });
+    // 探针核事实：开跑这一轮的 turn/start 真的从任务 WS 到了页面；完整读仍只有首屏一次。
+    await expect
+      .poll(
+        () =>
+          taskFrames
+            .slice(frameMark)
+            .filter((frame) => frame.includes('"type":"turn/start"')).length,
+        { timeout: 20_000 },
+      )
+      .toBeGreaterThan(0);
+    expect(fullReads.length, '首屏只有一次完整读，开跑靠 live 帧接上').toBe(1);
 
     // 在跑时在任务对话里说一句：这句落在第 1 轮里，就是恢复要退到的地方。
     await input(page).fill(USER_LINE);
