@@ -194,8 +194,10 @@ export function BackgroundModelsSection({ view, onChanged }: {
   view: ModelSettingsView;
   onChanged: () => void;
 }) {
-  const beginBackgroundWrite = useModelSettingsStore((state) => state.beginBackgroundWrite);
-  const applyBackgroundReceipt = useModelSettingsStore((state) => state.applyBackgroundReceipt);
+  const beginWrite = useModelSettingsStore((state) => state.beginWrite);
+  const settleWrite = useModelSettingsStore((state) => state.settleWrite);
+  // 正式读读不到时共享事实不能当新底稿：控件先别放开，等下一次同步成功。
+  const loadError = useModelSettingsStore((state) => state.error);
   const [memory, setMemory] = useState<MemoryReadResponse | null>(null);
   const [busy, setBusy] = useState<Use | null>(null);
   const loadMemory = useCallback(async () => {
@@ -218,19 +220,26 @@ export function BackgroundModelsSection({ view, onChanged }: {
     latest?.outcome === 'failed' && latest.error ? latest : undefined;
 
   const choose = async (use: Use, input: BackgroundChoiceInput, say: string) => {
-    const start = beginBackgroundWrite(use);
+    // 写前作废在途旧读；写后的正式读才是下一笔的底稿。
+    beginWrite();
     setBusy(use);
     try {
       const request: BackgroundModelsUpdateRequest = { [use]: input };
-      // 回执就是写后的后台读面。先并进共享事实，再在 finally 放开控件；
-      // 只发起重读而不等它应用就放开，下一次改档会拿旧 picked 把整笔模型+档写回去。
-      // 回执晚到时，共享事实按写起点之后的保存次序判新旧，不拿旧回执盖别人后来写下的值。
-      applyBackgroundReceipt(start, await backgroundModelsUpdate(request));
+      // 写回执不并进共享事实：它和别处的写入没有共同排序，拿它判新旧会反盖。
+      // 等一份写后正式读真正应用再放开控件；读不到就不放，下一笔也不会拿旧底稿写。
+      await backgroundModelsUpdate(request);
+      const settled = await settleWrite();
+      if (!settled) {
+        toast.error('这笔保存已经写进去了，但没读到最新设置；先别接着改，等设置同步或刷新页面。');
+        return;
+      }
       toast(say, { description: use === 'compaction' ? '下一次压缩就用上' : '下一次做梦就用上' });
       onChanged();
       void loadMemory();
     } catch (error) {
       toast.error((error as Error).message);
+      // 写失败也可能已经在服务端落地（例如回包丢了）：同样等一份正式读再放开。
+      await settleWrite();
     } finally {
       setBusy(null);
     }
@@ -279,7 +288,7 @@ export function BackgroundModelsSection({ view, onChanged }: {
           pickedHint="指定的模型用不上这段对话的缓存。"
           choice={view.backgroundModels.compaction}
           options={options}
-          busy={busy === 'compaction'}
+          busy={busy === 'compaction' || loadError !== null}
           onChoose={(input, say) => void choose('compaction', input, say)}
         />
         <UseRow
@@ -290,12 +299,17 @@ export function BackgroundModelsSection({ view, onChanged }: {
           pickedHint="做梦整理笔记时用这个模型。"
           choice={view.backgroundModels.dream}
           options={options}
-          busy={busy === 'dream'}
+          busy={busy === 'dream' || loadError !== null}
           onChoose={(input, say) => void choose('dream', input, say)}
           failure={failure}
           footer={dreamFooter}
         />
       </div>
+      {loadError ? (
+        <p className="mt-1.5 text-1 leading-4 text-wait" data-settings="background-stale">
+          读不到最新设置：先别接着改，等它同步好或刷新页面。
+        </p>
+      ) : null}
       {options.some((option) => option.reason) ? (
         <p className="mt-1.5 text-1 leading-4 text-ink-3" data-settings="background-disabled">
           下拉里不能选的模型写了原因：{options.filter((option) => option.reason).map((option) => option.label).join('、')}
