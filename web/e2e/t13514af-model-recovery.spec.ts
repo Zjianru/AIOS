@@ -433,6 +433,7 @@ test('gate 工具先失败：releaseFifo 不握手，close 仍收口', async ({ 
     t13514af: true,
     vendorModels: ['MiniMax-M4', 'MiniMax-M5'],
   });
+  let taskWire: TaskWire | null = null;
   let removed = false;
   try {
     // 真实任务带着 bash gate 工具；这次不打开 bash，工具在开门前就被产品拒绝。
@@ -443,28 +444,54 @@ test('gate 工具先失败：releaseFifo 不握手，close 仍收口', async ({ 
     const dispatched = waitDispatchedTaskId(page);
     await sendKind(page, fixture, USER_LINE);
     const taskId = await dispatched;
+    // 页面还停在 Kind；派出后即可从同源开这条任务 WS。lastSeq=0 会回放已经写进
+    // 会话日志的事件，所以不用先 openTask，也不反复读任务。
+    taskWire = await watchTaskWire(page, taskId);
     await setPaused(fixture, request, false);
 
-    // 正式信号：真实任务的 gate 那次 bash 调用以 TOOL_NOT_FOUND 失败，读端没打开。
-    await expect
-      .poll(
-        async () => {
-          const read = await taskRead(fixture, request, taskId);
-          const failed = read.events.find(
-            (event) =>
-              event.type === 'tool/result' &&
-              event.data?.message?.toolCallId === 'call-t132-hold',
-          );
-          return failed?.data?.error?.code ?? null;
-        },
-        { timeout: 60_000 },
-      )
-      .toBe('TOOL_NOT_FOUND');
-    await expect
-      .poll(async () => (await taskRead(fixture, request, taskId)).task.running, {
-        timeout: 60_000,
-      })
-      .toBe(false);
+    // 正式推送：真实任务的 gate 那次 bash 调用以 TOOL_NOT_FOUND 失败，读端没打开。
+    // watchTaskWire 只转 type==='event' 的事件帧（task-changed 会被丢）；这里认
+    // tool/result 帧的 toolCallId 和错误码，不靠 task-changed，也不轮询。
+    const failed = await taskWire.waitFor(
+      (event) =>
+        event.type === 'tool/result' &&
+        event.data?.message?.toolCallId === 'call-t132-hold' &&
+        event.data?.error?.code === 'TOOL_NOT_FOUND',
+      'gate 工具以 TOOL_NOT_FOUND 失败',
+      60_000,
+    );
+    expect(failed.type).toBe('tool/result');
+    expect(failed.data?.message?.toolCallId).toBe('call-t132-hold');
+    expect(failed.data?.error?.code).toBe('TOOL_NOT_FOUND');
+    console.log(
+      '[gate-fail] failed frame=' +
+        JSON.stringify({
+          type: failed.type,
+          toolCallId: failed.data?.message?.toolCallId,
+          code: failed.data?.error?.code,
+        }),
+    );
+
+    // 收尾：task_report 的 execute 先落报告、结束 Attempt，并把宿主移出在跑表；
+    // 它的 tool/result 就是这次收尾的正式会话事件（终态报告后日志可能没有 turn/end）。
+    // 等到它之后再正式读一次核 running 已落，不把这一次读当轮询。
+    const reported = await taskWire.waitFor(
+      (event) =>
+        event.type === 'tool/result' &&
+        event.data?.message?.toolCallId === 'call-t132-report' &&
+        !event.data?.error,
+      '任务以 task_report 收尾',
+      60_000,
+    );
+    console.log(
+      '[gate-fail] reported frame=' +
+        JSON.stringify({
+          type: reported.type,
+          toolCallId: reported.data?.message?.toolCallId,
+          code: reported.data?.error?.code ?? null,
+        }),
+    );
+    expect((await taskRead(fixture, request, taskId)).task.running).toBe(false);
 
     // 门工具已经失败：写端等不到读端，按没握手收口。
     const rejected = await fixture.releaseFifo(gate, 'go\n', 500).then(
@@ -476,8 +503,13 @@ test('gate 工具先失败：releaseFifo 不握手，close 仍收口', async ({ 
     expect(rejected?.message, '写端被 SIGKILL 回收').toMatch(/signal=SIGKILL/);
     console.log('[gate-fail] release=' + String(rejected?.message));
   } finally {
-    await fixture.close();
-    removed = !existsSync(fixture.dataDir);
+    // 这条连接握着会话宿主：断言失败时也要先放掉，再收夹具，否则影响恢复/页面重连。
+    try {
+      await taskWire?.close();
+    } finally {
+      await fixture.close();
+      removed = !existsSync(fixture.dataDir);
+    }
   }
   console.log('[gate-fail] dataDir removed=' + String(removed));
   expect(removed, 'close 收口后 dataDir 已删').toBe(true);
