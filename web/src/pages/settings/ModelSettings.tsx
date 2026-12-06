@@ -30,7 +30,9 @@ import {
   webSearchOpen, webSearchPrioritySet, webSearchRead, webSearchScheduleSet,
   type ConnectionQuotaResponse, type DisabledModelUser,
 } from '@/data/service';
-import { cachedQuota, loadQuota } from '@/data/quota';
+import {
+  adoptQuotaFacts, cachedQuota, loadQuota, quotaIdentity, remountQuotaIdentity, savedQuotaIdentity,
+} from '@/data/quota';
 import { formatModelTokens } from '@/lib/numbers';
 import { formatLocalDateTime } from '@/lib/time';
 import { BackgroundModelsSection } from './BackgroundModelsSection';
@@ -552,15 +554,15 @@ function failuresText(failures: ModelSettingFailure[]): string {
   return failures.map((failure) => FIELD_LABEL[failure.field as DraftField] ?? failure.field).join('、');
 }
 
-function ConnectionEditor({ conn, view, conversation, onDone, onView, onCredentialChange, onMask }: {
+function ConnectionEditor({ conn, view, conversation, onDone, onView, onSaved, onMask }: {
   conn: ConnectionView;
   view: ModelSettingsView;
   /** 当前这段对话用的模型和已用上下文；窗口警告只对这一段对话的模型显示。 */
   conversation: { connection: string; model: string; used: number } | null;
   onDone: () => void;
   onView: (view: ModelSettingsView) => void;
-  /** 写新密钥之前先换额度身份，别让读面推送先到、旧身份先查一次。 */
-  onCredentialChange?: () => void;
+  /** 正式保存落地：带回最新读面和保存开始时的额度身份。 */
+  onSaved?: (next: ModelSettingsView, saveStart: number, credentialChanged: boolean) => void;
   /** 行上的屏蔽按钮：打开确认框，确认后立即保存（不经过这张卡片的保存）。 */
   onMask: (pattern: string) => void;
 }) {
@@ -614,6 +616,7 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onCredenti
     setSaveProblem(null);
     try {
       const withKey = Boolean(key.trim());
+      const saveStart = quotaIdentity(conn.id);
       const currentModels = modelsRef.current;
       const desired = currentModels
         .filter((row) => row.id.trim())
@@ -654,14 +657,16 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onCredenti
       if (!idsChanged && !withKey) {
         // 常见路径（只改模型设置）：先发逐项写，再存地址；页面马上被切走也不丢写。
         const pending = sendModels();
-        onView(await saveConnectionCard({
+        const saved = await saveConnectionCard({
           id: conn.id,
           name: conn.name,
           endpoint,
           model: desired[0]?.id || 'deepseek-flash',
           preset: conn.preset,
           key,
-        }));
+        });
+        onSaved?.(saved, saveStart, withKey);
+        onView(saved);
         responses = await pending;
       } else {
         // 模型行 ID/顺序变了或要存 key：先读一次现在的行，保留 Kind 改过的值和作者。
@@ -675,8 +680,7 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onCredenti
           // 不让打开时的旧行盖掉 Kind 后来改的设置。
           return stored ? { ...stored, id: row.id } : { ...row, id: row.id };
         });
-        if (withKey) onCredentialChange?.();
-        onView(await saveConnectionCard({
+        const saved = await saveConnectionCard({
           id: conn.id,
           name: conn.name,
           endpoint,
@@ -684,7 +688,9 @@ function ConnectionEditor({ conn, view, conversation, onDone, onView, onCredenti
           preset: conn.preset,
           key,
           models: rows,
-        }));
+        });
+        onSaved?.(saved, saveStart, withKey);
+        onView(saved);
         responses = await sendModels();
       }
 
@@ -1504,27 +1510,28 @@ function MaskDialog({ pattern, busy, onCancel, onConfirm }: {
   );
 }
 
-/** 同一连接 id 换了配置后，行头额度也换了对象：地址、预设、密钥保存时刻。 */
-function quotaIdentity(conn: ConnectionView, revision: number): string {
+/**
+ * 正式读面里和额度身份有关的连接事实。它只用来发现「正式读面换了一份配置」；
+ * 身份本身是 quota.ts 里的代次，不由这些值拼出来。
+ */
+function quotaFacts(conn: ConnectionView): string {
   return JSON.stringify([
     conn.endpoint,
     conn.preset ?? '',
     conn.key.saved ? conn.key.savedAt : '',
-    revision,
   ]);
 }
 
 interface QuotaState {
-  /** 这份结果属于哪个身份；和当前身份不相等时不显示，免得旧值挂在新配置上。 */
-  identity: string;
+  /** 这份结果属于哪一代身份；和当前代不相等时不显示，免得旧值挂在新配置上。 */
+  identity: number;
   quota: ConnectionQuotaResponse | null;
   error: string | null;
   asking: boolean;
 }
 
 /** 行头这一行只读正式 quota；展开编辑不另存一份、也不另查一次。 */
-function useConnectionQuota(conn: ConnectionView, revision: number) {
-  const identity = quotaIdentity(conn, revision);
+function useConnectionQuota(conn: ConnectionView, identity: number) {
   const saved = conn.key.saved;
   const [state, setState] = useState<QuotaState>(() => ({
     identity,
@@ -1647,11 +1654,17 @@ function ConnectionRow({ conn, divided, open, broken, view, conversation, onTogg
   onMask: (pattern: string) => void;
 }) {
   const card = cardOf(conn, broken);
-  // 同一秒内换密钥时 savedAt 可能不变；本页写新密钥前先显式换一次额度身份。
-  // 用 ref 而不是 state：settings/changed 的读面推送可能比保存回包先到，
-  // 换代要赶在同一次渲染前生效，否则会先用新 savedAt + 旧代查一次、再查第二次。
-  const credentialRevision = useRef(0);
-  const { quota, error, asking, ask } = useConnectionQuota(conn, credentialRevision.current);
+  // 额度身份跟正式保存/重挂/凭据变更走：挂载开一代；正式读面里这条连接的
+  // 额度事实变了（别处保存、地址/预设/凭据换了一份）也换代。身份是代次，
+  // 不拿地址/预设/时间拼；A→B→A 回到同一配置仍是新的一代。
+  const facts = quotaFacts(conn);
+  const [identity, setIdentity] = useState(() => remountQuotaIdentity(conn.id, facts));
+  const [seenFacts, setSeenFacts] = useState(facts);
+  if (seenFacts !== facts) {
+    setSeenFacts(facts);
+    setIdentity(adoptQuotaFacts(conn.id, facts));
+  }
+  const { quota, error, asking, ask } = useConnectionQuota(conn, identity);
   return (
     <div className={cn(divided && 'border-t border-line')} data-connection={conn.id}>
       <div className="flex items-center gap-3 px-4 py-3">
@@ -1693,7 +1706,15 @@ function ConnectionRow({ conn, divided, open, broken, view, conversation, onTogg
           conversation={conversation}
           onDone={onDone}
           onView={onView}
-          onCredentialChange={() => { credentialRevision.current += 1; }}
+          onSaved={(next, saveStart, credentialChanged) => {
+            const saved = next.connections.find((item) => item.id === conn.id);
+            if (!saved) return;
+            const savedFacts = quotaFacts(saved);
+            const nextIdentity = savedQuotaIdentity(conn.id, savedFacts, saveStart, credentialChanged);
+            // 读面能看出换了配置时，等 onView 把新事实送进这一行，由下面的
+            // adopt 一次性换代；只有读面看不出的同一秒换 key 才在这里直接换。
+            if (savedFacts === quotaFacts(conn)) setIdentity(nextIdentity);
+          }}
           onMask={onMask}
         />
       ) : null}
