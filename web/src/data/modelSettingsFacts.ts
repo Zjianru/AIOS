@@ -9,9 +9,21 @@ import { useEffect } from 'react';
 import { create } from 'zustand';
 import { getModelSettings } from '@/data/keyring';
 import type { ConnectionView, ModelSettingsView, ResolvedModelView } from '@/data/keyring';
+import type { BackgroundChoiceView } from '@/data/generated/BackgroundChoiceView';
 import type { BackgroundModelsView } from '@/data/generated/BackgroundModelsView';
 import { matchDisabled } from '@/data/disabled';
 import { subscribeRootFrames } from '@/data/liveRoot';
+
+type BackgroundUse = 'compaction' | 'dream';
+
+/** 用户真正保存的那几个字段；现在实际用谁、缓存句这些是跟着算出来的，不参与新旧比较。 */
+type BackgroundChoiceKey = Pick<BackgroundChoiceView, 'mode' | 'connection' | 'model' | 'effort'>;
+
+/** 一次后台写的起点：写开始时的同用途值，回执到达时拿来判有没有更新的值先落地。 */
+export interface BackgroundWriteStart {
+  use: BackgroundUse;
+  before: BackgroundChoiceKey | null;
+}
 
 interface ModelSettingsFacts {
   view: ModelSettingsView | null;
@@ -19,11 +31,37 @@ interface ModelSettingsFacts {
   refresh: () => Promise<ModelSettingsView | null>;
   /** 写命令返回了新的读面：直接换成这一份，并让在途的旧读面回包作废。 */
   replace: (view: ModelSettingsView) => void;
+  /** 发后台写之前记下当前值；等回执时用它分辨「写前旧值」和「写后被别人换掉的新值」。 */
+  beginBackgroundWrite: (use: BackgroundUse) => BackgroundWriteStart;
   /**
    * 后台设置的写回执：只并进这次写的那一项，不整张覆盖设置。
-   * 写已经发生，先让在途旧读作废，晚到的回包不能把这一项盖回去。
+   * 写已经发生，先让在途旧读作废，晚到的回包不能把这一项盖回去；
+   * 但同一项在写开始后已经被另一笔新值换掉时，旧回执不写回。
    */
-  applyBackgroundReceipt: (use: 'compaction' | 'dream', receipt: BackgroundModelsView) => void;
+  applyBackgroundReceipt: (start: BackgroundWriteStart, receipt: BackgroundModelsView) => void;
+}
+
+function backgroundChoiceKey(
+  choice: BackgroundChoiceView | null | undefined,
+): BackgroundChoiceKey | null {
+  if (!choice) return null;
+  return {
+    mode: choice.mode,
+    connection: choice.connection ?? null,
+    model: choice.model ?? null,
+    effort: choice.effort ?? null,
+  };
+}
+
+function sameBackgroundChoice(
+  a: BackgroundChoiceKey | null,
+  b: BackgroundChoiceKey | null,
+): boolean {
+  return a !== null && b !== null
+    && a.mode === b.mode
+    && a.connection === b.connection
+    && a.model === b.model
+    && a.effort === b.effort;
 }
 
 let requestSeq = 0;
@@ -78,7 +116,11 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
     inflight = null;
     set({ view, error: null });
   },
-  applyBackgroundReceipt: (use, receipt) => {
+  beginBackgroundWrite: (use) => ({
+    use,
+    before: backgroundChoiceKey(get().view?.backgroundModels?.[use]),
+  }),
+  applyBackgroundReceipt: (start, receipt) => {
     // 回执带的是整块 backgroundModels，但这次只写了一个用途；另一项可能来自
     // 更早或并行的写，拿整块覆盖会把别人的新值盖掉。只并自己这一项。
     const current = get().view;
@@ -87,9 +129,15 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
     requestSeq += 1;
     inflight = null;
     if (!current) return;
+    const applied = backgroundChoiceKey(current.backgroundModels?.[start.use]);
+    const received = backgroundChoiceKey(receipt[start.use]);
+    // 这份回执已经被共享事实应用过（可能来自写后的完整读），保留读面里更新的派生字段。
+    if (sameBackgroundChoice(applied, received)) return;
+    // 写开始后这一项已被另一笔值换掉：回执是旧的，只作废在途读，不写回。
+    if (applied && !sameBackgroundChoice(applied, start.before)) return;
     const backgroundModels: BackgroundModelsView = {
       ...(current.backgroundModels ?? receipt),
-      [use]: receipt[use],
+      [start.use]: receipt[start.use],
     };
     set({ view: { ...current, backgroundModels }, error: null });
   },

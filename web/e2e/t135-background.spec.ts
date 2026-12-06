@@ -77,6 +77,114 @@ async function waitBackground(
     .toBe(true);
 }
 
+interface SettingsBody {
+  backgroundModels?: { compaction: ChoiceView; dream: ChoiceView };
+}
+
+interface PageReadState {
+  /** 页面发起、还没解析完的 model-settings 读。 */
+  pendingSettings: number;
+  /** 页面读代码已解析的「改档前 v4-pro + 旧档」读面数。 */
+  oldParsed: number;
+  /** 页面读代码已解析的后台写回执数（按模型认）。 */
+  writeParsed: number;
+  oldEffort: string | null;
+  writeModel: string | null;
+}
+
+/**
+ * 测试侧观察点（不改产品）：记录浏览器里页面代码真正 JSON 解析了哪些回包。
+ * route.fulfill / waitForResponse 只证明测试侧放行或浏览器收到；要断言「晚到的
+ * 旧包被页面消费了仍没盖回」，必须等 page 的 response.json() 发生。
+ */
+async function installReadObserver(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const state = {
+      pendingSettings: 0,
+      oldParsed: 0,
+      writeParsed: 0,
+      oldEffort: null as string | null,
+      writeModel: null as string | null,
+    };
+    (window as unknown as { __t13513pReads: typeof state }).__t13513pReads = state;
+    const originalFetch = window.fetch.bind(window);
+    window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const raw = typeof init?.body === 'string' ? init.body : null;
+      let method: string | null = null;
+      if (raw !== null) {
+        try {
+          method = (JSON.parse(raw) as { method?: string }).method ?? null;
+        } catch {
+          // 不是 JSON 请求：照原样发。
+        }
+      }
+      const settingsRead = url.endsWith('/api') && method === 'model-settings';
+      const backgroundWrite =
+        url.endsWith('/api') && method === 'background-models-update';
+      if (!settingsRead && !backgroundWrite) return originalFetch(input, init);
+      if (settingsRead) state.pendingSettings += 1;
+      let settled = false;
+      const settle = () => {
+        if (settled) return;
+        settled = true;
+        if (settingsRead) state.pendingSettings -= 1;
+      };
+      try {
+        const response = await originalFetch(input, init);
+        const parsed = response.json.bind(response);
+        response.json = async () => {
+          try {
+            const value = await parsed();
+            if (settingsRead && state.oldEffort !== null) {
+              const choice = (value as {
+                backgroundModels?: {
+                  compaction?: { model?: string | null; effort?: string | null };
+                };
+              }).backgroundModels?.compaction;
+              if (choice?.model === 'deepseek-v4-pro' && choice.effort === state.oldEffort) {
+                state.oldParsed += 1;
+              }
+            }
+            if (backgroundWrite && state.writeModel !== null) {
+              const choice = (value as {
+                compaction?: { model?: string | null };
+              }).compaction;
+              if (choice?.model === state.writeModel) state.writeParsed += 1;
+            }
+            return value;
+          } finally {
+            settle();
+          }
+        };
+        return response;
+      } catch (error) {
+        settle();
+        throw error;
+      }
+    }) as typeof window.fetch;
+  });
+}
+
+async function pageReadState(page: Page): Promise<PageReadState> {
+  return page.evaluate(
+    () =>
+      (window as unknown as { __t13513pReads: PageReadState }).__t13513pReads,
+  );
+}
+
+async function observeReads(
+  page: Page,
+  marks: { oldEffort?: string | null; writeModel?: string | null },
+): Promise<void> {
+  await page.evaluate((next) => {
+    const state = (window as unknown as { __t13513pReads: PageReadState }).__t13513pReads;
+    if (next.oldEffort !== undefined) state.oldEffort = next.oldEffort;
+    if (next.writeModel !== undefined) state.writeModel = next.writeModel;
+  }, marks);
+}
+
 /** 两条连接：deepseek 带两个模型（都能看图）；minimax-cn 存一把 key 再撤掉。 */
 async function setupModels(fixture: KernelFixture, request: APIRequestContext) {
   const update = await apiPost(request, fixture, {
@@ -190,9 +298,10 @@ test('后台用的模型：压缩默认跟对话、指定当场存、缓存句�
 test('后台用的模型：读面回包被拖住时快速改档，不把刚选的模型写回旧值', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture();
-  let releaseRead = () => {};
+  let releaseHeldReads = () => {};
   try {
     await setupModels(fixture, request);
+    await installReadObserver(page);
     await openModelSettings(page, fixture);
 
     const compact = page.locator(
@@ -208,17 +317,11 @@ test('后台用的模型：读面回包被拖住时快速改档，不把刚选�
     // 拖住页面自己的 model-settings 读：先把回包取回来扣着，由测试决定什么时候
     // 交给页面；这一段不是固定等待。页面这一期间只能靠写回执更新这一项。
     let holding = true;
-    let released = false;
-    let openGate = () => {};
-    const gate = new Promise<void>((resolve) => { openGate = resolve; });
-    let pendingFulfills = 0;
-    let fulfilled = 0;
+    const held: { body: SettingsBody; release: () => void }[] = [];
     const heldCompaction: ChoiceView[] = [];
-    releaseRead = () => {
-      if (released) return;
-      released = true;
+    releaseHeldReads = () => {
       holding = false;
-      openGate();
+      for (const entry of held) entry.release();
     };
     await page.route('**/api', async (route) => {
       let method = '';
@@ -231,14 +334,19 @@ test('后台用的模型：读面回包被拖住时快速改档，不把刚选�
         await route.continue();
         return;
       }
-      pendingFulfills += 1;
       const response = await route.fetch();
       const text = await response.text();
-      const body = JSON.parse(text) as { backgroundModels?: { compaction?: ChoiceView } };
+      const body = JSON.parse(text) as SettingsBody;
       if (body.backgroundModels?.compaction) heldCompaction.push(body.backgroundModels.compaction);
+      if (!holding) {
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      let release = () => {};
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      held.push({ body, release });
       await gate;
       await route.fulfill({ response, body: text }).catch(() => {});
-      fulfilled += 1;
     });
 
     // 正常入口：选模型；读面回包还扣着，就接着在同一行改档。
@@ -255,6 +363,8 @@ test('后台用的模型：读面回包被拖住时快速改档，不把刚选�
     );
     const nextEffort = efforts.find((effort) => effort !== currentEffort);
     expect(nextEffort).toBeTruthy();
+    // 观察点只认「改档前那份 v4-pro + 旧档」被页面真正 JSON 解析。
+    await observeReads(page, { oldEffort: currentEffort });
 
     const nextWrite = page.waitForRequest((candidate) => {
       try {
@@ -293,35 +403,164 @@ test('后台用的模型：读面回包被拖住时快速改档，不把刚选�
     });
     expect((await nextWriteResponse).ok()).toBe(true);
 
-    // 读面已经写成 v4-pro / nextEffort，页面同一份事实也是它。
-    await waitBackground(fixture, request, 'compaction', (choice) =>
-      choice.mode === 'model' && choice.model === 'deepseek-v4-pro' && choice.effort === nextEffort);
+    // 真写回执已经返回：页面同一份事实就是它；不用再反复去服务查状态。
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-v4-pro');
+    await expect(effortSelect).toHaveValue(nextEffort!);
+    await expect(compact.locator('[data-settings="background-cache-note"]')).toContainText('这次用不上对话缓存');
+    const formal = await settingsOf(fixture, request);
+    expect(formal.backgroundModels?.compaction).toMatchObject({
+      mode: 'model',
+      connection: 'deepseek',
+      model: 'deepseek-v4-pro',
+      effort: nextEffort,
+    });
+
+    // 扣住的回包里有一份是改档之前的旧快照（v4-pro / 上一档）。先只放这一份，
+    // 等页面真的解析完再断言没被盖回去；负对照红在这里。
+    const oldIndex = held.findIndex((entry) => {
+      const choice = entry.body.backgroundModels?.compaction;
+      return choice?.mode === 'model'
+        && choice.model === 'deepseek-v4-pro'
+        && choice.effort === currentEffort;
+    });
+    expect(oldIndex).toBeGreaterThanOrEqual(0);
+    const beforeRelease = (await pageReadState(page)).oldParsed;
+    held[oldIndex].release();
+    await expect
+      .poll(async () => (await pageReadState(page)).oldParsed, { timeout: 20_000 })
+      .toBeGreaterThan(beforeRelease);
     await expect(modelSelect).toHaveValue('deepseek/deepseek-v4-pro');
     await expect(effortSelect).toHaveValue(nextEffort!);
     await expect(compact.locator('[data-settings="background-cache-note"]')).toContainText('这次用不上对话缓存');
 
-    // 扣住的回包里有一份是改档之前的旧快照（v4-pro / 上一档）；放行后不能把这一笔盖回去。
-    expect(heldCompaction.some((choice) =>
-      choice.mode === 'model' && choice.model === 'deepseek-v4-pro' && choice.effort === currentEffort)).toBe(true);
-    releaseRead();
-    await expect.poll(() => pendingFulfills - fulfilled, { timeout: 10_000 }).toBe(0);
-    const pageEfforts = await page.evaluate(async (selector) => {
-      const select = document.querySelector(selector) as HTMLSelectElement | null;
-      const seen: string[] = [];
-      for (let frame = 0; frame < 10; frame += 1) {
-        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-        seen.push(select?.value ?? '');
-      }
-      return seen;
-    }, '[data-settings="background-models"] [data-settings="background-compact"] [data-settings="background-effort"]');
-    expect(pageEfforts).toEqual(new Array(10).fill(nextEffort));
+    // 再放行其余扣住的真实回包；页面处理完，页面还停在这次的新值。
+    releaseHeldReads();
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 10_000 })
+      .toBe(0);
     await expect(modelSelect).toHaveValue('deepseek/deepseek-v4-pro');
     await expect(effortSelect).toHaveValue(nextEffort!);
     await expect(compact.locator('[data-settings="background-cache-note"]')).toContainText('这次用不上对话缓存');
-    await waitBackground(fixture, request, 'compaction', (choice) =>
-      choice.mode === 'model' && choice.model === 'deepseek-v4-pro' && choice.effort === nextEffort);
   } finally {
-    releaseRead();
+    releaseHeldReads();
+    await page.unroute('**/api').catch(() => {});
+    await fixture.close();
+  }
+});
+
+test('后台用的模型：旧写回执晚到，不盖已经应用的同用途新值', async ({ page, request }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture();
+  let releaseWrite = () => {};
+  let releaseHeldReads = () => {};
+  try {
+    await setupModels(fixture, request);
+    // 页面打开时这一项是「flash / low」。
+    const baseline = await apiPost(request, fixture, {
+      method: 'background-models-update',
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'low' },
+    });
+    expect(baseline.ok(), await baseline.text()).toBe(true);
+
+    await installReadObserver(page);
+    await openModelSettings(page, fixture);
+    const compact = page.locator(
+      '[data-settings="background-models"] [data-settings="background-compact"]',
+    );
+    const modelSelect = compact.locator('[data-settings="background-model"]');
+    const effortSelect = compact.locator('[data-settings="background-effort"]');
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash', { timeout: 20_000 });
+    await expect(effortSelect).toHaveValue('low');
+    await observeReads(page, { writeModel: 'deepseek-v4-pro' });
+
+    // 页面正常入口发的 v4-pro 这笔写已经到服务端，回包扣在浏览器这一侧不回页面。
+    let heldWrite = false;
+    let openWriteGate = () => {};
+    const writeGate = new Promise<void>((resolve) => { openWriteGate = resolve; });
+    releaseWrite = () => openWriteGate();
+    // 旧回执放行之后，页面自己发起的重读也扣住；否则一次重读会把回退瞬间抹掉。
+    let holdReads = false;
+    let heldReads = 0;
+    const readGates: (() => void)[] = [];
+    releaseHeldReads = () => {
+      holdReads = false;
+      for (const release of readGates) release();
+    };
+    await page.route('**/api', async (route) => {
+      let body: { method?: string; compaction?: { model?: string | null } } = {};
+      try {
+        body = JSON.parse(route.request().postData() ?? '{}') as typeof body;
+      } catch {
+        body = {};
+      }
+      if (
+        body.method === 'background-models-update'
+        && body.compaction?.model === 'deepseek-v4-pro'
+        && !heldWrite
+      ) {
+        heldWrite = true;
+        const response = await route.fetch();
+        const text = await response.text();
+        await writeGate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      if (holdReads && body.method === 'model-settings') {
+        const response = await route.fetch();
+        const text = await response.text();
+        if (!holdReads) {
+          await route.fulfill({ response, body: text }).catch(() => {});
+          return;
+        }
+        let release = () => {};
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        heldReads += 1;
+        readGates.push(release);
+        await gate;
+        await route.fulfill({ response, body: text }).catch(() => {});
+        return;
+      }
+      await route.continue();
+    });
+
+    // 正常入口选模型：这笔写被扣住，控件保持 busy。
+    await modelSelect.selectOption('deepseek/deepseek-v4-pro');
+    await expect(modelSelect).toBeDisabled();
+    // 另一入口随后写同一用途（flash / high）；设置通知让页面共享事实先应用这笔新值。
+    const later = await apiPost(request, fixture, {
+      method: 'background-models-update',
+      compaction: { mode: 'model', connection: 'deepseek', model: 'deepseek-flash', effort: 'high' },
+    });
+    expect(later.ok(), await later.text()).toBe(true);
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash', { timeout: 20_000 });
+    await expect(effortSelect).toHaveValue('high');
+    // 这笔新值的补取都落地，再扣住后面的读。
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 20_000 })
+      .toBe(0);
+    holdReads = true;
+
+    const writeParsedBefore = (await pageReadState(page)).writeParsed;
+    releaseWrite();
+    // 等页面真的解析了这笔旧回执（不是只放行），再等控件解锁；回退若发生这里能看到。
+    await expect
+      .poll(async () => (await pageReadState(page)).writeParsed, { timeout: 10_000 })
+      .toBeGreaterThan(writeParsedBefore);
+    await expect(modelSelect).toBeEnabled();
+    await expect(modelSelect).toHaveValue('deepseek/deepseek-flash');
+    await expect(effortSelect).toHaveValue('high');
+    // 旧回执之后页面发起的重读被扣住；正式读一次服务，服务里仍是后写的那笔。
+    await expect.poll(() => heldReads, { timeout: 10_000 }).toBeGreaterThan(0);
+    const formal = await settingsOf(fixture, request);
+    expect(formal.backgroundModels?.compaction).toMatchObject({
+      mode: 'model',
+      connection: 'deepseek',
+      model: 'deepseek-flash',
+      effort: 'high',
+    });
+  } finally {
+    releaseWrite();
+    releaseHeldReads();
     await page.unroute('**/api').catch(() => {});
     await fixture.close();
   }
