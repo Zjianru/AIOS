@@ -78,6 +78,16 @@ function settleHeader(
   return commitTaskHeader(ticket, header) ? header : (currentTaskHeader(taskId) ?? header);
 }
 
+/**
+ * 这次接受的正式身份。accepted 只说「当前要求版本和最近这份报告已被接受」；
+ * 改了要求再交一份新报告、再次接受时它仍是 true。报告 Attempt + 报告写入时间
+ * 能把两轮接受分开，不用加协议字段。
+ */
+function acceptanceOf(task: TaskReadHeader): string | null {
+  if (!task.accepted) return null;
+  return String(task.report?.attempt ?? task.attempts) + ':' + String(task.reportedAt ?? 0);
+}
+
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
   // 金额和别的页面同一份每任务头部事实。首屏这次挂载不另发窄读：下面那次完整
@@ -177,13 +187,17 @@ export function TaskChatScene() {
   const pendingFillRef = useRef<number | null>(null);
   /** 已经为哪个末端发过补读：同一目标不重复发，不轮询。 */
   const fillTargetRef = useRef<number | null>(null);
-  /** 页面上一次应用过的 accepted 事实：false→true 说明账本已关，要换一份正式读。 */
-  const acceptedAppliedRef = useRef(false);
-  /** 投影已经看到 accepted：同 id 通知里它意味着账本从在用转历史。 */
-  const acceptedProjectedRef = useRef(false);
-  /** 已经为这次 accepted 变化发过正式读，等回包/旧回包落地。 */
-  const acceptedRequestedRef = useRef(false);
-  /** 旧回包没带 accepted 时允许一次收尾补读，不反复查。 */
+  /**
+   * 页面上一次应用过账本的接受身份。内核把接受记录绑在「当前要求版本 + 最近这份报告」上：
+   * 同一任务改过要求、再出结果并再次接受时 accepted 仍是 true，只有报告换了。
+   * 账本是否要换一份正式读按这个身份比，不能只看 false→true，否则上一轮的 true 会吞掉新一轮。
+   */
+  const acceptedAppliedRef = useRef<string | null>(null);
+  /** 共享投影看到的当前接受身份；和已应用的不同 = 账本要用一份正式读换。 */
+  const acceptedProjectedRef = useRef<string | null>(null);
+  /** 已经为哪个接受身份发过正式读，等回包落地；同一身份不重复发。 */
+  const acceptedRequestedRef = useRef<string | null>(null);
+  /** 在途完整读没带新接受时允许一次收尾补读，不反复查。 */
   const acceptedRetryRef = useRef(0);
   /** 在途的 refreshHeader 数：缺口读不和已经在跑的完整读抢。 */
   const fullReadInFlightRef = useRef(0);
@@ -196,8 +210,8 @@ export function TaskChatScene() {
     if (!sharedHeader) return;
     latestHeaderRef.current = sharedHeader;
     // 外部接受结果会关掉全部在用叙述条；它不写会话日志，金额也不变，但账本确实变了。
-    // accepted 是原回包里的正式事实：false→true 时用一次正式读换账本，别拿历史页或金额代签。
-    acceptedProjectedRef.current = sharedHeader.accepted;
+    // 按回包里的正式报告身份记这一轮接受：再次接受是另一个身份，不能被上一轮的 true 吞掉。
+    acceptedProjectedRef.current = acceptanceOf(sharedHeader);
     setTask((current) => {
       if (!current || current.id !== sharedHeader.id) return current;
       // running 是读那一刻的「宿主正在跑」，不是终态事实：同一条变化的投影可能比
@@ -262,9 +276,9 @@ export function TaskChatScene() {
     bodySeqRef.current = 0;
     pendingFillRef.current = null;
     fillTargetRef.current = null;
-    acceptedAppliedRef.current = false;
-    acceptedProjectedRef.current = false;
-    acceptedRequestedRef.current = false;
+    acceptedAppliedRef.current = null;
+    acceptedProjectedRef.current = null;
+    acceptedRequestedRef.current = null;
     acceptedRetryRef.current = 0;
     tailWatchRef.current = false;
     const previous = socketRef.current;
@@ -421,10 +435,11 @@ export function TaskChatScene() {
         // 连接紧跟着这次读：连上时页头事实以这一份为准（帧处理器从这里判断）。
         taskRef.current = header;
         latestHeaderRef.current = header;
-        // 这次首屏读实际带回来的正文末端和 accepted；投影若比它新，下面 effect 补一次。
+        // 这次首屏读实际带回来的正文末端和接受身份；投影若比它新，下面 effect 补一次。
         bodySeqRef.current = response.lastSeq;
-        acceptedAppliedRef.current = response.task.accepted;
-        acceptedProjectedRef.current = header.accepted;
+        acceptedAppliedRef.current = acceptanceOf(response.task);
+        acceptedProjectedRef.current = acceptanceOf(header);
+        acceptedRequestedRef.current = null;
         setTask(header);
         setLedger(response.ledger);
         setTaskTitle(header.title);
@@ -567,8 +582,9 @@ export function TaskChatScene() {
       taskRef.current = header;
       latestHeaderRef.current = header;
       bodySeqRef.current = response.lastSeq;
-      acceptedAppliedRef.current = response.task.accepted;
-      acceptedProjectedRef.current = header.accepted;
+      acceptedAppliedRef.current = acceptanceOf(response.task);
+      acceptedProjectedRef.current = acceptanceOf(header);
+      acceptedRequestedRef.current = null;
       setTask(header);
       setLedger(response.ledger);
       const fresh = response.events.filter((event) => event.seq > lastSeqRef.current);
@@ -759,7 +775,7 @@ export function TaskChatScene() {
 
   /**
    * 会话收尾后，投影已经看到变更、但页面正文（事件/账本/统计）还没对到那个末端：
-   * 用原 task-read 补一次。判据是回包自己的 lastSeq 和 accepted，不拿金额增减当差距；
+   * 用原 task-read 补一次。判据是回包自己的 lastSeq 和接受身份，不拿金额增减当差距；
    * 同一目标只发一次，不设轮询。
    */
   function requestSettledRead() {
@@ -772,15 +788,20 @@ export function TaskChatScene() {
     // live 帧可能先把事件带到更后面；统计/账本仍要一次正式读才能对上，所以取三者的最大末端。
     const target = Math.max(projected, lastSeqRef.current, pendingFillRef.current ?? 0);
     const needBody = target > bodySeqRef.current;
+    // 已经应用过的是哪一轮接受；投影看到新的一轮（哪怕 accepted 从头到尾都是 true）
+    // 也要换一份正式读，才拿得到新账本。
+    const projectedAcceptance = acceptedProjectedRef.current;
     const needLedger =
-      acceptedProjectedRef.current && !acceptedAppliedRef.current && !acceptedRequestedRef.current;
+      projectedAcceptance !== null &&
+      projectedAcceptance !== acceptedAppliedRef.current &&
+      projectedAcceptance !== acceptedRequestedRef.current;
     const bodyBlocked = needBody && fillTargetRef.current === target;
     if (!needLedger && (!needBody || bodyBlocked)) return;
     if (needBody && !bodyBlocked) {
       fillTargetRef.current = target;
       pendingFillRef.current = target;
     }
-    if (needLedger) acceptedRequestedRef.current = true;
+    if (needLedger) acceptedRequestedRef.current = projectedAcceptance;
     void refreshHeader();
   }
 
@@ -855,17 +876,31 @@ export function TaskChatScene() {
         // 先记住这个末端；在途的旧包结束后由 finally 补一次，不丢已经收到的变化。
         pendingFillRef.current = Math.max(pendingFillRef.current ?? 0, knownAtEnd);
       }
+      const acceptedKey = acceptanceOf(response.task);
+      const projectedAcceptance = acceptedProjectedRef.current;
       if (acceptedHere) {
-        acceptedAppliedRef.current = true;
-        acceptedRequestedRef.current = false;
-        acceptedRetryRef.current = 0;
-      } else if (acceptedProjectedRef.current && !acceptedAppliedRef.current) {
-        // 这次读开始时接受还没落库：允许一次收尾重读；第二次还旧就等下一次通知，不轮询。
+        acceptedAppliedRef.current = acceptedKey;
+        if (projectedAcceptance === null || projectedAcceptance === acceptedKey) {
+          acceptedRequestedRef.current = null;
+          acceptedRetryRef.current = 0;
+        } else if (acceptedRetryRef.current < 1) {
+          // 回包是上一轮的接受（或投影已经看到新一轮）：账本照这份落，但身份不对，
+          // 允许一次按投影重读；第二次还旧就等下一次通知，不连着读。
+          acceptedRetryRef.current += 1;
+          acceptedRequestedRef.current = null;
+        } else {
+          acceptedRequestedRef.current = projectedAcceptance;
+        }
+      } else if (
+        projectedAcceptance !== null &&
+        projectedAcceptance !== acceptedAppliedRef.current
+      ) {
+        // 这次读开始时这轮接受还没落库：允许一次收尾重读；第二次还旧就等下一次通知，不轮询。
         if (acceptedRetryRef.current < 1) {
           acceptedRetryRef.current += 1;
-          acceptedRequestedRef.current = false;
+          acceptedRequestedRef.current = null;
         } else {
-          acceptedRequestedRef.current = true;
+          acceptedRequestedRef.current = projectedAcceptance;
         }
       }
     } catch {

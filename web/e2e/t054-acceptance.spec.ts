@@ -1,6 +1,6 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { DatabaseSync } from 'node:sqlite';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
@@ -557,6 +557,214 @@ test('F1 第二窗口：第二次确认改要求后、v3 结果卡出来前，v2
     await page.waitForTimeout(1000);
     await expect(page.locator('[data-kind="task-result"]')).toHaveCount(2);
     expect((taskOf(fixture, WRITE_TITLE).versions ?? []).length).toBe(3);
+  } finally {
+    await fixture.close();
+  }
+});
+
+
+/** T135.14u：任务页账本测试用的 1440/640 截图（D190；只在本机设了证据目录时落盘）。 */
+async function d190Shot(page: Page, target: Locator, name: string): Promise<void> {
+  const dir = process.env.AIOS_D190_EVIDENCE;
+  if (!dir) return;
+  await mkdir(dir, { recursive: true });
+  await target.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(dir, name) });
+}
+
+interface LedgerRead {
+  task: { accepted: boolean; requirement: string };
+  ledger: {
+    notes: { text: string }[];
+    history: { text: string; closedWhy?: string }[];
+  };
+}
+
+async function readLedger(
+  request: Parameters<typeof apiPost>[0],
+  fixture: KernelFixture,
+  taskId: string,
+): Promise<LedgerRead> {
+  const response = await apiPost(request, fixture, { method: 'task-read', taskId });
+  if (!response.ok()) throw new Error('task-read ' + response.status() + '：' + (await response.text()));
+  return (await response.json()) as LedgerRead;
+}
+
+test('已关闭的任务改要求后再接受：新一版账本跟着换（同页与重开）', async ({ page, request }) => {
+  test.setTimeout(300_000);
+  const fixture = await startKernelFixture({ t054: 'reaccept' });
+  try {
+    await page.goto(urlOf(fixture));
+    await sendKind(page, '把 hello.txt 的判重改成按 url');
+    const first = reviewCard(page);
+    await expect(first).toBeVisible({ timeout: 60_000 });
+
+    // 第一次改要求走结果卡上的「要求修改」：这一发同时把结果卡块留在 Kind 历史里，
+    // 等任务关闭后再从 Kind 说一句改要求时，回放才换得到任务 id。
+    await first.locator('[data-kind="task-modify-requirement"]').click();
+    const input = page.locator('[data-kind="composer-input"]');
+    await input.fill('标题也拿不到的别丢，用域名加路径当键');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const firstUpdate = page.locator('[data-kind="confirm-card"]').last();
+    await expect(firstUpdate).toBeVisible({ timeout: 60_000 });
+    await firstUpdate.locator('[data-action="card-option"]').first().click();
+    await firstUpdate.locator('[data-action="card-confirm"]').click();
+    await expect(firstUpdate).toHaveAttribute('data-state', 'done', { timeout: 40_000 });
+    const second = lastResultCard(page, WRITE_CARD_TITLE);
+    await expect(second).toContainText('第 2 版要求', { timeout: 60_000 });
+    await expect(second).toHaveAttribute('data-state', 'review', { timeout: 60_000 });
+    const taskId = taskOf(fixture, WRITE_TITLE).id;
+
+    // 第二个标签页打开同一件任务：整个流程不重挂。
+    const taskPage = await page.context().newPage();
+    await taskPage.goto(urlOf(fixture).replace('#kind', '#taskchat:' + taskId));
+    await expect(taskPage.locator('[data-pane="task-conversation"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    const ledger = taskPage.locator('[data-kind="task-ledger"]');
+    await expect(ledger).toBeVisible({ timeout: 30_000 });
+    await ledger.locator('[data-kind="task-ledger-toggle"]').click();
+
+    // 第 1 版改要求时记的叙述条 + 第 2 版这次记的，两条都在用；还没接受，历史为空。
+    await expect(ledger.locator('[data-kind="ledger-rejected"]')).toContainText('缓存不可行');
+    await expect(ledger.locator('[data-kind="ledger-rejected"]')).toContainText('空标题直接丢');
+    await expect(ledger.locator('[data-kind="ledger-history-toggle"]')).toHaveCount(0);
+    await taskPage.evaluate(() => {
+      (window as unknown as { __t13514uNoReload: string }).__t13514uNoReload = 'kept';
+    });
+
+    // 第一次接受（第 2 版）：两条在用都关账，进历史。
+    await second.getByRole('button', { name: '接受', exact: true }).click();
+    await expect(second.locator('[data-kind="task-accepted"]')).toHaveText(/你接受了/, {
+      timeout: 30_000,
+    });
+    await expect
+      .poll(
+        async () => {
+          const read = await readLedger(request, fixture, taskId);
+          return read.task.accepted && read.ledger.history.length;
+        },
+        { timeout: 20_000 },
+      )
+      .toBe(2);
+    const firstAccepted = await readLedger(request, fixture, taskId);
+    expect(firstAccepted.ledger.notes, '第一次接受关掉两条在用').toHaveLength(0);
+    expect(firstAccepted.ledger.history.map((note) => note.text).sort()).toEqual(
+      ['缓存不可行，改手工', '空标题直接丢，不补域名'].sort(),
+    );
+    await expect(ledger.locator('[data-kind="ledger-rejected"]')).toHaveCount(0, { timeout: 30_000 });
+    await expect(ledger.locator('[data-kind="ledger-history-toggle"]')).toContainText('历史 2 条', {
+      timeout: 30_000,
+    });
+
+    // 已关闭的任务从 Kind 改要求：第 3 版接着做。历史里的结果卡块让回放换得到任务 id。
+    await page.getByPlaceholder('和 Kind 说…').fill('再改一点：按域名归并');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const updateConfirm = page.locator('[data-kind="confirm-card"]').last();
+    await expect(updateConfirm).toBeVisible({ timeout: 60_000 });
+    await updateConfirm.locator('[data-action="card-option"]').first().click();
+    await updateConfirm.locator('[data-action="card-confirm"]').click();
+    await expect(updateConfirm).toHaveAttribute('data-state', 'done', { timeout: 40_000 });
+    const third = lastResultCard(page, WRITE_CARD_TITLE);
+    await expect(third).toContainText('第 3 版要求', { timeout: 60_000 });
+    await expect(third).toHaveAttribute('data-state', 'review', { timeout: 60_000 });
+
+    // 第 3 版新叙述条在用；上一轮接受留在历史（2 条）。
+    await expect(ledger.locator('[data-kind="ledger-rejected"]')).toContainText('按域名归并会误合', {
+      timeout: 30_000,
+    });
+    await expect(ledger.locator('[data-kind="ledger-history-toggle"]')).toContainText('历史 2 条');
+    const thirdLedger = await readLedger(request, fixture, taskId);
+    expect(thirdLedger.task.accepted, '第 3 版结果还没接受').toBe(false);
+    expect(thirdLedger.ledger.notes.map((note) => note.text)).toEqual(['按域名归并会误合，不用']);
+    expect(thirdLedger.ledger.history).toHaveLength(2);
+    // 等这一轮正文也落到页面上（三句收尾 + turn/end 的正式读跑完）：再接受时不能靠
+    // 「正文还有缺口」顺手带一次完整读把账本带新，只留下接受身份这一条路。
+    await expect(taskPage.getByText('好。', { exact: true })).toHaveCount(3, { timeout: 30_000 });
+    await taskPage.waitForTimeout(800);
+
+    // 再接受一次：页面上一轮已经应用过 accepted；新一轮接受换了报告身份，账本要再换一次。
+    await third.getByRole('button', { name: '接受', exact: true }).click();
+    await expect(third.locator('[data-kind="task-accepted"]')).toHaveText(/你接受了/, {
+      timeout: 30_000,
+    });
+    await expect
+      .poll(
+        async () => {
+          const read = await readLedger(request, fixture, taskId);
+          return read.task.accepted && read.ledger.history.length;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(3);
+    const applied = await readLedger(request, fixture, taskId);
+    expect(applied.ledger.notes, '第 3 版叙述条也关账').toHaveLength(0);
+    expect(applied.ledger.history.map((note) => note.text).sort()).toEqual(
+      ['缓存不可行，改手工', '空标题直接丢，不补域名', '按域名归并会误合，不用'].sort(),
+    );
+    expect(applied.ledger.history.every((note) => note.closedWhy === '任务已关闭')).toBe(true);
+
+    await expect(ledger.locator('[data-kind="ledger-rejected"]')).toHaveCount(0, { timeout: 30_000 });
+    const secondHistory = ledger.locator('[data-kind="ledger-history-toggle"]');
+    await expect(secondHistory).toContainText('历史 3 条', { timeout: 30_000 });
+    await secondHistory.click();
+    await expect(ledger.locator('[data-kind="ledger-history"]')).toContainText('缓存不可行');
+    await expect(ledger.locator('[data-kind="ledger-history"]')).toContainText('空标题直接丢');
+    await expect(ledger.locator('[data-kind="ledger-history"]')).toContainText('按域名归并会误合');
+    expect(
+      await taskPage.evaluate(
+        () => (window as unknown as { __t13514uNoReload?: string }).__t13514uNoReload,
+      ),
+      '两次接受都在同一页落账，不重挂',
+    ).toBe('kept');
+
+    // 任务库：两次接受绑两份不同的报告，版本 2 → 3。
+    const settled = taskOf(fixture, WRITE_TITLE);
+    expect(settled.acceptances).toHaveLength(2);
+    expect(settled.acceptances?.map((acceptance) => acceptance.version)).toEqual([2, 3]);
+    expect(new Set(settled.acceptances?.map((acceptance) => acceptance.report_id)).size).toBe(2);
+    expect(settled.requirement).toContain('按域名归并');
+    expect((settled.versions ?? []).length).toBe(3);
+
+    await taskPage.setViewportSize({ width: 1440, height: 900 });
+    await d190Shot(taskPage, ledger, 'd190-task-ledger-reaccept-1440.png');
+    await taskPage.setViewportSize({ width: 640, height: 900 });
+    await d190Shot(taskPage, ledger, 'd190-task-ledger-reaccept-640.png');
+    const overflow = await ledger.evaluate((element) => element.scrollWidth - element.clientWidth);
+    expect(overflow, '窄屏账本不横向溢出').toBeLessThanOrEqual(0);
+    const paneOverflow = await taskPage
+      .locator('[data-pane="task-conversation"]')
+      .evaluate((element) => element.scrollWidth - element.clientWidth);
+    expect(paneOverflow, '窄屏任务页不横向溢出').toBeLessThanOrEqual(0);
+
+    // 重开：从正式 task-read 读回同一份账本（历史 3 条），不是上一页内存。
+    await taskPage.reload();
+    await expect(taskPage.locator('[data-pane="task-conversation"]')).toBeVisible({
+      timeout: 30_000,
+    });
+    const again = taskPage.locator('[data-kind="task-ledger"]');
+    await expect(again).toBeVisible({ timeout: 30_000 });
+    await again.locator('[data-kind="task-ledger-toggle"]').click();
+    await expect(again.locator('[data-kind="ledger-rejected"]')).toHaveCount(0);
+    const againHistory = again.locator('[data-kind="ledger-history-toggle"]');
+    await expect(againHistory).toContainText('历史 3 条', { timeout: 30_000 });
+    await againHistory.click();
+    await expect(again.locator('[data-kind="ledger-history"]')).toContainText('缓存不可行');
+    await expect(again.locator('[data-kind="ledger-history"]')).toContainText('空标题直接丢');
+    await expect(again.locator('[data-kind="ledger-history"]')).toContainText('按域名归并会误合');
+    await taskPage.close();
+
+    console.log(
+      'task-reaccept ledger',
+      JSON.stringify({
+        firstAcceptHistory: firstAccepted.ledger.history.length,
+        thirdReportNotes: thirdLedger.ledger.notes.length,
+        secondAcceptNotes: applied.ledger.notes.length,
+        secondAcceptHistory: applied.ledger.history.length,
+        acceptances: settled.acceptances?.length,
+        versions: settled.acceptances?.map((acceptance) => acceptance.version),
+      }),
+    );
   } finally {
     await fixture.close();
   }
