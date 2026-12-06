@@ -137,6 +137,9 @@ export interface FixtureOptions {
   /// T135.14b F3：一件真任务跑到 bash 步时停住等信号，期间改模型设置；
   /// 放开后同一件任务继续下一轮，验下一轮请求用新值。
   t135TaskTurn?: boolean;
+  /// T135.14ah：真任务跑到等信号，放开后攒大上下文、自动压缩，再停几秒；
+  /// 验压缩摘要按任务连接入原账、运行中任务卡金额当场变（不看结束摘要）。
+  t13514ahTaskCard?: boolean;
   /// T135.14b F4：起服务前把真实 models.dev 截取写成目录缓存（不做网络拉取），
   /// 页面走「获取可用模型」→ 加 M4 → 选择器五档。
   realCatalog?: boolean;

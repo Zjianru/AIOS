@@ -91,6 +91,208 @@ function replayText(
   };
 }
 
+/** 压缩摘要的回放：文字 + 这次摘要的字面用量（大文本用例里金额要能在卡上看见）。 */
+function replaySummary(
+  seq: number,
+  text: string,
+  usage: { inputTokens: number; outputTokens: number },
+  time: number,
+): Record<string, unknown> {
+  return {
+    type: 'assistant/message',
+    seq,
+    time,
+    data: {
+      turn: 1,
+      step: 1,
+      usage,
+      message: {
+        id: 'msg-summary-' + String(seq),
+        role: 'assistant',
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-flash' },
+        content: [{ type: 'text', text }],
+      },
+      stream: [
+        { type: 'chunk', time, chunk: { type: 'block-start', index: 0, blockType: 'text' } },
+        { type: 'text-chunks', time0: time, index: 0, dt: [], texts: [text] },
+        {
+          type: 'chunk',
+          time,
+          chunk: { type: 'block-end', index: 0, block: { type: 'text', text } },
+        },
+        { type: 'chunk', time, chunk: { type: 'usage', usage } },
+        { type: 'chunk', time, chunk: { type: 'finish', reason: { kind: 'stop' } } },
+      ],
+    },
+  };
+}
+
+/** 一大段文字 + 一次工具调用：上下文靠助手消息长大（工具结果会被剪枝，助手消息不会）。 */
+function replayLongToolCall(
+  seq: number,
+  step: number,
+  id: string,
+  name: string,
+  args: string,
+  text: string,
+  time: number,
+): Record<string, unknown> {
+  const toolCall = { type: 'tool-call', id, name, arguments: args };
+  return {
+    type: 'assistant/message',
+    seq,
+    time,
+    data: {
+      turn: 1,
+      step,
+      usage: { inputTokens: 10, outputTokens: 2 },
+      message: {
+        id: 'msg-' + id,
+        role: 'assistant',
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-flash' },
+        content: [{ type: 'text', text }, toolCall],
+      },
+      stream: [
+        { type: 'chunk', time, chunk: { type: 'block-start', index: 0, blockType: 'text' } },
+        { type: 'text-chunks', time0: time, index: 0, dt: [], texts: [text] },
+        {
+          type: 'chunk',
+          time,
+          chunk: { type: 'block-end', index: 0, block: { type: 'text', text } },
+        },
+        { type: 'chunk', time, chunk: { type: 'block-start', index: 1, blockType: 'tool-call' } },
+        { type: 'tool-call-chunks', time0: time, index: 1, dt: [], id, name, args: [args] },
+        { type: 'chunk', time, chunk: { type: 'block-end', index: 1, block: toolCall } },
+        {
+          type: 'chunk',
+          time,
+          chunk: { type: 'usage', usage: { inputTokens: 10, outputTokens: 2 } },
+        },
+        { type: 'chunk', time, chunk: { type: 'finish', reason: { kind: 'tool-calls' } } },
+      ],
+    },
+  };
+}
+
+/**
+ * T135.14ah 运行中任务卡：
+ * - Kind 派一件真任务；
+ * - 任务先等在命名管道上（第一条 bash），放开后连发四段 4 万字助手文本攒大上下文；
+ * - 窗口压小后自动压缩一次（摘要回放带字面用量），再读文件、停在第二条管道；
+ * - 停住时任务还在跑、还没交报告：监控页卡上应已含摘要金额。
+ */
+function t13514ahTaskCardScripts(): {
+  kind: string;
+  thin: string;
+  compaction: string;
+  routes: string;
+} {
+  const t0 = 1795200000000;
+  const rows = (items: Record<string, unknown>[]) =>
+    items.map((row) => JSON.stringify(row)).join(String.fromCharCode(10)) +
+    String.fromCharCode(10);
+  const kind = rows([
+    replayToolCall(
+      1,
+      1,
+      1,
+      'call-14ah-accept',
+      'task_accept',
+      JSON.stringify({
+        quote: 'hello.txt',
+        title: 'T135AH 任务卡金额',
+        requirement:
+          '先跑一条命令等测试信号；收到后输出几段大文本、读一下 hello.txt，然后交报告。标记 T135AH-TASK。',
+        dod: '任务卡上的金额随压缩变化；任务交报告 ready。',
+        write_scope: 'hello.txt',
+        estimate_cost_usd: 0.05,
+        estimate_minutes: 30,
+      }),
+      t0,
+    ),
+    replayText(2, 1, 2, '收到，已经派下去了。', t0 + 10),
+  ]);
+  const big = (seq: number, id: string, fill: string) =>
+    replayLongToolCall(
+      seq,
+      seq,
+      id,
+      'bash',
+      JSON.stringify({
+        description: '继续',
+        command: 'printf ok',
+        timeoutMs: 30_000,
+      }),
+      fill.repeat(40_000),
+      t0 + 100 + seq,
+    );
+  const thin = rows([
+    replayToolCall(
+      1,
+      1,
+      1,
+      'call-14ah-gate',
+      'bash',
+      JSON.stringify({
+        description: '等测试发信号',
+        command:
+          "mkfifo .aios-gate-fifo 2>/dev/null || true; printf 'ready\n' > .aios-gate-ready; read -r line < .aios-gate-fifo; printf 'gate released\n' > gate-output.txt",
+        timeoutMs: 30_000,
+      }),
+      t0 + 200,
+    ),
+    big(2, 'call-14ah-big1', 'x'),
+    big(3, 'call-14ah-big2', 'y'),
+    big(4, 'call-14ah-big3', 'z'),
+    big(5, 'call-14ah-big4', 'w'),
+    replayToolCall(
+      6,
+      1,
+      6,
+      'call-14ah-read',
+      'read',
+      JSON.stringify({ file_path: 'hello.txt' }),
+      t0 + 300,
+    ),
+    replayToolCall(
+      7,
+      1,
+      7,
+      'call-14ah-hold',
+      'bash',
+      JSON.stringify({
+        description: '压缩后停住等第二次信号',
+        command:
+          "mkfifo .aios-hold-fifo 2>/dev/null || true; printf 'holding\n' > .aios-hold-ready; read -r line < .aios-hold-fifo",
+        timeoutMs: 30_000,
+      }),
+      t0 + 400,
+    ),
+    replayToolCall(
+      8,
+      1,
+      8,
+      'call-14ah-report',
+      'task_report',
+      JSON.stringify({ state: 'ready', summary: '大上下文压缩后交了报告。' }),
+      t0 + 500,
+    ),
+    replayText(9, 1, 9, '任务做完了。', t0 + 600),
+  ]);
+  // 摘要用量取 5000/100：和助手消息的 10/2 分开，卡上金额变化一眼能认出来。
+  const compaction = rows([
+    replaySummary(1, '压缩摘要：保留任务事实。', { inputTokens: 5000, outputTokens: 100 }, t0 + 700),
+  ]);
+  const routes = JSON.stringify({
+    routes: [
+      { contains: 'compaction engine', file: 'ah-compaction.jsonl', paceMs: 50 },
+      { contains: 'task_accept', file: 'ah-kind.jsonl', paceMs: 10 },
+      { contains: 'T135AH-TASK', file: 'ah-thin.jsonl', paceMs: 10 },
+    ],
+  });
+  return { kind, thin, compaction, routes };
+}
+
 /** T110.9：Kind 分享 / 还没连上 / 提炼的回放脚本。 */
 function t1109Script(scenario: NonNullable<FixtureOptions['t1109']>): string {
   const rows: Record<string, unknown>[] = [];
@@ -324,6 +526,7 @@ export async function startKernelFixture(
   // 和会话 header 的 cwd（serve 会 canonicalize）一致；之外的一份单独建一个临时目录。
   let paths: KernelFixture['paths'];
   let replayFile: string | undefined;
+  let routesFile: string | undefined;
   if (options.pathsTurn) {
     const outside = await mkdtemp(path.join(tmpdir(), 'aios-t014-outside-'));
     const cwd = await realpath(dataDir);
@@ -827,7 +1030,15 @@ export async function startKernelFixture(
     replayFile = path.join(dataDir, 'replay-t1109-' + options.t1109 + '.jsonl');
     await writeFile(replayFile, t1109Script(options.t1109));
   }
-  const replay = startReplay(options, replayFile);
+  if (options.t13514ahTaskCard) {
+    const scripts = t13514ahTaskCardScripts();
+    await writeFile(path.join(dataDir, 'ah-kind.jsonl'), scripts.kind);
+    await writeFile(path.join(dataDir, 'ah-thin.jsonl'), scripts.thin);
+    await writeFile(path.join(dataDir, 'ah-compaction.jsonl'), scripts.compaction);
+    routesFile = path.join(dataDir, 'ah-routes.json');
+    await writeFile(routesFile, scripts.routes);
+  }
+  const replay = startReplay(options, replayFile, routesFile);
   const replayUrl = await replay.url;
   // T029.3：换路由时再起一个回放进程；老进程继续服务在跑的任务，收尾时一起杀。
   const extraReplayChildren: ReturnType<typeof spawn>[] = [];
@@ -857,6 +1068,7 @@ export async function startKernelFixture(
     options.t135TaskHeader ||
     options.t030 !== undefined ||
     options.t135TaskTurn !== undefined ||
+    options.t13514ahTaskCard ||
     options.officeGen !== undefined ||
     options.t054 === 'oldCard' ||
     options.t054 === 'update' ||
@@ -907,7 +1119,7 @@ export async function startKernelFixture(
     if (seed.status !== 0) throw new Error('seed keyring failed: ' + String(seed.stderr));
   }
   // T013.5 修复：写任务要有 bash 才能产生「运行命令」步骤；任务创建时冻结这份设置。
-  if (options.t013ProcessTask || options.t135TaskTurn) {
+  if (options.t013ProcessTask || options.t135TaskTurn || options.t13514ahTaskCard) {
     await writeFile(
       path.join(dataDir, 'settings.json'),
       JSON.stringify({ exec: { bash: true } }),
