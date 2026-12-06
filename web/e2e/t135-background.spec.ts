@@ -325,21 +325,6 @@ test('后台用的模型：读面回包被拖住时快速改档，不把刚选�
       holding = false;
       for (const entry of held) entry.release();
     };
-    await page.routeWebSocket(/\/ws\?/, (ws) => {
-      const server = ws.connectToServer();
-      ws.onMessage((message) => server.send(message));
-      server.onMessage((message) => {
-        const text = typeof message === 'string' ? message : message.toString();
-        let frame: { type?: string; event?: { type?: string } } | null = null;
-        try {
-          frame = JSON.parse(text) as typeof frame;
-        } catch {
-          frame = null;
-        }
-        if (frame?.type === 'event' && frame?.event?.type === 'settings/changed') return;
-        ws.send(message);
-      });
-    });
     await page.route('**/api', async (route) => {
       let method = '';
       try {
@@ -503,7 +488,6 @@ test('后台用的模型：旧写回执晚到，不盖已经应用的同用途�
       holdReads = false;
       for (const release of readGates) release();
     };
-    const seenMethods: (string | null)[] = [];
     await page.route('**/api', async (route) => {
       let body: { method?: string; compaction?: { model?: string | null } } = {};
       try {
