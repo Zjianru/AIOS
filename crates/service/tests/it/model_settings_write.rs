@@ -1624,3 +1624,83 @@ async fn an_idle_manual_compaction_uses_the_selection_pending_for_the_next_turn(
     assert_eq!(usage.expect("摘要有用量").input_tokens, Some(50));
     host.shutdown().await;
 }
+
+/// DoD 4：手加目录里没有的模型 → 每项都是缺省值（low/medium/high）→ 选 high
+/// 走正式一轮，厂商请求里带 output_config.effort 和预算；再手加一个别家目录里
+/// 有的同名模型，它有借来的档。请求快照是厂商 HTTP，不是页面或解析对象。
+#[tokio::test]
+async fn a_hand_added_unknown_model_sends_default_high_effort_and_budget() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse("好"))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    save_connection(dir.path(), "custom", "MiniMax-M3.1-Flash", &server.uri());
+    let host = RootHost::open(options(dir.path(), &server.uri()), DEFAULT_CONTEXT_WINDOW).await;
+
+    // 页面/连接保存同路：把目录里谁都没有的模型和别家目录里有的同名模型加到连接。
+    host.dispatch(Call::ConnectionUpdate(service::ConnectionUpdateRequest {
+        id: "custom".to_owned(),
+        endpoint: server.uri(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        preset: Some("custom".to_owned()),
+        models: Some(vec![
+            row("MiniMax-M3.1-Flash"),
+            row("nobody-serves-this"),
+            row("MiniMax-M2.7"),
+        ]),
+        auth_header: None,
+    }))
+    .await
+    .expect("手加模型");
+
+    let unknown = resolved(&host, "custom", "nobody-serves-this").await;
+    assert_eq!(unknown.context_window.value, 200_000);
+    assert_eq!(unknown.context_window.source, Source::Default);
+    assert_eq!(unknown.max_tokens.value, 32_000);
+    assert_eq!(unknown.max_tokens.source, Source::Default);
+    assert_eq!(unknown.reasoning.source, Source::Default);
+    assert_eq!(
+        unknown.reasoning.efforts,
+        vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()]
+    );
+    assert_eq!(unknown.effort_table.variants.len(), 3);
+    assert_eq!(unknown.images.source, Source::Default);
+    assert!(!unknown.images.value);
+
+    // 别家目录里有的同名模型：档借过来，有可选的档（不是「什么都不知道」）。
+    let borrowed = resolved(&host, "custom", "MiniMax-M2.7").await;
+    assert_eq!(borrowed.reasoning.source, Source::Borrowed);
+    assert!(
+        !borrowed.effort_table.variants.is_empty(),
+        "借来的模型有档：{borrowed:?}"
+    );
+
+    host.dispatch(Call::SessionModelSelect(SessionModelSelectRequest {
+        connection: Some("custom".to_owned()),
+        model: Some("nobody-serves-this".to_owned()),
+        effort_wanted: Some("high".to_owned()),
+    }))
+    .await
+    .expect("选 high");
+    send(&host, "unknown-high", "用 high 发一轮").await;
+    crate::common::wait_turns(&host, dir.path(), 1).await;
+
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 1, "只发这一轮");
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("请求体");
+    assert_eq!(body["model"], "nobody-serves-this");
+    assert_eq!(body["max_tokens"], 32_000, "缺省输出上限进请求：{body}");
+    assert_eq!(
+        body["output_config"]["effort"], "high",
+        "手加的未知模型也要真发档：{body}"
+    );
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert_eq!(
+        body["thinking"]["budget_tokens"], 24_000,
+        "high 的预算也进请求：{body}"
+    );
+    host.shutdown().await;
+}

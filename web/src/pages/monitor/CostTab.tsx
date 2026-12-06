@@ -19,7 +19,7 @@ import type { MonitorDayGroup } from '@/data/generated/MonitorDayGroup';
 import type { MonitorRings } from '@/data/generated/MonitorRings';
 import { Card, Donut, Kpi, Missing, RankRow, Segmented, fmtClock } from './monitorParts';
 import { commandRankSub, modelRankSub, toolRankSub } from './rankSub';
-import { dreamAmountOf, kindAmountOf } from './dreamFacts';
+import { dreamAmountOf, isKindGroup, isPersonalGroup, kindAmountOf } from './dreamFacts';
 import type { Amount } from './dreamFacts';
 
 const MODEL_COLOR = 'var(--kf-c1)';
@@ -124,7 +124,10 @@ function DailyBars({
     );
   }
   const inFilter = (group: MonitorDayGroup) =>
-    !filter || (group.label !== 'Kind 对话' && !group.isDream && matchesProject(group.projectId, filter));
+    !filter ||
+    (filter === 'personal'
+      ? isPersonalGroup(group)
+      : !group.isDream && matchesProject(group.projectId, filter));
   const series = filter
     ? [
         {
@@ -147,16 +150,14 @@ function DailyBars({
           name: '个人',
           color: PERSONAL_COLOR,
           of: (day: MonitorDay) =>
-            day.groups
-              .filter((group) => !group.isDream && !group.projectId && group.label !== 'Kind 对话')
-              .reduce((sum, group) => sum + (group.costUsd ?? 0), 0),
+            day.groups.filter(isPersonalGroup).reduce((sum, group) => sum + (group.costUsd ?? 0), 0),
         },
         {
           key: 'kind',
           name: 'Kind 对话',
           color: KIND_COLOR,
           of: (day: MonitorDay) =>
-            day.groups.filter((group) => group.label === 'Kind 对话').reduce((sum, group) => sum + (group.costUsd ?? 0), 0),
+            day.groups.filter(isKindGroup).reduce((sum, group) => sum + (group.costUsd ?? 0), 0),
         },
         {
           key: 'dream',
@@ -331,14 +332,20 @@ export function CostTab() {
     const groups = new Map<string, { key: string; name: string; color: string; value: number }>();
     for (const day of snapshot?.days ?? []) {
       for (const group of day.groups) {
-        if (projectFilter && (group.label === 'Kind 对话' || group.isDream || !matchesProject(group.projectId, projectFilter))) continue;
-        const key = group.isDream ? 'dream' : group.projectId ?? (group.label === 'Kind 对话' ? 'kind' : 'personal');
+        if (projectFilter) {
+          const inScope =
+            projectFilter === 'personal'
+              ? isPersonalGroup(group)
+              : !group.isDream && matchesProject(group.projectId, projectFilter);
+          if (!inScope) continue;
+        }
+        const key = group.isDream ? 'dream' : group.projectId ?? (isKindGroup(group) ? 'kind' : 'personal');
         const current = groups.get(key) ?? {
           key,
           name: group.isDream ? '做梦' : groupName(group, projectsList),
           color: group.isDream
             ? DREAM_COLOR
-            : group.label === 'Kind 对话'
+            : isKindGroup(group)
               ? KIND_COLOR
               : groupColor(group.projectId, projectsList),
           value: 0,

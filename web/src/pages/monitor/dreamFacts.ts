@@ -33,20 +33,28 @@ export function dreamAmountOf(groups: MonitorDayGroup[]): Amount {
   return amountOf(groups.filter((group) => group.isDream));
 }
 
-/** Kind 对话一类：不是做梦、标签是「Kind 对话」。 */
+/**
+ * Kind 对话一类：没有项目、也不是做梦，标签才是「Kind 对话」。
+ *
+ * 项目可以叫同一个名字；只要 projectId 有值就是项目，不能拿 label 认 Kind。
+ */
+export function isKindGroup(group: MonitorDayGroup): boolean {
+  return !group.isDream && !group.projectId && group.label === 'Kind 对话';
+}
+
+/** 个人：没有项目、不是做梦、不是 Kind。 */
+export function isPersonalGroup(group: MonitorDayGroup): boolean {
+  return !group.isDream && !group.projectId && group.label !== 'Kind 对话';
+}
+
+/** Kind 对话一类：先要求项目为空、非做梦，再用标签区分 Kind 与个人。 */
 export function kindAmountOf(groups: MonitorDayGroup[]): Amount {
-  return amountOf(
-    groups.filter((group) => !group.isDream && group.label === 'Kind 对话'),
-  );
+  return amountOf(groups.filter(isKindGroup));
 }
 
 /** 个人（无项目、不是 Kind、不是做梦）。 */
 export function personalAmountOf(groups: MonitorDayGroup[]): Amount {
-  return amountOf(
-    groups.filter(
-      (group) => !group.isDream && !group.projectId && group.label !== 'Kind 对话',
-    ),
-  );
+  return amountOf(groups.filter(isPersonalGroup));
 }
 
 /** 某一天的分项金额合计（只加有价格的组；用于核对「合计不含两次做梦」）。 */
