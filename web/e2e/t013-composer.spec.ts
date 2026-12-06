@@ -445,8 +445,15 @@ test('@ 菜单：ArrowDown/ArrowUp 换项、Escape 关闭', async ({ page, reque
     const value = await box.inputValue();
     const expected = secondPath.includes(' ') ? '@"' + secondPath + '"' : '@' + secondPath;
     expect(value).toBe(expected);
+    // 插引用后组件在下一帧才把光标放到路径末尾；fill('@') 是「全选 + insertText」两步，
+    // 若那一帧夹在两步之间，'@' 会追加成 @path@，@ 菜单就不会开（T135.9 d 首跑红现场）。
+    // 等光标落到插入值末尾这个可观察状态，再填第二下；不数时长。
+    await expect
+      .poll(() => box.evaluate((element) => (element as HTMLTextAreaElement).selectionStart))
+      .toBe(expected.length);
     // Esc 关菜单。
     await box.fill('@');
+    await expect(box).toHaveValue('@');
     await expect(menu).toBeVisible({ timeout: 5_000 });
     await box.press('Escape');
     await expect(menu).toHaveCount(0);

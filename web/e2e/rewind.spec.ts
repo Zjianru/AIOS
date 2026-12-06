@@ -300,6 +300,9 @@ test('恢复后画布当前版重算：被收起的第 2 版不算，回到第 1
       timeout: 40_000,
     });
     await expect(page.frameLocator('iframe[data-kind="canvas-frame"]').locator('#v')).toHaveText('2');
+    // 画布第 2 版是这一轮中途的工具结果，不是收尾。还在跑时第一下 Esc 先停（D12），
+    // 菜单不会开——T135.9 d 首跑红现场（trace：首下 Esc 时 stop 还在、第二下才出提示）。
+    await expect(page.locator('[data-kind="stop"]')).toHaveCount(0, { timeout: 20_000 });
 
     await field.click();
     await doubleEsc(page);
