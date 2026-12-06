@@ -275,6 +275,30 @@ test('交付记录：任务页开着时守卫门判了，自动重读（不手�
     expect(guardedId).not.toBe('');
     expect(gateReport).not.toBe('');
 
+    // 探针：门任务的变化真的到了本页任务 WS；判定后重读的是交付记录，
+    // 不是又为门的变化取一次本页完整读（写集里不退回双取）。
+    const taskFrames: string[] = [];
+    page.on('websocket', (socket) => {
+      if (!socket.url().includes('task=')) return;
+      socket.on('framereceived', (event) => taskFrames.push(String(event.payload)));
+    });
+    const fullReads: string[] = [];
+    const deliveryReads: string[] = [];
+    page.on('request', (request) => {
+      if (!request.url().endsWith('/api')) return;
+      let body: { method?: string; taskId?: string; view?: string } | null = null;
+      try {
+        body = request.postDataJSON() as { method?: string; taskId?: string; view?: string };
+      } catch {
+        return;
+      }
+      if (body?.taskId !== guardedId) return;
+      if (body.method === 'task-read' && body.view == null) {
+        fullReads.push(request.postData() ?? '');
+      }
+      if (body.method === 'task-delivery') deliveryReads.push(request.postData() ?? '');
+    });
+
     await page.goto(urlOf(fixture, '#taskchat:' + guardedId));
     await expect(delivery(page)).toBeVisible({ timeout: 30_000 });
     await delivery(page).locator('[data-kind="delivery-toggle"]').click();
@@ -282,6 +306,8 @@ test('交付记录：任务页开着时守卫门判了，自动重读（不手�
       '还没判这一份',
     );
 
+    const fullReadMark = fullReads.length;
+    const deliveryMark = deliveryReads.length;
     const judged = await apiPost(request, fixture, {
       method: 'gate-judge',
       gateTask: gateId,
@@ -296,6 +322,16 @@ test('交付记录：任务页开着时守卫门判了，自动重读（不手�
       { timeout: 20_000 },
     );
     await expect(delivery(page).locator('[data-kind="delivery-word"]')).toHaveText('等你接受');
+    // 探针核事实：门任务的 changed 确实到过本页任务 WS；页面为它重读了一次交付记录，
+    // 没有另取本页完整读（外部判定走的是原通知，不开旁路）。
+    expect(
+      taskFrames.some(
+        (frame) => frame.includes('"type":"task-changed"') && frame.includes(gateId),
+      ),
+      '门任务的 changed 到了本页任务 WS',
+    ).toBe(true);
+    expect(deliveryReads.length - deliveryMark, '判定变化后交付记录被重读').toBeGreaterThan(0);
+    expect(fullReads.length - fullReadMark, '不为门的变化另取本页完整读').toBe(0);
   } finally {
     await fixture.close();
   }
