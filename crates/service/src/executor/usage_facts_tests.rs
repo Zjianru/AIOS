@@ -156,4 +156,55 @@ fn only_a_persisted_summary_with_usage_wakes_the_task() {
         changed.try_recv().expect("摘要有用量，要叫醒"),
         task.id.as_str()
     );
+    assert!(changed.try_recv().is_err(), "同一笔用量只叫醒一次，不连发");
+}
+
+fn background_usage() -> session::EventKind {
+    session::EventKind::BackgroundUsage {
+        purpose: "compaction".to_owned(),
+        connection: "deepseek".to_owned(),
+        model: "deepseek-flash".to_owned(),
+        effort: None,
+        usage: usage(),
+    }
+}
+
+fn compaction_end_error(compaction_id: &str) -> session::EventKind {
+    session::EventKind::CompactionEnd {
+        compaction_id: compaction_id.to_owned(),
+        source_command_id: None,
+        turn: None,
+        error: Some("替换被拒".to_owned()),
+    }
+}
+
+/// 失败的压缩也走同一事务区间：摘要请求失败前的后台用量已在区间里，就按它叫醒一次；
+/// 区间之前/之后的用量不算。
+#[test]
+fn failed_compaction_still_wakes_once_for_usage_inside_its_range() {
+    let (directory, runtime) = runtime();
+    let task = runtime
+        .store
+        .create_task(draft(directory.path().to_path_buf()), 1_800_000_000_000)
+        .expect("建任务");
+    let mut session = SessionStore::create(directory.path(), directory.path()).expect("建会话");
+    let session_id = session.id().clone();
+    session
+        .append(&[background_usage()])
+        .expect("先写一条区间外的用量");
+    session
+        .append(&[
+            compaction_start("compaction-failed"),
+            background_usage(),
+            compaction_end_error("compaction-failed"),
+        ])
+        .expect("写失败压缩");
+    let mut changed = runtime.subscribe_task_changed();
+
+    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-failed");
+    assert_eq!(
+        changed.try_recv().expect("失败前已入账的用量要叫醒"),
+        task.id.as_str()
+    );
+    assert!(changed.try_recv().is_err(), "只发一次");
 }

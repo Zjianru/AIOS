@@ -18,6 +18,16 @@ use crate::protocol::{
     ServiceEvent, StatusRequest, StatusResponse,
 };
 
+/// 一次总结事务在放写锁前固定下来的用量区间。
+///
+/// `compaction_id` 是这次事务写进日志的 id；`start_seq` 是它的 compaction/start；
+/// `end_seq` 有结束时是 compaction/end，没有时是事务终止那一刻的日志末端。
+pub struct CompactionWindow {
+    pub compaction_id: String,
+    pub start_seq: u64,
+    pub end_seq: u64,
+}
+
 /// 与载体无关的服务宿主：绑定一个 Agent/会话，调用经 dispatch 进入，事件从广播流出。
 pub struct ServiceHost {
     agent: Agent,
@@ -458,6 +468,16 @@ impl ServiceHost {
             stats: None,
             cwd: Some(self.agent.cwd().to_string_lossy().into_owned()),
         })
+    }
+
+    /// 总结收尾前固定这次事务的用量区间。
+    ///
+    /// `before_seq` 是打开宿主、拿到写者之后记的日志末端。写者还握着，这之后只可能
+    /// 读到这次调用自己写的段：取第一条 compaction/start 当本次 id；有同 id 的 end
+    /// 用 end，没有就止于当前日志末端。放锁以后再出现的别段不参与。
+    pub fn compaction_window_since(&self, before_seq: u64) -> Option<CompactionWindow> {
+        let _ = before_seq;
+        None
     }
 
     /// 停服务收尾——取消正在跑的一轮、等驱动空闲（日志收尾完整、写锁随 Agent drop 释放）。

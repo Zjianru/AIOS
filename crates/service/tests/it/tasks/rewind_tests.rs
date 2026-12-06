@@ -352,6 +352,147 @@ async fn a_retained_host_rewinds_files_through_the_task_id() {
 
 const SUMMARY_MARKER: &str = "acting as a compaction engine for this AI coding assistant";
 
+/// 摘要回包：成功但厂商完全没报用量（失败/空用量不算这一笔）。
+fn summary_without_usage(text: &str) -> String {
+    let text = serde_json::json!(text).to_string();
+    format!(
+        "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_sum\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-flash\",\"content\":[]}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{text}}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    )
+}
+
+/// 结束任务的正式总结：用量落盘后按这次事务自己的区间叫醒任务头一次，同一日志读得回。
+#[tokio::test]
+async fn finished_task_summary_with_usage_notifies_the_task_head_once() {
+    let fixture = Fixture::new().await;
+    let task = finished_task_with_lines(&fixture, &["这一句之后全部总结"]).await;
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "这一句之后全部总结");
+    let mut changed = fixture
+        .host
+        .subscribe_task_changed()
+        .expect("task-changed 通道");
+
+    fixture
+        .router
+        .push_thin(crate::common::text_sse("## 起点总结\n- 这一句之后压好了"));
+    rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    )
+    .await
+    .expect("结束了也能从这里起总结");
+    assert_eq!(
+        changed.try_recv().expect("摘要用量要叫醒任务头"),
+        task.id.as_str()
+    );
+    assert!(changed.try_recv().is_err(), "同一笔用量只叫醒一次");
+
+    let after = task_session_events(&fixture, &task);
+    assert!(
+        after.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::CompactionSummary {
+                usage: Some(usage),
+                ..
+            } if !usage.is_empty()
+        )),
+        "这次摘要的用量在同一会话日志里读得回"
+    );
+}
+
+/// 没有用量的成功总结不叫醒任务头：价格没有任何新事实。
+#[tokio::test]
+async fn finished_task_summary_without_usage_does_not_notify() {
+    let fixture = Fixture::new().await;
+    let task = finished_task_with_lines(&fixture, &["这一句之后全部总结"]).await;
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "这一句之后全部总结");
+    let mut changed = fixture
+        .host
+        .subscribe_task_changed()
+        .expect("task-changed 通道");
+
+    fixture
+        .router
+        .push_thin(summary_without_usage("## 无量总结\n- 这一句之后压好了"));
+    rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    )
+    .await
+    .expect("没有用量也能成功总结");
+    assert!(changed.try_recv().is_err(), "没有用量不改已显示的价格");
+
+    let after = task_session_events(&fixture, &task);
+    assert!(
+        after.iter().any(|event| matches!(
+            &event.kind,
+            session::EventKind::CompactionSummary { usage: None, .. }
+        )),
+        "总结确实落盘了，只是没有用量"
+    );
+}
+
+/// 同一句并发两发总结：一发成功写入、一发按正式校验被拒；只有写入的那一发按自己的
+/// 区间叫醒一次，被拒的那发不能拿前一段的用量再叫醒。
+#[tokio::test]
+async fn interleaved_summaries_wake_only_for_the_transaction_that_wrote_usage() {
+    let fixture = Fixture::new().await;
+    let task = finished_task_with_lines(&fixture, &["这一句之后全部总结"]).await;
+    let events = task_session_events(&fixture, &task);
+    let seq = user_message_seq(&events, "这一句之后全部总结");
+    let mut changed = fixture
+        .host
+        .subscribe_task_changed()
+        .expect("task-changed 通道");
+
+    fixture
+        .router
+        .push_thin(crate::common::text_sse("## 起点总结\n- 这一句之后压好了"));
+    let first = rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    );
+    let second = rewind_task(
+        &fixture,
+        task.id.as_str(),
+        RewindAction::SummarizeFrom,
+        Some(seq),
+    );
+    let (first, second) = tokio::join!(first, second);
+    let successes = [first.as_ref(), second.as_ref()]
+        .iter()
+        .filter(|result| result.is_ok())
+        .count();
+    assert_eq!(
+        successes, 1,
+        "同一句并发总结只能有一个成功：{first:?} / {second:?}"
+    );
+    let rejection = [first, second]
+        .into_iter()
+        .find_map(Result::err)
+        .expect("一发被正式拒绝");
+    assert!(
+        rejection.to_string().contains("藏起来"),
+        "被拒要能读：{rejection}"
+    );
+    let mut notifications = Vec::new();
+    while let Ok(task_id) = changed.try_recv() {
+        notifications.push(task_id);
+    }
+    assert_eq!(
+        notifications,
+        vec![task.id.as_str().to_owned()],
+        "被拒的那发不能拿成功那发的用量再叫醒一次"
+    );
+}
+
 /// 请求体里带摘要指令的那几次请求（任务会话的摘要）。
 fn summary_requests(fixture: &Fixture) -> Vec<serde_json::Value> {
     fixture
@@ -551,6 +692,11 @@ async fn a_refused_summary_reports_the_real_cause_not_the_missing_resolver() {
     let events = task_session_events(&fixture, &task);
     let seq = user_message_seq(&events, "这一句之后全部总结");
 
+    let mut changed = fixture
+        .host
+        .subscribe_task_changed()
+        .expect("task-changed 通道");
+
     // 真实配置拒绝：后台压缩指定了一个不存在的连接。
     std::fs::write(
         fixture.data().join("settings.json"),
@@ -613,6 +759,10 @@ async fn a_refused_summary_reports_the_real_cause_not_the_missing_resolver() {
             .iter()
             .any(|event| matches!(&event.kind, session::EventKind::CompactionSummary { .. })),
         "失败不写摘要"
+    );
+    assert!(
+        changed.try_recv().is_err(),
+        "正式拒绝没有新用量，不叫醒任务头"
     );
     let after = tasks_store(fixture.data()).task(&task.id).unwrap().unwrap();
     assert_eq!(
