@@ -1600,6 +1600,17 @@ impl RootHost {
     }
 }
 
+/// 测试看图在发请求前就失败时的回执；和模型失败的 error 同形。
+fn vision_test_error(message: String) -> crate::protocol::VisionTestResponse {
+    crate::protocol::VisionTestResponse {
+        state: "error".to_owned(),
+        elapsed_ms: None,
+        retry_after_ms: None,
+        error_code: Some("VISION_BACKEND_ERROR".to_owned()),
+        message: Some(message),
+    }
+}
+
 impl RootHost {
     /// 设置页「测试看图」：只问指定的链内模型，不换备用，不写设置/会话。
     pub(crate) async fn vision_test(
@@ -1615,15 +1626,11 @@ impl RootHost {
             .unwrap_or_else(|| {
                 vision::VisionModelRef::new(request.connection.clone(), request.model.clone())
             });
-        let bytes = vision::ops::test_image()
-            .map_err(|error| crate::error::ServiceError::SettingsInvalid(error))?;
-        let image = crate::vision_runtime::DescribeImage {
-            attachment_id: "builtin-test-image".to_owned(),
-            name: "vision-test.png".to_owned(),
-            mime: Some("image/png".to_owned()),
-            path: None,
-            bytes,
-            prompt: None,
+        // 内置测试图只有字节；Messages 序列化只从可读路径读图。落到系统临时目录，
+        // 让真实出站带 image 块；守卫活到请求结束，不写用户文件。
+        let (_directory, image) = match crate::vision_runtime::builtin_test_image_on_disk() {
+            Ok(prepared) => prepared,
+            Err(message) => return Ok(vision_test_error(message)),
         };
         match self.vision_runtime.test_backend(&row, &image).await {
             Ok(elapsed_ms) => Ok(crate::protocol::VisionTestResponse {
@@ -1670,13 +1677,7 @@ impl RootHost {
                 })
             }
             Err(crate::vision_runtime::DescribeFailure::Other(message)) => {
-                Ok(crate::protocol::VisionTestResponse {
-                    state: "error".to_owned(),
-                    elapsed_ms: None,
-                    retry_after_ms: None,
-                    error_code: Some("VISION_BACKEND_ERROR".to_owned()),
-                    message: Some(message),
-                })
+                Ok(vision_test_error(message))
             }
         }
     }

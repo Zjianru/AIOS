@@ -40,6 +40,25 @@ pub use ir::{
 };
 pub use tool_updates::{ToolAddition, ToolHistory, ToolRequest, ToolUpdate};
 
+/// Messages 图片块支持的媒体类型。
+pub const IMAGE_MEDIA_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// 图片块能否真的带字节发出去：类型受支持，路径可读到非空字节。
+///
+/// Messages 序列化只从路径读图；看图链在发请求前核对，避免把「只有文字」当成功。
+pub fn image_block_ready(mime: Option<&str>, path: Option<&str>) -> bool {
+    let Some(mime) = mime else {
+        return false;
+    };
+    if !IMAGE_MEDIA_TYPES.contains(&mime) {
+        return false;
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    std::fs::read(path).is_ok_and(|bytes| !bytes.is_empty())
+}
+
 /// D120：主模型看不了图时的一行占位；没有附件 id 时用旧原文。
 pub fn image_omitted_text(attachment_ids: &[String]) -> String {
     if attachment_ids.is_empty() {

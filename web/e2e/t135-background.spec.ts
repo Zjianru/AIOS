@@ -1022,13 +1022,37 @@ test('真内核：压缩指定模型下一次压缩就用它；看图改档/上�
       .poll(async () => (await settingsOf(fixture, request)).visionModels?.[0]?.maxTokens ?? null)
       .toBe(4096);
 
-    // 真看图测试：请求体用这条链的 high/4096。
+    // 真看图测试：请求体用这条链的 high/4096；图片也必须是真图块，两者各自断言。
     await vision.getByRole('button', { name: '测试看图', exact: true }).click();
     await expect(vision).toHaveAttribute('data-test-state', 'ok', { timeout: 60_000 });
     const visionRequest = await fixture.lastRequest();
     expect(visionRequest?.max_tokens).toBe(4096);
     expect(visionRequest?.thinking).toMatchObject({ type: 'enabled' });
     expect(visionRequest?.output_config).toMatchObject({ effort: 'high' });
+
+    const content = ((visionRequest?.messages as {
+      content?: {
+        type?: string;
+        text?: string;
+        source?: { type?: string; media_type?: string; data?: string };
+      }[];
+    }[] | undefined)?.[0]?.content) ?? [];
+    // 图片和档位分开断言：档位对了不能替图片通过，图片没发出去也不能报正常。
+    const omitted = content.filter(
+      (block) => block.type === 'text' && (block.text ?? '').includes('image omitted'),
+    );
+    expect(omitted, '出站仍是 image omitted 文字：' + JSON.stringify(content)).toEqual([]);
+    const images = content.filter((block) => block.type === 'image');
+    expect(images, '测试看图回了正常，但出站没有内置图片块：' + JSON.stringify(content)).toHaveLength(1);
+    const source = images[0]?.source;
+    expect(source?.type).toBe('base64');
+    expect(source?.media_type).toBe('image/png');
+    const png = Buffer.from(source?.data ?? '', 'base64');
+    expect(png.length).toBeGreaterThanOrEqual(24);
+    expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+    // 内置测试图固定是 16×16；只认这个尺寸，防止把别的图当成内置图。
+    expect(png.readUInt32BE(16)).toBe(16);
+    expect(png.readUInt32BE(20)).toBe(16);
 
     // 再发一条：真内核先压缩再发；压缩请求用指定的模型。
     await page.goto(urlOf(fixture, '#kind'));
