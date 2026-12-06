@@ -5279,24 +5279,10 @@ impl TaskRuntime {
     }
 
     /// 压缩用量已落盘时让头部重读：这次压缩的摘要带用量，或摘要收到用量后失败时
-    /// 写的既有后台用量事实。事实必须落在这条压缩自己的 start 与 end 之间：同会话
-    /// 前后两次压缩各有 compaction_id，后一次用量不能算到前一次头上。没有用量不动价格。
-    fn notify_compaction_usage(
-        &self,
-        task_id: &TaskId,
-        conversation: &SessionId,
-        compaction_id: &str,
-    ) {
-        let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
-            return;
-        };
-        if compaction_has_usage(store.events(), compaction_id) {
-            self.notify_usage_changed(task_id);
-        }
-    }
-
-    /// 临时宿主的总结没有监视循环：只按这次事务自己固定的区间（id + start + 终止
-    /// 界限）认已落盘的用量。区间在放写锁前取走，不拿放锁后碰巧出现的下一段或日志末端。
+    /// 写的既有后台用量事实。只认这次事务自己固定的区间（compaction_id + start + 终止
+    /// 界限）：同会话前后两次压缩各有 id，后一次用量不能算到前一次头上；终止界限由事务
+    /// 收尾时固定（end 写失败时是失败前最后一条已落盘事件），不要求持久 end 存在。
+    /// 运行中的监视循环和临时宿主总结都走这一条读法。没有用量不动价格。
     fn notify_compaction_usage_window(
         &self,
         task_id: &TaskId,
@@ -5355,11 +5341,24 @@ impl TaskRuntime {
                         runtime.finish_retained_if_idle(conversation.as_str());
                         crate::notify_test_waiters();
                     }
-                    Ok(AgentEvent::CompactionEnded { compaction_id, .. }) => {
+                    Ok(AgentEvent::CompactionEnded {
+                        compaction_id,
+                        start_seq,
+                        end_seq,
+                        ..
+                    }) => {
                         // 任务书+账本随压缩固定块在同一次 Replace 里重铺，不再单独 Steer。
-                        // 摘要用量已落盘的要让头部重读；历史替换被拒的那条也算，
-                        // 因为用量在替换之前就写进日志了。
-                        runtime.notify_compaction_usage(&task_id, &conversation, &compaction_id);
+                        // 摘要用量已落盘的要让头部重读；历史替换/end 写失败的那两条也算，
+                        // 因为用量在替换之前就写进日志了。区间是这次事务收尾时固定的。
+                        runtime.notify_compaction_usage_window(
+                            &task_id,
+                            &conversation,
+                            &CompactionWindow {
+                                compaction_id,
+                                start_seq,
+                                end_seq,
+                            },
+                        );
                         crate::notify_test_waiters();
                     }
                     Ok(_) => {
@@ -7115,36 +7114,6 @@ fn stage_label(stage: Stage) -> &'static str {
     }
 }
 
-/// 这条压缩自己的区间里有没有带用量的事实。
-///
-/// 起止都按 compaction_id 认；同会话前后两次压缩各有一个 id。只看 start 之后会把
-/// 后一次压缩的用量算到这一次头上（多发一次无关刷新），所以用量事实必须落在
-/// 本次 start 与 end 之间。没有 start/end 的压缩不认，不拿别的压缩代签。
-fn compaction_has_usage(events: &[session::Event], compaction_id: &str) -> bool {
-    let start = events.iter().find(|event| {
-        matches!(
-            &event.kind,
-            session::EventKind::CompactionStart {
-                compaction_id: id,
-                ..
-            } if id == compaction_id
-        )
-    });
-    let end = events.iter().find(|event| {
-        matches!(
-            &event.kind,
-            session::EventKind::CompactionEnd {
-                compaction_id: id,
-                ..
-            } if id == compaction_id
-        )
-    });
-    let (Some(start), Some(end)) = (start, end) else {
-        return false;
-    };
-    compaction_usage_between(events, compaction_id, start.seq, end.seq)
-}
-
 /// 一次压缩事务自己固定的区间里有没有带用量的事实。
 ///
 /// 只认这个 compaction_id 的 start（缺 id 或对不上就不认，不找别段）；用量必须落在
@@ -7287,24 +7256,6 @@ mod compaction_usage_binding_tests {
     }
 
     #[test]
-    fn second_compaction_usage_does_not_bind_to_the_first() {
-        // A（1–2）没有用量；B（3–5）有。A 的通知不能因为 B 的用量在 A 的 start 之后
-        // 就认下来，B 自己的通知照常成立。
-        let events = vec![
-            start(1, "a"),
-            end(2, "a"),
-            start(3, "b"),
-            usage(4),
-            end(5, "b"),
-        ];
-        assert!(
-            !compaction_has_usage(&events, "a"),
-            "B 的用量不能算到 A 头上"
-        );
-        assert!(compaction_has_usage(&events, "b"));
-    }
-
-    #[test]
     fn window_counts_usage_for_its_own_id_inside_the_fixed_range() {
         let events = vec![start(1, "a"), summary(2, "a"), end(3, "a")];
         assert!(compaction_usage_in_window(&events, "a", 1, 2));
@@ -7363,21 +7314,6 @@ mod compaction_usage_binding_tests {
     fn failed_end_still_binds_usage_inside_its_range() {
         let events = vec![start(1, "a"), usage(2), end_error(3, "a")];
         assert!(compaction_usage_in_window(&events, "a", 1, 3));
-    }
-
-    #[test]
-    fn usage_outside_the_compaction_range_is_not_counted() {
-        let events = vec![usage(1), start(2, "a"), end(3, "a"), usage(4)];
-        assert!(
-            !compaction_has_usage(&events, "a"),
-            "start 之前和 end 之后的用量都不是这次压缩的"
-        );
-    }
-
-    #[test]
-    fn summary_usage_inside_the_range_still_counts() {
-        let events = vec![start(1, "a"), summary(2, "a"), end(3, "a")];
-        assert!(compaction_has_usage(&events, "a"));
     }
 }
 

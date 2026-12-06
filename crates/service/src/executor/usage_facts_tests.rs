@@ -111,8 +111,16 @@ fn usage() -> Usage {
     }
 }
 
+fn window(compaction_id: &str, start_seq: u64, end_seq: u64) -> CompactionWindow {
+    CompactionWindow {
+        compaction_id: compaction_id.to_owned(),
+        start_seq,
+        end_seq,
+    }
+}
+
 /// 带用量的摘要落盘才叫醒；没有用量的（失败/没写）不动已显示的价格。
-/// 用量要落在同一 compaction_id 的 start/end 之间，别的压缩的用量不算。
+/// 用量要落在同一 compaction_id 这次事务固定的区间里，别的压缩的用量不算。
 #[test]
 fn only_a_persisted_summary_with_usage_wakes_the_task() {
     let (directory, runtime) = runtime();
@@ -131,7 +139,11 @@ fn only_a_persisted_summary_with_usage_wakes_the_task() {
         .expect("写无用量摘要");
     let mut changed = runtime.subscribe_task_changed();
 
-    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-no-usage");
+    runtime.notify_compaction_usage_window(
+        &task.id,
+        &session_id,
+        &window("compaction-no-usage", 1, 3),
+    );
     assert!(
         changed.try_recv().is_err(),
         "没有用量的摘要不改已显示的价格"
@@ -145,13 +157,17 @@ fn only_a_persisted_summary_with_usage_wakes_the_task() {
         ])
         .expect("写摘要");
 
-    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-no-usage");
+    runtime.notify_compaction_usage_window(
+        &task.id,
+        &session_id,
+        &window("compaction-no-usage", 1, 3),
+    );
     assert!(
         changed.try_recv().is_err(),
         "另一次压缩的用量不能算到这次头上"
     );
 
-    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-ok");
+    runtime.notify_compaction_usage_window(&task.id, &session_id, &window("compaction-ok", 4, 6));
     assert_eq!(
         changed.try_recv().expect("摘要有用量，要叫醒"),
         task.id.as_str()
@@ -179,7 +195,7 @@ fn compaction_end_error(compaction_id: &str) -> session::EventKind {
 }
 
 /// 失败的压缩也走同一事务区间：摘要请求失败前的后台用量已在区间里，就按它叫醒一次；
-/// 区间之前/之后的用量不算。
+/// 区间之外的用量不算（这里那条写在 start 之前）。
 #[test]
 fn failed_compaction_still_wakes_once_for_usage_inside_its_range() {
     let (directory, runtime) = runtime();
@@ -201,7 +217,11 @@ fn failed_compaction_still_wakes_once_for_usage_inside_its_range() {
         .expect("写失败压缩");
     let mut changed = runtime.subscribe_task_changed();
 
-    runtime.notify_compaction_usage(&task.id, &session_id, "compaction-failed");
+    runtime.notify_compaction_usage_window(
+        &task.id,
+        &session_id,
+        &window("compaction-failed", 2, 4),
+    );
     assert_eq!(
         changed.try_recv().expect("失败前已入账的用量要叫醒"),
         task.id.as_str()

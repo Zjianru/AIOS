@@ -59,6 +59,94 @@ fn manual_error(
     }
 }
 
+/// 一次压缩事务唯一的收尾：compaction/end 与内部 `CompactionEnded` 从同一处送出。
+///
+/// `failure` 为 Some 是这次事务已有的原失败（摘要失败、替换被拒、替换写失败等），None 是
+/// 走到成功收尾。持久 end 写不上时不覆盖原失败；事件照带这次事务固定的 id 与终止界限
+/// （有 end 用 end 的 seq，没有就是失败前最后一条已落盘事件），消费侧据此只读本次已落盘的
+/// 用量，不要求持久 end 存在。
+async fn finish_compaction(
+    host: &dyn LoopAccess,
+    compaction_id: &str,
+    source_command_id: Option<&str>,
+    turn: Option<u64>,
+    start_seq: u64,
+    failure: Option<String>,
+) -> Result<(), AgentError> {
+    let end = host
+        .append(&[EventKind::CompactionEnd {
+            compaction_id: compaction_id.to_owned(),
+            source_command_id: source_command_id.map(str::to_owned),
+            turn,
+            error: failure.clone(),
+        }])
+        .await
+        .map(|_| ());
+    // 终止界限在写完 end（或写失败）之后从同一会话取：写者还握着会话锁，之后不会再有
+    // 这次事务的事件；换锁以后再读就可能把下一段算进来。
+    let end_seq = {
+        let store = host.session().lock().expect("agent 会话锁被毒化");
+        store.events().last().map_or(start_seq, |event| event.seq)
+    };
+    let error = failure.or_else(|| end.as_ref().err().map(ToString::to_string));
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
+    )]
+    let _ = host.events().send(AgentEvent::CompactionEnded {
+        compaction_id: compaction_id.to_owned(),
+        start_seq,
+        end_seq,
+        error,
+    });
+    end
+}
+
+/// 失败收尾：原失败优先——持久 end 写不上也不改变调用方要返回的错误，内部结束通知照发。
+async fn fail_compaction(
+    host: &dyn LoopAccess,
+    compaction_id: &str,
+    source_command_id: Option<&str>,
+    turn: Option<u64>,
+    start_seq: u64,
+    failure: String,
+) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "原失败优先：end 写不上不覆盖调用方要返回的错误"
+    )]
+    let _ = finish_compaction(
+        host,
+        compaction_id,
+        source_command_id,
+        turn,
+        start_seq,
+        Some(failure),
+    )
+    .await;
+}
+
+/// 成功收尾：end 必须落盘；写失败按持久化失败上报（事件已经按失败送出）。
+async fn complete_compaction(
+    host: &dyn LoopAccess,
+    compaction_id: &str,
+    source_command_id: Option<&str>,
+    turn: Option<u64>,
+    start_seq: u64,
+    trigger: CompactionTrigger,
+) -> Result<(), AgentError> {
+    finish_compaction(
+        host,
+        compaction_id,
+        source_command_id,
+        turn,
+        start_seq,
+        None,
+    )
+    .await
+    .map_err(|error| manual_error(trigger, ManualCompactionErrorCode::Persistence, error))
+}
+
 static COMPACTION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// 压缩 checkpoint 的开头（照 DSH compaction-basic 的 checkpoint preamble）。
@@ -494,26 +582,15 @@ async fn compact_transaction(
         Ok(summary) => summary,
         Err(error) => {
             let message = error.to_string();
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "压缩已失败，补记 compaction/end 失败不覆盖原错误"
-            )]
-            let _ = host
-                .append(&[EventKind::CompactionEnd {
-                    compaction_id: compaction_id.clone(),
-                    source_command_id: source_command_id.clone(),
-                    turn,
-                    error: Some(message.clone()),
-                }])
-                .await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
-            )]
-            let _ = host.events().send(AgentEvent::CompactionEnded {
-                compaction_id,
-                error: Some(message),
-            });
+            fail_compaction(
+                host,
+                &compaction_id,
+                source_command_id.as_deref(),
+                turn,
+                start_seq,
+                message,
+            )
+            .await;
             return Err(manual_error(
                 trigger,
                 ManualCompactionErrorCode::Summary,
@@ -589,26 +666,15 @@ async fn compact_transaction(
         if !unchanged {
             let message = "the history selected for compaction changed before it could be replaced"
                 .to_owned();
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "压缩已失败，补记 compaction/end 失败不覆盖原错误"
-            )]
-            let _ = host
-                .append(&[EventKind::CompactionEnd {
-                    compaction_id: compaction_id.clone(),
-                    source_command_id: source_command_id.clone(),
-                    turn,
-                    error: Some(message.clone()),
-                }])
-                .await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
-            )]
-            let _ = host.events().send(AgentEvent::CompactionEnded {
-                compaction_id,
-                error: Some(message.clone()),
-            });
+            fail_compaction(
+                host,
+                &compaction_id,
+                source_command_id.as_deref(),
+                turn,
+                start_seq,
+                message.clone(),
+            )
+            .await;
             return Err(manual_error(
                 trigger,
                 ManualCompactionErrorCode::Changed,
@@ -621,41 +687,52 @@ async fn compact_transaction(
     // surfaceOp replace 与 sourceEventSeqs（start、summary、被替换节点）。
     let mut source_event_seqs = vec![start_seq, summary_seq];
     source_event_seqs.extend(shadowed_seqs.iter().copied());
-    host.append_surface(
-        EventKind::UserMessage {
-            turn: turn.unwrap_or(0),
-            step: 0,
-            message: checkpoint,
-        },
-        SurfaceOp::Replace {
-            start_seq: shadowed_range.start,
-            end_seq: shadowed_range.end,
-        },
-        source_event_seqs,
-    )
-    .await
-    .map_err(|error| manual_error(trigger, ManualCompactionErrorCode::Commit, error))?;
+    if let Err(error) = host
+        .append_surface(
+            EventKind::UserMessage {
+                turn: turn.unwrap_or(0),
+                step: 0,
+                message: checkpoint,
+            },
+            SurfaceOp::Replace {
+                start_seq: shadowed_range.start,
+                end_seq: shadowed_range.end,
+            },
+            source_event_seqs,
+        )
+        .await
+    {
+        // 摘要已经落盘：这条失败要按原样报回，用量由收尾事件交给消费侧按本次区间读。
+        let message = error.to_string();
+        fail_compaction(
+            host,
+            &compaction_id,
+            source_command_id.as_deref(),
+            turn,
+            start_seq,
+            message,
+        )
+        .await;
+        return Err(manual_error(
+            trigger,
+            ManualCompactionErrorCode::Commit,
+            error,
+        ));
+    }
     let checkpoint_seq = {
         let store = host.session().lock().expect("agent 会话锁被毒化");
         store.events().last().map(|event| event.seq).unwrap_or(0)
     };
 
-    host.append(&[EventKind::CompactionEnd {
-        compaction_id: compaction_id.clone(),
-        source_command_id,
+    complete_compaction(
+        host,
+        &compaction_id,
+        source_command_id.as_deref(),
         turn,
-        error: None,
-    }])
-    .await
-    .map_err(|error| manual_error(trigger, ManualCompactionErrorCode::Persistence, error))?;
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "页面未订阅时丢弃展示事件；持久化事实照常落盘"
-    )]
-    let _ = host.events().send(AgentEvent::CompactionEnded {
-        compaction_id,
-        error: None,
-    });
+        start_seq,
+        trigger,
+    )
+    .await?;
     Ok((
         CompactionOutcome {
             shadowed_items: shadowed_seqs.len(),
@@ -1827,9 +1904,9 @@ mod tests {
     }
 
     /// 摘要已落盘、替换写失败：日志里留着这次自己的 start + 带用量的 summary，
-    /// 没有 end；事务终止时的日志末端就是 summary。服务在放写锁前按这段固定区间。
+    /// 收尾补记一条带原错误的 end（写得上就落）；收尾事件带的就是这个终止界限。
     #[tokio::test]
-    async fn failed_replacement_keeps_the_persisted_summary_without_an_end() {
+    async fn failed_replacement_keeps_the_persisted_summary_and_records_the_failure() {
         let server = summary_server().await;
         let host = recording_host_at(test_policy(), &server.uri());
         host.fail_surface.store(true, Ordering::SeqCst);
@@ -1856,16 +1933,14 @@ mod tests {
                 )
             })
             .expect("摘要带用量落盘");
+        let end = events
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::CompactionEnd { ref error, .. } if error.is_some()))
+            .expect("替换失败也在同一收尾处补记一条带错误的 end");
         assert_eq!(
             events.last().map(|event| event.seq),
-            Some(summary.seq),
-            "替换失败时日志末端就是这次摘要：这就是放锁前要固定的界限"
-        );
-        assert!(
-            events
-                .iter()
-                .all(|event| !matches!(event.kind, EventKind::CompactionEnd { .. })),
-            "替换失败时没有 compaction/end"
+            Some(end.seq),
+            "替换失败时日志末端是收尾补记的 end：这就是这次事务固定的终止界限"
         );
         let EventKind::CompactionSummary {
             compaction_id: summary_id,
