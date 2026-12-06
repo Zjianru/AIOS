@@ -225,13 +225,15 @@ async function trackQuota(page: Page) {
       }
       if (id === null) return response;
       const json = response.json.bind(response);
-      response.json = async () => {
-        const body = await json();
-        const notify = (window as unknown as { __aiosQuotaRead?: (read: unknown) => void })
-          .__aiosQuotaRead;
-        notify?.({ id, body });
-        return body;
-      };
+      response.json = () =>
+        json().then((body) => {
+          // 正文先交还产品；产品这一发自己的同步处理（换代判断、写状态）在
+          // 随后的微任务里走完，再记这一笔消费。不是按固定帧数猜渲染。
+          const notify = (window as unknown as { __aiosQuotaRead?: (read: unknown) => void })
+            .__aiosQuotaRead;
+          setTimeout(() => notify?.({ id, body }), 0);
+          return body;
+        });
       return response;
     };
   });
@@ -258,17 +260,6 @@ async function trackQuota(page: Page) {
 
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind';
-
-/// 同一发正式回包被页面消费后，等两帧绘制：让这次回包的采用/丢弃已经提交到行头，
-/// 再核金额；不拿另一次点击（展开编辑）代替这次回包的完成。
-async function settleQuotaRender(page: Page): Promise<void> {
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      ),
-  );
-}
 
 async function openSettings(page: Page) {
   await page.getByRole('button', { name: '设置', exact: true }).click();
@@ -468,12 +459,16 @@ test('同 ID 换地址后行头改查新地址，旧在途迟到回包不覆盖�
     expect(fresh.body.balance).toEqual({ currency: 'CNY', amount: 25 });
     await expect(quotaBalance(row)).toContainText('CNY 25.00', { timeout: 10_000 });
 
+    // 真旧 110 放行前，行头已经显示新地址的 25：先把这次已落地的显示钉住，
+    // 不拿迟到的旧回包证明新值。
+    await expect(quotaBalance(row)).toContainText('CNY 25.00');
+
     // 旧地址第 2 发现在才回：冻结的是 110，页面真的消费到它之后，行头仍必须是 25。
     expect(oldVendor.releaseBalance()).toBe(1);
     const late = await quota.waitForRead(3);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // 同一发回包被消费后等两帧：采用/丢弃已提交再核；不点编辑代替。
-    await settleQuotaRender(page);
+    // waitForRead 是这一发正文交还产品、且它自己的同步换代判断走完之后的观察点；
+    // 是否采用已由这一发决定。若被采用，下面的行头断言会读到变旧的金额，不会靠帧数猜。
     await expect(quotaBalance(row)).toContainText('CNY 25.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
     // 展开编辑仍不另查（这不再是迟到回包的完成信号）。
@@ -544,12 +539,15 @@ test('同 ID 换密钥后行头按新密钥重查，旧在途迟到回包不覆�
     expect(fresh.body.balance).toEqual({ currency: 'CNY', amount: 25 });
     await expect(quotaBalance(row)).toContainText('CNY 25.00', { timeout: 10_000 });
 
+    // 真旧 110 放行前，行头已经显示新密钥的 25：先把这次已落地的显示钉住，
+    // 不拿迟到的旧回包证明新值。
+    await expect(quotaBalance(row)).toContainText('CNY 25.00');
+
     // 旧密钥的 110 现在才回：页面真的消费到 110 之后，行头仍必须是新密钥的 25。
     expect(vendor.releaseBalance('test-key')).toBe(1);
     const late = await quota.waitForRead(3);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // 同一发回包被消费后等两帧：采用/丢弃已提交再核；不点编辑代替。
-    await settleQuotaRender(page);
+    // 同一发回包的正文交还产品、同步换代判断走完之后再看行头；采用或丢弃已定。
     await expect(quotaBalance(row)).toContainText('CNY 25.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
     // 展开编辑仍不另查。
@@ -687,12 +685,15 @@ test('同 ID 配置 A→B→A 按正式读最新值，旧 110 迟到不覆盖', 
     expect(fresh.body.balance).toEqual({ currency: 'CNY', amount: 55 });
     await expect(quotaBalance(row)).toContainText('CNY 55.00', { timeout: 10_000 });
 
+    // 真旧 110 放行前，行头已经显示回到 A 的 55：先把这次已落地的显示钉住，
+    // 不拿迟到的旧回包证明新值。
+    await expect(quotaBalance(row)).toContainText('CNY 55.00');
+
     // 旧 A 的 110 现在才到：页面真的消费到 110 之后，行头仍必须是新 A 的 55。
     expect(vendorA.releaseBalance()).toBe(1);
     const late = await quota.waitForRead(4);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // 同一发回包被消费后等两帧：采用/丢弃已提交再核；不点编辑代替。
-    await settleQuotaRender(page);
+    // 同一发回包的正文交还产品、同步换代判断走完之后再看行头；采用或丢弃已定。
     await expect(quotaBalance(row)).toContainText('CNY 55.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
     // 展开编辑仍不另查（这不再是迟到回包的完成信号）。
