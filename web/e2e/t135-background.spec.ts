@@ -1,4 +1,6 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import {
+  test, expect, type APIRequestContext, type APIResponse, type Page, type Route, type WebSocketRoute,
+} from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
@@ -323,6 +325,21 @@ test('后台用的模型：读面回包被拖住时快速改档，不把刚选�
       holding = false;
       for (const entry of held) entry.release();
     };
+    await page.routeWebSocket(/\/ws\?/, (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((message) => server.send(message));
+      server.onMessage((message) => {
+        const text = typeof message === 'string' ? message : message.toString();
+        let frame: { type?: string; event?: { type?: string } } | null = null;
+        try {
+          frame = JSON.parse(text) as typeof frame;
+        } catch {
+          frame = null;
+        }
+        if (frame?.type === 'event' && frame?.event?.type === 'settings/changed') return;
+        ws.send(message);
+      });
+    });
     await page.route('**/api', async (route) => {
       let method = '';
       try {
@@ -486,6 +503,7 @@ test('后台用的模型：旧写回执晚到，不盖已经应用的同用途�
       holdReads = false;
       for (const release of readGates) release();
     };
+    const seenMethods: (string | null)[] = [];
     await page.route('**/api', async (route) => {
       let body: { method?: string; compaction?: { model?: string | null } } = {};
       try {
@@ -934,6 +952,149 @@ test('看图：默认 low/1024，填 1024 仍算缺省，不思考不带档', as
 
     // 读面缺该模型取值时的空状态反例在 web/seam/t135-frontend-seams.spec.ts（前端接缝）。
   } finally {
+    await fixture.close();
+  }
+});
+
+test('看图：写前旧读晚到，下一笔改上限不把旧档写回去', async ({ page, request }) => {
+  test.setTimeout(180_000);
+  const fixture = await startKernelFixture();
+  /** 扣住页面的 model-settings 读；由测试按顺序放行。 */
+  let holdReads = false;
+  let holdFirstVisionWrite = true;
+  const heldReads: { route: Route; response: APIResponse }[] = [];
+  /** 扣住真实的 settings/changed：模拟回声迟到，不让它替写回执兜底。 */
+  const queuedEvents: string[] = [];
+  /** 页面真正发出的看图写：每一笔带哪些行/字段。 */
+  const visionWrites: { effort?: string | null; maxTokens?: number | null }[][] = [];
+  let pageSocket: WebSocketRoute | null = null;
+  try {
+    await setupModels(fixture, request);
+    const chain = await apiPost(request, fixture, {
+      method: 'settings-update',
+      visionModels: [{ connection: 'deepseek', model: 'deepseek-flash' }],
+    });
+    expect(chain.ok()).toBe(true);
+
+    await page.routeWebSocket(/\/ws\?/, (ws) => {
+      pageSocket = ws;
+      const server = ws.connectToServer();
+      ws.onMessage((message) => server.send(message));
+      server.onMessage((message) => {
+        const text = typeof message === 'string' ? message : message.toString();
+        let frame: { type?: string; event?: { type?: string } } | null = null;
+        try {
+          frame = JSON.parse(text) as typeof frame;
+        } catch {
+          frame = null;
+        }
+        if (frame?.type === 'event' && frame?.event?.type === 'settings/changed') {
+          queuedEvents.push(text);
+          return;
+        }
+        ws.send(message);
+      });
+    });
+    await page.route('**/api', async (route) => {
+      let body: { method?: string; visionModels?: { effort?: string | null; maxTokens?: number | null }[] } = {};
+      try {
+        body = JSON.parse(route.request().postData() ?? '{}') as typeof body;
+      } catch {
+        body = {};
+      }
+      if (body.method === 'model-settings' && holdReads) {
+        const response = await route.fetch();
+        heldReads.push({ route, response });
+        return;
+      }
+      if (body.method === 'settings-update' && Array.isArray(body.visionModels)) {
+        visionWrites.push(body.visionModels);
+        if (holdFirstVisionWrite) {
+          holdFirstVisionWrite = false;
+          const response = await route.fetch();
+          // 先让写前旧读真正应用到页面，再放这笔写的回执：旧读不能成为下一笔的底稿。
+          for (const item of heldReads.splice(0)) {
+            await item.route.fulfill({ response: item.response }).catch(() => {});
+          }
+          await page.evaluate(
+            () => new Promise<void>((resolve) => {
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+            }),
+          );
+          await route.fulfill({ response });
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await installReadObserver(page);
+    await openModelSettings(page, fixture);
+    const vision = page.locator('[data-settings="vision"] [data-kind="vision-model"]').first();
+    const effort = vision.locator('[data-kind="vision-effort"]');
+    const maxTokens = vision.locator('[data-kind="vision-max-tokens"]');
+    await expect(effort).toHaveValue('low');
+    await expect(maxTokens).toHaveValue('1,024');
+
+    // 另一个页面写（截桌面开关）会触发一次正常读；扣住它，就是改档前的在途旧读。
+    // 先确认没有别的读在途，免得 refresh 复用旧 Promise、这次读根本没发出去。
+    await expect
+      .poll(async () => (await pageReadState(page)).pendingSettings, { timeout: 10_000 })
+      .toBe(0);
+    holdReads = true;
+    await page.locator('[data-kind="screen-toggle"]').click();
+    await expect.poll(() => heldReads.length, { timeout: 10_000 }).toBeGreaterThan(0);
+
+    // 第一笔写：改档 high。服务端先应用；回执等旧读放行后才回页面。
+    await effort.selectOption('high');
+    await expect
+      .poll(async () => (await settingsOf(fixture, request)).visionModels?.[0]?.effort ?? null, {
+        timeout: 20_000,
+      })
+      .toBe('high');
+    await expect(effort).toBeEnabled({ timeout: 20_000 });
+
+    // 第二笔写：只改输出上限。这一笔不得带 effort，尤其不能带写前的旧档 low。
+    await maxTokens.fill('4096');
+    await maxTokens.blur();
+    await expect.poll(() => visionWrites.length, { timeout: 20_000 }).toBe(2);
+    expect(visionWrites[1]?.[0]).toMatchObject({
+      connection: 'deepseek',
+      model: 'deepseek-flash',
+      maxTokens: 4096,
+    });
+    expect(visionWrites[1]?.[0]?.effort ?? null).toBeNull();
+    await expect
+      .poll(async () => {
+        const row = (await settingsOf(fixture, request)).visionModels?.[0];
+        return row?.effort + '/' + row?.maxTokens;
+      }, { timeout: 20_000 })
+      .toBe('high/4096');
+
+    // 放掉扣住的旧读与迟到回声：晚到的写前旧读不能把页面/共享事实拉回写前。
+    holdReads = false;
+    for (const item of heldReads.splice(0)) {
+      await item.route.fulfill({ response: item.response }).catch(() => {});
+    }
+    for (const text of queuedEvents.splice(0)) pageSocket?.send(text);
+
+    await expect(effort).toHaveValue('high');
+    await expect(maxTokens).toHaveValue('4,096');
+    await expect(vision.locator('[data-kind="vision-source"]')).toHaveText(['你改的', '你改的']);
+
+    // 真看图测试按页面/正式读的同一份链发请求。
+    await vision.getByRole('button', { name: '测试看图', exact: true }).click();
+    await expect(vision).toHaveAttribute('data-test-state', 'ok', { timeout: 60_000 });
+    const visionRequest = await fixture.lastRequest();
+    expect(visionRequest?.max_tokens).toBe(4096);
+    expect(visionRequest?.thinking).toMatchObject({ type: 'enabled' });
+    expect(visionRequest?.output_config).toMatchObject({ effort: 'high' });
+  } finally {
+    holdReads = false;
+    for (const item of heldReads.splice(0)) {
+      await item.route.fulfill({ response: item.response }).catch(() => {});
+    }
+    await page.unroute('**/api').catch(() => {});
     await fixture.close();
   }
 });

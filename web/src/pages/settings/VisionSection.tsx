@@ -13,9 +13,11 @@ import { Switch } from '@/components/ui/switch';
 import {
   screenPermission, updateSettings, visionPackageStatus, visionPackageUninstall, visionTest,
 } from '@/data/service';
+import { mapVisionModels } from '@/data/keyring';
 import type {
   ModelSettingsView, ModelRow, ResolvedModelView, VisionModelRefView,
 } from '@/data/keyring';
+import { useModelSettingsStore } from '@/data/modelSettingsFacts';
 import {
   visionDefaultEffort, visionLevels, visionMaxTokensValue, visionSourceLabel, visionThinks,
 } from './visionFacts';
@@ -59,6 +61,14 @@ function modelsOf(connection: ModelSettingsView['connections'][number]): ModelRo
 
 function imageCapable(row: ModelRow): boolean {
   return row.input?.includes('image') === true;
+}
+
+/**
+ * 只带身份的行：这一笔没改的档/上限不写值，服务按 (连接, 模型) 沿用已存的。
+ * 页面本地那份可能被晚到的旧读盖过，不拿它整表回写。
+ */
+function visionIdentityRows(links: VisionModelRefView[]): VisionModelRefView[] {
+  return links.map((link) => ({ connection: link.connection, model: link.model }));
 }
 
 function formatBytes(bytes: number): string {
@@ -448,37 +458,31 @@ function ScreenRow({ view, onChanged }: { view: ModelSettingsView; onChanged: ()
 }
 
 export function VisionSection({ view, onChanged }: { view: ModelSettingsView; onChanged: () => void }) {
-  const [chain, setChain] = useState<VisionModelRefView[]>(view.visionModels);
+  const beginVisionWrite = useModelSettingsStore((state) => state.beginVisionWrite);
+  const applyVisionReceipt = useModelSettingsStore((state) => state.applyVisionReceipt);
   const [tests, setTests] = useState<Record<string, TestState>>({});
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
-  useEffect(() => {
-    setChain(view.visionModels);
-  }, [view.visionModels]);
+  // 链只从共享读面取；页面不放第二份模型设置，也不拿本地副本整表回写。
+  const chain = view.visionModels;
   // 档/上限都从这一份读面取；页面不放第二份模型设置。
   const resolvedBy = useMemo(
     () => new Map((view.resolvedModels ?? []).map((entry) => [entry.connection + '/' + entry.model, entry])),
     [view.resolvedModels],
   );
-  const save = async (next: VisionModelRefView[]) => {
+  const save = async (rows: VisionModelRefView[]) => {
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
-    setChain(next);
+    const start = beginVisionWrite();
     try {
-      // 写面整表替换；只发值，来源是读面的事实，不写回去。
-      await updateSettings({
-        visionModels: next.map((link) => ({
-          connection: link.connection,
-          model: link.model,
-          effort: link.effort,
-          maxTokens: link.maxTokens,
-        })),
-      });
+      // 写面只发这一笔要改的行/字段；回执才是写后的正式链，直接并进共享事实。
+      // 不拿页面本地那份（可能被晚到的旧读盖过）整表回写。
+      const receipt = await updateSettings({ visionModels: rows });
+      applyVisionReceipt(start, mapVisionModels(receipt.visionModels));
       notifyVisionSettings();
       onChanged();
     } catch (error) {
-      setChain(view.visionModels);
       toast.error((error as Error).message);
     } finally {
       savingRef.current = false;
@@ -489,8 +493,12 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
     index: number,
     patch: Pick<VisionModelRefView, 'effort'> | Pick<VisionModelRefView, 'maxTokens'>,
   ) => {
-    const next = chain.map((link, at) => (at === index ? { ...link, ...patch } : link));
-    void save(next);
+    // 只并这一行的这一格；其它行/字段不带值，服务保留已存的。
+    const rows = chain.map((link, at) =>
+      at === index
+        ? { connection: link.connection, model: link.model, ...patch }
+        : { connection: link.connection, model: link.model });
+    void save(rows);
   };
   const addOptions = useMemo(
     () =>
@@ -559,9 +567,9 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
                 const target = index + delta;
                 if (target < 0 || target >= next.length) return;
                 [next[index], next[target]] = [next[target], next[index]];
-                void save(next);
+                void save(visionIdentityRows(next));
               }}
-              onRemove={() => void save(chain.filter((_, at) => at !== index))}
+              onRemove={() => void save(visionIdentityRows(chain.filter((_, at) => at !== index)))}
               onOptions={(patch) => setOptions(index, patch)}
             />
           ))
@@ -588,7 +596,7 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
                   const pickedOption = addOptions.find(({ connection, row }) => connection.id + '/' + row.id === value);
                   if (!pickedOption) return;
                   const next = [...chain, { connection: pickedOption.connection.id, model: pickedOption.row.id }];
-                  void save(next);
+                  void save(visionIdentityRows(next));
                   setPicked('');
                   toast(
                     (pickedOption.row.name ?? pickedOption.row.id) +

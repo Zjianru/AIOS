@@ -137,6 +137,11 @@ function mapVisionModel(link: VisionModelRefWire): VisionModelRefView {
   };
 }
 
+/** 读面和写回执的看图链用同一个映射，页面拿到的字段口径一致。 */
+export function mapVisionModels(rows: VisionModelRefWire[]): VisionModelRefView[] {
+  return rows.map(mapVisionModel);
+}
+
 /** 一个 (连接, 模型) 这一轮的取值，和每项覆盖去掉以后的值（读面同一份）。 */
 export interface ResolvedModelView {
   connection: string;
@@ -332,7 +337,7 @@ function mapResponse(response: ServiceModelSettingsResponse): ModelSettingsView 
     response.listed ?? {},
     response.disabledHits ?? [],
     response.disabledUnknown ?? false,
-    (response.visionModels ?? []).map(mapVisionModel),
+    mapVisionModels(response.visionModels ?? []),
     response.screenCapture ?? false,
     response.resolvedModels ?? [],
     response.cacheInvalidation ?? null,
