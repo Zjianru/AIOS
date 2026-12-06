@@ -1,9 +1,11 @@
 import { expect, test, type APIRequestContext, type Page, type WebSocket } from '@playwright/test';
 import { createServer } from 'node:http';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
-import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import {
+  apiPost, createFifo, releaseFifo, startKernelFixture, type KernelFixture,
+} from './service-fixture';
 
 /**
  * 后台事实余项：真 serve + 本地厂商 HTTP 边界。
@@ -760,6 +762,11 @@ test('运行中任务卡：压缩摘要金额当场进卡（不看结束摘要�
   test.setTimeout(300_000);
   const fixture = await startKernelFixture({ t13514ahTaskCard: true });
   try {
+    // 测试先建两条隔离 FIFO：脚本里的 mkfifo 变成无害的重复名，读端不会撞上普通文件。
+    const gate = path.join(fixture.dataDir, '.aios-gate-fifo');
+    const hold = path.join(fixture.dataDir, '.aios-hold-fifo');
+    await createFifo(gate);
+    await createFifo(hold);
     // 任务连接的字面价：每 token 1 美元，卡上金额才看得见。
     await call(fixture, request, {
       method: 'connection-update',
@@ -818,32 +825,15 @@ test('运行中任务卡：压缩摘要金额当场进卡（不看结束摘要�
     });
     expect(shrink.applied).toContain('contextWindow');
 
-    // 第一条命令已经从目标 WS 发出；还没收轮，任务在跑（不查 ready 文件）。
-    await monitor.waitFor(
-      (frame) =>
-        frame.type === 'task-event' &&
-        frame.taskId === taskId &&
-        frame.event?.type === 'tool/call' &&
-        String(frame.event.data.arguments).includes('.aios-gate-fifo'),
-      '任务开始第一条命令',
-    );
+    // 压窗口时任务还在跑（还没收轮）。不拿 tool/call 代签读端已到。
     expect(
       taskEvents(monitor, taskId).some((event) => event.type === 'turn/end'),
       '压窗口时任务还在跑',
     ).toBe(false);
 
-    // 放开第一条管道：同一件任务继续，攒大上下文后自动压缩，再停在第二条管道。
-    await writeFile(path.join(fixture.dataDir, '.aios-gate-fifo'), 'go\n');
-
-    // 第二条停住命令发出时，四段大输出、自动压缩都已走过；任务仍停在 FIFO 上。
-    await monitor.waitFor(
-      (frame) =>
-        frame.type === 'task-event' &&
-        frame.taskId === taskId &&
-        frame.event?.type === 'tool/call' &&
-        String(frame.event.data.arguments).includes('.aios-hold-fifo'),
-      '压缩后停在第二条管道',
-    );
+    // 放行第一条管道：写端成功写入且退出 0 才算读端到了；同一件任务继续，
+    // 攒大上下文后自动压缩，再停在第二条管道。
+    await releaseFifo(gate, 'go\n', 30_000);
     const summaryFrame = await monitor.waitFor(
       (frame) =>
         frame.type === 'task-event' &&
@@ -920,7 +910,8 @@ test('运行中任务卡：压缩摘要金额当场进卡（不看结束摘要�
     const doneMark = monitor.frames.filter(
       (frame) => frame.type === 'task-changed' && frame.taskId === taskId,
     ).length;
-    await writeFile(path.join(fixture.dataDir, '.aios-hold-fifo'), 'ok\n');
+    // 放行第二条管道：写端等读端打开，exit 0 才说明任务真的到了这条门。
+    await releaseFifo(hold, 'ok\n', 30_000);
     await monitor.waitFor(
       () =>
         monitor.frames.filter(

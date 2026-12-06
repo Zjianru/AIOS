@@ -2,7 +2,9 @@ import { expect, test, type APIRequestContext, type Page } from '@playwright/tes
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import {
+  apiPost, createFifo, releaseFifo, startKernelFixture, type KernelFixture,
+} from './service-fixture';
 import { splicedRpcIds, watchTaskWire, type TaskWire } from './support/task-wire';
 
 /**
@@ -298,6 +300,9 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
     vendorModels: ['MiniMax-M4', 'MiniMax-M5'],
   });
   try {
+    // 测试先建隔离 FIFO：脚本里的 mkfifo 变成无害的重复名，读端不会撞上普通文件。
+    const gate = path.join(fixture.dataDir, '.aios-gate-fifo');
+    await createFifo(gate);
     const sub = path.join(fixture.dataDir, 'sub');
     await mkdir(sub, { recursive: true });
     await writeFile(path.join(sub, 'a.txt'), 'one\n');
@@ -321,8 +326,8 @@ test('只删模型行：纯恢复照退文件和对话，总结与开跑照实�
     // 两句都先经正式 task-say 进任务；第二句只给「总结到这里为止」做前文。
     await sayAndWait(taskWire, page, pane, taskId, USER_LINE);
     await sayAndWait(taskWire, page, pane, taskId, SECOND_LINE);
-    // 两句的正式投递都到了才放行夹具；夹具在 FIFO 上等，超时只停、不执行删除。
-    await writeFile(path.join(fixture.dataDir, '.aios-gate-fifo'), 'ok\n');
+    // 两句的正式投递都到了才放行夹具；写端成功写入且 exit 0 才算读端到了。
+    await releaseFifo(gate, 'ok\n', 30_000);
     // 这条测试连接握着的宿主也放掉；恢复前只留页面自己那条连接。
     await taskWire.close();
 

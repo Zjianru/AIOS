@@ -33,7 +33,8 @@
     "test:monitor-refresh": "node --experimental-strip-types scripts/monitor-refresh.test.mjs",
     "test:task-header": "node --experimental-strip-types scripts/task-header-cache.test.mjs",
     "test:monitor-rank-sub": "node --experimental-strip-types scripts/monitor-rank-sub.test.mjs",
-    "test:background-facts": "node --experimental-strip-types scripts/background-facts.test.mjs"
+    "test:background-facts": "node --experimental-strip-types scripts/background-facts.test.mjs",
+    "test:quota-state": "node --experimental-strip-types scripts/quota-state.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/overpass": "5.3.0",

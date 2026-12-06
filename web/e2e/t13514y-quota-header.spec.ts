@@ -197,8 +197,9 @@ type QuotaRead = {
 };
 
 /// 页面发出的正式 connection-quota 请求；展开编辑不另查时要和厂商请求一起核。
-/// 回包记在页面 fetch 的 response.json 上：只有页面真的消费了正文才记一条，
-/// 浏览器收到响应头、请求到达、两发同值或固定等待都不算消费。
+/// 回包记在页面 fetch 的 response.json 上：只有页面真的取走正文才记一条，
+/// 浏览器收到响应头、请求到达、两发同值或固定等待都不算。它只证明这一发回包
+/// 交到了页面；状态转移有没有提交由 quotaState 的定向单测签。
 async function trackQuota(page: Page) {
   const quotaRequests = new Set<Request>();
   const reads: QuotaRead[] = [];
@@ -225,15 +226,15 @@ async function trackQuota(page: Page) {
       }
       if (id === null) return response;
       const json = response.json.bind(response);
-      response.json = () =>
-        json().then((body) => {
-          // 正文先交还产品；产品这一发自己的同步处理（换代判断、写状态）在
-          // 随后的微任务里走完，再记这一笔消费。不是按固定帧数猜渲染。
-          const notify = (window as unknown as { __aiosQuotaRead?: (read: unknown) => void })
-            .__aiosQuotaRead;
-          setTimeout(() => notify?.({ id, body }), 0);
-          return body;
-        });
+      response.json = async () => {
+        const body = await json();
+        // 正文交给产品的这一刻记一笔正式回包；不按固定帧数、0ms 定时器或下一次
+        // 动作猜状态提交。采用/丢弃由 quotaState 的定向单测在同一转移上签。
+        const notify = (window as unknown as { __aiosQuotaRead?: (read: unknown) => void })
+          .__aiosQuotaRead;
+        notify?.({ id, body });
+        return body;
+      };
       return response;
     };
   });
@@ -463,15 +464,16 @@ test('同 ID 换地址后行头改查新地址，旧在途迟到回包不覆盖�
     // 不拿迟到的旧回包证明新值。
     await expect(quotaBalance(row)).toContainText('CNY 25.00');
 
-    // 旧地址第 2 发现在才回：冻结的是 110，页面真的消费到它之后，行头仍必须是 25。
+    // 旧地址第 2 发现在才回：冻结的是 110，页面真的收到这份正文。
     expect(oldVendor.releaseBalance()).toBe(1);
     const late = await quota.waitForRead(3);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // waitForRead 是这一发正文交还产品、且它自己的同步换代判断走完之后的观察点；
-    // 是否采用已由这一发决定。若被采用，下面的行头断言会读到变旧的金额，不会靠帧数猜。
+    // 这里只签实际显示：旧回包真的是 110，行头显示的是当前地址的正式值。
+    // 采用/丢弃已由 quotaState 的定向单测在同一个状态转移上签；不拿帧数、
+    // 0ms 或「没观察到变化」冒充这一发已被丢弃。
     await expect(quotaBalance(row)).toContainText('CNY 25.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
-    // 展开编辑仍不另查（这不再是迟到回包的完成信号）。
+    // 展开编辑仍不另查（与迟到回包无关，单独签行头读口只查一次）。
     await row.getByRole('button', { name: '编辑', exact: true }).click();
     await expect(editor).toBeVisible();
     await expect(editor.locator('[data-settings="quota"]')).toHaveCount(0);
@@ -543,11 +545,11 @@ test('同 ID 换密钥后行头按新密钥重查，旧在途迟到回包不覆�
     // 不拿迟到的旧回包证明新值。
     await expect(quotaBalance(row)).toContainText('CNY 25.00');
 
-    // 旧密钥的 110 现在才回：页面真的消费到 110 之后，行头仍必须是新密钥的 25。
+    // 旧密钥的 110 现在才回：页面真的收到这份正文。
     expect(vendor.releaseBalance('test-key')).toBe(1);
     const late = await quota.waitForRead(3);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // 同一发回包的正文交还产品、同步换代判断走完之后再看行头；采用或丢弃已定。
+    // DOM 只签实际显示：旧回包是 110，行头显示新密钥的 25；采用/丢弃由单测签。
     await expect(quotaBalance(row)).toContainText('CNY 25.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
     // 展开编辑仍不另查。
@@ -689,14 +691,14 @@ test('同 ID 配置 A→B→A 按正式读最新值，旧 110 迟到不覆盖', 
     // 不拿迟到的旧回包证明新值。
     await expect(quotaBalance(row)).toContainText('CNY 55.00');
 
-    // 旧 A 的 110 现在才到：页面真的消费到 110 之后，行头仍必须是新 A 的 55。
+    // 旧 A 的 110 现在才到：页面真的收到这份正文。
     expect(vendorA.releaseBalance()).toBe(1);
     const late = await quota.waitForRead(4);
     expect(late.body.balance).toEqual({ currency: 'CNY', amount: 110 });
-    // 同一发回包的正文交还产品、同步换代判断走完之后再看行头；采用或丢弃已定。
+    // DOM 只签实际显示：旧回包是 110，行头显示回到 A 的正式 55；采用/丢弃由单测签。
     await expect(quotaBalance(row)).toContainText('CNY 55.00');
     await expect(quotaBalance(row)).not.toContainText('110.00');
-    // 展开编辑仍不另查（这不再是迟到回包的完成信号）。
+    // 展开编辑仍不另查（与迟到回包无关，单独签行头读口只查一次）。
     await row.getByRole('button', { name: '编辑', exact: true }).click();
     await expect(editor).toBeVisible();
     // 同一身份内展开/收起仍走缓存，不另查；请求账正好是四次生命周期各一发。

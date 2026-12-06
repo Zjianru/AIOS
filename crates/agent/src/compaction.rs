@@ -1374,6 +1374,9 @@ mod tests {
 
     use tokio::sync::broadcast;
 
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use crate::AgentEvent;
     use crate::capabilities::{BoxedFuture, HookFuture, HookOutcome};
 
@@ -1388,11 +1391,19 @@ mod tests {
         data_dir: PathBuf,
         policy: CompactionPolicy,
         compaction_dispatches: AtomicU32,
+        /// 注入 `append` 失败（compaction/end 写不下去）。
+        fail_append: AtomicBool,
+        /// 注入 `append_surface` 失败（摘要已落盘，替换写不下去）。
+        fail_surface: AtomicBool,
         _data: tempfile::TempDir,
         _cwd: tempfile::TempDir,
     }
 
     fn recording_host(policy: CompactionPolicy) -> RecordingHost {
+        recording_host_at(policy, "http://127.0.0.1:1")
+    }
+
+    fn recording_host_at(policy: CompactionPolicy, base_url: &str) -> RecordingHost {
         let data = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let store = session::SessionStore::create(data.path(), cwd.path()).unwrap();
@@ -1400,7 +1411,7 @@ mod tests {
         let model = model::DeepSeek::with_catalog_resolution(
             model::DeepSeekConfig {
                 provider: "deepseek".to_owned(),
-                base_url: "http://127.0.0.1:1".to_owned(),
+                base_url: base_url.to_owned(),
                 model: "deepseek-flash".to_owned(),
                 max_tokens: 16,
                 context_window: 1000,
@@ -1420,6 +1431,8 @@ mod tests {
             data_dir: data.path().to_path_buf(),
             policy,
             compaction_dispatches: AtomicU32::new(0),
+            fail_append: AtomicBool::new(false),
+            fail_surface: AtomicBool::new(false),
             _data: data,
             _cwd: cwd,
         }
@@ -1458,6 +1471,9 @@ mod tests {
         }
         fn append<'a>(&'a self, kinds: &'a [EventKind]) -> HookFuture<'a> {
             Box::pin(async move {
+                if self.fail_append.load(Ordering::SeqCst) {
+                    return Err(AgentError::Compaction("注入的 append 失败".to_owned()));
+                }
                 self.store
                     .lock()
                     .expect("测试 host 会话锁被毒化")
@@ -1481,6 +1497,11 @@ mod tests {
             source_event_seqs: Vec<u64>,
         ) -> HookFuture<'a> {
             Box::pin(async move {
+                if self.fail_surface.load(Ordering::SeqCst) {
+                    return Err(AgentError::Compaction(
+                        "注入的 append_surface 失败".to_owned(),
+                    ));
+                }
                 self.store
                     .lock()
                     .expect("测试 host 会话锁被毒化")
@@ -1770,5 +1791,135 @@ mod tests {
             1,
             "用量低于估算时按估算越过压缩点压一次"
         );
+    }
+
+    /// 摘要请求的 SSE：带文本和用量，供注入写失败的事务先成功落一份摘要。
+    fn summary_sse(text: &str) -> String {
+        let text = serde_json::json!(text).to_string();
+        format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_sum\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-flash\",\"content\":[],\"usage\":{{\"input_tokens\":50,\"output_tokens\":1}}}}}}\n\nevent: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\nevent: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":{text}}}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":3}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        )
+    }
+
+    async fn summary_server() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(summary_sse("整理后的摘要")),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn append_summarize_target(host: &RecordingHost) -> u64 {
+        let mut store = host.store.lock().expect("测试 host 会话锁被毒化");
+        store
+            .append(&[EventKind::UserMessage {
+                turn: 1,
+                step: 1,
+                message: Message::user_text("要总结的这段".repeat(40)),
+            }])
+            .unwrap()[0]
+    }
+
+    /// 摘要已落盘、替换写失败：日志里留着这次自己的 start + 带用量的 summary，
+    /// 没有 end；事务终止时的日志末端就是 summary。服务在放写锁前按这段固定区间。
+    #[tokio::test]
+    async fn failed_replacement_keeps_the_persisted_summary_without_an_end() {
+        let server = summary_server().await;
+        let host = recording_host_at(test_policy(), &server.uri());
+        host.fail_surface.store(true, Ordering::SeqCst);
+        let from_seq = append_summarize_target(&host);
+        rewind_summarize_from(&host, from_seq)
+            .await
+            .expect_err("替换被注入失败");
+        let events = host
+            .store
+            .lock()
+            .expect("测试 host 会话锁被毒化")
+            .events()
+            .to_vec();
+        let start = events
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::CompactionStart { .. }))
+            .expect("写了 compaction/start");
+        let summary = events
+            .iter()
+            .find(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::CompactionSummary { usage: Some(_), .. }
+                )
+            })
+            .expect("摘要带用量落盘");
+        assert_eq!(
+            events.last().map(|event| event.seq),
+            Some(summary.seq),
+            "替换失败时日志末端就是这次摘要：这就是放锁前要固定的界限"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.kind, EventKind::CompactionEnd { .. })),
+            "替换失败时没有 compaction/end"
+        );
+        let EventKind::CompactionSummary {
+            compaction_id: summary_id,
+            ..
+        } = &summary.kind
+        else {
+            unreachable!("上面筛过 summary")
+        };
+        let EventKind::CompactionStart { compaction_id, .. } = &start.kind else {
+            unreachable!("上面筛过 start")
+        };
+        assert_eq!(
+            summary_id, compaction_id,
+            "用量事实和 start 是同一个 compaction_id"
+        );
+    }
+
+    /// 摘要与替换都已落盘、end 写失败：日志末端是这次写下的 checkpoint，
+    /// 没有 end；服务按这个终止界限固定区间，摘要用量仍在区间里。
+    #[tokio::test]
+    async fn failed_end_write_keeps_the_checkpoint_as_the_last_event() {
+        let server = summary_server().await;
+        let host = recording_host_at(test_policy(), &server.uri());
+        host.fail_append.store(true, Ordering::SeqCst);
+        let from_seq = append_summarize_target(&host);
+        rewind_summarize_from(&host, from_seq)
+            .await
+            .expect_err("end 被注入失败");
+        let events = host
+            .store
+            .lock()
+            .expect("测试 host 会话锁被毒化")
+            .events()
+            .to_vec();
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.kind, EventKind::CompactionEnd { .. })),
+            "end 写失败时日志里没有 compaction/end"
+        );
+        let checkpoint = events.last().expect("日志有事件");
+        assert!(
+            matches!(checkpoint.kind, EventKind::UserMessage { .. }),
+            "最后写成的是替换后的 checkpoint 消息"
+        );
+        let summary = events
+            .iter()
+            .find(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::CompactionSummary { usage: Some(_), .. }
+                )
+            })
+            .expect("摘要带用量落盘");
+        assert!(summary.seq < checkpoint.seq, "摘要用量落在这次终止界限之内");
     }
 }

@@ -1,7 +1,9 @@
 import { test, expect, type Page } from '@playwright/test';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import {
+  apiPost, createFifo, releaseFifo, startKernelFixture, type KernelFixture,
+} from './service-fixture';
 import { splicedRpcIds, watchTaskWire } from './support/task-wire';
 
 /**
@@ -91,6 +93,9 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
   page.on('pageerror', (error) => errors.push(error.message));
   const fixture = await startKernelFixture({ t132Rewind: true });
   try {
+    // 测试先建隔离 FIFO：脚本里的 mkfifo 变成无害的重复名，读端不会撞上普通文件。
+    const gate = path.join(fixture.dataDir, '.aios-gate-fifo');
+    await createFifo(gate);
     const sub = path.join(fixture.dataDir, 'sub');
     await mkdir(sub, { recursive: true });
     await writeFile(path.join(sub, 'a.txt'), 'one\n');
@@ -187,20 +192,9 @@ test('任务对话双 Esc：结束了也能把删掉的 sub 退回来，任务�
       (event) => splicedRpcIds(event).includes('task-say:' + inputId),
       '任务收到这句（task-say:' + inputId + '）',
     );
-    // 等目标 WS 上这次 gate 命令的 tool/call 出现，再放行 FIFO；不是固定等待。
-    await expect
-      .poll(
-        () =>
-          taskFrames.some(
-            (frame) =>
-              frame.includes('"type":"tool/call"') &&
-              frame.includes('.aios-gate-fifo'),
-          ),
-        { timeout: 20_000 },
-      )
-      .toBe(true);
-    // 收到这次输入的正式投递后再放行夹具；夹具在 FIFO 上等，超时只停、不执行删除。
-    await writeFile(path.join(fixture.dataDir, '.aios-gate-fifo'), 'ok\n');
+    // 收到这次输入的正式投递后放行夹具：写端等读端打开，成功写入且 exit 0
+    // 才说明任务真的到了这条门；不等 tool/call、不扫历史。
+    await releaseFifo(gate, 'ok\n', 30_000);
     // 这条测试连接不留给恢复：它握着任务会话宿主，页面自己那口放开后会退不了。
     await taskWire.close();
     await expect(

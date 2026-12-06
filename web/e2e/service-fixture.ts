@@ -14,6 +14,11 @@ import { seedT111ProjectCarries } from './fixtures/t111-seed.mjs';
 import { seedT1106 } from './fixtures/t1106-seed.mjs';
 import { seedT135Dream } from './fixtures/t135-dream-seed.mjs';
 
+// FIFO 放行：测试先建隔离 FIFO，可取消写端成功写入且退出 0 才算握手。
+export {
+  createFifo, isolatedFifo, releaseFifo, settleWriters, writeFifo,
+} from './support/fifo-gate';
+
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
 function replayToolCall(
