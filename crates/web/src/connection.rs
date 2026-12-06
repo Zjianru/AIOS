@@ -501,6 +501,19 @@ async fn ws_task_session(socket: &mut WebSocket, state: &AppState, task_id: &str
                     if changed_task != task_id {
                         continue;
                     }
+                    // 只有任务执行者已经登记了正式宿主，才重开任务流接 live。已结束
+                    // （或还没开跑）的任务，普通事实变化（改归属、接受等）也发同一个
+                    // 任务 id；它们不能让这条连接把已经关闭的会话日志整份重新读一遍、
+                    // 再解析全历史。在跑表在任务执行者手里，这个判断不碰会话日志。
+                    // 真开跑时宿主登记后会再发一次变化，下一次就接得上；确实迟到落盘的
+                    // 会话事件由页面自己的正式读按真实 seq 补，不靠这里重读。
+                    let live_ready = state
+                        .host
+                        .task_runtime()
+                        .is_some_and(|runtime| runtime.running_host_for_task(task_id).is_some());
+                    if !live_ready {
+                        continue;
+                    }
                     let Ok(stream) = state.host.task_stream(task_id, last).await else {
                         continue;
                     };
