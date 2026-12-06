@@ -8,6 +8,7 @@ import type { FixtureOptions } from './options';
 import {
   replaySelection,
   restartRouteFile,
+  t13514abRouteFile,
   taskResultRouteFile,
   t013RouteFile,
   t073RouteFile,
@@ -56,6 +57,7 @@ export function startReplay(
         t078RouteFile(options) ??
         t132OutsideRouteFile(options) ??
         t132RouteFile(options) ??
+        t13514abRouteFile(options) ??
         t135TaskTurnRouteFile(options) ??
         t135TaskHeaderRouteFile(options) ??
         t030RouteFile(options) ??

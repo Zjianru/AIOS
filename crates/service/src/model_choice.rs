@@ -403,4 +403,80 @@ mod tests {
         )
         .expect("没写不核");
     }
+
+    #[test]
+    fn follow_vendor_models_come_from_the_stored_list_and_unknown_params_still_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("identity.txt");
+        let keyring = Keyring::open(dir.path(), Some(&identity)).expect("keyring");
+        keyring
+            .save_connection(NewConnection {
+                id: "follow".to_owned(),
+                name: "follow".to_owned(),
+                model: "ignored".to_owned(),
+                endpoint: "https://example.invalid".to_owned(),
+                api_key: "sk-test".to_owned(),
+                preset: Some("deepseek".to_owned()),
+                models: Some(Vec::new()),
+                auth_header: None,
+            })
+            .expect("save connection");
+        let info = |id: &str| model::catalog::ModelInfo {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            context_window: None,
+            max_tokens: None,
+            price_input: None,
+            price_output: None,
+            price_cache_read: None,
+            price_cache_write: None,
+            thinks: false,
+            efforts: Vec::new(),
+            tool_update: None,
+            input: Vec::new(),
+        };
+        model::catalog::save_live(
+            dir.path(),
+            "follow",
+            1,
+            vec![info("vendor-model"), info("vendor-unknown")],
+        )
+        .expect("存厂商列表");
+        let cache = ModelSettingsCache::new();
+        // 显式空表 = 跟厂商走：列表里的模型可选，没目录参数的也不当成不存在。
+        validate(
+            dir.path(),
+            Some(&identity),
+            &cache,
+            "follow",
+            "vendor-model",
+            None,
+        )
+        .expect("厂商列表里的模型");
+        validate(
+            dir.path(),
+            Some(&identity),
+            &cache,
+            "follow",
+            "vendor-unknown",
+            None,
+        )
+        .expect("目录没有参数的模型仍在厂商列表里");
+
+        model::catalog::save_live(dir.path(), "follow", 2, vec![info("vendor-other")])
+            .expect("换厂商列表");
+        let removed = validate(
+            dir.path(),
+            Some(&identity),
+            &cache,
+            "follow",
+            "vendor-model",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            removed.contains("不在连接 follow 的可用列表里"),
+            "{removed}"
+        );
+    }
 }
