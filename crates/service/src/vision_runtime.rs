@@ -277,9 +277,10 @@ impl VisionRuntime {
         image: &DescribeImage,
     ) -> Result<u64, DescribeFailure> {
         // 只看模型回了文字会把 image omitted 当正常：先确认图真的能进请求。
+        // 本机图读不出来不是模型拒图；归到错误态，页面才不谎称图片被模型拒绝。
         if !model::image_block_ready(image.mime.as_deref(), image.path.as_deref()) {
-            return Err(DescribeFailure::UnsupportedContent(
-                "测试图没有可发送的图片字节；临时文件不可读或类型不支持".to_owned(),
+            return Err(DescribeFailure::Other(
+                "测试图在本机读不出来或类型不支持；没有向模型发请求。".to_owned(),
             ));
         }
         let started = std::time::Instant::now();
