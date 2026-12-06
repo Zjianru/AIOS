@@ -241,20 +241,14 @@ async function finishTaskWithLines(page: Page, request: APIRequestContext, fixtu
     pane.locator('[data-kind="user-bubble"]').filter({ hasText: LINE_B }),
   ).toHaveCount(1, { timeout: 20_000 });
 
-  await waitFor('任务结束（宿主撤掉）', async () => {
+  await waitFor('任务结束（task-read 头部 running=false）', async () => {
     const header = await taskHeader(request, fixture, taskId);
     return header.running ? null : header;
   });
-  await expect
-    .poll(
-      async () => {
-        const response = await apiPost(request, fixture, { method: 'status' });
-        return (await response.json()).running as boolean;
-      },
-      { timeout: 30_000 },
-    )
-    .toBe(false);
 
+  // 这里只认任务自己的正式事实：task-read 头部说最新 Attempt 已结束。
+  // 不能等全局 status：那读的是 Kind 根会话的运行态；任务报回（waiting/ready）会 Steer
+  // 叫醒 Kind 去处理结果卡，和这个任务有没有结束无关，回放里那几轮也未必有脚本。
   // 收尾的 turn/end 可能在 socket 关闭后才落盘：刷新一次，页面按日志重算在跑状态。
   await page.reload();
   await expect(pane.locator('[data-kind="task-full-title"]')).toHaveText(TITLE, { timeout: 20_000 });
