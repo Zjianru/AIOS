@@ -19,10 +19,14 @@ type BackgroundUse = 'compaction' | 'dream';
 /** 用户真正保存的那几个字段；现在实际用谁、缓存句这些是跟着算出来的，不参与新旧比较。 */
 type BackgroundChoiceKey = Pick<BackgroundChoiceView, 'mode' | 'connection' | 'model' | 'effort'>;
 
-/** 一次后台写的起点：写开始时的同用途值，回执到达时拿来判有没有更新的值先落地。 */
+/** 一次后台写的起点：写开始时这一项已经应用过几次保存结果。 */
 export interface BackgroundWriteStart {
   use: BackgroundUse;
-  before: BackgroundChoiceKey | null;
+  /**
+   * 写开始时的保存代数。回执晚到时只比代数：中间有后一次保存（哪怕明确改回
+   * 写前的同值）已经应用，这一笔就不是最新的，只作废旧读、不写回。
+   */
+  appliedSaves: number;
 }
 
 interface ModelSettingsFacts {
@@ -31,12 +35,12 @@ interface ModelSettingsFacts {
   refresh: () => Promise<ModelSettingsView | null>;
   /** 写命令返回了新的读面：直接换成这一份，并让在途的旧读面回包作废。 */
   replace: (view: ModelSettingsView) => void;
-  /** 发后台写之前记下当前值；等回执时用它分辨「写前旧值」和「写后被别人换掉的新值」。 */
+  /** 发后台写之前记下这一项的保存代数；回执晚到时按它判有没有更晚的保存先落地。 */
   beginBackgroundWrite: (use: BackgroundUse) => BackgroundWriteStart;
   /**
    * 后台设置的写回执：只并进这次写的那一项，不整张覆盖设置。
    * 写已经发生，先让在途旧读作废，晚到的回包不能把这一项盖回去；
-   * 但同一项在写开始后已经被另一笔新值换掉时，旧回执不写回。
+   * 但同一项在写开始后已经被后一次保存换掉时（哪怕换回写前的同值），旧回执不写回。
    */
   applyBackgroundReceipt: (start: BackgroundWriteStart, receipt: BackgroundModelsView) => void;
 }
@@ -78,6 +82,24 @@ function invalidate(): void {
   writeEpoch += 1;
 }
 
+/**
+ * 每个用途已经应用过几次保存结果：共享事实里这一项的值每变一次 +1。
+ * 写起点记下当时的代数，回执晚到时代数变了，就说明有更晚的保存已经落地。
+ * 只记次序，不存第二份设置值。
+ */
+const appliedSaves: Record<BackgroundUse, number> = { compaction: 0, dream: 0 };
+
+/** 共享事实换了一份读面：这一项的值变了才算有一次保存落地。 */
+function noteAppliedView(previous: ModelSettingsView | null, next: ModelSettingsView): void {
+  if (!previous) return;
+  for (const use of ['compaction', 'dream'] as const) {
+    const before = backgroundChoiceKey(previous.backgroundModels?.[use]);
+    const after = backgroundChoiceKey(next.backgroundModels?.[use]);
+    if (before === null && after === null) continue;
+    if (!sameBackgroundChoice(before, after)) appliedSaves[use] += 1;
+  }
+}
+
 export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => ({
   view: null,
   error: null,
@@ -93,6 +115,7 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
           // 被写或新读作废：等最新那次读的结果，不把旧回包交给等的人。
           return inflight && inflight !== request ? inflight : get().view;
         }
+        noteAppliedView(get().view, view);
         set({ view, error: null });
         return view;
       })
@@ -111,15 +134,13 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
     return request;
   },
   replace: (view) => {
+    noteAppliedView(get().view, view);
     invalidate();
     requestSeq += 1;
     inflight = null;
     set({ view, error: null });
   },
-  beginBackgroundWrite: (use) => ({
-    use,
-    before: backgroundChoiceKey(get().view?.backgroundModels?.[use]),
-  }),
+  beginBackgroundWrite: (use) => ({ use, appliedSaves: appliedSaves[use] }),
   applyBackgroundReceipt: (start, receipt) => {
     // 回执带的是整块 backgroundModels，但这次只写了一个用途；另一项可能来自
     // 更早或并行的写，拿整块覆盖会把别人的新值盖掉。只并自己这一项。
@@ -133,13 +154,16 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
     const received = backgroundChoiceKey(receipt[start.use]);
     // 这份回执已经被共享事实应用过（可能来自写后的完整读），保留读面里更新的派生字段。
     if (sameBackgroundChoice(applied, received)) return;
-    // 写开始后这一项已被另一笔值换掉：回执是旧的，只作废在途读，不写回。
-    if (applied && !sameBackgroundChoice(applied, start.before)) return;
+    // 写开始后这个用途已经应用过更晚的保存（包括明确改回写前的同值）：
+    // 旧回执只作废旧读，不写回。
+    if (appliedSaves[start.use] !== start.appliedSaves) return;
     const backgroundModels: BackgroundModelsView = {
       ...(current.backgroundModels ?? receipt),
       [start.use]: receipt[start.use],
     };
-    set({ view: { ...current, backgroundModels }, error: null });
+    const next: ModelSettingsView = { ...current, backgroundModels };
+    noteAppliedView(current, next);
+    set({ view: next, error: null });
   },
 }));
 
