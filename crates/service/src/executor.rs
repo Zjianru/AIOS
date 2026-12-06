@@ -7142,21 +7142,7 @@ fn compaction_has_usage(events: &[session::Event], compaction_id: &str) -> bool 
     let (Some(start), Some(end)) = (start, end) else {
         return false;
     };
-    events.iter().any(|event| {
-        event.seq > start.seq
-            && event.seq < end.seq
-            && match &event.kind {
-                session::EventKind::CompactionSummary {
-                    compaction_id: id,
-                    usage: Some(_),
-                    ..
-                } => id == compaction_id,
-                session::EventKind::BackgroundUsage { purpose, usage, .. } => {
-                    purpose == "compaction" && !usage.is_empty()
-                }
-                _ => false,
-            }
-    })
+    compaction_usage_between(events, compaction_id, start.seq, end.seq)
 }
 
 /// 一次压缩事务自己固定的区间里有没有带用量的事实。
@@ -7169,8 +7155,41 @@ fn compaction_usage_in_window(
     start_seq: u64,
     end_seq: u64,
 ) -> bool {
-    let _ = (events, compaction_id, start_seq, end_seq);
-    false
+    let started = events.iter().any(|event| {
+        event.seq == start_seq
+            && matches!(
+                &event.kind,
+                session::EventKind::CompactionStart { compaction_id: id, .. } if id == compaction_id
+            )
+    });
+    if !started {
+        return false;
+    }
+    compaction_usage_between(events, compaction_id, start_seq, end_seq)
+}
+
+/// 这条压缩自己的区间 (start, end] 里有没有带用量的事实。
+fn compaction_usage_between(
+    events: &[session::Event],
+    compaction_id: &str,
+    start_seq: u64,
+    end_seq: u64,
+) -> bool {
+    events.iter().any(|event| {
+        event.seq > start_seq
+            && event.seq <= end_seq
+            && match &event.kind {
+                session::EventKind::CompactionSummary {
+                    compaction_id: id,
+                    usage: Some(_),
+                    ..
+                } => id == compaction_id,
+                session::EventKind::BackgroundUsage { purpose, usage, .. } => {
+                    purpose == "compaction" && !usage.is_empty()
+                }
+                _ => false,
+            }
+    })
 }
 
 #[cfg(test)]

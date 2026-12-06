@@ -476,8 +476,27 @@ impl ServiceHost {
     /// 读到这次调用自己写的段：取第一条 compaction/start 当本次 id；有同 id 的 end
     /// 用 end，没有就止于当前日志末端。放锁以后再出现的别段不参与。
     pub fn compaction_window_since(&self, before_seq: u64) -> Option<CompactionWindow> {
-        let _ = before_seq;
-        None
+        let events = self.agent.session_events_from(before_seq);
+        let start = events
+            .iter()
+            .find(|event| matches!(event.kind, session::EventKind::CompactionStart { .. }))?;
+        let session::EventKind::CompactionStart { compaction_id, .. } = &start.kind else {
+            return None;
+        };
+        let end_seq = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                session::EventKind::CompactionEnd {
+                    compaction_id: id, ..
+                } if id == compaction_id => Some(event.seq),
+                _ => None,
+            })
+            .unwrap_or_else(|| events.last().map_or(start.seq, |event| event.seq));
+        Some(CompactionWindow {
+            compaction_id: compaction_id.clone(),
+            start_seq: start.seq,
+            end_seq,
+        })
     }
 
     /// 停服务收尾——取消正在跑的一轮、等驱动空闲（日志收尾完整、写锁随 Agent drop 释放）。
