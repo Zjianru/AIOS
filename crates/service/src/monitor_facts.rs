@@ -56,6 +56,58 @@ impl CostGroup {
     }
 }
 
+/// 范围起点这一刻的轮内计价身份。
+///
+/// 日期裁的是「哪些用量算账」，不裁「这笔用量是谁定的价」：起点前最后一条
+/// `session/model` 决定范围内第一次请求按哪个连接/模型算。和 `session_stats` 同一套
+/// 轮内冻结语义：`session/model` 只算待生效，到下一个 `turn/start` 才生效。
+struct RoundStart {
+    /// 起点这一刻已经生效的连接/模型。
+    selection: session::ModelSelection,
+    /// 起点前最后一条还没被 `turn/start` 应用的 `session/model`（原样事件，不另造）。
+    pending: Option<session::Event>,
+}
+
+impl RoundStart {
+    fn at(events: &[session::Event], start: u64, base: &session::ModelSelection) -> Self {
+        let mut round = Self {
+            selection: base.clone(),
+            pending: None,
+        };
+        for event in events {
+            if event.time >= start {
+                continue;
+            }
+            match &event.kind {
+                EventKind::TurnStart { .. } => {
+                    if let Some(EventKind::SessionModel {
+                        connection,
+                        model,
+                        effort_wanted,
+                    }) = round.pending.take().map(|pending| pending.kind)
+                    {
+                        round.selection.connection = connection;
+                        round.selection.model = model;
+                        round.selection.effort_wanted = effort_wanted;
+                    }
+                }
+                EventKind::SessionModel { .. } => round.pending = Some(event.clone()),
+                _ => {}
+            }
+        }
+        round
+    }
+
+    /// 范围内的切片，前面接上起点前还挂着的选择。这条事件没有用量，不会多算一笔账；
+    /// `session_stats` 和 `add_events` 拿到同一份切片，轮内冻结各自走同一套。
+    fn in_range(&self, events: Vec<session::Event>) -> Vec<session::Event> {
+        match &self.pending {
+            Some(pending) => std::iter::once(pending.clone()).chain(events).collect(),
+            None => events,
+        }
+    }
+}
+
 /// 监控消耗：按用户时区口径现算全部任务；Kind 对话不在任务库里，暂不混入。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn snapshot(
@@ -124,15 +176,23 @@ pub(crate) fn snapshot(
             .cloned()
             .collect();
         if !filtered.is_empty() {
-            let selection = session::last_model_selection(kind_events).unwrap_or_else(|| {
+            let base = session::last_model_selection(kind_events).unwrap_or_else(|| {
                 session::ModelSelection {
                     connection: "deepseek".to_owned(),
                     model: "deepseek-flash".to_owned(),
                     effort_wanted: "high".to_owned(),
                 }
             });
-            let stats =
-                stats::session_stats(&filtered, &agg.connections, &agg.catalog, &selection, 0, 0);
+            let round = RoundStart::at(kind_events, start as u64, &base);
+            let priced = round.in_range(filtered);
+            let stats = stats::session_stats(
+                &priced,
+                &agg.connections,
+                &agg.catalog,
+                &round.selection,
+                0,
+                0,
+            );
             match (rings.cost_usd, stats.cost_usd) {
                 (Some(left), Some(right)) => rings.cost_usd = Some(left + right),
                 (None, Some(right)) => rings.cost_usd = Some(right),
@@ -140,10 +200,10 @@ pub(crate) fn snapshot(
             }
             rings.unpriced |= stats.unpriced;
             agg.add_events(
-                &filtered,
+                &priced,
                 None,
                 &CostGroup::Kind,
-                &selection,
+                &round.selection,
                 tz,
                 &mut rings,
             );
@@ -364,6 +424,7 @@ impl Agg {
                 continue;
             };
             let all = store.events().to_vec();
+            let round = RoundStart::at(&all, start as u64, &selection);
             let filtered: Vec<session::Event> = all
                 .iter()
                 .filter(|event| event.time >= start as u64)
@@ -373,15 +434,16 @@ impl Agg {
             if !all.is_empty() {
                 latest_events = all;
             }
+            summary.requests += assistant_count(&filtered);
+            let priced = round.in_range(filtered);
             let stats = stats::session_stats(
-                &filtered,
+                &priced,
                 &self.connections,
                 &self.catalog,
-                &selection,
+                &round.selection,
                 0,
                 0,
             );
-            summary.requests += assistant_count(&filtered);
             summary.input_tokens += stats.input_tokens;
             summary.output_tokens += stats.output_tokens;
             match (summary.cost_usd, stats.cost_usd) {
@@ -398,7 +460,7 @@ impl Agg {
             rings.unpriced |= stats.unpriced;
             if let Some(project_id) = task.project_id.as_deref() {
                 let project_ring = project_rings.entry(project_id.to_owned()).or_default();
-                accumulate_rings(&filtered, project_ring);
+                accumulate_rings(&priced, project_ring);
                 match (project_ring.cost_usd, stats.cost_usd) {
                     (Some(left), Some(right)) => project_ring.cost_usd = Some(left + right),
                     (None, Some(right)) => project_ring.cost_usd = Some(right),
@@ -406,7 +468,7 @@ impl Agg {
                 }
                 project_ring.unpriced |= stats.unpriced;
             } else {
-                accumulate_rings(&filtered, personal_rings);
+                accumulate_rings(&priced, personal_rings);
                 match (personal_rings.cost_usd, stats.cost_usd) {
                     (Some(left), Some(right)) => personal_rings.cost_usd = Some(left + right),
                     (None, Some(right)) => personal_rings.cost_usd = Some(right),
@@ -415,10 +477,10 @@ impl Agg {
                 personal_rings.unpriced |= stats.unpriced;
             }
             self.add_events(
-                &filtered,
+                &priced,
                 Some(task.id.as_str()),
                 &group,
-                &selection,
+                &round.selection,
                 tz,
                 rings,
             );
@@ -3289,5 +3351,634 @@ mod t075_price_tests {
             Some(1.0),
             "旧事件没有连接就退回这一轮对话连接"
         );
+    }
+}
+
+#[cfg(test)]
+mod range_start_tests {
+    use super::*;
+
+    fn usage(input: u64, output: u64) -> model::Usage {
+        model::Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            reasoning_tokens: None,
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: Some(0),
+        }
+    }
+
+    fn failed_attempt(input: u64, output: u64, request_at: u64) -> session::EventKind {
+        session::EventKind::AssistantAttempt {
+            turn: 1,
+            step: 1,
+            stream: vec![model::AssistantStreamRecord::Chunk {
+                time: request_at,
+                chunk: model::StreamChunk::Usage {
+                    usage: usage(input, output),
+                },
+            }],
+            request_at: Some(request_at),
+            context_parts: None,
+        }
+    }
+
+    fn chose(connection: &str, model: &str) -> session::EventKind {
+        session::EventKind::SessionModel {
+            connection: connection.to_owned(),
+            model: model.to_owned(),
+            effort_wanted: "high".to_owned(),
+        }
+    }
+
+    fn selection(connection: &str, model: &str) -> session::ModelSelection {
+        session::ModelSelection {
+            connection: connection.to_owned(),
+            model: model.to_owned(),
+            effort_wanted: "high".to_owned(),
+        }
+    }
+
+    /// 任务行上的角色选型 A（2/3 美元每百万 token）和日志里实际选的 B（100/200）异价。
+    fn two_priced_connections(keyring: &credentials::Keyring) {
+        save_connection(keyring, "deepseek", "deepseek-flash", 2.0, 3.0);
+        save_connection(keyring, "backup", "backup-pro", 100.0, 200.0);
+    }
+
+    fn save_connection(
+        keyring: &credentials::Keyring,
+        id: &str,
+        model: &str,
+        input_price: f64,
+        output_price: f64,
+    ) {
+        keyring
+            .save_connection(credentials::NewConnection {
+                id: id.to_owned(),
+                name: id.to_owned(),
+                model: model.to_owned(),
+                endpoint: "https://api.example.com/anthropic".to_owned(),
+                api_key: "sk-test".to_owned(),
+                preset: Some("deepseek".to_owned()),
+                models: Some(vec![credentials::ModelRow {
+                    id: model.to_owned(),
+                    name: None,
+                    context_window: None,
+                    max_tokens: None,
+                    price_input: Some(input_price),
+                    price_output: Some(output_price),
+                    price_cache_read: None,
+                    price_cache_write: None,
+                    input: None,
+                    reasoning_kind: None,
+                    efforts: None,
+                    effort_table: None,
+                    overrides_by: Default::default(),
+                }]),
+                auth_header: None,
+            })
+            .expect("存连接");
+    }
+
+    fn task_with_session(
+        data: &std::path::Path,
+        cwd: &std::path::Path,
+        store: &Store,
+        connection: &str,
+        model: &str,
+    ) -> (tasks::Task, session::SessionStore) {
+        let now = 1_700_000_000_000_i64;
+        let task = store
+            .create_task(
+                tasks::NewTask {
+                    quote: None,
+                    quote_source: None,
+                    kind_note: None,
+                    authorized: None,
+                    project_id: None,
+                    cwd_source: None,
+                    title: "跨日计价".to_owned(),
+                    requirement: "同一笔用量按实际选的模型算".to_owned(),
+                    dod: "四个面同额".to_owned(),
+                    cwd: cwd.to_path_buf(),
+                    conversation: tasks::ConversationId::new("kind"),
+                    model: tasks::ModelChoice {
+                        connection: connection.to_owned(),
+                        model: model.to_owned(),
+                        effort_wanted: "high".to_owned(),
+                    },
+                    tools: Vec::new(),
+                    flow: None,
+                },
+                now,
+            )
+            .unwrap();
+        let attempt = store.begin_attempt(&task.id, now).unwrap();
+        let session = session::SessionStore::create(data, cwd).unwrap();
+        store
+            .attach_session(
+                &task.id,
+                attempt,
+                tasks::ConversationId::new(session.id().to_string()),
+            )
+            .unwrap();
+        (task, session)
+    }
+
+    /// 正式读：和任务读同一个 session_stats，从完整会话日志现算。
+    fn formal_stats(
+        data: &std::path::Path,
+        session: &session::SessionStore,
+        keyring: &credentials::Keyring,
+        base: &session::ModelSelection,
+    ) -> (Vec<session::Event>, stats::SessionStats) {
+        let all = session::SessionStore::open_read_only(data, session.id())
+            .expect("正式读会话")
+            .events()
+            .to_vec();
+        let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+        let result = stats::session_stats(&all, &keyring.view().connections, &catalog, base, 0, 0);
+        (all, result)
+    }
+
+    fn today_start() -> u64 {
+        range_start(MonitorRange::Today, "UTC", Utc::now().timestamp_millis()) as u64
+    }
+
+    fn close(actual: Option<f64>, expected: f64) -> bool {
+        matches!(actual, Some(value) if (value - expected).abs() < 1e-12)
+    }
+
+    fn snapshot_of(
+        store: &Store,
+        data: &std::path::Path,
+        range: MonitorRange,
+    ) -> MonitorSnapshotResponse {
+        snapshot(
+            store,
+            data,
+            range,
+            "UTC",
+            &HashMap::new(),
+            &[],
+            &HashMap::new(),
+            3,
+            &[],
+            &crate::model_settings_cache::ModelSettingsCache::new(),
+        )
+        .unwrap()
+    }
+
+    fn task_cost(snapshot: &MonitorSnapshotResponse, task_id: &str) -> Option<f64> {
+        snapshot
+            .tasks
+            .iter()
+            .find(|entry| entry.task_id == task_id)
+            .and_then(|entry| entry.cost_usd)
+    }
+
+    /// 同一笔用量在任务行、日组、模型排行、全站环/个人环上同额，且按 B 的名字与价。
+    #[track_caller]
+    fn assert_priced_everywhere(
+        snapshot: &MonitorSnapshotResponse,
+        task_id: &str,
+        model: &str,
+        tokens: (u64, u64),
+        cost: f64,
+    ) {
+        let entry = snapshot
+            .tasks
+            .iter()
+            .find(|entry| entry.task_id == task_id)
+            .expect("任务行在快照里");
+        assert_eq!(
+            (entry.input_tokens, entry.output_tokens),
+            tokens,
+            "任务行 token"
+        );
+        assert!(
+            close(entry.cost_usd, cost),
+            "任务行金额：{:?} != {cost}",
+            entry.cost_usd
+        );
+        assert!(!entry.unpriced, "任务行不能标无价");
+
+        let row = snapshot
+            .models
+            .iter()
+            .find(|row| row.key == model && !row.is_kind && !row.is_dream)
+            .expect("模型排行一行");
+        assert_eq!(row.requests, 1, "一笔用量排行只记一次");
+        assert_eq!((row.input_tokens, row.output_tokens), tokens, "排行 token");
+        assert!(
+            close(row.cost_usd, cost),
+            "排行金额：{:?} != {cost}",
+            row.cost_usd
+        );
+        assert!(!row.unpriced);
+
+        let day = snapshot
+            .days
+            .iter()
+            .find(|day| day.requests > 0)
+            .expect("有请求的日柱");
+        assert_eq!(day.requests, 1);
+        assert_eq!((day.input_tokens, day.output_tokens), tokens, "日柱 token");
+        assert!(
+            close(day.cost_usd, cost),
+            "日柱金额：{:?} != {cost}",
+            day.cost_usd
+        );
+        assert_eq!(day.unpriced, 0);
+        let group = day
+            .groups
+            .iter()
+            .find(|group| group.label == "个人")
+            .expect("个人日组");
+        assert!(
+            close(group.cost_usd, cost),
+            "日组金额：{:?} != {cost}",
+            group.cost_usd
+        );
+        assert_eq!(group.unpriced, 0);
+
+        assert_eq!(snapshot.rings.tokens, tokens.0 + tokens.1, "全站环 token");
+        assert!(
+            close(snapshot.rings.cost_usd, cost),
+            "全站环金额：{:?} != {cost}",
+            snapshot.rings.cost_usd
+        );
+        assert!(!snapshot.rings.unpriced);
+        assert_eq!(
+            snapshot.personal_rings.tokens,
+            tokens.0 + tokens.1,
+            "个人环 token"
+        );
+        assert!(
+            close(snapshot.personal_rings.cost_usd, cost),
+            "个人环金额：{:?} != {cost}",
+            snapshot.personal_rings.cost_usd
+        );
+    }
+
+    /// 昨晚已经生效的 B（session/model 与 turn/start 都在范围外）决定今天这笔失败用量的身份：
+    /// 任务行、日组、模型排行、环都按 B 计价；今日与近七日同额。
+    #[test]
+    fn selection_effective_before_the_range_prices_the_in_range_attempt() {
+        let (data, cwd, store) = super::tests::temp_store();
+        let keyring = credentials::Keyring::open(data.path(), None).expect("keyring");
+        two_priced_connections(&keyring);
+        let start = today_start();
+        let (task, mut session) = task_with_session(
+            data.path(),
+            cwd.path(),
+            &store,
+            "deepseek",
+            "deepseek-flash",
+        );
+        session
+            .append_with_time(
+                &[
+                    chose("backup", "backup-pro"),
+                    session::EventKind::TurnStart { turn: 1 },
+                ],
+                start - 3_600_000,
+            )
+            .unwrap();
+        session
+            .append_with_time(
+                &[
+                    session::EventKind::StepStart { turn: 1, step: 1 },
+                    failed_attempt(50, 3, start + 60_000),
+                ],
+                start + 60_000,
+            )
+            .unwrap();
+
+        let (_, expected) = formal_stats(
+            data.path(),
+            &session,
+            &keyring,
+            &selection("deepseek", "deepseek-flash"),
+        );
+        assert_eq!((expected.input_tokens, expected.output_tokens), (50, 3));
+        assert!(!expected.unpriced, "B 有价");
+        let expected_cost = (50.0 * 100.0 + 3.0 * 200.0) / 1_000_000.0;
+        assert!(
+            close(expected.cost_usd, expected_cost),
+            "完整日志正式读：{:?} != {expected_cost}",
+            expected.cost_usd
+        );
+
+        let today = snapshot_of(&store, data.path(), MonitorRange::Today);
+        assert_priced_everywhere(
+            &today,
+            task.id.as_str(),
+            "backup-pro",
+            (50, 3),
+            expected_cost,
+        );
+        let week = snapshot_of(&store, data.path(), MonitorRange::Last7Days);
+        assert_priced_everywhere(
+            &week,
+            task.id.as_str(),
+            "backup-pro",
+            (50, 3),
+            expected_cost,
+        );
+        assert_eq!(
+            task_cost(&week, task.id.as_str()),
+            task_cost(&today, task.id.as_str()),
+            "同一笔失败用量切范围同额"
+        );
+    }
+
+    /// session/model 在范围起点前写、turn/start 在范围内：待生效的选择也不能被日期裁掉。
+    #[test]
+    fn selection_pending_at_the_range_start_prices_the_in_range_attempt() {
+        let (data, cwd, store) = super::tests::temp_store();
+        let keyring = credentials::Keyring::open(data.path(), None).expect("keyring");
+        two_priced_connections(&keyring);
+        let start = today_start();
+        let (task, mut session) = task_with_session(
+            data.path(),
+            cwd.path(),
+            &store,
+            "deepseek",
+            "deepseek-flash",
+        );
+        session
+            .append_with_time(&[chose("backup", "backup-pro")], start - 3_600_000)
+            .unwrap();
+        session
+            .append_with_time(
+                &[
+                    session::EventKind::TurnStart { turn: 1 },
+                    session::EventKind::StepStart { turn: 1, step: 1 },
+                    failed_attempt(50, 3, start + 60_000),
+                ],
+                start + 60_000,
+            )
+            .unwrap();
+
+        let (_, expected) = formal_stats(
+            data.path(),
+            &session,
+            &keyring,
+            &selection("deepseek", "deepseek-flash"),
+        );
+        let expected_cost = (50.0 * 100.0 + 3.0 * 200.0) / 1_000_000.0;
+        assert!(
+            close(expected.cost_usd, expected_cost),
+            "完整日志正式读：{:?} != {expected_cost}",
+            expected.cost_usd
+        );
+
+        let today = snapshot_of(&store, data.path(), MonitorRange::Today);
+        assert_priced_everywhere(
+            &today,
+            task.id.as_str(),
+            "backup-pro",
+            (50, 3),
+            expected_cost,
+        );
+    }
+
+    /// 范围外的请求不算：昨晚那笔已报用量不进任务行、日组、排行、环；今天这笔仍按 B 计价。
+    #[test]
+    fn usage_before_the_range_start_is_not_counted() {
+        let (data, cwd, store) = super::tests::temp_store();
+        let keyring = credentials::Keyring::open(data.path(), None).expect("keyring");
+        two_priced_connections(&keyring);
+        let start = today_start();
+        let (task, mut session) = task_with_session(
+            data.path(),
+            cwd.path(),
+            &store,
+            "deepseek",
+            "deepseek-flash",
+        );
+        session
+            .append_with_time(
+                &[
+                    chose("backup", "backup-pro"),
+                    session::EventKind::TurnStart { turn: 1 },
+                    session::EventKind::StepStart { turn: 1, step: 1 },
+                    failed_attempt(1_000, 10, start - 3_600_000),
+                ],
+                start - 3_600_000,
+            )
+            .unwrap();
+        session
+            .append_with_time(
+                &[
+                    session::EventKind::StepStart { turn: 1, step: 2 },
+                    failed_attempt(50, 3, start + 60_000),
+                ],
+                start + 60_000,
+            )
+            .unwrap();
+
+        let base = selection("deepseek", "deepseek-flash");
+        let (all, full) = formal_stats(data.path(), &session, &keyring, &base);
+        let prefix: Vec<session::Event> = all
+            .iter()
+            .filter(|event| event.time < start)
+            .cloned()
+            .collect();
+        let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+        let before =
+            stats::session_stats(&prefix, &keyring.view().connections, &catalog, &base, 0, 0);
+        assert_eq!(full.input_tokens, 1_050, "范围外那笔确实在完整日志里");
+        assert_eq!(
+            (
+                full.input_tokens - before.input_tokens,
+                full.output_tokens - before.output_tokens
+            ),
+            (50, 3),
+            "范围内一笔"
+        );
+        let expected_cost = full.cost_usd.expect("有价") - before.cost_usd.expect("前段有价");
+        assert!(
+            close(
+                Some(expected_cost),
+                (50.0 * 100.0 + 3.0 * 200.0) / 1_000_000.0
+            ),
+            "范围内期望：{expected_cost}"
+        );
+
+        let today = snapshot_of(&store, data.path(), MonitorRange::Today);
+        assert_priced_everywhere(
+            &today,
+            task.id.as_str(),
+            "backup-pro",
+            (50, 3),
+            expected_cost,
+        );
+    }
+
+    /// 起点前的选择指向没连上的连接：这笔用量标无价，不拿任务行 A 的价格顶。
+    #[test]
+    fn selection_before_the_range_to_an_unknown_connection_is_unpriced() {
+        let (data, cwd, store) = super::tests::temp_store();
+        let keyring = credentials::Keyring::open(data.path(), None).expect("keyring");
+        save_connection(&keyring, "deepseek", "deepseek-flash", 2.0, 3.0);
+        let start = today_start();
+        let (task, mut session) = task_with_session(
+            data.path(),
+            cwd.path(),
+            &store,
+            "deepseek",
+            "deepseek-flash",
+        );
+        session
+            .append_with_time(
+                &[
+                    chose("ghost", "ghost-model"),
+                    session::EventKind::TurnStart { turn: 1 },
+                ],
+                start - 3_600_000,
+            )
+            .unwrap();
+        session
+            .append_with_time(
+                &[
+                    session::EventKind::StepStart { turn: 1, step: 1 },
+                    failed_attempt(50, 3, start + 60_000),
+                ],
+                start + 60_000,
+            )
+            .unwrap();
+
+        let (_, expected) = formal_stats(
+            data.path(),
+            &session,
+            &keyring,
+            &selection("deepseek", "deepseek-flash"),
+        );
+        assert!(
+            expected.cost_usd.is_none() && expected.unpriced,
+            "未知连接在正式读里就是无价：{:?}",
+            expected.cost_usd
+        );
+
+        let today = snapshot_of(&store, data.path(), MonitorRange::Today);
+        let entry = today
+            .tasks
+            .iter()
+            .find(|entry| entry.task_id == task.id.as_str())
+            .expect("任务行");
+        assert_eq!(entry.cost_usd, None);
+        assert!(entry.unpriced, "未知连接不猜价");
+        assert_eq!(entry.input_tokens, 50);
+        let row = today
+            .models
+            .iter()
+            .find(|row| row.key == "ghost-model")
+            .expect("排行按未知连接那轮的模型");
+        assert_eq!(row.cost_usd, None);
+        assert!(row.unpriced);
+        let day = today
+            .days
+            .iter()
+            .find(|day| day.requests > 0)
+            .expect("日柱");
+        assert_eq!(day.cost_usd, None);
+        assert_eq!(day.unpriced, 1);
+        let group = day
+            .groups
+            .iter()
+            .find(|group| group.label == "个人")
+            .expect("个人日组");
+        assert_eq!(group.cost_usd, None);
+        assert_eq!(group.unpriced, 1);
+        assert_eq!(today.rings.cost_usd, None);
+        assert!(today.rings.unpriced);
+    }
+
+    /// Kind 会话同一套起点语义：旧路径拿「最后选择」当整段基价，换范围会换身份。
+    #[test]
+    fn kind_usage_keeps_the_selection_effective_at_the_range_start() {
+        let (data, _, store) = super::tests::temp_store();
+        let keyring = credentials::Keyring::open(data.path(), None).expect("keyring");
+        two_priced_connections(&keyring);
+        let start = today_start();
+        let kind_events = vec![
+            session::Event::new(1, start - 3_600_000, chose("backup", "backup-pro")),
+            session::Event::new(
+                2,
+                start - 3_600_000,
+                session::EventKind::TurnStart { turn: 1 },
+            ),
+            session::Event::new(
+                3,
+                start + 60_000,
+                session::EventKind::StepStart { turn: 1, step: 1 },
+            ),
+            session::Event::new(4, start + 60_000, failed_attempt(50, 3, start + 60_000)),
+            session::Event::new(5, start + 120_000, chose("deepseek", "deepseek-flash")),
+            session::Event::new(
+                6,
+                start + 120_000,
+                session::EventKind::TurnStart { turn: 2 },
+            ),
+        ];
+        let catalog = model::catalog::global().unwrap_or_else(model::catalog::snapshot);
+        let base = session::last_model_selection(&kind_events).expect("最后的选择");
+        let expected = stats::session_stats(
+            &kind_events,
+            &keyring.view().connections,
+            &catalog,
+            &base,
+            0,
+            0,
+        );
+        let expected_cost = (50.0 * 100.0 + 3.0 * 200.0) / 1_000_000.0;
+        assert!(
+            close(expected.cost_usd, expected_cost),
+            "完整日志正式读：{:?} != {expected_cost}",
+            expected.cost_usd
+        );
+
+        let snapshot = snapshot(
+            &store,
+            data.path(),
+            MonitorRange::Today,
+            "UTC",
+            &HashMap::new(),
+            &[],
+            &HashMap::new(),
+            3,
+            &kind_events,
+            &crate::model_settings_cache::ModelSettingsCache::new(),
+        )
+        .unwrap();
+        let row = snapshot
+            .models
+            .iter()
+            .find(|row| row.key == "backup-pro" && row.is_kind)
+            .expect("Kind 排行按起点生效的 B");
+        assert_eq!(row.requests, 1);
+        assert_eq!((row.input_tokens, row.output_tokens), (50, 3));
+        assert!(
+            close(row.cost_usd, expected_cost),
+            "Kind 排行金额：{:?} != {expected_cost}",
+            row.cost_usd
+        );
+        let day = snapshot
+            .days
+            .iter()
+            .find(|day| day.requests > 0)
+            .expect("日柱");
+        assert!(close(day.cost_usd, expected_cost), "Kind 日柱金额");
+        let group = day
+            .groups
+            .iter()
+            .find(|group| group.label == "Kind 对话")
+            .expect("Kind 日组");
+        assert!(close(group.cost_usd, expected_cost), "Kind 日组金额");
+        assert!(close(snapshot.rings.cost_usd, expected_cost), "全站环金额");
+        assert_eq!(snapshot.rings.tokens, 53);
+        assert_eq!(snapshot.personal_rings.tokens, 0, "Kind 不进个人环");
     }
 }
