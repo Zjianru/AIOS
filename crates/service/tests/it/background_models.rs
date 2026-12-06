@@ -866,6 +866,15 @@ async fn a_specified_dream_model_removed_from_the_connection_fails_without_an_at
     }))
     .await
     .expect("改连接");
+    let read = read_background(&host).await;
+    assert!(
+        read.dream
+            .problem
+            .as_deref()
+            .is_some_and(|problem| problem.contains("不在连接 dream-conn 的可用列表里")),
+        "读面也写同一份可用事实：{:?}",
+        read.dream.problem
+    );
     due_again(dir.path());
     host.dream_now().expect("马上整理");
     crate::common::wait_for("第二次做梦检查收尾", || {
@@ -894,9 +903,13 @@ async fn a_specified_dream_model_removed_from_the_connection_fails_without_an_at
         .into_iter()
         .map(|body| body["model"].as_str().unwrap_or("").to_owned())
         .collect::<Vec<_>>();
-    assert!(
-        !models.iter().any(|model| model == "MiniMax-M3.1-Flash"),
-        "不换别的模型：{models:?}"
+    assert_eq!(
+        models
+            .iter()
+            .filter(|model| model.as_str() == "MiniMax-M2.7")
+            .count(),
+        1,
+        "指定的模型只成功发过一次，移除后不再发也不换别的：{models:?}"
     );
     host.shutdown().await;
 }
