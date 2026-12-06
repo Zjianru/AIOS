@@ -5275,7 +5275,8 @@ impl TaskRuntime {
     }
 
     /// 压缩用量已落盘时让头部重读：这次压缩的摘要带用量，或摘要收到用量后失败时
-    /// 写的既有后台用量事实（在 compaction/start 之后）。没有用量的失败不动价格。
+    /// 写的既有后台用量事实。事实必须落在这条压缩自己的 start 与 end 之间：同会话
+    /// 前后两次压缩各有 compaction_id，后一次用量不能算到前一次头上。没有用量不动价格。
     fn notify_compaction_usage(
         &self,
         task_id: &TaskId,
@@ -5285,48 +5286,19 @@ impl TaskRuntime {
         let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
             return;
         };
-        let start_seq = store.events().iter().find_map(|event| match &event.kind {
-            session::EventKind::CompactionStart {
-                compaction_id: id, ..
-            } if id == compaction_id => Some(event.seq),
-            _ => None,
-        });
-        let persisted = store.events().iter().any(|event| match &event.kind {
-            session::EventKind::CompactionSummary {
-                compaction_id: id,
-                usage: Some(_),
-                ..
-            } if id == compaction_id => true,
-            // 摘要失败但厂商已报用量：同一个压缩区间里的后台用量事件。
-            session::EventKind::BackgroundUsage { purpose, usage, .. } => {
-                purpose == "compaction"
-                    && !usage.is_empty()
-                    && start_seq.is_some_and(|start| event.seq > start)
-            }
-            _ => false,
-        });
-        if persisted {
+        if compaction_has_usage(store.events(), compaction_id) {
             self.notify_usage_changed(task_id);
         }
     }
 
-    /// 临时宿主的总结没有监视循环：看日志里 since_seq 之后是否真多了带用量的摘要
-    /// （摘要成功），或收到用量后失败的既有后台用量事实。
+    /// 临时宿主的总结没有监视循环：按这次调用的边界（since_seq）找到这次写下的
+    /// 第一段压缩，再按它自己的 start/end 看有没有带用量的事实。会话里已有的旧压缩
+    /// 不算，后面才会出现的另一次压缩也不算。
     fn notify_usage_since(&self, task_id: &TaskId, conversation: &SessionId, since_seq: u64) {
         let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
             return;
         };
-        let persisted = store.events().iter().any(|event| {
-            event.seq > since_seq
-                && match &event.kind {
-                    session::EventKind::CompactionSummary { usage: Some(_), .. } => true,
-                    session::EventKind::BackgroundUsage { purpose, usage, .. } => {
-                        purpose == "compaction" && !usage.is_empty()
-                    }
-                    _ => false,
-                }
-        });
-        if persisted {
+        if usage_after(store.events(), since_seq) {
             self.notify_usage_changed(task_id);
         }
     }
@@ -7127,6 +7099,198 @@ fn stage_label(stage: Stage) -> &'static str {
         Stage::ReadyForReview => "待检查",
         Stage::RequirementMet => "任务要求已满足",
         Stage::Closed => "已关闭",
+    }
+}
+
+/// 这条压缩自己的区间里有没有带用量的事实。
+///
+/// 起止都按 compaction_id 认；同会话前后两次压缩各有一个 id。只看 start 之后会把
+/// 后一次压缩的用量算到这一次头上（多发一次无关刷新），所以用量事实必须落在
+/// 本次 start 与 end 之间。没有 start/end 的压缩不认，不拿别的压缩代签。
+fn compaction_has_usage(events: &[session::Event], compaction_id: &str) -> bool {
+    let start = events.iter().find(|event| {
+        matches!(
+            &event.kind,
+            session::EventKind::CompactionStart {
+                compaction_id: id,
+                ..
+            } if id == compaction_id
+        )
+    });
+    let end = events.iter().find(|event| {
+        matches!(
+            &event.kind,
+            session::EventKind::CompactionEnd {
+                compaction_id: id,
+                ..
+            } if id == compaction_id
+        )
+    });
+    let (Some(start), Some(end)) = (start, end) else {
+        return false;
+    };
+    events.iter().any(|event| {
+        event.seq > start.seq
+            && event.seq < end.seq
+            && match &event.kind {
+                session::EventKind::CompactionSummary {
+                    compaction_id: id,
+                    usage: Some(_),
+                    ..
+                } => id == compaction_id,
+                session::EventKind::BackgroundUsage { purpose, usage, .. } => {
+                    purpose == "compaction" && !usage.is_empty()
+                }
+                _ => false,
+            }
+    })
+}
+
+/// 一个明确调用边界（since_seq = 调用前日志末端）之后的第一段压缩，自己的区间里
+/// 有没有带用量的事实。先按边界认这次压缩的 id，再看它自己的 start/end；后面才归档
+/// 的另一次压缩不会被算进来。
+fn usage_after(events: &[session::Event], since_seq: u64) -> bool {
+    let Some(start) = events.iter().find(|event| {
+        event.seq > since_seq && matches!(&event.kind, session::EventKind::CompactionStart { .. })
+    }) else {
+        return false;
+    };
+    let session::EventKind::CompactionStart { compaction_id, .. } = &start.kind else {
+        return false;
+    };
+    compaction_has_usage(events, compaction_id)
+}
+
+#[cfg(test)]
+mod compaction_usage_binding_tests {
+    use super::*;
+    use model::Usage;
+    use session::{Event, EventKind, ShadowedRange};
+
+    fn event(seq: u64, kind: EventKind) -> Event {
+        Event {
+            seq,
+            time: seq,
+            kind,
+            surface_op: None,
+            source_event_seqs: None,
+        }
+    }
+
+    fn start(seq: u64, id: &str) -> Event {
+        event(
+            seq,
+            EventKind::CompactionStart {
+                compaction_id: id.to_owned(),
+                source_command_id: None,
+                turn: None,
+            },
+        )
+    }
+
+    fn end(seq: u64, id: &str) -> Event {
+        event(
+            seq,
+            EventKind::CompactionEnd {
+                compaction_id: id.to_owned(),
+                source_command_id: None,
+                turn: None,
+                error: None,
+            },
+        )
+    }
+
+    fn usage(seq: u64) -> Event {
+        event(
+            seq,
+            EventKind::BackgroundUsage {
+                purpose: "compaction".to_owned(),
+                connection: "conn".to_owned(),
+                model: "model".to_owned(),
+                effort: None,
+                usage: Usage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Usage::default()
+                },
+            },
+        )
+    }
+
+    fn summary(seq: u64, id: &str) -> Event {
+        event(
+            seq,
+            EventKind::CompactionSummary {
+                compaction_id: id.to_owned(),
+                source_command_id: None,
+                summary: Vec::new(),
+                raw_output: Vec::new(),
+                llm_stream_call: false,
+                shadowed_range: ShadowedRange { start: 0, end: 0 },
+                shadowed_seqs: Vec::new(),
+                shadowed_token_count: 0,
+                provider: "provider".to_owned(),
+                model: "model".to_owned(),
+                connection: None,
+                max_tokens: None,
+                usage: Some(Usage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(2),
+                    ..Usage::default()
+                }),
+                context: None,
+            },
+        )
+    }
+
+    #[test]
+    fn second_compaction_usage_does_not_bind_to_the_first() {
+        // A（1–2）没有用量；B（3–5）有。A 的通知不能因为 B 的用量在 A 的 start 之后
+        // 就认下来，B 自己的通知照常成立。
+        let events = vec![
+            start(1, "a"),
+            end(2, "a"),
+            start(3, "b"),
+            usage(4),
+            end(5, "b"),
+        ];
+        assert!(
+            !compaction_has_usage(&events, "a"),
+            "B 的用量不能算到 A 头上"
+        );
+        assert!(compaction_has_usage(&events, "b"));
+    }
+
+    #[test]
+    fn explicit_call_boundary_binds_only_the_first_compaction_written_after_it() {
+        let events = vec![
+            start(1, "a"),
+            end(2, "a"),
+            start(3, "b"),
+            usage(4),
+            end(5, "b"),
+        ];
+        assert!(
+            !usage_after(&events, 0),
+            "边界之后第一段是 A；A 没有用量，不能拿 B 的"
+        );
+        assert!(usage_after(&events, 2), "边界之后第一段是 B");
+    }
+
+    #[test]
+    fn usage_outside_the_compaction_range_is_not_counted() {
+        let events = vec![usage(1), start(2, "a"), end(3, "a"), usage(4)];
+        assert!(
+            !compaction_has_usage(&events, "a"),
+            "start 之前和 end 之后的用量都不是这次压缩的"
+        );
+    }
+
+    #[test]
+    fn summary_usage_inside_the_range_still_counts() {
+        let events = vec![start(1, "a"), summary(2, "a"), end(3, "a")];
+        assert!(compaction_has_usage(&events, "a"));
+        assert!(usage_after(&events, 0));
     }
 }
 
