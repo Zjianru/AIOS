@@ -24,6 +24,10 @@ pub(super) struct Translator {
     usage: Usage,
     finish: Option<FinishReason>,
     finished: bool,
+    /// 已经排进队列、要等调用方读完用量之后才报的错误。
+    /// 目前只有「零内容块但厂商报了用量」：用量是已经发生的事实，必须先交给调用方，
+    /// 再照旧报 EMPTY_RESPONSE（K10），不能把两件事一起丢掉。
+    deferred_error: Option<ModelError>,
 }
 
 impl Translator {
@@ -34,12 +38,18 @@ impl Translator {
             usage: Usage::default(),
             finish: None,
             finished: false,
+            deferred_error: None,
         }
     }
 
     /// 流是否已经结算（收到 message_stop）。
     pub(super) fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// 取走延迟到「已排队的用量事件之后」的那个错误。
+    pub(super) fn take_deferred_error(&mut self) -> Option<ModelError> {
+        self.deferred_error.take()
     }
 
     /// 喂一个 wire 事件，返回这次新增的流事件。
@@ -270,10 +280,19 @@ impl Translator {
                     return Err(malformed("message_stop 时仍有未关闭的内容块"));
                 }
                 if self.blocks.is_empty() && finish == FinishReason::Stop {
-                    return Err(ModelError::new(
-                        ErrorCode::EmptyResponse,
-                        "DeepSeek Messages 返回了空响应",
-                    ));
+                    let error =
+                        ModelError::new(ErrorCode::EmptyResponse, "DeepSeek Messages 返回了空响应");
+                    // 厂商已经报过用量时，这笔请求已经发生：先把 usage 帧交给调用方，
+                    // 再报空响应错误。调用方（摘要/做梦/看图）会把失败前的用量记进原账。
+                    if !self.usage.is_empty() {
+                        chunks.push(StreamChunk::Usage {
+                            usage: self.usage.clone(),
+                        });
+                        self.deferred_error = Some(error);
+                        self.finished = true;
+                        return Ok(chunks);
+                    }
+                    return Err(error);
                 }
                 // max-tokens 截断时工具参数可能不完整，由调用方丢弃；其余情况要求合法 JSON 对象。
                 if finish != FinishReason::MaxTokens {
@@ -405,13 +424,13 @@ mod tests {
         translator.push(event).expect("合法 wire 事件")
     }
 
-    /// 空响应归 EMPTY_RESPONSE（K10 点名项）。
+    /// 空响应且厂商没报用量：照旧归 EMPTY_RESPONSE（K10 点名项）。
     #[test]
-    fn empty_stream_maps_to_empty_response() {
+    fn empty_stream_without_usage_maps_to_empty_response() {
         let mut translator = Translator::new();
         push(
             &mut translator,
-            json!({"type": "message_start", "message": {"usage": {"input_tokens": 1}}}),
+            json!({"type": "message_start", "message": {}}),
         );
         push(
             &mut translator,
@@ -420,6 +439,35 @@ mod tests {
         let error = translator
             .push(json!({"type": "message_stop"}))
             .expect_err("没有内容块应报错");
+        assert_eq!(error.code, ErrorCode::EmptyResponse);
+        assert!(translator.take_deferred_error().is_none());
+    }
+
+    /// 空响应但厂商报了用量：先发 usage 帧，再报 EMPTY_RESPONSE（这笔钱不能丢）。
+    #[test]
+    fn empty_stream_with_usage_emits_the_usage_before_the_error() {
+        let mut translator = Translator::new();
+        push(
+            &mut translator,
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 1, "output_tokens": 1}}}),
+        );
+        push(
+            &mut translator,
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}}),
+        );
+        let chunks = push(&mut translator, json!({"type": "message_stop"}));
+        let usage = chunks
+            .iter()
+            .find_map(|chunk| match chunk {
+                StreamChunk::Usage { usage } => Some(usage),
+                _ => None,
+            })
+            .expect("厂商报过的用量要先交给调用方");
+        assert_eq!(usage.input_tokens, Some(1));
+        assert_eq!(usage.output_tokens, Some(2));
+        let error = translator
+            .take_deferred_error()
+            .expect("用量之后仍要照旧报空响应");
         assert_eq!(error.code, ErrorCode::EmptyResponse);
     }
 

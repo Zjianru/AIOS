@@ -4,7 +4,7 @@
 use super::*;
 
 use model::{DeepSeekConfig, Effort};
-use service::ActionDescribeRequest;
+use service::{ActionDescribeRequest, ModelFactory};
 
 const TITLE_V1: &str = "角色装配第一件";
 const TITLE_V2: &str = "角色装配第二件";
@@ -822,4 +822,281 @@ async fn a_running_attempt_keeps_its_request_prefix_after_a_revision() {
         "这次 Attempt 仍记第 1 版"
     );
     router.clear_thin_delay();
+}
+/// 旧任务行没有 model_sources 时，角色模型优先：解析器、记账连接和会话统计都必须
+/// 用同一份实际选中的连接；拿任务行的连接另算会让摘要/助手用量按另一条连接定价。
+#[tokio::test]
+async fn a_legacy_task_with_a_role_model_resolves_and_accounts_on_the_same_connection() {
+    const TITLE: &str = "旧任务角色连接";
+    let server = MockServer::start().await;
+    let router = Router::new();
+    mount(&server, &router).await;
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    save_connection_with_window_and_price(data.path(), "conn-a", "legacy-a", 200_000, 1.0);
+    save_connection_with_window_and_price(data.path(), "conn-b", "legacy-b", 2_000, 10.0);
+    let role_store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();
+    let mut profile = role_profile("老角色", "照旧跑");
+    profile.model = Some(team::RoleModel {
+        connection: "conn-b".to_owned(),
+        model: "legacy-b".to_owned(),
+        effort: Some("high".to_owned()),
+    });
+    profile.skills = Vec::new();
+    profile.knowledge = Vec::new();
+    let receipt = role_store
+        .onboard(
+            "legacy-role-connection",
+            team::NewRole {
+                project_id: None,
+                profile,
+                reason: "旧任务沿用角色模型".to_owned(),
+            },
+            1_000,
+        )
+        .unwrap();
+    let data_dir = data.path().to_path_buf();
+    let base_url = server.uri();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let factory_seen = std::sync::Arc::clone(&seen);
+    let factory: ModelFactory = std::sync::Arc::new(move |wanted| {
+        let selection = wanted.cloned().unwrap_or_else(|| session::ModelSelection {
+            connection: "conn-a".to_owned(),
+            model: "legacy-a".to_owned(),
+            effort_wanted: "high".to_owned(),
+        });
+        factory_seen
+            .lock()
+            .unwrap()
+            .push(format!("{}/{}", selection.connection, selection.model));
+        if !matches!(selection.connection.as_str(), "conn-a" | "conn-b") {
+            return Err(format!("意外的连接 {}", selection.connection));
+        }
+        Ok((
+            selection.connection.clone(),
+            DeepSeekConfig {
+                provider: "custom".to_owned(),
+                base_url: base_url.clone(),
+                model: selection.model.clone(),
+                max_tokens: 2_048,
+                context_window: DEFAULT_CONTEXT_WINDOW,
+                effort: Effort::new(selection.effort_wanted.clone()),
+                tool_update: None,
+                supports_images: false,
+            },
+            Some(crate::common::test_credential(&data_dir)),
+        ))
+    });
+    let host = open_host_with(&server, data.path(), cwd.path(), |options| {
+        options.identity = Some(data.path().join("identity.txt"));
+        options.credentials = None;
+        options.model_factory = Some(factory);
+        options.config.compaction_retain_ratio = 0.16;
+    })
+    .await;
+    let runtime = host.task_runtime().expect("runtime");
+    runtime.set_pump_paused(true);
+    let store = tasks_store(data.path());
+    let task = store
+        .create_task_once_with_role(
+            NewTask {
+                quote: None,
+                quote_source: None,
+                kind_note: None,
+                authorized: None,
+                project_id: None,
+                cwd_source: None,
+                title: TITLE.to_owned(),
+                requirement: "照旧跑".to_owned(),
+                dod: "有结果".to_owned(),
+                cwd: cwd.path().to_path_buf(),
+                conversation: ConversationId::new("kind-legacy-role-connection"),
+                model: ModelChoice {
+                    connection: "conn-a".to_owned(),
+                    model: "legacy-a".to_owned(),
+                    effort_wanted: "high".to_owned(),
+                },
+                tools: service::THIN_TOOLS
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect(),
+                flow: None,
+            },
+            tasks::TaskPolicy::default(),
+            Vec::new(),
+            Some(tasks::TaskRole {
+                role_id: receipt.role_id.clone(),
+                version: None,
+                pinned: false,
+                name: "老角色".to_owned(),
+                snapshot: None,
+            }),
+            "legacy-role-connection",
+            1_700_000_000_000,
+        )
+        .expect("建旧任务")
+        .0;
+    assert!(task.model_sources.is_none(), "旧任务行没有来源");
+
+    router.push_thin_for_title(TITLE, crate::common::text_sse("第一轮"));
+    runtime.set_pump_paused(false);
+    wait_until("第一次请求", || !bodies_for(&router, TITLE).is_empty()).await;
+    let first = bodies_for(&router, TITLE).remove(0);
+    let first: serde_json::Value = serde_json::from_str(&first).expect("请求 JSON");
+    assert_eq!(first["model"], "legacy-b", "按角色模型出站");
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|item| item == "conn-b/legacy-b"),
+        "解析器/工厂拿到的是角色模型：{:?}",
+        seen.lock().unwrap()
+    );
+
+    // 第二轮塞一大段：conn-b 的窗口只有 2,000，越阈值后自动压缩两次；摘要跟对话
+    // 连接走 conn-b，不能按任务行的 conn-a 解析或记账。
+    router.push_thin_for_title(TITLE, crate::common::text_sse("压缩摘要一"));
+    router.push_thin_for_title(TITLE, crate::common::text_sse("中间"));
+    router.push_thin_for_title(TITLE, crate::common::text_sse("压缩摘要二"));
+    router.push_thin_for_title(TITLE, crate::common::text_sse("又看过了"));
+    host.dispatch(Call::TaskSay(service::TaskSayRequest {
+        task_id: task.id.as_str().to_owned(),
+        text: format!("再看看 {}", "x".repeat(400_000)),
+        pastes: Vec::new(),
+        attachments: Vec::new(),
+        object_refs: Vec::new(),
+        quotes: Vec::new(),
+    }))
+    .await
+    .expect("任务里说一句");
+    let session_events = wait_until_summary(data.path(), &store, &task.id).await;
+    let summaries: Vec<_> = session_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            session::EventKind::CompactionSummary {
+                connection,
+                model,
+                usage,
+                ..
+            } => Some((connection.clone(), model.clone(), usage.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(!summaries.is_empty(), "窗口按 conn-b 解析后应触发压缩");
+    for (connection, model, usage) in &summaries {
+        assert_eq!(
+            connection.as_deref(),
+            Some("conn-b"),
+            "摘要的解析和记账都用装配实际选中的连接"
+        );
+        assert_eq!(model, "legacy-b");
+        assert!(usage.is_some(), "摘要请求报的用量要落日志");
+    }
+
+    let response = host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
+            task_id: task.id.as_str().to_owned(),
+            before_seq: None,
+        }))
+        .await
+        .expect("读任务");
+    let Response::TaskRead(read) = response else {
+        panic!("TaskRead 响应");
+    };
+    let stats = read.stats.expect("任务统计");
+    assert_eq!(stats.connection, "conn-b", "读面的连接也是实际选中的那条");
+    assert_eq!(stats.model, "legacy-b");
+    assert!(
+        !stats.unpriced,
+        "不下单价的连接不能把用量算成未知：{stats:?}"
+    );
+
+    // 独立字面价：每条已报用量都按 conn-b 的 10 美元/百万算；按任务行 conn-a 的
+    // 1 美元/百万会差十倍。用量从事件里现取，不抄产品算出的数。
+    let (input, output) = usage_totals(&session_events);
+    let expected = (input as f64 + output as f64) * 10.0 / 1_000_000.0;
+    assert!(
+        (stats.cost_usd.expect("有价") - expected).abs() < 1e-9,
+        "实际连接价：{} != {expected}",
+        stats.cost_usd.unwrap()
+    );
+    host.shutdown().await;
+}
+
+fn save_connection_with_window_and_price(
+    data: &Path,
+    id: &str,
+    model: &str,
+    context_window: u64,
+    price: f64,
+) {
+    let identity = data.join("identity.txt");
+    let keyring = credentials::Keyring::open(data, Some(&identity)).expect("keyring");
+    let mut row = role_model_row(model);
+    row.context_window = Some(context_window);
+    row.price_input = Some(price);
+    row.price_output = Some(price);
+    keyring
+        .save_connection(credentials::NewConnection {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            model: model.to_owned(),
+            endpoint: "https://example.invalid".to_owned(),
+            api_key: "sk-test".to_owned(),
+            preset: Some("custom".to_owned()),
+            models: Some(vec![row]),
+            auth_header: None,
+        })
+        .expect("保存连接");
+}
+
+async fn wait_until_summary(
+    data_dir: &Path,
+    store: &Store,
+    task_id: &tasks::TaskId,
+) -> Vec<session::Event> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let notified = service::test_wake::NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(task) = store.task(task_id).ok().flatten()
+            && let Some(conversation) = task
+                .latest_attempt()
+                .and_then(|attempt| attempt.conversation.as_ref())
+            && let Ok(session_id) = session::SessionId::parse(conversation.as_str())
+            && let Ok(session) = session::SessionStore::open_read_only(data_dir, &session_id)
+        {
+            let events = session.events().to_vec();
+            if events
+                .iter()
+                .any(|event| matches!(&event.kind, session::EventKind::CompactionSummary { .. }))
+            {
+                return events;
+            }
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => panic!("等不到摘要"),
+        }
+    }
+}
+
+fn usage_totals(events: &[session::Event]) -> (u64, u64) {
+    let mut input = 0_u64;
+    let mut output = 0_u64;
+    for event in events {
+        let usage = match &event.kind {
+            session::EventKind::AssistantMessage { usage, .. } => usage.as_ref(),
+            session::EventKind::CompactionSummary { usage, .. } => usage.as_ref(),
+            session::EventKind::BackgroundUsage { usage, .. } => Some(usage),
+            _ => None,
+        };
+        if let Some(usage) = usage {
+            input = input.saturating_add(usage.input_tokens.unwrap_or(0));
+            output = output.saturating_add(usage.output_tokens.unwrap_or(0));
+        }
+    }
+    (input, output)
 }

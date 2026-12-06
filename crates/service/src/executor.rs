@@ -347,6 +347,11 @@ impl model::CredentialSource for RecoveryOnlyCredential {
 /// 起跑前解析好的执行装配（角色、工具、模型）；缺项在 prepare 里就拒绝开跑。
 pub(crate) struct PreparedAttempt {
     model: model::DeepSeekConfig,
+    /// 这次装配实际选中的连接/模型/档：解析器、记账连接和会话日志都只认这一份，
+    /// 不再拿任务/门行上的值另算一次（旧任务按角色优先时两处会分叉）。
+    selection: session::ModelSelection,
+    /// 这次装配会调模型：只有这种 Attempt 才把实际选择写进会话日志（纯恢复不写）。
+    record_selection: bool,
     credentials: Arc<dyn model::CredentialSource>,
     role: Option<crate::role_assembly::ResolvedRole>,
     /// 这次 Attempt 记下的角色事实（id/用版/试岗草稿）；默认角色为空。
@@ -1352,7 +1357,16 @@ impl TaskRuntime {
         let stats = if header_only {
             None
         } else {
-            let selection = session::ModelSelection {
+            // 读面和装配同一份来源：会话日志里这次 Attempt 实际选中的连接/模型
+            // （旧任务按角色模型、没有事件时退回任务行）。计价的起点仍用任务行，
+            // 让 session_stats 按日志里的 session/model 在对应轮切换；显示用实际值。
+            let actual =
+                session::last_model_selection(&all).unwrap_or_else(|| session::ModelSelection {
+                    connection: task.model.connection.clone(),
+                    model: task.model.model.clone(),
+                    effort_wanted: task.model.effort_wanted.clone(),
+                });
+            let stats_from = session::ModelSelection {
                 connection: task.model.connection.clone(),
                 model: task.model.model.clone(),
                 effort_wanted: task.model.effort_wanted.clone(),
@@ -1361,15 +1375,15 @@ impl TaskRuntime {
             let context_window = crate::session_select::model_context_window(
                 &self.data_dir,
                 self.options.identity.as_deref(),
-                &selection,
+                &actual,
                 &self.model_settings,
             )
             .unwrap_or(0);
             let resolution = self.model_settings.resolve_from_keyring(
                 &self.data_dir,
                 self.options.identity.as_deref(),
-                &selection.connection,
-                &selection.model,
+                &actual.connection,
+                &actual.model,
             );
             let context_used = Self::context_used_of(&all);
             Some(
@@ -1385,22 +1399,25 @@ impl TaskRuntime {
                             &all,
                             &view.connections,
                             &catalog,
-                            &selection,
+                            &stats_from,
                             context_used,
                             context_window,
                         );
+                        stats.connection = actual.connection.clone();
+                        stats.model = actual.model.clone();
+                        stats.effort_wanted = actual.effort_wanted.clone();
                         stats.effort_actual = crate::stats::actual_effort_of(
                             &resolution.reasoning,
-                            &selection.effort_wanted,
+                            &actual.effort_wanted,
                         );
                         stats
                     }
                     None => crate::stats::SessionStats {
                         context_used,
                         context_window,
-                        connection: selection.connection.clone(),
-                        model: selection.model.clone(),
-                        effort_wanted: selection.effort_wanted.clone(),
+                        connection: actual.connection.clone(),
+                        model: actual.model.clone(),
+                        effort_wanted: actual.effort_wanted.clone(),
                         ..crate::stats::SessionStats::default()
                     },
                 },
@@ -4609,6 +4626,8 @@ impl TaskRuntime {
         };
         Ok(PreparedAttempt {
             model: config,
+            selection,
+            record_selection: matches!(mode, PrepareMode::NeedsModel),
             credentials,
             role,
             role_ref,
@@ -4630,6 +4649,8 @@ impl TaskRuntime {
     ) -> Result<ServiceHost, String> {
         let PreparedAttempt {
             model: model_config,
+            selection,
+            record_selection,
             credentials,
             role,
             role_ref: _,
@@ -4679,15 +4700,16 @@ impl TaskRuntime {
             .writable(),
         );
         let mut agent_config = self.options.config.clone();
-        // 根宿主的解析器绑定根连接；任务按自己冻结的连接每轮重新解析（
-        // 改设置后任务下一轮也用新值，不重开 Attempt）。
+        // 根宿主的解析器绑定根连接；任务按这次装配实际选中的连接每轮重新解析（
+        // 改设置后任务下一轮也用新值，不重开 Attempt）。旧任务行没有 model_sources 时
+        // 角色模型优先，这里必须跟 prepare 的选型同一份，不能拿任务行的连接另算。
         agent_config.model_resolver = Some(self.model_settings.resolver(
             &self.data_dir,
             self.options.identity.as_deref(),
-            &task.model.connection,
+            &selection.connection,
         ));
-        // 这个 Attempt 的请求记在任务冻结的连接上：摘要/失败用量都用同一个连接定价。
-        agent_config.model_connection = Some(task.model.connection.clone());
+        // 这个 Attempt 的请求记在实际选中的连接上：摘要/失败用量都用同一个连接定价。
+        agent_config.model_connection = Some(selection.connection.clone());
         agent_config.plugin_switches = Some(tools::plugins::switches_for(&self.data_dir));
         agent_config.tool_keys = crate::root::tool_key_source(&self.options);
         agent_config.write_scope = task.effective_write_scope();
@@ -4897,6 +4919,22 @@ impl TaskRuntime {
         })
         .await
         .map_err(|error| error.to_string())?;
+        // 旧任务行没有 model_sources 时，角色选型只在 prepare 里算过一次；把这次实际
+        // 选择写成会话日志的 durable 事实，任务卡/监控/用量等待从同一条日志按轮定价，
+        // 不再拿任务行上的连接另算一份。选择没变就不重复写。
+        let selection_differs = selection.connection != task.model.connection
+            || selection.model != task.model.model
+            || selection.effort_wanted != task.model.effort_wanted;
+        if record_selection
+            && selection_differs
+            && session::last_model_selection(&agent.session_events_from(0)).as_ref()
+                != Some(&selection)
+        {
+            agent
+                .select(&selection)
+                .await
+                .map_err(|error| format!("这次实际选中的模型没写进会话：{error}"))?;
+        }
         register_attempt_session(&self.store, task, attempt_id, agent.id().as_str());
         if let Ok(mut slot) = session_slot.lock() {
             *slot = Some(agent.id().as_str().to_owned());
@@ -4921,6 +4959,8 @@ impl TaskRuntime {
     ) -> Result<ServiceHost, String> {
         let PreparedAttempt {
             model: model_config,
+            selection,
+            record_selection,
             credentials,
             ..
         } = prepared;
@@ -4936,13 +4976,14 @@ impl TaskRuntime {
             attempt_id,
         )));
         let mut agent_config = self.options.config.clone();
-        // 检查/门用的模型也按它所属连接每轮解析（和任务同一个接缝）。
+        // 检查/门用的模型也按这次装配实际选中的连接每轮解析（和任务同一个接缝）：
+        // 旧门行没有 model_sources 时角色模型优先，不能拿门行连接另算。
         agent_config.model_resolver = Some(self.model_settings.resolver(
             &self.data_dir,
             self.options.identity.as_deref(),
-            &gate.model.connection,
+            &selection.connection,
         ));
-        agent_config.model_connection = Some(gate.model.connection.clone());
+        agent_config.model_connection = Some(selection.connection.clone());
         agent_config.extra_write_scope = None;
         agent_config.write_scope = None;
         agent_config.tool_keys = crate::root::tool_key_source(&self.options);
@@ -4972,6 +5013,20 @@ impl TaskRuntime {
         })
         .await
         .map_err(|error| error.to_string())?;
+        // 和任务 Attempt 同一条：检查写者这次实际选中的模型也写进会话日志。
+        let selection_differs = selection.connection != gate.model.connection
+            || selection.model != gate.model.model
+            || selection.effort_wanted != gate.model.effort_wanted;
+        if record_selection
+            && selection_differs
+            && session::last_model_selection(&agent.session_events_from(0)).as_ref()
+                != Some(&selection)
+        {
+            agent
+                .select(&selection)
+                .await
+                .map_err(|error| format!("检查写者实际选中的模型没写进会话：{error}"))?;
+        }
         register_attempt_session(&self.store, gate, attempt_id, agent.id().as_str());
         Ok(ServiceHost::new(agent))
     }

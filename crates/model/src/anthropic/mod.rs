@@ -925,6 +925,11 @@ impl ChunkStream {
             })?;
             let chunks = self.translator.push(event)?;
             self.pending.extend(chunks);
+            // 用量帧先留在 pending 里，错误等调用方读完这一帧再报（见 translate.rs 的
+            // 零内容块/有用量分支）。
+            if let Some(error) = self.translator.take_deferred_error() {
+                return Err(error);
+            }
             if self.translator.is_finished() {
                 self.done = true;
                 return Ok(());

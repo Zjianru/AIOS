@@ -181,16 +181,85 @@ pub struct DreamRuntime {
 /// 一次做梦跑完的事实：会话、可计用量、实际档和实际连接（计价归属）。
 struct DreamRunOutcome {
     session_id: String,
-    usage_json: String,
+    usage: DreamUsage,
     effort: String,
     connection: String,
+}
+
+/// 一次做梦里的每一笔已报用量：主请求、失败/取消的尝试、压缩摘要都各算一笔。
+/// 每笔带实际连接/模型，计价时按这一笔自己的价，不把整次做梦的总量套一个单价。
+#[derive(Debug, Clone, Default)]
+struct DreamUsage {
+    total: model::Usage,
+    entries: Vec<DreamUsageEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct DreamUsageEntry {
+    connection: String,
+    model: String,
+    usage: model::Usage,
+}
+
+impl DreamUsage {
+    fn push(&mut self, connection: &str, model: &str, usage: model::Usage) {
+        if usage.is_empty() {
+            return;
+        }
+        add_tokens(&mut self.total, &usage);
+        self.entries.push(DreamUsageEntry {
+            connection: connection.to_owned(),
+            model: model.to_owned(),
+            usage,
+        });
+    }
+
+    /// 一次用量都没有：存 "{}"，不写五项 0 装成「花了 0」。
+    fn total_json(&self) -> String {
+        if self.total.is_empty() {
+            "{}".to_owned()
+        } else {
+            serde_json::to_string(&self.total).unwrap_or_else(|_| "{}".to_owned())
+        }
+    }
+
+    fn entries_json(&self) -> Value {
+        Value::Array(
+            self.entries
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "connection": entry.connection,
+                        "model": entry.model,
+                        "usage": entry.usage,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+fn add_tokens(total: &mut model::Usage, usage: &model::Usage) {
+    let add = |left: Option<u64>, right: Option<u64>| match (left, right) {
+        (Some(left), Some(right)) => Some(left.saturating_add(right)),
+        (left, right) => left.or(right),
+    };
+    total.input_tokens = add(total.input_tokens, usage.input_tokens);
+    total.output_tokens = add(total.output_tokens, usage.output_tokens);
+    total.reasoning_tokens = add(total.reasoning_tokens, usage.reasoning_tokens);
+    total.cache_read_input_tokens =
+        add(total.cache_read_input_tokens, usage.cache_read_input_tokens);
+    total.cache_creation_input_tokens = add(
+        total.cache_creation_input_tokens,
+        usage.cache_creation_input_tokens,
+    );
 }
 
 /// 一次做梦失败的原因，外加已经发生的事实：厂商已报的用量、实际档/连接和会话。
 /// 失败卡照实写原因，用量不丢（D220）；没收到用量时 usage_json 是 "{}"，不造 0。
 struct DreamRunFailure {
     error: String,
-    usage_json: String,
+    usage: DreamUsage,
     effort: Option<String>,
     connection: Option<String>,
     session_id: Option<String>,
@@ -201,7 +270,7 @@ impl DreamRunFailure {
     fn before_request(error: String, choice: &DreamChoice) -> Self {
         Self {
             error,
-            usage_json: "{}".to_owned(),
+            usage: DreamUsage::default(),
             effort: choice.effort.clone(),
             connection: choice.connection.clone(),
             session_id: None,
@@ -574,10 +643,18 @@ impl DreamRuntime {
                     "model": choice.model.clone(),
                     "effort": outcome.effort,
                     "connection": outcome.connection,
+                    "usageEntries": outcome.usage.entries_json(),
                 })
                 .to_string();
                 store
-                    .finish_dream_run(&run_id, ended, "done", &report, &outcome.usage_json, "")
+                    .finish_dream_run(
+                        &run_id,
+                        ended,
+                        "done",
+                        &report,
+                        &outcome.usage.total_json(),
+                        "",
+                    )
                     .map_err(|error| error.to_string())?;
                 store
                     .update_dream_settings(&memory::types::DreamSettingsPatch {
@@ -608,6 +685,7 @@ impl DreamRuntime {
                     "effort": failure.effort.clone(),
                     "connection": failure.connection,
                     "session_id": failure.session_id,
+                    "usageEntries": failure.usage.entries_json(),
                 })
                 .to_string();
                 if let Err(write) = store.finish_dream_run(
@@ -615,7 +693,7 @@ impl DreamRuntime {
                     ended,
                     "failed",
                     &report,
-                    &failure.usage_json,
+                    &failure.usage.total_json(),
                     &failure.error,
                 ) {
                     eprintln!("做梦失败记录没写进库：{write}");
@@ -777,9 +855,9 @@ impl DreamRuntime {
         );
         // 解析之后失败的路径：已经知道这次用的连接/档，失败时把已收到的用量一起带走。
         let failure =
-            |error: String, usage_json: String, session_id: Option<String>| DreamRunFailure {
+            |error: String, usage: DreamUsage, session_id: Option<String>| DreamRunFailure {
                 error,
-                usage_json,
+                usage,
                 effort: Some(actual_effort.clone()),
                 connection: Some(actual_connection.clone()),
                 session_id,
@@ -813,41 +891,45 @@ impl DreamRuntime {
             policy_prompt: Some(DREAM_POLICY.to_owned()),
         })
         .await
-        .map_err(|error| failure(error.to_string(), "{}".to_owned(), None))?;
+        .map_err(|error| failure(error.to_string(), DreamUsage::default(), None))?;
         let session_id = agent.id().as_str().to_owned();
         let host = ServiceHost::new(agent);
         let prompt = initial_prompt(settings, root_events);
         host.send(service_send(&format!("dream-run:{run_id}"), prompt))
             .await
             .map_err(|error| {
-                failure(error.to_string(), "{}".to_owned(), Some(session_id.clone()))
+                failure(
+                    error.to_string(),
+                    DreamUsage::default(),
+                    Some(session_id.clone()),
+                )
             })?;
         let idle =
             tokio::time::timeout(std::time::Duration::from_secs(300), host.agent().idle()).await;
         let events = host.agent().session_events_from(0);
-        let usage_json = sum_usage(&events);
+        let usage = sum_usage(&events, &actual_connection, &actual_model);
         host.shutdown().await;
         idle.map_err(|_| {
             failure(
                 "做梦超时".to_owned(),
-                usage_json.clone(),
+                usage.clone(),
                 Some(session_id.clone()),
             )
         })?;
         // 模型没走完/出错时，会话里会有 turn/end error：当成失败，让失败卡写原因。
         if let Some(error) = turn_failure(&events) {
-            return Err(failure(error, usage_json, Some(session_id)));
+            return Err(failure(error, usage, Some(session_id)));
         }
         if invalid_exhausted.load(Ordering::SeqCst) {
             return Err(failure(
                 "做梦改动连续 3 次没过校验，保留上一版".to_owned(),
-                usage_json,
+                usage,
                 Some(session_id),
             ));
         }
         Ok(DreamRunOutcome {
             session_id,
-            usage_json,
+            usage,
             effort: actual_effort,
             connection: actual_connection,
         })
@@ -927,36 +1009,55 @@ fn message_text(message: &model::Message) -> String {
         )
 }
 
-fn sum_usage(events: &[session::Event]) -> String {
-    let mut input = 0u64;
-    let mut output = 0u64;
-    let mut cache_read = 0u64;
-    let mut cache_write = 0u64;
-    let mut seen = false;
+/// 这次做梦里每一笔已报用量：主请求的成功消息、失败/取消尝试的流里保留的 usage 帧、
+/// 压缩摘要（compaction/summary）和失败摘要（background/usage）。
+///
+/// 每笔都带实际连接/模型；摘要跟对话时连接就是这次做梦的连接，指定了别的压缩模型时
+/// 记事件自己的连接，计价不借做梦连接。
+fn sum_usage(events: &[session::Event], connection: &str, default_model: &str) -> DreamUsage {
+    let mut usage = DreamUsage::default();
     for event in events {
-        if let session::EventKind::AssistantMessage {
-            usage: Some(usage), ..
-        } = &event.kind
-        {
-            seen = true;
-            input = input.saturating_add(usage.input_tokens.unwrap_or(0));
-            output = output.saturating_add(usage.output_tokens.unwrap_or(0));
-            cache_read = cache_read.saturating_add(usage.cache_read_input_tokens.unwrap_or(0));
-            cache_write =
-                cache_write.saturating_add(usage.cache_creation_input_tokens.unwrap_or(0));
+        match &event.kind {
+            session::EventKind::AssistantMessage {
+                message,
+                usage: Some(reported),
+                ..
+            } => {
+                let model = match &message.source {
+                    model::MessageSource::Model { model, .. } => model.clone(),
+                    _ => default_model.to_owned(),
+                };
+                usage.push(connection, &model, reported.clone());
+            }
+            session::EventKind::AssistantAttempt { stream, .. } => {
+                if let Some(reported) = crate::stats::usage_from_attempt_stream(stream) {
+                    usage.push(connection, default_model, reported);
+                }
+            }
+            session::EventKind::CompactionSummary {
+                connection: event_connection,
+                model: event_model,
+                usage: Some(reported),
+                ..
+            } => {
+                usage.push(
+                    event_connection.as_deref().unwrap_or(connection),
+                    event_model,
+                    reported.clone(),
+                );
+            }
+            session::EventKind::BackgroundUsage {
+                connection: event_connection,
+                model: event_model,
+                usage: reported,
+                ..
+            } => {
+                usage.push(event_connection, event_model, reported.clone());
+            }
+            _ => {}
         }
     }
-    // 一次用量都没报：存 "{}"（没有用量），不写五项 0 装成「花了 0」。
-    if !seen {
-        return "{}".to_owned();
-    }
-    json!({
-        "inputTokens": input,
-        "outputTokens": output,
-        "cacheReadTokens": cache_read,
-        "cacheWriteTokens": cache_write,
-    })
-    .to_string()
+    usage
 }
 
 fn turn_failure(events: &[session::Event]) -> Option<String> {
@@ -1585,6 +1686,96 @@ mod tests {
         assert!(!lines.iter().any(|line| line.contains("旧的一轮")));
         assert!(!lines.iter().any(|line| line.contains("旧回答")));
         assert!(!lines.iter().any(|line| line.contains("中继卡")));
+    }
+
+    /// 做梦的账要收齐每一笔已报用量：主消息、失败尝试的流、压缩摘要/失败摘要；
+    /// 每笔带实际连接/模型，摘要指定了别的连接时不能记成做梦连接。
+    #[test]
+    fn dream_usage_sums_every_reported_request_with_its_own_connection() {
+        let usage = |input: u64, output: u64| model::Usage {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            ..model::Usage::default()
+        };
+        let events = vec![
+            session::Event::new(
+                1,
+                1_000,
+                session::EventKind::AssistantMessage {
+                    turn: 1,
+                    step: 1,
+                    message: model::Message::assistant(
+                        vec![model::ContentBlock::text("整理完了")],
+                        "custom",
+                        "dream-model",
+                    ),
+                    stream: Vec::new(),
+                    usage: Some(usage(10, 1)),
+                    interrupted: None,
+                    effort: None,
+                    effort_wanted: None,
+                    request_at: None,
+                    context_parts: None,
+                },
+            ),
+            session::Event::new(
+                2,
+                1_000,
+                session::EventKind::AssistantAttempt {
+                    turn: 2,
+                    step: 1,
+                    stream: vec![model::AssistantStreamRecord::Chunk {
+                        time: 1_000,
+                        chunk: model::StreamChunk::Usage {
+                            usage: usage(20, 2),
+                        },
+                    }],
+                    request_at: None,
+                    context_parts: None,
+                },
+            ),
+            session::Event::new(
+                3,
+                1_000,
+                session::EventKind::CompactionSummary {
+                    compaction_id: "c-1".to_owned(),
+                    source_command_id: None,
+                    summary: Vec::new(),
+                    raw_output: Vec::new(),
+                    llm_stream_call: true,
+                    shadowed_range: session::ShadowedRange { start: 0, end: 1 },
+                    shadowed_seqs: Vec::new(),
+                    shadowed_token_count: 0,
+                    provider: "custom".to_owned(),
+                    model: "compact-model".to_owned(),
+                    connection: Some("compact-connection".to_owned()),
+                    max_tokens: None,
+                    usage: Some(usage(30, 3)),
+                    context: None,
+                },
+            ),
+            session::Event::new(
+                4,
+                1_000,
+                session::EventKind::BackgroundUsage {
+                    purpose: "compaction".to_owned(),
+                    connection: "dream-connection".to_owned(),
+                    model: "dream-model".to_owned(),
+                    effort: None,
+                    usage: usage(40, 4),
+                },
+            ),
+        ];
+        let usage = sum_usage(&events, "dream-connection", "dream-model");
+        assert_eq!(usage.total.input_tokens, Some(100));
+        assert_eq!(usage.total.output_tokens, Some(10));
+        assert_eq!(usage.entries.len(), 4, "四笔请求各一条");
+        assert_eq!(usage.entries[0].connection, "dream-connection");
+        assert_eq!(usage.entries[0].model, "dream-model");
+        assert_eq!(usage.entries[1].connection, "dream-connection");
+        assert_eq!(usage.entries[2].connection, "compact-connection");
+        assert_eq!(usage.entries[2].model, "compact-model");
+        assert_eq!(usage.entries[3].connection, "dream-connection");
     }
 
     #[test]

@@ -197,6 +197,32 @@ pub fn dream_usage_cost_in(
         return None;
     }
     let report: serde_json::Value = serde_json::from_str(report_json).ok()?;
+    // 新记录把每一笔请求（主请求、失败尝试、压缩摘要）连同当时的连接/模型存在
+    // report.usageEntries。价格按每一笔自己的连接/模型算；不同价的请求不能合成一个单价。
+    if let Some(entries) = report
+        .get("usageEntries")
+        .and_then(serde_json::Value::as_array)
+        .filter(|entries| !entries.is_empty())
+    {
+        let mut cost = 0.0;
+        let mut priced = 0_u64;
+        for entry in entries {
+            let connection_id = entry.get("connection")?.as_str()?;
+            let entry_model = entry.get("model")?.as_str()?;
+            let entry_usage: Usage = serde_json::from_value(entry.get("usage")?.clone()).ok()?;
+            if entry_usage.is_empty() {
+                continue;
+            }
+            let connection = connections
+                .iter()
+                .find(|connection| connection.id == connection_id)?;
+            let price = effective_price(connection, catalog, entry_model)?;
+            cost += usage_cost_usd(&entry_usage, &price)?;
+            priced += 1;
+        }
+        return (priced > 0).then_some(cost);
+    }
+    // 旧记录没有逐笔条目：整条记录都发生在它自己存的连接上，按那一条的连接/模型算。
     let connection_id = report.get("connection")?.as_str()?;
     let connection = connections
         .iter()
@@ -261,6 +287,49 @@ fn add_usage_to_stats(
         },
         None => stats.unpriced = true,
     }
+}
+
+/// 一次失败/取消尝试的流记录里厂商报过的用量：`assistant/attempt` 保留了逐帧，
+/// 零内容块时适配器现在会先发 usage 帧再报错，这笔已经发生的请求也要照记。
+/// 没有 usage 帧就返回 None（不造 0）。
+pub(crate) fn usage_from_attempt_stream(stream: &[model::AssistantStreamRecord]) -> Option<Usage> {
+    let mut total = Usage::default();
+    let mut seen = false;
+    for record in stream {
+        let model::AssistantStreamRecord::Chunk {
+            chunk: model::StreamChunk::Usage { usage },
+            ..
+        } = record
+        else {
+            continue;
+        };
+        seen = true;
+        total.input_tokens = match (total.input_tokens, usage.input_tokens) {
+            (Some(left), Some(right)) => Some(left.saturating_add(right)),
+            (left, right) => left.or(right),
+        };
+        total.output_tokens = match (total.output_tokens, usage.output_tokens) {
+            (Some(left), Some(right)) => Some(left.saturating_add(right)),
+            (left, right) => left.or(right),
+        };
+        total.reasoning_tokens = match (total.reasoning_tokens, usage.reasoning_tokens) {
+            (Some(left), Some(right)) => Some(left.saturating_add(right)),
+            (left, right) => left.or(right),
+        };
+        total.cache_read_input_tokens =
+            match (total.cache_read_input_tokens, usage.cache_read_input_tokens) {
+                (Some(left), Some(right)) => Some(left.saturating_add(right)),
+                (left, right) => left.or(right),
+            };
+        total.cache_creation_input_tokens = match (
+            total.cache_creation_input_tokens,
+            usage.cache_creation_input_tokens,
+        ) {
+            (Some(left), Some(right)) => Some(left.saturating_add(right)),
+            (left, right) => left.or(right),
+        };
+    }
+    seen.then_some(total)
 }
 
 /// 从日志现算会话合计。价格按当前连接 + 目录；每轮的模型取 assistant/message 的
@@ -375,6 +444,25 @@ pub fn session_stats(
                 {
                     stats.unpriced = true;
                 }
+            }
+            // 没有产出可见消息的尝试（重试/取消/流错误）也可能已经出站并报了用量：
+            // 适配器把 usage 帧交给调用方后，这里按这一轮的实际连接/模型照记。
+            EventKind::AssistantAttempt { stream, .. } => {
+                let Some(usage) = usage_from_attempt_stream(stream) else {
+                    continue;
+                };
+                add_usage_to_stats(
+                    &mut stats,
+                    &mut cost,
+                    &mut priced,
+                    connections,
+                    catalog,
+                    UsageRow {
+                        connection: &round_connection,
+                        model: &round_model,
+                        usage: &usage,
+                    },
+                );
             }
             EventKind::AssistantMessage { message, usage, .. } => {
                 let Some(usage) = usage else { continue };
@@ -1103,6 +1191,47 @@ mod tests {
         assert_eq!(stats.input_tokens, 1_000_000, "用量照记");
     }
 
+    /// 一次没有可见消息的失败尝试：流里已经有厂商报的 usage 帧；这笔已经出站，
+    /// 会话统计要照记并按这一轮连接/模型计价。
+    #[test]
+    fn failed_attempt_usage_is_counted_at_the_turn_connection() {
+        let usage = Usage {
+            input_tokens: Some(1_000_000),
+            output_tokens: Some(1_000_000),
+            ..Usage::default()
+        };
+        let event = session::Event::new(
+            1,
+            1_000,
+            session::EventKind::AssistantAttempt {
+                turn: 1,
+                step: 1,
+                stream: vec![model::AssistantStreamRecord::Chunk {
+                    time: 1_000,
+                    chunk: model::StreamChunk::Usage {
+                        usage: usage.clone(),
+                    },
+                }],
+                request_at: None,
+                context_parts: None,
+            },
+        );
+        let stats = session_stats(
+            &[event],
+            &[connection(Some(2.0))],
+            &catalog(),
+            &selection(),
+            0,
+            0,
+        );
+        assert_eq!(stats.input_tokens, 1_000_000, "失败尝试的用量也要进合计");
+        assert_eq!(stats.output_tokens, 1_000_000);
+        assert!(
+            (stats.cost_usd.expect("有价") - 4.0).abs() < 1e-9,
+            "按这一轮连接/模型计价：{stats:?}"
+        );
+    }
+
     fn vision_connection(price: Option<f64>) -> ConnectionInfo {
         let mut connection = connection(price);
         connection.id = "vision".to_owned();
@@ -1271,6 +1400,54 @@ mod tests {
             )
             .is_none(),
             "坏 usage 不当 0"
+        );
+    }
+
+    /// 一次做梦里有不同价的请求：逐笔按各自的连接/模型计价，不把总量乘一个单价。
+    #[test]
+    fn dream_usage_cost_prices_each_reported_request_separately() {
+        let connections = [
+            connection_with_model("dream-a", "deepseek-flash", Some(2.0)),
+            connection_with_model("dream-b", "deepseek-flash", Some(10.0)),
+        ];
+        let report = r#"{
+            "connection":"dream-a",
+            "usageEntries":[
+                {"connection":"dream-a","model":"deepseek-flash","usage":{"inputTokens":1000000}},
+                {"connection":"dream-b","model":"deepseek-flash","usage":{"inputTokens":1000000}}
+            ]
+        }"#;
+        let cost = dream_usage_cost_in(
+            r#"{"inputTokens":2000000}"#,
+            report,
+            &connections,
+            &catalog(),
+            "deepseek-flash",
+        )
+        .expect("两笔都有价");
+        assert!(
+            (cost - 12.0).abs() < 1e-9,
+            "2 + 10，按每笔自己的连接算；不能拿总量乘一个单价：{cost}"
+        );
+
+        // 其中一笔的连接没有价格：整条未知，不拿另一笔的价或一个总价顶。
+        let report = r#"{
+            "connection":"dream-a",
+            "usageEntries":[
+                {"connection":"dream-a","model":"deepseek-flash","usage":{"inputTokens":1000000}},
+                {"connection":"dream-gone","model":"deepseek-flash","usage":{"inputTokens":1000000}}
+            ]
+        }"#;
+        assert!(
+            dream_usage_cost_in(
+                r#"{"inputTokens":2000000}"#,
+                report,
+                &connections,
+                &catalog(),
+                "deepseek-flash"
+            )
+            .is_none(),
+            "有一笔连接不在了：未知，不按单笔价合成"
         );
     }
 

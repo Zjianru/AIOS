@@ -427,8 +427,12 @@ impl Agg {
             .filter(|event| matches!(event.kind, EventKind::ToolCall { .. }))
             .count() as u64;
         summary.context_used = context_used(&latest_events);
+        // 任务行可能还是旧连接；日志里有这次 Attempt 实际选中的连接时以它为准。
+        let current =
+            session::last_model_selection(&latest_events).unwrap_or_else(|| selection.clone());
+        summary.model = current.model.clone();
         summary.context_window =
-            crate::session_select::model_context_window(data_dir, None, &selection, model_settings)
+            crate::session_select::model_context_window(data_dir, None, &current, model_settings)
                 .unwrap_or(0);
         if summary.requests == 0 && summary.input_tokens == 0 {
             return Ok(None);
@@ -812,7 +816,8 @@ pub(crate) fn task(
             events = session.events().to_vec();
         }
         let requests = assistant_count(&events);
-        // 每个 Attempt 的花费按它自己的会话日志 usage + 同一套价格口径现算。
+        // 每个 Attempt 的花费按它自己的会话日志 usage + 同一套价格口径现算；
+        // session_stats 逐轮认日志里的 session/model，旧任务行没有事件时用任务行。
         let attempt_stats = stats::session_stats(&events, &connections, &catalog, &selection, 0, 0);
         attempts.push(MonitorAttempt {
             attempt_id: attempt.id.0,
