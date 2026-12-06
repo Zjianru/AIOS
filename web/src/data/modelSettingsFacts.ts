@@ -21,14 +21,15 @@ type BackgroundUse = 'compaction' | 'dream';
 /** 用户真正保存的那几个字段；现在实际用谁、缓存句这些是跟着算出来的，不参与新旧比较。 */
 type BackgroundChoiceKey = Pick<BackgroundChoiceView, 'mode' | 'connection' | 'model' | 'effort'>;
 
-/** 一次后台写的起点：写开始时这一项已经应用过几次保存结果。 */
+/** 一次后台写的起点：写开始时服务端已经确认过几次真实保存。 */
 export interface BackgroundWriteStart {
   use: BackgroundUse;
   /**
-   * 写开始时的保存代数。回执晚到时只比代数：中间有后一次保存（哪怕明确改回
-   * 写前的同值）已经应用，这一笔就不是最新的，只作废旧读、不写回。
+   * 写开始时的真实保存标号：后台保存通知数、写命令回面数。回执晚到时只比标号，
+   * 不看页面值有没有变——同值撤回也会留下一条真的保存通知。
    */
-  appliedSaves: number;
+  notices: number;
+  surfaces: number;
 }
 
 interface ModelSettingsFacts {
@@ -37,12 +38,13 @@ interface ModelSettingsFacts {
   refresh: () => Promise<ModelSettingsView | null>;
   /** 写命令返回了新的读面：直接换成这一份，并让在途的旧读面回包作废。 */
   replace: (view: ModelSettingsView) => void;
-  /** 发后台写之前记下这一项的保存代数；回执晚到时按它判有没有更晚的保存先落地。 */
+  /** 发后台写之前记下真实保存标号；回执晚到时按它判有没有更晚的保存先落地。 */
   beginBackgroundWrite: (use: BackgroundUse) => BackgroundWriteStart;
   /**
    * 后台设置的写回执：只并进这次写的那一项，不整张覆盖设置。
    * 写已经发生，先让在途旧读作废，晚到的回包不能把这一项盖回去；
-   * 但同一项在写开始后已经被后一次保存换掉时（哪怕换回写前的同值），旧回执不写回。
+   * 但写开始后已经有过后一次真实保存时（哪怕改回写前的同值、页面没看见中间值），
+   * 旧回执只作废旧读，不写回。
    */
   applyBackgroundReceipt: (start: BackgroundWriteStart, receipt: BackgroundModelsView) => void;
   /** 发看图写之前作废在途旧读：写后的回执和正式读才是新底稿。 */
@@ -92,11 +94,21 @@ function invalidate(): void {
 }
 
 /**
- * 每个用途已经应用过几次保存结果：共享事实里这一项的值每变一次 +1。
- * 写起点记下当时的代数，回执晚到时代数变了，就说明有更晚的保存已经落地。
- * 只记次序，不存第二份设置值。
+ * 真实保存次序：服务端每成功保存一次后台设置就发一条 settings/changed（keys 带
+ * background），这里只数通知，不看页面把值改成了什么。同值撤回也占一条。
  */
-const appliedSaves: Record<BackgroundUse, number> = { compaction: 0, dream: 0 };
+let backgroundSaveNotices = 0;
+
+/**
+ * 写命令回面：replace 只由写命令的返回调用；本页后台写自己走回执，不走这里。
+ * 写开始后见到它，说明另一个写已经落地，晚到的后台回执不能当成最新的保存结果。
+ */
+let writeSurfaces = 0;
+
+/** 这条 settings/changed 是不是后台保存（一次 background-models-update 一条）。 */
+function changesBackground(keys: string[]): boolean {
+  return keys.some((key) => key === '*' || key === 'background');
+}
 
 /** 同一份看图链的比较键：只看读面会显示的字段，不参与排序或存值。 */
 function visionChainKey(rows: VisionModelRefView[] | null | undefined): string {
@@ -106,17 +118,6 @@ function visionChainKey(rows: VisionModelRefView[] | null | undefined): string {
       row.effortSource ?? '', row.maxTokensSource ?? '',
     ].join('\u0000'))
     .join('\u0001');
-}
-
-/** 共享事实换了一份读面：某一项的值变了才算有一次保存落地。 */
-function noteAppliedView(previous: ModelSettingsView | null, next: ModelSettingsView): void {
-  if (!previous) return;
-  for (const use of ['compaction', 'dream'] as const) {
-    const before = backgroundChoiceKey(previous.backgroundModels?.[use]);
-    const after = backgroundChoiceKey(next.backgroundModels?.[use]);
-    if (before === null && after === null) continue;
-    if (!sameBackgroundChoice(before, after)) appliedSaves[use] += 1;
-  }
 }
 
 export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => ({
@@ -134,7 +135,6 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
           // 被写或新读作废：等最新那次读的结果，不把旧回包交给等的人。
           return inflight && inflight !== request ? inflight : get().view;
         }
-        noteAppliedView(get().view, view);
         set({ view, error: null });
         return view;
       })
@@ -153,13 +153,19 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
     return request;
   },
   replace: (view) => {
-    noteAppliedView(get().view, view);
+    // 这是另一个写命令落地后的整份读面；写开始后见到它，就说明本页那笔后台写
+    // 后面还有保存，晚到的回执不能当成最新结果。
+    writeSurfaces += 1;
     invalidate();
     requestSeq += 1;
     inflight = null;
     set({ view, error: null });
   },
-  beginBackgroundWrite: (use) => ({ use, appliedSaves: appliedSaves[use] }),
+  beginBackgroundWrite: (use) => ({
+    use,
+    notices: backgroundSaveNotices,
+    surfaces: writeSurfaces,
+  }),
   applyBackgroundReceipt: (start, receipt) => {
     // 回执带的是整块 backgroundModels，但这次只写了一个用途；另一项可能来自
     // 更早或并行的写，拿整块覆盖会把别人的新值盖掉。只并自己这一项。
@@ -173,16 +179,18 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
     const received = backgroundChoiceKey(receipt[start.use]);
     // 这份回执已经被共享事实应用过（可能来自写后的完整读），保留读面里更新的派生字段。
     if (sameBackgroundChoice(applied, received)) return;
-    // 写开始后这个用途已经应用过更晚的保存（包括明确改回写前的同值）：
-    // 旧回执只作废旧读，不写回。
-    if (appliedSaves[start.use] !== start.appliedSaves) return;
+    // 真实保存次序：本页后台写成功一次只收一条 background 通知，写开始后这条
+    // 至多贡献一条；再出现一条，就说明别的保存也在同一个窗口里落地（早于还是
+    // 晚于这一笔分不清，就不把旧回执当成最新结果）。另一个写命令的回面同理。
+    // 旧回执只作废旧读，不写回，页面交给随后的正式读。同值撤回、页面看没看见
+    // 中间值都走这一条判据。
+    if (writeSurfaces !== start.surfaces) return;
+    if (backgroundSaveNotices - start.notices > 1) return;
     const backgroundModels: BackgroundModelsView = {
       ...(current.backgroundModels ?? receipt),
       [start.use]: receipt[start.use],
     };
-    const next: ModelSettingsView = { ...current, backgroundModels };
-    noteAppliedView(current, next);
-    set({ view: next, error: null });
+    set({ view: { ...current, backgroundModels }, error: null });
   },
   beginVisionWrite: () => {
     // 请求马上发出：写前已经在途的读一律作废，晚到的旧值不能交给等读的人。
@@ -225,7 +233,9 @@ function watch(): () => void {
       if (frame.type !== 'event' || frame.event.type !== 'settings/changed') return;
       const keys = (frame.event.data as { keys?: string[] } | undefined)?.keys ?? [];
       if (!changesModelSettings(keys)) return;
-      // 写已发生：让在途旧读作废，再取一份；不能被 refresh 的在途合并吞掉。
+      // 服务端确认了一次真实保存：先记次序，再作废旧读并重取。后台保存的通知
+      // 不带用途、也不和页面看见的值绑定；写回执按这里的标号判新旧。
+      if (changesBackground(keys)) backgroundSaveNotices += 1;
       invalidate();
       void useModelSettingsStore.getState().refresh();
     });
