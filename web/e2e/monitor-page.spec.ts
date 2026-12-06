@@ -714,3 +714,89 @@ test('监控排行副行与项目筛选：模型 tokens、工具最近一次、�
     await fixture.close();
   }
 });
+
+test('监控同名项目：项目叫「Kind 对话」也按 projectId 分开，不被算进 Kind', async ({ page, request }) => {
+  test.setTimeout(180_000);
+  const fixture = await startKernelFixture({});
+  try {
+    const created = await apiPost(request, fixture, {
+      method: 'project_create',
+      name: 'Kind 对话',
+      goal: '同名项目监控',
+    });
+    const projectId = ((await created.json()) as { project: { id: string } }).project.id;
+    const now = Date.now();
+    const today = new Date().toLocaleDateString('sv-SE');
+    const task = {
+      taskId: 'task-same-name', title: '同名项目任务', state: 'closed', model: 'deepseek-flash',
+      projectId, attemptId: 1, running: false, startedAt: now - 60_000, endedAt: now - 30_000,
+      requests: 1, inputTokens: 100, outputTokens: 10, costUsd: 1.5, unpriced: false,
+      toolCalls: 0, contextUsed: 0, contextWindow: 0,
+    };
+    // 两个组同名：一个是项目（projectId 有值），一个是真正的 Kind（projectId 空）。
+    // 页面只能靠 projectId/isDream 认，不能靠 label。
+    const snapshot = {
+      range: 'today', timezone: 'UTC', generatedAt: now,
+      days: [{
+        day: today, costUsd: 2, unpriced: 0, inputTokens: 200, outputTokens: 20,
+        requests: 2, toolCalls: 0, commandCalls: 0,
+        groups: [
+          { projectId, label: 'Kind 对话', isDream: false, costUsd: 1.5, unpriced: 0 },
+          { label: 'Kind 对话', isDream: false, costUsd: 0.5, unpriced: 0 },
+        ],
+      }],
+      tasks: [task], projects: [],
+      models: [
+        { key: 'deepseek-flash', label: 'deepseek-flash', projectId, isKind: false, isDream: false, requests: 1, inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 1.5, unpriced: false },
+        { key: 'kind-model', label: 'Kind 模型', isKind: true, isDream: false, requests: 1, inputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0.5, unpriced: false },
+      ],
+      tools: [], commands: [],
+      rings: { costUsd: 2, unpriced: false, busyMs: 60_000, requestMs: 50_000, toolMs: 8_000, commandMs: 2_000, tokens: 220 },
+      projectRings: [{ projectId, rings: { costUsd: 1.5, unpriced: false, busyMs: 30_000, requestMs: 25_000, toolMs: 4_000, commandMs: 1_000, tokens: 110 } }],
+      personalRings: { costUsd: 0, unpriced: false, busyMs: 0, requestMs: 0, toolMs: 0, commandMs: 0, tokens: 0 },
+      anomalies: [], running: { seats: 0, running: 0, queue: 0, anomalous: 0, tasks: [] }, queue: [],
+    };
+    await page.route('**/api', async (route) => {
+      let body: { method?: string } = {};
+      try {
+        body = route.request().postDataJSON() as { method?: string };
+      } catch {
+        // 非 JSON 请求原样放行。
+      }
+      if (body.method === 'monitor-snapshot') {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snapshot) });
+        return;
+      }
+      await route.continue();
+    });
+    await page.goto(urlOf(fixture, '#monitor?tab=cost'));
+    await expect(page.locator('[data-page="monitor"]')).toBeVisible({ timeout: 30_000 });
+
+    // 全部项目：花费合计读读面 $2.00；「其中 Kind 对话」只算真正 Kind 的 $0.500，
+    // 不把同名项目的 $1.50 加进来；Kind 卡同理。
+    const kpis = page.locator('[data-kind="kpis"] [data-kind="kpi"]');
+    const spendKpi = kpis.filter({ hasText: '花费' });
+    await expect(spendKpi).toContainText('$2.00');
+    await expect(spendKpi).toContainText('其中 Kind 对话 $0.500');
+    await expect(page.locator('[data-kind="kind-card-cost"]')).toHaveText('$0.500');
+
+    // 日柱：项目一根 $1.50、真 Kind 一根 $0.50；同名不能叠成同一根 $2.00。
+    const todayBar = page.locator('[data-kind="cost-day"][data-day="' + today + '"]');
+    await expect(todayBar).toHaveCount(1);
+    await expect(todayBar.locator('[data-kind="cost-bar-group"][data-project-id="' + projectId + '"]')).toHaveAttribute('title', /\$1\.50/);
+    await expect(todayBar.locator('[data-kind="cost-bar-group"][data-project-id="kind"]')).toHaveAttribute('title', /\$0\.500/);
+
+    // 选这个同名项目：按 projectId 命中自己的组，日柱/钱环/花费不糊成 Kind。
+    await page.locator('[data-kind="monitor-project-tag"][data-project="' + projectId + '"]').click();
+    await expect(page.locator('[data-kind="project-scope-note"]')).toHaveText(
+      '选了项目时，每天的花费、排行、在忙和时间环都只算这个项目。',
+    );
+    await expect(spendKpi).toContainText('$1.50');
+    await expect(spendKpi).not.toContainText('其中 Kind 对话');
+    await expect(page.locator('[data-kind="cost-day"] [data-kind="cost-bar-group"][data-project-id="filter"]')).toHaveAttribute('title', /这个项目 \$1\.50/);
+    await expect(page.locator('[data-kind="cost-bar-group"][data-project-id="kind"]')).toHaveCount(0);
+    await expect(page.locator('[data-kind="donut"]').first()).toContainText('Kind 对话');
+  } finally {
+    await fixture.close();
+  }
+});
