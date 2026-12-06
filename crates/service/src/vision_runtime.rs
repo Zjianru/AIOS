@@ -52,6 +52,27 @@ pub struct DescribeImage {
     pub prompt: Option<String>,
 }
 
+/// 内置测试图：把 PNG 字节落到系统临时目录，返回可读路径和目录守卫。
+///
+/// Messages 序列化只从路径读图；只有字节时出站会变成 image omitted 文本。
+/// 目录守卫要活到请求结束，drop 时删掉临时图。
+pub(crate) fn builtin_test_image_on_disk() -> Result<(tempfile::TempDir, DescribeImage), String> {
+    let bytes = vision::ops::test_image()?;
+    let directory =
+        tempfile::tempdir().map_err(|error| format!("测试图临时目录创建失败：{error}"))?;
+    let path = directory.path().join("vision-test.png");
+    std::fs::write(&path, &bytes).map_err(|error| format!("测试图临时文件写不进去：{error}"))?;
+    let image = DescribeImage {
+        attachment_id: "builtin-test-image".to_owned(),
+        name: "vision-test.png".to_owned(),
+        mime: Some("image/png".to_owned()),
+        path: Some(path.to_string_lossy().into_owned()),
+        bytes,
+        prompt: None,
+    };
+    Ok((directory, image))
+}
+
 /// 一次看图请求的结果：文字、实际用的连接/模型/档，以及厂商报的用量。
 #[derive(Debug, Clone)]
 pub struct DescribeOutcome {
@@ -255,6 +276,12 @@ impl VisionRuntime {
         row: &vision::VisionModelRef,
         image: &DescribeImage,
     ) -> Result<u64, DescribeFailure> {
+        // 只看模型回了文字会把 image omitted 当正常：先确认图真的能进请求。
+        if !model::image_block_ready(image.mime.as_deref(), image.path.as_deref()) {
+            return Err(DescribeFailure::UnsupportedContent(
+                "测试图没有可发送的图片字节；临时文件不可读或类型不支持".to_owned(),
+            ));
+        }
         let started = std::time::Instant::now();
         let outcome = self.describer.describe(row, image).await?;
         if outcome.text.trim().is_empty() {
@@ -1213,5 +1240,69 @@ mod tests {
                 retry_after_ms: Some(3_000)
             }
         ));
+    }
+
+    #[test]
+    fn builtin_test_image_is_readable_on_disk() {
+        let (directory, image) = builtin_test_image_on_disk().expect("内置测试图要落盘");
+        let path = image.path.as_deref().expect("内置测试图要有可读路径");
+        assert!(std::path::Path::new(path).starts_with(directory.path()));
+        assert_eq!(image.mime.as_deref(), Some("image/png"));
+        let bytes = std::fs::read(path).expect("临时图要能读");
+        assert_eq!(bytes, image.bytes);
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(model::image_block_ready(
+            image.mime.as_deref(),
+            image.path.as_deref()
+        ));
+        drop(directory);
+        assert!(
+            !std::path::Path::new(path).exists(),
+            "目录守卫 drop 后删掉临时图"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_backend_refuses_an_image_that_cannot_be_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = dir.path().join("pic.png");
+        std::fs::write(&present, b"png-bytes").unwrap();
+        let empty = dir.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        let missing = dir.path().join("missing.png");
+        let row = vision::VisionModelRef {
+            connection: "a".to_owned(),
+            model: "m1".to_owned(),
+            ..Default::default()
+        };
+        let cases: [(&str, Option<&str>, Option<&std::path::Path>); 4] = [
+            ("没有路径", Some("image/png"), None),
+            ("路径读不到", Some("image/png"), Some(&missing)),
+            ("空文件", Some("image/png"), Some(&empty)),
+            ("类型不支持", Some("image/svg+xml"), Some(&present)),
+        ];
+        for (label, mime, path) in cases {
+            let describer = queue(vec![Ok("只有文字".to_owned())]);
+            let runtime =
+                VisionRuntime::with_describer(dir.path().to_path_buf(), None, describer.clone());
+            let image = DescribeImage {
+                attachment_id: "sha256:a".to_owned(),
+                name: "pic.png".to_owned(),
+                mime: mime.map(str::to_owned),
+                path: path.map(|path| path.to_string_lossy().into_owned()),
+                bytes: b"png-bytes".to_vec(),
+                prompt: None,
+            };
+            let error = runtime.test_backend(&row, &image).await.expect_err(label);
+            assert!(
+                matches!(error, DescribeFailure::UnsupportedContent(_)),
+                "{label}: {error:?}"
+            );
+            assert_eq!(
+                describer.calls.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "{label}: 图发不出去就不调模型"
+            );
+        }
     }
 }

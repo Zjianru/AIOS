@@ -164,13 +164,13 @@ fn base64(bytes: &[u8]) -> String {
 
 fn image_source(mime: Option<&str>, path: Option<&str>) -> Option<WireImageSource> {
     let mime = mime?;
-    if !matches!(
-        mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-    ) {
+    if !crate::IMAGE_MEDIA_TYPES.contains(&mime) {
         return None;
     }
     let bytes = std::fs::read(path?).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
     Some(WireImageSource {
         kind: "base64",
         media_type: mime.to_owned(),

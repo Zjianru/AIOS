@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use base64::Engine as _;
 use credentials::{Keyring, ModelRow, NewConnection};
 use memory::types::DreamSettingsPatch;
 use model::{DEFAULT_CONTEXT_WINDOW, DeepSeekConfig, Effort};
@@ -824,7 +825,45 @@ async fn vision_run(
     assert_eq!(response.state, "normal", "{response:?}");
     let requests = server.received_requests().await.expect("请求记录");
     let last = requests.last().expect("看图请求");
-    serde_json::from_slice(&last.body).expect("看图请求 JSON")
+    let body: serde_json::Value = serde_json::from_slice(&last.body).expect("看图请求 JSON");
+    // 图片和档位分开断言：档位对了不能替图片通过，图片没发出去也不能报正常。
+    let content = body["messages"][0]["content"]
+        .as_array()
+        .expect("看图消息内容");
+    let omitted: Vec<&serde_json::Value> = content
+        .iter()
+        .filter(|block| {
+            block["type"] == "text"
+                && block["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("image omitted"))
+        })
+        .collect();
+    assert!(omitted.is_empty(), "出站仍是 image omitted 文字：{body}");
+    let images: Vec<&serde_json::Value> = content
+        .iter()
+        .filter(|block| block["type"] == "image")
+        .collect();
+    assert_eq!(images.len(), 1, "回执 normal 但出站没有图片块：{body}");
+    let source = &images[0]["source"];
+    assert_eq!(source["type"], "base64", "{body}");
+    assert_eq!(source["media_type"], "image/png", "{body}");
+    let data = source["data"].as_str().expect("图片 base64");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .expect("图片 base64 可解");
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "内置 PNG 签名");
+    assert_eq!(
+        u32::from_be_bytes(png[16..20].try_into().unwrap()),
+        16,
+        "内置图宽"
+    );
+    assert_eq!(
+        u32::from_be_bytes(png[20..24].try_into().unwrap()),
+        16,
+        "内置图高"
+    );
+    body
 }
 
 async fn wait_card(data: &Path, kind: &str) -> session::Event {
