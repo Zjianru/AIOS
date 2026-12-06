@@ -4,7 +4,7 @@
  * vision-test、screen-permission、package-status、package-uninstall。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowDown, ArrowUp, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { go } from '@/app/navigate';
@@ -461,9 +461,10 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
   const beginWrite = useModelSettingsStore((state) => state.beginWrite);
   // 正式读读不到时共享事实不能当新底稿：链上的写操作先别放开，等下一次同步成功。
   const loadError = useModelSettingsStore((state) => state.error);
+  // 整条链的忙态只认共享写范围里仍在途的那一份；分节重挂后也接回同一个
+  // 范围，不另存组件本地 saving。
+  const saving = useModelSettingsStore((state) => state.writing.vision);
   const [tests, setTests] = useState<Record<string, TestState>>({});
-  const [saving, setSaving] = useState(false);
-  const savingRef = useRef(false);
   // 链只从共享读面取；页面不放第二份模型设置，也不拿本地副本整表回写。
   const chain = view.visionModels;
   // 档/上限都从这一份读面取；页面不放第二份模型设置。
@@ -472,12 +473,10 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
     [view.resolvedModels],
   );
   const save = async (rows: VisionModelRefView[]) => {
-    if (savingRef.current) return;
     // 整条看图链一个写范围：移除、移动、加行、改档/上限和测试入口一起锁。
+    if (useModelSettingsStore.getState().writing.vision) return;
     const attempt = beginWrite('vision');
     if (!attempt) return;
-    savingRef.current = true;
-    setSaving(true);
     try {
       // 写面只发这一笔要改的行/字段；写回执不并进共享事实（和别处的写入没有
       // 共同排序），等一份写后正式读真正应用再放开控件。
@@ -496,9 +495,6 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
       if (!settled) {
         toast.error('写没确认成功，也没读到最新设置：先别接着改，等同步好或刷新页面。');
       }
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
     }
   };
   const setOptions = (
@@ -529,6 +525,8 @@ export function VisionSection({ view, onChanged }: { view: ModelSettingsView; on
       : '';
   const empty = chain.length === 0;
   const test = async (link: VisionModelRefView) => {
+    // 链上有写还没被正式后读证完时，测试入口不能绕开同一个写范围发请求。
+    if (useModelSettingsStore.getState().writing.vision) return;
     const key = link.connection + '/' + link.model;
     setTests((current) => ({ ...current, [key]: { kind: 'testing' } }));
     const injected = injectedTest(link);

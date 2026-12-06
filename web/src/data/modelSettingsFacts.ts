@@ -29,6 +29,12 @@ export interface SettingsWriteAttempt {
 interface ModelSettingsFacts {
   view: ModelSettingsView | null;
   error: string | null;
+  /**
+   * 三个写范围各自是否还有没完成的写：从 `beginWrite` 占住范围起，到一份
+   * 写后正式读真正应用（或被读失败结束）为止。分节重挂后显示和放行只认
+   * 这一份在途事实，不另存组件本地忙态。
+   */
+  writing: Record<SettingsWriteScope, boolean>;
   refresh: () => Promise<ModelSettingsView | null>;
   /** 写命令返回了新的读面：直接换成这一份，并让在途的旧读面回包作废。 */
   replace: (view: ModelSettingsView) => void;
@@ -83,6 +89,17 @@ function waitFor(after: number): Promise<ModelSettingsView | null> {
 }
 
 export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => {
+  /** 把在途写范围同步成可显示的共享事实；范围清空时同步收回。 */
+  function syncWriting(): void {
+    const writing: Record<SettingsWriteScope, boolean> = {
+      compaction: false,
+      dream: false,
+      vision: false,
+    };
+    for (const write of openWrites) writing[write.scope] = true;
+    set({ writing });
+  }
+
   function settleWaiters(read: ReadRequest, view: ModelSettingsView | null): void {
     const ready = waiters.filter((waiter) => waiter.after <= read.start);
     if (!ready.length) return;
@@ -138,6 +155,7 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
   return {
     view: null,
     error: null,
+    writing: { compaction: false, dream: false, vision: false },
     refresh: () => {
       // 同一失效期内在途的读：等它（或它之后的有效读）真正应用，不拿旧
       // 视图充数。已经结束的读不再复用，调用方要的是一次新的正式读。
@@ -166,6 +184,7 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
       });
       const pending: PendingWrite = { scope, returned: false, done, resolveDone };
       openWrites.add(pending);
+      syncWriting();
       return {
         finish: () => {
           if (pending.returned) return pending.done;
@@ -176,6 +195,7 @@ export const useModelSettingsStore = create<ModelSettingsFacts>()((set, get) => 
             after: recorded,
             resolve: (view) => {
               openWrites.delete(pending);
+              syncWriting();
               pending.resolveDone(view);
             },
           });
