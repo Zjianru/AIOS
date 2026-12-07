@@ -1,7 +1,10 @@
 import { test, expect, type Page, type APIRequestContext, type Response, type TestInfo } from '@playwright/test';
 import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { fileURLToPath } from 'node:url';
+import { apiPost, createFifo, startKernelFixture, type KernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
+import { observeRootWire } from './support/root-wire';
 
 /**
  * 任务对话的两种总结：分隔按选中句的边界落位。
@@ -24,40 +27,27 @@ const menu = (page: Page) => page.locator('[data-kind="rewind-menu"]');
 const dividerOf = (page: Page, action: 'from' | 'upTo') =>
   taskPane(page).locator('[data-kind="compaction"][data-manual="' + action + '"]');
 
-async function sendKind(page: Page, text: string) {
-  await page.getByPlaceholder('和 Kind 说…').fill(text);
-  await page.getByRole('button', { name: '发送', exact: true }).click();
-}
-
-async function waitFor<T>(label: string, check: () => Promise<T | null | false>): Promise<T> {
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt < 600; attempt += 1) {
-    try {
-      const value = await check();
-      if (value) return value;
-    } catch (error) {
-      lastError = error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error('等不到：' + label + (lastError ? '（最后错误：' + String(lastError) + '）' : ''));
-}
-
-async function taskIdOf(fixture: KernelFixture): Promise<string> {
-  const root = JSON.parse(
-    await readFile(path.join(fixture.dataDir, 'kind-root.json'), 'utf8'),
-  ) as { sessionId: string };
-  const log = path.join(fixture.dataDir, 'sessions', root.sessionId + '.jsonl');
-  return waitFor('Kind 日志里派出任务', async () => {
-    const match = /已派出任务 ([0-9a-f]+)。/.exec(await readFile(log, 'utf8'));
-    return match ? match[1] : null;
-  });
+async function dispatchFromKind(page: Page, fixture: KernelFixture, text: string): Promise<string> {
+  const wire = observeRootWire(page);
+  await page.goto(urlOf(fixture));
+  const { sessionId } = await wire.waitForReady();
+  await waitForKindReady(page);
+  const cursor = wire.cursor();
+  const composer = page.getByPlaceholder('和 Kind 说…');
+  await composer.fill(text);
+  await composer.press('Enter');
+  const receipt = await wire.waitForEvent(sessionId, cursor, (event) =>
+    event.type === 'tool/result' && /已派出任务 ([0-9a-f]+)。/.test(JSON.stringify(event.data)), '派出任务回执');
+  return /已派出任务 ([0-9a-f]+)。/.exec(JSON.stringify(receipt.data))![1];
 }
 
 interface TaskHeader {
+  id: string;
   attempts: number;
   running: boolean;
   stopped: boolean;
+  reportedAt?: number | null;
+  report?: { attempt: number; state: string } | null;
 }
 
 async function taskHeader(
@@ -154,10 +144,19 @@ function messageCountOf(page: { events: SessionEvent[] }): number {
 }
 
 function pageHasSummary(page: { events: SessionEvent[] }, source: string): boolean {
-  return page.events.some(
-    (event) =>
-      event.type === 'compaction/summary' && event.data?.sourceCommandId === source,
+  return page.events.some((event) =>
+    event.type === 'compaction/summary' && event.data?.sourceCommandId === source,
   );
+}
+
+const fromAction = (page: Page) => menu(page).locator('[data-kind="rewind-action"][data-action="summarize-from"]');
+
+async function selectSummaryLine(page: Page, line: string) {
+  await doubleEsc(page);
+  const row = menu(page).locator('[data-kind="rewind-row"]').filter({ hasText: line }).first();
+  await expect(row).toHaveCount(1);
+  await row.click();
+  await expect(menu(page)).toHaveAttribute('data-phase', 'actions');
 }
 
 async function doubleEsc(page: Page): Promise<void> {
@@ -188,9 +187,34 @@ async function pointConnectionAt(
 async function useSummaryReplay(
   request: APIRequestContext,
   fixture: KernelFixture,
+  heldTurn?: { fifo: string },
 ): Promise<void> {
   if (!fixture.switchReplay) throw new Error('fixture 没有 switchReplay');
-  const endpoint = await fixture.switchReplay('t13513h-routes.json');
+  let routes = 't13513h-routes.json';
+  if (heldTurn) {
+    const preset = new URL('./fixtures/t13513h-routes.json', import.meta.url);
+    const config = JSON.parse(await readFile(preset, 'utf8')) as { routes: { file: string }[] };
+    for (const route of config.routes) route.file = fileURLToPath(new URL(route.file, preset));
+    const thin = config.routes[2];
+    const events = sessionEvents(await readFile(thin.file, 'utf8'));
+    const call = events.find((event) => event.data?.message?.content?.[0]?.id === 'call-t13513h-rm');
+    if (!call) throw new Error('回放缺少第二轮命令');
+    const args = JSON.stringify({
+      description: '等测试放行再删 sub',
+      command: 'IFS= read -r line < ' + path.basename(heldTurn.fifo) + ' && rm -rf sub',
+      timeoutMs: 30_000,
+    });
+    call.data.message.content[0].arguments = args;
+    for (const item of call.data.stream) {
+      if (item.type === 'tool-call-chunks') item.args = [args];
+      if (item.chunk?.type === 'block-end') item.chunk.block.arguments = args;
+    }
+    thin.file = path.join(fixture.dataDir, 'held-thin.jsonl');
+    await writeFile(thin.file, events.map((event) => JSON.stringify(event)).join('\n') + '\n');
+    routes = path.join(fixture.dataDir, 'held-routes.json');
+    await writeFile(routes, JSON.stringify(config));
+  }
+  const endpoint = await fixture.switchReplay(routes);
   await pointConnectionAt(request, fixture, endpoint);
 }
 
@@ -210,7 +234,10 @@ async function specifyCompaction(request: APIRequestContext, fixture: KernelFixt
     .toBe('model|deepseek|deepseek-flash|');
 }
 
-async function finishTaskWithLines(page: Page, request: APIRequestContext, fixture: KernelFixture) {
+async function finishTaskWithLines(
+  page: Page, request: APIRequestContext, fixture: KernelFixture,
+  heldTurn?: { fifo: string },
+) {
   await mkdir(path.join(fixture.dataDir, 'sub'), { recursive: true });
   await writeFile(path.join(fixture.dataDir, 'sub', 'a.txt'), 'one\n');
   await writeFile(path.join(fixture.dataDir, 'sub', 'nested.bin'), Buffer.from([0, 1, 2, 255]));
@@ -218,10 +245,38 @@ async function finishTaskWithLines(page: Page, request: APIRequestContext, fixtu
   const saved = await apiPost(request, fixture, { method: 'settings-update', bash: true });
   expect(saved.ok()).toBe(true);
 
-  await page.goto(urlOf(fixture));
-  await sendKind(page, LINE_A);
-  const taskId = await taskIdOf(fixture);
+  const taskId = await dispatchFromKind(page, fixture, LINE_A);
 
+  type TaskFrame = { type: string; event?: SessionEvent };
+  const firstUserTurn = (event: SessionEvent) =>
+    event.type === 'user/message' && event.data?.message?.source?.kind === 'user' &&
+    textOfMessage(event.data.message) === LINE_A;
+  let firstLine: SessionEvent | undefined;
+  let latestUser: SessionEvent | undefined;
+  const firstEnd = Promise.withResolvers<SessionEvent>();
+  const secondTool = Promise.withResolvers<SessionEvent>();
+  const wireEnds = new Set<number>();
+  const observeTask = (socket: import('@playwright/test').WebSocket) => {
+    if (new URL(socket.url()).searchParams.get('task') !== taskId) return;
+    socket.on('framereceived', ({ payload }) => {
+      let frame: TaskFrame;
+      try { frame = JSON.parse(String(payload)) as TaskFrame; } catch { return; }
+      if (frame.type !== 'event' || !frame.event) return;
+      const event = frame.event;
+      if (!firstLine && firstUserTurn(event)) firstLine = event;
+      if (event.type === 'user/message' && event.data?.message?.source?.kind === 'user' &&
+          textOfMessage(event.data.message) === LINE_B) latestUser = event;
+      if (event.type === 'turn/end' && typeof event.data?.turn === 'number') {
+        wireEnds.add(event.data.turn);
+        if (firstLine && event.data.turn === firstLine.data?.turn && Number(event.seq) > Number(firstLine.seq)) {
+          firstEnd.resolve(event);
+        }
+      }
+      if (latestUser && event.type === 'tool/call' && event.data?.turn === latestUser.data?.turn &&
+          (event.data.callId ?? event.data.call_id) === 'call-t13513h-rm') secondTool.resolve(event);
+    });
+  };
+  page.on('websocket', observeTask);
   await page.goto(urlOf(fixture, '#taskchat:' + taskId));
   const pane = taskPane(page);
   await expect(pane.locator('[data-kind="task-full-title"]')).toHaveText(TITLE, { timeout: 20_000 });
@@ -232,26 +287,52 @@ async function finishTaskWithLines(page: Page, request: APIRequestContext, fixtu
   await expect(
     pane.locator('[data-kind="user-bubble"]').filter({ hasText: LINE_A }),
   ).toHaveCount(1, { timeout: 20_000 });
-  // 第一轮说完、不报结果就先停住：第二句落进新的一轮，两句才各占一个气泡。
+  // 这句文字不是结束信号。等任务页收到同一轮的正式结束帧后再发第二句。
+  const afterFirstLine = AbortSignal.timeout(30_000);
   await expect(pane.getByText('先记下了。', { exact: true })).toBeVisible({ timeout: 30_000 });
+  const end = await Promise.race([firstEnd.promise, new Promise<never>((_, reject) => {
+    const expired = () => reject(new Error('任务页没有收到第一句所在轮的结束帧'));
+    if (afterFirstLine.aborted) expired();
+    else afterFirstLine.addEventListener('abort', expired, { once: true });
+  })]);
+  expect(end.data?.reason).toEqual({ kind: 'completed' });
+  if (heldTurn) await selectSummaryLine(page, LINE_A);
 
-  await input(page).fill(LINE_B);
-  await input(page).press('Enter');
+  // 只等页面按原路径收到这次正式报告；不刷新、不代页面查询后台宿主是否结束。
+  const reported = page.waitForResponse(async (response) => {
+    if (!response.ok() || response.request().method() !== 'POST' || !response.url().endsWith('/api')) return false;
+    const body = response.request().postDataJSON();
+    if (body?.method !== 'task-read' || body.taskId !== taskId) return false;
+    const { task } = (await response.json()) as TaskReadPage;
+    return task.id === taskId && !task.running && task.reportedAt != null && task.report?.attempt === task.attempts;
+  }, { timeout: 30_000 });
+  if (heldTurn) await sayToTask(request, fixture, taskId, LINE_B);
+  else {
+    await input(page).fill(LINE_B);
+    await input(page).press('Enter');
+  }
   await expect(
     pane.locator('[data-kind="user-bubble"]').filter({ hasText: LINE_B }),
   ).toHaveCount(1, { timeout: 20_000 });
-
-  await waitFor('任务结束（task-read 头部 running=false）', async () => {
-    const header = await taskHeader(request, fixture, taskId);
-    return header.running ? null : header;
-  });
-
-  // 这里只认任务自己的正式事实：task-read 头部说最新 Attempt 已结束。
-  // 不能等全局 status：那读的是 Kind 根会话的运行态；任务报回（waiting/ready）会 Steer
-  // 叫醒 Kind 去处理结果卡，和这个任务有没有结束无关，回放里那几轮也未必有脚本。
-  // 收尾的 turn/end 可能在 socket 关闭后才落盘：刷新一次，页面按日志重算在跑状态。
-  await page.reload();
-  await expect(pane.locator('[data-kind="task-full-title"]')).toHaveText(TITLE, { timeout: 20_000 });
+  if (heldTurn) {
+    const timer = AbortSignal.timeout(20_000);
+    await Promise.race([secondTool.promise, new Promise<never>((_, reject) => {
+      timer.addEventListener('abort', () => reject(new Error('第二轮没进入等待放行的命令')), { once: true });
+    })]);
+    expect((await taskHeader(request, fixture, taskId)).running).toBe(true);
+    await fromAction(page).click();
+    await expect(menu(page).locator('[data-kind="rewind-notice"]')).toHaveText('任务正在做事。先点停止，再选。');
+    await expect(dividerOf(page, 'from')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(menu(page)).toHaveCount(0);
+    await fixture.releaseFifo(heldTurn.fifo, '继续\n', 10_000);
+  }
+  const { task, events } = (await (await reported).json()) as TaskReadPage;
+  page.off('websocket', observeTask);
+  expect(latestUser?.data?.turn).toBeGreaterThan(firstLine?.data?.turn);
+  const turn = latestUser!.data.turn as number;
+  console.log('[任务报告] task=' + taskId + ' attempt=' + task.attempts + ' turn=' + turn +
+    ' wsEnd=' + wireEnds.has(turn) + ' httpEnd=' + Boolean(events?.some((event) => event.type === 'turn/end' && event.data?.turn === turn)));
   await expect(pane.locator('[data-kind="task-state"]')).toHaveText(/待你核|有结果/, {
     timeout: 30_000,
   });
@@ -260,22 +341,25 @@ async function finishTaskWithLines(page: Page, request: APIRequestContext, fixtu
   return { taskId };
 }
 
-async function applySummary(page: Page, action: 'from' | 'upTo'): Promise<void> {
+async function applySummary(page: Page, taskId: string, action: 'from' | 'upTo', targetSeq: number) {
   const target = action === 'from' ? LINE_A : LINE_B;
-  await doubleEsc(page);
-  const row = menu(page).locator('[data-kind="rewind-row"]').filter({ hasText: target }).first();
-  await expect(row).toHaveCount(1);
-  await row.click();
-  await expect(menu(page)).toHaveAttribute('data-phase', 'actions');
-  const button = menu(page).locator(
-    action === 'from'
-      ? '[data-kind="rewind-action"][data-action="summarize-from"]'
-      : '[data-kind="rewind-action"][data-action="summarize-up-to"]',
-  );
-  await button.click();
+  await selectSummaryLine(page, target);
+  const actionName = action === 'from' ? 'summarize-from' : 'summarize-up-to';
+  const applied = page.waitForResponse((response) => {
+    if (!response.url().endsWith('/api') || response.request().method() !== 'POST') return false;
+    const request = response.request().postDataJSON();
+    return request?.method === 'rewind' && request.taskId === taskId && request.action === actionName && request.fromSeq === targetSeq;
+  }, { timeout: 20_000 });
+  await menu(page).locator('[data-kind="rewind-action"][data-action="' + actionName + '"]').click();
+  // 菜单收起还不够：正式服务必须回这次写入的 checkpoint 位置。
+  const response = await applied;
+  expect(response.ok(), await response.text()).toBe(true);
+  const checkpointSeq = (await response.json()).applied?.checkpointSeq;
+  expect(checkpointSeq).toBeGreaterThan(targetSeq);
   await expect(menu(page)).toHaveCount(0, { timeout: 20_000 });
   await expect(input(page)).toHaveValue(target);
   await expect(dividerOf(page, action)).toHaveCount(1, { timeout: 20_000 });
+  return checkpointSeq as number;
 }
 
 /**
@@ -427,22 +511,15 @@ async function waitForBatchDelivered(
   }
 }
 
-async function waitSummaryEvent(
-  fixture: KernelFixture,
-  action: 'from' | 'upTo',
-  targetSeq: number,
-): Promise<SessionEvent> {
-  const file = await taskSessionPath(fixture);
-  return waitFor('会话日志里的总结标记', async () => {
-    const events = sessionEvents(await readFile(file, 'utf8'));
-    const source = action === 'from' ? 'rewind:from:' + targetSeq : 'rewind:up-to:' + targetSeq;
-    return (
-      events.find(
-        (event) =>
-          event.type === 'compaction/summary' && event.data?.sourceCommandId === source,
-      ) ?? null
-    );
-  });
+async function assertStoredSummary(
+  request: APIRequestContext, fixture: KernelFixture, taskId: string,
+  action: 'from' | 'upTo', targetSeq: number, checkpointSeq: number,
+) {
+  const readBack = await taskReadPage(request, fixture, taskId);
+  const source = 'rewind:' + (action === 'from' ? 'from' : 'up-to') + ':' + targetSeq;
+  expect(pageHasSummary(readBack, source)).toBe(true);
+  expect(readBack.events.find((event) => event.seq === checkpointSeq)?.data?.message?.source)
+    .toMatchObject({ kind: 'compact-checkpoint', sourceCommandId: source });
 }
 
 function orderOf(page: Page) {
@@ -615,21 +692,23 @@ test('任务对话从这里起总结：live 和刷新后都是选中句、分隔
   test.setTimeout(180_000);
   const fixture = await startKernelFixture({ t132Rewind: true });
   try {
-    await useSummaryReplay(request, fixture);
-    const { taskId } = await finishTaskWithLines(page, request, fixture);
+    const heldTurn = { fifo: path.join(fixture.dataDir, '.summary-hold') };
+    await createFifo(heldTurn.fifo);
+    await useSummaryReplay(request, fixture, heldTurn);
+    const { taskId } = await finishTaskWithLines(page, request, fixture, heldTurn);
     const before = await taskHeader(request, fixture, taskId);
     const file = await taskSessionPath(fixture);
     const seq = userLineSeq(sessionEvents(await readFile(file, 'utf8')), LINE_A);
 
     await specifyCompaction(request, fixture);
-    await applySummary(page, 'from');
+    const checkpoint = await applySummary(page, taskId, 'from', seq);
 
     await scrollBackToLines(page, 'from');
     assertDividerBetween(await orderOf(page), 'from');
     await expect(dividerOf(page, 'from')).toContainText('你选的那句到这里');
     await shot(page, testInfo, 'from-live');
 
-    await waitSummaryEvent(fixture, 'from', seq);
+    await assertStoredSummary(request, fixture, taskId, 'from', seq, checkpoint);
     assertDividerBetween(await afterReload(page, fixture, 'from'), 'from');
 
     const after = await taskHeader(request, fixture, taskId);
@@ -652,14 +731,14 @@ test('任务对话总结到这里为止：live 和刷新后都是选中句之前
     const seq = userLineSeq(sessionEvents(await readFile(file, 'utf8')), LINE_B);
 
     await specifyCompaction(request, fixture);
-    await applySummary(page, 'upTo');
+    const checkpoint = await applySummary(page, taskId, 'upTo', seq);
 
     await scrollBackToLines(page, 'upTo');
     assertDividerBetween(await orderOf(page), 'upTo');
     await expect(dividerOf(page, 'upTo')).toContainText('你选的那句之前');
     await shot(page, testInfo, 'upTo-live');
 
-    await waitSummaryEvent(fixture, 'upTo', seq);
+    await assertStoredSummary(request, fixture, taskId, 'upTo', seq, checkpoint);
     assertDividerBetween(await afterReload(page, fixture, 'upTo'), 'upTo');
 
     const after = await taskHeader(request, fixture, taskId);
@@ -684,9 +763,9 @@ test('任务对话真实翻页：首屏缺目标，beforeSeq 取回更早页后�
     // 先在同一页写总结（原同页强断言已覆盖）；随后按正式 task-say 续话，
     // 把总结标记和目标两句一起推到更早的页，首屏只剩较新的续话。
     await specifyCompaction(request, fixture);
-    await applySummary(page, 'from');
+    const checkpoint = await applySummary(page, taskId, 'from', seq);
     await expect(dividerOf(page, 'from')).toContainText('你选的那句到这里');
-    await waitSummaryEvent(fixture, 'from', seq);
+    await assertStoredSummary(request, fixture, taskId, 'from', seq, checkpoint);
 
     const firstBatch = Array.from({ length: 30 }, (_, index) => extraLine(index + 1));
     const secondBatch = Array.from({ length: 30 }, (_, index) => extraLine(index + 31));

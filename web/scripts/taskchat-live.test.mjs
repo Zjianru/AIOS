@@ -1,7 +1,7 @@
 // 任务对话的 live 合并与收尾守卫（spec 用户故事 4；F1 的 waiting 后新 turn 用例）。
 // 期望值是手写的日志事实（seq 单调、报告时间与轮开始时间的先后），不来自页面输出。
 import assert from 'node:assert/strict';
-import { mergeLiveEvent, withReportedCompletion } from '../src/pages/taskchat/taskLive.ts';
+import { mergeLiveEvent, taskTurnState, withReportedCompletion } from '../src/pages/taskchat/taskLive.ts';
 
 function event(seq, type = 'assistant/message') {
   return { seq, time: seq * 1000, type, data: {} };
@@ -50,27 +50,31 @@ function view(overrides = {}) {
   };
 }
 
-// 终态报告后会话立刻收掉，日志没有 turn/end：报告时间在这一轮开始之后，收尾这一轮。
-const headless = withReportedCompletion([view()], 1_005_000);
-assert.equal(headless[0].status, 'completed');
-assert.equal(headless[0].durationMs, 5_000);
+function turnEvent(seq, type, turn, time) {
+  return { seq, type, time, data: { turn } };
+}
 
-// waiting 报告之后 task_status 起的新一轮：报告早于本轮开始，不能标完成。
-const newTurnAfterWaiting = withReportedCompletion([view({ startedAt: 2_010 })], 2_000_000);
-assert.equal(newTurnAfterWaiting[0].status, 'inProgress');
-assert.equal(newTurnAfterWaiting[0].durationMs, null);
+const first = turnEvent(1, 'turn/start', 1, 1_000_100);
+const report = { running: false, attempts: 1, report: { state: 'ready', attempt: 1 }, reportedAt: 1_000_200 };
+const sameAttempt = taskTurnState([first], report);
+assert.deepEqual(sameAttempt, { runningTurn: null, reported: { turn: 1, durationMs: 100 } });
+const views = withReportedCompletion([view(), view({ id: 'divider', status: 'completed' })], sameAttempt.reported);
+assert.equal(views[0].status, 'completed');
+assert.equal(views[0].durationMs, 100);
 
-// 还没报告：页面照日志显示。
-assert.equal(withReportedCompletion([view()], null)[0].status, 'inProgress');
-assert.equal(withReportedCompletion([view()], undefined)[0].status, 'inProgress');
+// 结束帧可来自 WS 或合到同一数组的正式末页，不等报告。
+const end = turnEvent(2, 'turn/end', 1, 1_000_300);
+assert.deepEqual(taskTurnState(mergeLiveEvent([first], end), null), { runningTurn: null, reported: null });
+assert.equal(taskTurnState([first], null).runningTurn, 1);
+assert.equal(taskTurnState([first], { ...report, running: true }).runningTurn, 1);
+assert.equal(taskTurnState([first], { ...report, attempts: 2 }).runningTurn, 1);
+assert.equal(taskTurnState([first], { ...report, reportedAt: first.time }).runningTurn, 1);
 
-// 已有 turn/end 的一轮不用报告来收尾。
-assert.equal(
-  withReportedCompletion([view({ status: 'completed', durationMs: 42 })], 1_500_000)[0].durationMs,
-  42,
-);
-
-// 没有轮开始时间就无从判断，宁可不收尾。
-assert.equal(withReportedCompletion([view({ startedAt: null })], 1_500_000)[0].status, 'inProgress');
+// 同一秒内的新轮也不能被上一份报告或迟到的旧轮终帧结束。
+const next = turnEvent(2, 'turn/start', 2, 1_000_250);
+const late = turnEvent(3, 'turn/end', 1, 1_000_500);
+assert.deepEqual(taskTurnState([first, next, late], report), { runningTurn: 2, reported: null });
+assert.equal(withReportedCompletion([view({ id: 'turn-2' })], null)[0].status, 'inProgress');
+assert.equal(taskTurnState([], report).reported, null);
 
 console.log('taskchat live checks passed');

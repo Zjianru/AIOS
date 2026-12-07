@@ -473,6 +473,11 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
       todo: [{ content: '做一半', status: 'in_progress' }], events: [],
     };
     let monthCalls = 0;
+    const firstMonth = Promise.withResolvers<void>();
+    const releaseFirstMonth = Promise.withResolvers<void>();
+    const releaseLaterMonths = Promise.withResolvers<void>();
+    const nextToday = Promise.withResolvers<void>();
+    let changed = false;
     await page.route('**/api', async (route) => {
       let body: { method?: string; range?: string } = {};
       try {
@@ -482,10 +487,14 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
       }
       if (body.method === 'monitor-snapshot') {
         if (body.range === 'month') {
-          monthCalls += 1;
+          const first = ++monthCalls === 1;
+          if (first) firstMonth.resolve();
+          await (first ? releaseFirstMonth.promise : releaseLaterMonths.promise);
           await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(monthSnapshot) });
         } else {
+          const afterChange = changed;
           await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snapshot) });
+          if (afterChange) nextToday.resolve();
         }
         return;
       }
@@ -497,6 +506,17 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     });
     await page.goto(urlOf(fixture, '#monitor'));
     await expect(page.locator('[data-page="monitor"]')).toBeVisible({ timeout: 30_000 });
+    await firstMonth.promise;
+    changed = true;
+    const renamed = await apiPost(request, fixture, { method: 'project_create', name: '触发监控更新', goal: '检查未返回的历史柱' });
+    expect(renamed.ok()).toBe(true);
+    await nextToday.promise;
+    releaseFirstMonth.resolve();
+    try {
+      await expect(page.locator('[data-kind="cost-day"]')).toHaveCount(8, { timeout: 3_000 });
+    } finally {
+      releaseLaterMonths.resolve();
+    }
 
     // 顶上五张卡；花费卡副标写 Kind 对话自己的数，不当全站合计。
     const kpis = page.locator('[data-kind="kpis"] [data-kind="kpi"]');
@@ -515,14 +535,17 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     await expect(page.locator('[data-kind="monitor-project-tag"]').filter({ hasText: '项目甲' })).toBeVisible();
     await expect(page.locator('[data-tab-key="live"]')).toContainText('1');
 
-    // 今天也画整月：month 请求发生、柱数是 month 的 8 根；只有今天上色，其余置灰。
-    await expect.poll(() => monthCalls).toBeGreaterThan(0);
+    // 今天也画整月：历史柱取月读，但两份回包金额不一致时，今天柱仍跟当天快照。
     await expect(page.locator('[data-kind="cost-day"]')).toHaveCount(8);
+    expect(monthCalls).toBeGreaterThan(0);
     const todayBar = page.locator('[data-kind="cost-day"][data-day="' + today + '"]');
     await expect(todayBar).toHaveCount(1);
-    await expect(todayBar.locator('[data-kind="cost-bar-group"]').first()).not.toHaveAttribute('style', /line-2/);
+    const todayProject = todayBar.locator('[data-project-id="' + projectA + '"]');
+    await expect(todayProject).toHaveAttribute('title', '项目甲 $1.50');
+    await expect(todayProject).not.toHaveAttribute('style', /line-2/);
     const dimBars = page.locator('[data-kind="cost-day"]:not([data-day="' + today + '"]) [data-kind="cost-bar-group"]');
     await expect(dimBars).toHaveCount(7);
+    await expect(dimBars.first()).toHaveAttribute('title', '项目甲 $0.500');
     await expect(dimBars.first()).toHaveAttribute('style', /line-2/);
 
     // 两环：钱按项目/Kind；时间五段，缺的段照实写。

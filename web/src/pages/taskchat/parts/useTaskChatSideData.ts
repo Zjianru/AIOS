@@ -7,12 +7,13 @@ import { loadExecSettings } from '@/data/service';
 import { useSettingsChanged } from '@/data/settingsEvents';
 import { turnLabels } from '@/pages/kind/kindStore';
 import { deriveTurnViews } from '@/pages/kind/turnViews';
-import { withReportedCompletion } from '../taskLive';
+import { taskTurnState, withReportedCompletion } from '../taskLive';
 import { ASSIGNMENT_PREFIX, TASK_SAY_PREFIX, rpcIdOf, visibleTaskEvents } from './helpers';
 
 export function useTaskChatSideData(options: {
   events: ServiceEvent[];
   task: TaskReadHeader | null;
+  reportHeader: TaskReadHeader | null | undefined;
   taskId: string | null;
   saying: boolean;
   queued: {
@@ -27,7 +28,8 @@ export function useTaskChatSideData(options: {
   stopTurn: () => void;
 }): {
   paused: boolean;
-  turnRunning: boolean;
+  runningTurn: number | null;
+  reportClosedTurn: boolean;
   views: ReturnType<typeof deriveTurnViews>;
   upstreamResults: { task_id: string; title: string; requirement_version: number; summary: string }[];
   queuedVisible: {
@@ -39,16 +41,19 @@ export function useTaskChatSideData(options: {
     objectRefs: { kind: string; id: string; title: string; version?: number | null; taskId?: string | null }[];
   }[];
 } {
-  const { events, task, taskId, saying, queued, stopTurn } = options;
+  const { events, task, reportHeader, taskId, saying, queued, stopTurn } = options;
   const [paused, setPaused] = useState(false);
 
+  const report = reportHeader && reportHeader.id === taskId && reportHeader.attempts === task?.attempts
+    ? reportHeader
+    : null;
+  const turn = useMemo(() => taskTurnState(events, report), [events, report]);
   const views = useMemo(
-    () =>
-      withReportedCompletion(
-        deriveTurnViews(visibleTaskEvents(events), turnLabels(), { hideProgramMessages: false }),
-        task?.reportedAt,
-      ),
-    [events, task],
+    () => withReportedCompletion(
+      deriveTurnViews(visibleTaskEvents(events), turnLabels(), { hideProgramMessages: false }),
+      turn.reported,
+    ),
+    [events, turn.reported],
   );
 
   const upstreamResults = useMemo(() => {
@@ -100,19 +105,10 @@ export function useTaskChatSideData(options: {
   }, [events, queued]);
 
   // 只有一轮真的在流式输出时 Esc 才当「停下这一轮」；轮与轮之间留给双 Esc 开回退菜单。
-  const turnRunning = useMemo(() => {
-    let running: number | null = null;
-    for (const event of events) {
-      const turn = typeof event.data?.turn === 'number' ? Number(event.data.turn) : null;
-      if (turn === null) continue;
-      if (event.type === 'turn/start') running = turn;
-      if (event.type === 'turn/end' && running === turn) running = null;
-    }
-    return running !== null;
-  }, [events]);
+  const turnRunning = turn.runningTurn !== null;
 
   useEffect(() => {
-    if (!task?.running || !turnRunning) return;
+    if (!turnRunning) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
       if (document.querySelector('[role="dialog"],[role="menu"]')) return;
@@ -123,7 +119,7 @@ export function useTaskChatSideData(options: {
     return () => window.removeEventListener('keydown', onKey);
  // stopTurn 只用 taskId，跟着 running/turnRunning 重新挂。
  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [task?.running, turnRunning, taskId]);
+  }, [turnRunning, taskId]);
 
-  return { paused, turnRunning, views, upstreamResults, queuedVisible };
+  return { paused, runningTurn: turn.runningTurn, reportClosedTurn: turn.reported !== null, views, upstreamResults, queuedVisible };
 }

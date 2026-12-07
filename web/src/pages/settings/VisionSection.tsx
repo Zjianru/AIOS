@@ -18,7 +18,7 @@ import type {
 } from '@/data/keyring';
 import { useModelSettingsStore } from '@/data/modelSettingsFacts';
 import {
-  visionDefaultEffort, visionLevels, visionMaxTokensValue, visionSourceLabel, visionThinks,
+  visionEffortChoice, visionLevels, visionMaxTokensValue, visionSourceLabel, visionThinks,
 } from './visionFacts';
 import type { PackageStatusView } from '@/data/generated/PackageStatusView';
 import type { ScreenPermissionResponse } from '@/data/generated/ScreenPermissionResponse';
@@ -173,8 +173,9 @@ function ChainRow({
   const line = testLine(test);
   const levels = visionLevels(resolved?.resolution);
   const thinks = visionThinks(resolved?.resolution);
-  const fallbackEffort = visionDefaultEffort(levels);
-  const effort = link.effort && levels.includes(link.effort) ? link.effort : fallbackEffort;
+  // 当前配置档只读显示读面的值；下拉只表示「改成哪一档」，两件事不互相顶替。
+  const currentEffort = link.effort ?? null;
+  const effortChoice = visionEffortChoice(link, levels);
   const maxTokens = visionMaxTokensValue(link);
   const sourceTag = (source?: string | null) => (
     <span
@@ -209,21 +210,28 @@ function ChainRow({
           ) : (
             <>
               {thinks ? (
-                <label className="flex items-center gap-1">
-                  档
+                <>
+                  <span className="flex items-center gap-1">
+                    档
+                    <span data-kind="vision-current-effort">当前 {currentEffort ?? '—'}</span>
+                    {sourceTag(link.effortSource)}
+                  </span>
                   <select
                     className={cn(inputClass, 'w-auto px-1 py-0.5 text-1')}
-                    value={effort ?? ''}
+                    value={effortChoice}
                     disabled={saving}
+                    aria-label="改成哪一档"
                     onChange={(event) => onOptions({ effort: event.target.value })}
                     data-kind="vision-effort"
                   >
+                    {effortChoice === '' ? (
+                      <option value="" disabled>改成…</option>
+                    ) : null}
                     {levels.map((level) => (
                       <option key={level} value={level}>{level}</option>
                     ))}
                   </select>
-                  {sourceTag(link.effortSource)}
-                </label>
+                </>
               ) : (
                 <span data-kind="vision-no-effort">不思考，不带档</span>
               )}

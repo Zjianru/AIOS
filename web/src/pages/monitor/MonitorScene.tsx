@@ -27,7 +27,7 @@ export function MonitorScene() {
   const route = useRouteStore((state) => state.route);
   const { taskId } = targetOf(route);
   useMonitorLive();
-  const loadSnapshot = useMonitorStore((state) => state.loadSnapshot);
+  const setSnapshotView = useMonitorStore((state) => state.setSnapshotView);
   const snapshot = useMonitorStore((state) => state.snapshot);
   const projects = useProjectStore((state) => state.projects);
   const refreshProjects = useProjectStore((state) => state.refresh);
@@ -35,10 +35,10 @@ export function MonitorScene() {
   const projectFilter = route.query.get('p');
   const runningCount = snapshot?.running.running ?? 0;
 
+  const view = taskId ? 'diagnose' : tab;
   useEffect(() => {
-    if (!snapshot) void loadSnapshot();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    setSnapshotView(view);
+  }, [setSnapshotView, view]);
 
   useEffect(() => {
     if (projects === null) void refreshProjects();

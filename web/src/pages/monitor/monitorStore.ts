@@ -12,12 +12,13 @@ import {
 } from '@/data/service';
 import { createRefreshQueue } from './refreshQueue';
 import type {
+  MonitorDay,
   MonitorRange,
   MonitorSnapshotResponse,
   MonitorTaskResponse,
 } from '@/data/service';
 
-export type MonitorTab = 'cost' | 'live';
+type SnapshotView = 'cost' | 'live' | 'diagnose';
 
 /** 诊断快照按 taskId+attemptId 分开存：看旧 Attempt 时新事件不能把它盖掉。 */
 export function detailKeyOf(
@@ -38,6 +39,11 @@ function timezone(): string {
 interface MonitorState {
   range: MonitorRange;
   snapshot: MonitorSnapshotResponse | null;
+  /** 消耗「今天」的历史柱，不存今天那一行；今天和 KPI 同读 snapshot。 */
+  monthHistory: { forDay: string; days: MonitorDay[] } | null;
+  /** 在跑页的今日合计；主快照范围不是今天时才另取。 */
+  liveTodayDays: MonitorDay[] | null;
+  snapshotView: SnapshotView | null;
   snapshotError: string | null;
   loading: boolean;
   details: Record<string, MonitorTaskResponse>;
@@ -45,7 +51,8 @@ interface MonitorState {
   /** 代次：慢回来的旧快照/旧诊断对不上就丢，不盖新值。 */
   snapshotGeneration: number;
   detailGenerations: Record<string, number>;
-  loadSnapshot: (range?: MonitorRange) => Promise<void>;
+  loadSnapshot: () => Promise<void>;
+  setSnapshotView: (view: SnapshotView) => void;
   loadTask: (taskId: string, attemptId?: number) => Promise<void>;
   /** 事件驱动的合并刷新：快照 + 该任务诊断。 */
   refreshTask: (taskId: string, attemptId?: number) => Promise<void>;
@@ -54,9 +61,52 @@ interface MonitorState {
   setRange: (range: MonitorRange) => void;
 }
 
+type SupplementaryRange = 'today' | 'month';
+interface SupplementaryRead {
+  scope: string;
+  range: SupplementaryRange;
+  inFlight: boolean;
+  pending: boolean;
+}
+
+// One active monitor view. Snapshot requests for that view may arrive faster than the
+// supplementary read: keep one in flight and remember just the trailing refresh.
+let supplementary: SupplementaryRead | null = null;
+
+async function refreshSupplementary(
+  read: SupplementaryRead,
+  zone: string,
+  get: () => MonitorState,
+  set: (patch: Partial<MonitorState>) => void,
+): Promise<void> {
+  if (read.inFlight) {
+    read.pending = true;
+    return;
+  }
+  read.inFlight = true;
+  do {
+    read.pending = false;
+    const result = await monitorSnapshot(read.range, zone).catch(() => null);
+    if (supplementary !== read) return;
+    if (read.range === 'month') {
+      const today = get().snapshot?.days[0]?.day;
+      if (today && result?.days.some((day) => day.day === today)) {
+        // The active daily snapshot owns today's bar, even if this month's read is older.
+        set({ monthHistory: { forDay: today, days: result.days.filter((day) => day.day < today) } });
+      }
+    } else {
+      set({ liveTodayDays: result?.days ?? [] });
+    }
+  } while (read.pending);
+  read.inFlight = false;
+}
+
 export const useMonitorStore = create<MonitorState>()((set, get) => ({
   range: 'today',
   snapshot: null,
+  monthHistory: null,
+  liveTodayDays: null,
+  snapshotView: null,
   snapshotError: null,
   loading: false,
   details: {},
@@ -65,15 +115,31 @@ export const useMonitorStore = create<MonitorState>()((set, get) => ({
   detailGenerations: {},
   setRange: (range) => {
     set({ range });
-    void get().loadSnapshot(range);
+    void get().loadSnapshot();
   },
-  loadSnapshot: async (range) => {
-    const wanted = range ?? get().range;
-    const generation = get().snapshotGeneration + 1;
+  setSnapshotView: (view) => {
+    if (get().snapshotView === view && get().snapshot) return;
+    set({ snapshotView: view });
+    void get().loadSnapshot();
+  },
+  loadSnapshot: async () => {
+    const { range, snapshotView, snapshotGeneration } = get();
+    const generation = snapshotGeneration + 1;
+    const zone = timezone();
+    const extra = snapshotView === 'cost' && range === 'today' ? 'month'
+      : snapshotView === 'live' && range !== 'today' ? 'today' : null;
+    const scope = [snapshotView, range, zone].join('|');
+    if (!extra) {
+      supplementary = null;
+    } else if (supplementary?.scope !== scope) {
+      supplementary = { scope, range: extra, inFlight: false, pending: false };
+    }
+    const extraRead = supplementary;
+    const isCurrent = () => get().snapshotGeneration === generation;
     set({ loading: true, snapshotError: null, snapshotGeneration: generation });
     try {
-      const snapshot = await monitorSnapshot(wanted, timezone());
-      if (get().snapshotGeneration !== generation) return;
+      const snapshot = await monitorSnapshot(range, zone);
+      if (!isCurrent()) return;
       set((state) => {
         const alive = new Set(snapshot.tasks.map((task) => task.taskId));
         const details: Record<string, MonitorTaskResponse> = {};
@@ -88,12 +154,21 @@ export const useMonitorStore = create<MonitorState>()((set, get) => ({
         for (const [key, value] of Object.entries(state.detailErrors)) {
           if (alive.has(key.split('@')[0] ?? '')) detailErrors[key] = value;
         }
-        return { snapshot, loading: false, details, detailGenerations, detailErrors };
+        const today = range === 'today' ? snapshot.days[0]?.day : undefined;
+        return {
+          snapshot, loading: false, details, detailGenerations, detailErrors,
+          monthHistory: extra === 'month' && state.monthHistory?.forDay === today ? state.monthHistory : null,
+          liveTodayDays: extra === 'today' ? state.liveTodayDays : null,
+        };
       });
     } catch (error) {
-      if (get().snapshotGeneration !== generation) return;
-      set({ snapshotError: error instanceof Error ? error.message : String(error), loading: false });
+      if (isCurrent()) {
+        set({ snapshotError: error instanceof Error ? error.message : String(error), loading: false });
+      }
+      return;
     }
+
+    if (extraRead && supplementary === extraRead) void refreshSupplementary(extraRead, zone, get, set);
   },
   loadTask: async (taskId, attemptId) => {
     // 不传 attempt 时按快照里的当前 Attempt 定位，保证 LiveCard 与事件刷新读写同一份。

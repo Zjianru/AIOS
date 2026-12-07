@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { startKernelFixture } from './service-fixture';
 import { waitForKindReady } from './support/kind-ready';
+import { observeRootWire } from './support/root-wire';
 
 const urlOf = (fixture: { baseUrl: string; token: string }) =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind';
@@ -123,27 +124,49 @@ test('草稿：刷新后还在', async ({ page }) => {
 test('阅读位置：滚到中间切回同一位置', async ({ page }) => {
   const fixture = await startKernelFixture();
   try {
+    const wire = observeRootWire(page);
     await page.goto(urlOf(fixture));
+    const { sessionId } = await wire.waitForReady();
     await waitForKindReady(page);
-    // 发几条消息把列表撑长。8 条保证滚得动：4 条时内容高度只比视口多几十像素，
-    // 「40% 位置」会等于 0（T015.6 全量 e2e 第 1 次红的就是这个几何边界）。
+    // 上一句同文案的回答不能替这一轮报完成；点击发送也不能误点刚换上的停止。
+    const turns = new Set<unknown>();
+    const send = page.locator('[data-kind="send"]');
+    const stop = page.locator('[data-kind="stop"]');
+    await expect(send).toBeVisible();
     for (let index = 0; index < 8; index += 1) {
-      await page.getByPlaceholder('和 Kind 说…').fill('消息 ' + String(index));
-      await page.getByRole('button', { name: '发送', exact: true }).click();
+      const text = '消息 ' + String(index);
+      const cursor = wire.cursor();
+      await input(page).fill(text);
+      await input(page).press('Enter');
+      const user = await wire.waitForEvent(sessionId, cursor, (event) => {
+        const message = event.data?.message as { source?: { kind?: string }; content?: { type: string; text?: string }[] } | undefined;
+        return event.type === 'user/message' && message?.source?.kind === 'user' &&
+          message.content?.some((block) => block.type === 'text' && block.text === text) === true;
+      }, text, 30_000);
+      const turn = user.data?.turn;
+      expect(Number(turn)).toBeGreaterThan(0);
+      const end = await wire.waitForEvent(sessionId, cursor, (event) =>
+        event.type === 'turn/end' && event.seq > user.seq && event.data?.turn === turn, text + ' 完成', 30_000);
+      expect(end.data?.reason).toEqual({ kind: 'completed' });
+      turns.add(turn);
+      await expect(stop).toHaveCount(0);
+      await expect(send).toBeVisible();
       await expect(page.getByText('（T007 e2e 假回放）').last()).toBeVisible({ timeout: 30_000 });
     }
+    expect(turns.size).toBe(8);
     const scroller = page.locator('[data-virtuoso-scroller]').first();
-    // 先等列表真的可滚：8 条消息落盘后 Virtuoso 可能还没量完高度，
-    // 这时 scrollHeight 约等于视口，40% 位置会算成 0。
     await expect
       .poll(async () => scroller.evaluate((element) => element.scrollHeight - element.clientHeight), {
         timeout: 8_000,
       })
-      .toBeGreaterThan(0);
-    await scroller.evaluate((element) => {
-      element.scrollTop = Math.max(0, element.scrollHeight * 0.4);
+      .toBeGreaterThan(20);
+    const position = await scroller.evaluate((element) => {
+      const max = element.scrollHeight - element.clientHeight;
+      element.scrollTop = max * 0.4;
+      return { top: element.scrollTop, fromBottom: max - element.scrollTop };
     });
-    expect(await scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    expect(position.top).toBeGreaterThan(0);
+    expect(position.fromBottom).toBeGreaterThan(8);
 
     // 等页面承认已经离开底部（「回到最新」出现），再等顶行锚点、行高和滚动量在连续两帧内
     // 不变：Virtuoso 量高/换 range 时会改写 scrollTop，稳定下来后才切页面。

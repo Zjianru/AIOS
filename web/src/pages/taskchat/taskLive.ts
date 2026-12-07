@@ -7,6 +7,7 @@
  */
 
 import type { ServiceEvent } from '@/data/service';
+import type { TaskReadHeader } from '@/data/generated/TaskReadHeader';
 import type { TurnViewData } from '@/pages/kind/turnViews';
 
 /** 页面已显示的事件按 seq 有序；重复或倒退的事件丢掉（补齐 + live 的边界）。 */
@@ -16,20 +17,43 @@ export function mergeLiveEvent(events: ServiceEvent[], event: ServiceEvent): Ser
   return [...events, event];
 }
 
-/** 用头部的最近报告时间收尾最后一轮；报告必须不早于这一轮开始。 */
-export function withReportedCompletion(
-  views: TurnViewData[],
-  reportedAt: number | null | undefined,
-): TurnViewData[] {
-  if (reportedAt === null || reportedAt === undefined || views.length === 0) return views;
-  const last = views.length - 1;
-  if (views[last].status !== 'inProgress') return views;
-  const startedAt = views[last].startedAt;
-  if (startedAt === null) return views;
-  // waiting 报告之后 task_status 会起新一轮：报告早于本轮开始时不能拿它收尾。
-  if (reportedAt < startedAt * 1000) return views;
-  const durationMs = Math.max(0, reportedAt - startedAt * 1000);
-  return views.map((view, index) =>
-    index === last ? { ...view, status: 'completed' as const, durationMs } : view,
-  );
+type ReportFacts = Pick<TaskReadHeader, 'attempts' | 'running' | 'reportedAt' | 'report'>;
+interface ReportedTurn {
+  turn: number;
+  durationMs: number;
+}
+
+/** 日志里的同轮终帧，或已结束 Attempt 的正式报告，共用一个收尾判定。 */
+export function taskTurnState(events: readonly ServiceEvent[], task: ReportFacts | null): {
+  runningTurn: number | null;
+  reported: ReportedTurn | null;
+} {
+  let running: { turn: number; startedAt: number } | null = null;
+  for (const event of events) {
+    const turn = event.data?.turn;
+    if (typeof turn !== 'number') continue;
+    if (event.type === 'turn/start') running = { turn, startedAt: event.time };
+    if (event.type === 'turn/end' && running?.turn === turn) running = null;
+  }
+  if (running === null) return { runningTurn: null, reported: null };
+  const reportedAt = task?.reportedAt;
+  // 用原始毫秒（不是展示层取整的秒）比较。旧报告、同毫秒无法排序的报告、
+  // 仍在跑的 Attempt，都不能清掉刚开始的轮。
+  if (task?.running !== false || task.report?.attempt !== task.attempts ||
+      reportedAt == null || reportedAt <= running.startedAt) {
+    return { runningTurn: running.turn, reported: null };
+  }
+  return {
+    runningTurn: null,
+    reported: { turn: running.turn, durationMs: reportedAt - running.startedAt },
+  };
+}
+
+/** 报告补齐的是它所属的轮，不是列表尾部可能插入的分隔符。 */
+export function withReportedCompletion(views: TurnViewData[], reported: ReportedTurn | null): TurnViewData[] {
+  if (!reported) return views;
+  const id = 'turn-' + String(reported.turn);
+  return views.map((view) => view.id === id && view.status === 'inProgress'
+    ? { ...view, status: 'completed', durationMs: reported.durationMs }
+    : view);
 }
