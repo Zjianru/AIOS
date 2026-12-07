@@ -127,9 +127,40 @@ async function textBlockOf(locator: Locator, text: string) {
   }, text);
 }
 
+/** 视口变化后等行内布局落地：行和全部后代的 box 连续两帧不变，且窗口已经是目标宽度。 */
+async function waitForStableVisionRow(page: Page, width: number): Promise<void> {
+  await page.evaluate(async (expected) => {
+    const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    const boxes = () => {
+      if (window.innerWidth !== expected) return null;
+      const row = document.querySelector('[data-settings="vision"] [data-kind="vision-model"]');
+      if (!row) return null;
+      return [row, ...row.querySelectorAll('*')].map((element) => {
+        const rect = element.getBoundingClientRect();
+        return [rect.x, rect.y, rect.width, rect.height];
+      });
+    };
+    await document.fonts.ready;
+    await nextFrame();
+    let previous: string | null = null;
+    for (let frame = 0; frame < 120; frame += 1) {
+      await nextFrame();
+      const current = boxes();
+      if (current === null) {
+        previous = null;
+        continue;
+      }
+      const key = JSON.stringify(current);
+      if (key === previous) return;
+      previous = key;
+    }
+    throw new Error('看图行布局没有稳定到 ' + expected + 'px 宽');
+  }, width);
+}
+
 async function checkWidth(page: Page, row: Locator, width: number): Promise<void> {
   await page.setViewportSize({ width, height: 1600 });
-  await page.waitForTimeout(250);
+  await waitForStableVisionRow(page, width);
 
   const connection = row.getByText('DeepSeek · 先用', { exact: true });
   const testButton = row.getByRole('button', { name: '测试看图', exact: true });
