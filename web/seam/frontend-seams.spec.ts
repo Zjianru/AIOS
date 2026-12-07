@@ -584,6 +584,112 @@ test('接缝 监控/记忆 §5：做梦 KPI/柱/环/排行/卡/今天合计只�
   }
 });
 
+/** 日柱几何：日容器、父容器、组间 gap、每组实际高度。 */
+interface DailyGeometry {
+  dayHeight: number;
+  stackHeight: number;
+  gap: number;
+  bars: { key: string | null; height: number }[];
+}
+
+async function dailyGeometry(page: Page, day: string): Promise<DailyGeometry> {
+  return page.evaluate((target) => {
+    const dayElement = [...document.querySelectorAll('[data-kind="cost-day"]')].find(
+      (element) => element.getAttribute('data-day') === target,
+    );
+    if (!dayElement) throw new Error('日柱不存在：' + target);
+    const stack = dayElement.firstElementChild as HTMLElement | null;
+    if (!stack) throw new Error('日柱父容器不存在：' + target);
+    const style = getComputedStyle(stack);
+    return {
+      dayHeight: dayElement.getBoundingClientRect().height,
+      stackHeight: stack.getBoundingClientRect().height,
+      gap: Number.parseFloat(style.rowGap || style.gap || '0') || 0,
+      bars: [...stack.children]
+        .filter((element) => element.getAttribute('data-kind') === 'cost-bar-group')
+        .map((element) => ({
+          key: element.getAttribute('data-project-id'),
+          height: element.getBoundingClientRect().height,
+        })),
+    };
+  }, day);
+}
+
+test('接缝 监控 §5：改写回包的组金额/总量、2px gap、无价 + 和筛选单组', async ({ page }) => {
+  test.setTimeout(180_000);
+  const kernel = await startKernelFixture();
+  let seam: Awaited<ReturnType<typeof startSeam>> | null = null;
+  try {
+    const today = new Date().toLocaleDateString('sv-SE');
+    const now = Date.now();
+    // 读面替身只改 monitor-snapshot；页面必须按组金额/当日总量消费，不自己重算。
+    const snapshot = {
+      range: 'today', timezone: 'Asia/Shanghai', generatedAt: now,
+      days: [{
+        day: today, costUsd: 0.15, unpriced: 1, inputTokens: 100, outputTokens: 10,
+        requests: 3, toolCalls: 1, commandCalls: 0,
+        groups: [
+          { projectId: null, label: '个人', isDream: false, costUsd: 0.05, unpriced: 1 },
+          { projectId: null, label: 'Kind 对话', isDream: false, costUsd: 0.0999, unpriced: 1 },
+          // 一分钱的组也按真实比例画：不能靠 2px 最小高把它撑出父高。
+          { projectId: null, label: '做梦', isDream: true, usageKind: 'dream', costUsd: 0.0001, unpriced: 1 },
+          { projectId: null, label: '没价的事', isDream: false, costUsd: null, unpriced: 1 },
+        ],
+      }],
+      tasks: [], projects: [],
+      models: [], tools: [], commands: [],
+      rings: { costUsd: 0.15, unpriced: true, busyMs: 0, requestMs: 0, toolMs: 0, commandMs: 0, tokens: 110 },
+      personalRings: { costUsd: 0.05, unpriced: true, busyMs: 0, requestMs: 0, toolMs: 0, commandMs: 0, tokens: 0 },
+      projectRings: [],
+      anomalies: [], running: { seats: 0, running: 0, queue: 0, anomalous: 0, tasks: [] }, queue: [],
+    };
+    seam = await startSeam(kernel, {
+      'monitor-snapshot': (json) => {
+        Object.assign(json, snapshot);
+      },
+    });
+
+    await page.goto(urlOf(seam.fixture, '#monitor?tab=cost'));
+    await expect(page.locator('[data-tab="cost"]')).toBeVisible({ timeout: 30_000 });
+    const spendKpi = page.locator('[data-kind="kpis"] [data-kind="kpi"]').filter({ hasText: '花费' });
+    await expect(spendKpi, '当日总量照读面').toContainText('$0.150+');
+    await expect(page.locator('[data-kind="cost-daily"]'), '轴上限照组总量').toContainText('$0.500');
+
+    const dayBar = page.locator('[data-kind="cost-day"][data-day="' + today + '"]');
+    await expect(dayBar.locator('[data-kind="cost-bar-group"]')).toHaveCount(3, { timeout: 10_000 });
+    // 没价的组不进柱，只在有价柱之外留当天的「+」。
+    await expect(dayBar.locator(':scope > span'), '没价的日仍标 +').toHaveText('+');
+
+    const multi = await dailyGeometry(page, today);
+    const available = multi.stackHeight - multi.gap * (multi.bars.length - 1);
+    const heights = new Map(multi.bars.map((bar) => [bar.key, bar.height]));
+    expect(Math.abs(multi.stackHeight - (multi.dayHeight * 0.15) / 0.5), '父高=容器×总量/轴').toBeLessThan(0.6);
+    expect(multi.gap, '组间 gap=2px').toBeCloseTo(2, 1);
+    expect(multi.bars.map((bar) => bar.key).sort()).toEqual(['dream', 'kind', 'personal']);
+    expect(Math.abs(heights.get('personal')! - available * (0.05 / 0.15)), '个人段按金额比').toBeLessThan(0.6);
+    expect(Math.abs(heights.get('kind')! - available * (0.0999 / 0.15)), 'Kind 段按金额比').toBeLessThan(0.6);
+    expect(Math.abs(heights.get('dream')! - available * (0.0001 / 0.15)), '一分钱段按金额比').toBeLessThan(0.6);
+    expect(heights.get('dream')!, '小段不靠 2px 最小高').toBeLessThan(0.1);
+    const sum = multi.bars.reduce((total, bar) => total + bar.height, 0);
+    expect(sum, '柱高合计不超父高').toBeLessThanOrEqual(multi.stackHeight + 0.01);
+    expect(Math.abs(sum + multi.gap * (multi.bars.length - 1) - multi.stackHeight), '柱高+组间 gap=父高').toBeLessThan(0.6);
+    console.log('SEAM_MONITOR_MULTI ' + JSON.stringify({ available, ...multi }));
+
+    // 筛选：只剩一个组时也填满父高（父高按筛选后的当日总额）。
+    await page.locator('[data-kind="monitor-project-tag"][data-project="personal"]').click();
+    await expect(dayBar.locator('[data-kind="cost-bar-group"]')).toHaveCount(1, { timeout: 10_000 });
+    const filtered = await dailyGeometry(page, today);
+    expect(filtered.bars[0]!.key, '筛选后是 filter 组').toBe('filter');
+    expect(Math.abs(filtered.bars[0]!.height - filtered.stackHeight), '筛选后单组填满父高').toBeLessThan(0.6);
+    expect(Math.abs(filtered.stackHeight - (filtered.dayHeight * 0.05) / 0.5), '筛选后父高=容器×0.05/0.5').toBeLessThan(0.6);
+    console.log('SEAM_MONITOR_FILTER ' + JSON.stringify(filtered));
+  } finally {
+    await page.close().catch(() => {});
+    if (seam) await seam.proxy.close();
+    await kernel.close();
+  }
+});
+
 test('接缝 连接卡摘要/设置单：读面窗口 777k 与 ModelRow 123456 不同，页面显示 777k', async ({ page, request }) => {
   test.setTimeout(120_000);
   const kernel = await startKernelFixture();
