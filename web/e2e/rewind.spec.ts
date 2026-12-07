@@ -1,6 +1,7 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 import { waitForKindReady } from './support/kind-ready';
+import { observeRootWire } from './support/root-wire';
 
 // T095.5：双击 Esc（照 app-v14 c6c7073）——清空/↑ 找回、菜单、四个动作、被拒、跑着先停。
 
@@ -122,24 +123,45 @@ test('输入框有字：第一下 Esc 提示 500ms 后消失；两下清空，�
 });
 
 test('↑ 找回：两次清空后进先出、草稿按会话 id 存；有附件时不召回', async ({ page, request }) => {
+  const wire = observeRootWire(page);
   await openKind(page);
+  const { sessionId } = await wire.waitForReady();
+  await waitForKindReady(page);
   const statusResponse = await apiPost(request, fixture, { method: 'status' });
+  expect(statusResponse.ok()).toBe(true);
   const status = (await statusResponse.json()) as { object?: { sessionId?: string } };
-  const sessionId = status.object?.sessionId ?? '';
-  expect(sessionId).not.toBe('');
+  expect(status.object?.sessionId).toBe(sessionId);
 
+  const key = 'aios.kind.draft.' + sessionId;
+  // 浏览器只把 storage 事件发给同源的其他 document。用空白 iframe 观察真实写入，
+  // 不替换 setItem，也不把输入框先变空当成草稿已经落盘。
+  await page.evaluate((key) => {
+    const observer = document.createElement('iframe');
+    observer.id = 'draft-storage-observer';
+    observer.hidden = true;
+    document.body.append(observer);
+    observer.contentWindow!.addEventListener('storage', (event) => {
+      if (event.key !== key || event.newValue === null) return;
+      const draft = JSON.parse(event.newValue) as { text: string; cleared?: { text: string }[] };
+      if (draft.text === '' && draft.cleared?.some((item) => item.text === '第一条')) {
+        observer.dataset.written = 'true';
+      }
+    });
+  }, key);
+  const clear = async () => {
+    await page.keyboard.press('Escape');
+    await expect(page.locator('[data-kind="esc-hint"]')).toHaveText('再按一次 Esc 清空输入框');
+    await page.keyboard.press('Escape');
+  };
   await input(page).fill('第一条');
-  await doubleEsc(page);
+  await clear();
   await expect(input(page)).toHaveValue('');
-  // F1⑤：草稿存在 aios.kind.draft.<会话 id>，清掉的也跟草稿一起存。
-  const stored = await page.evaluate(
-    (key) => localStorage.getItem(key),
-    'aios.kind.draft.' + sessionId,
-  );
-  expect(stored).toContain('第一条');
+  await expect(page.locator('#draft-storage-observer')).toHaveAttribute('data-written', 'true');
+  expect(await page.evaluate((key) => localStorage.getItem(key), key)).toContain('第一条');
+  await page.locator('#draft-storage-observer').evaluate((element) => element.remove());
 
   await input(page).fill('第二条');
-  await doubleEsc(page);
+  await clear();
   await expect(input(page)).toHaveValue('');
 
   // F1③：LIFO——先取回最近清掉的，再取回更早的。
@@ -155,7 +177,7 @@ test('↑ 找回：两次清空后进先出、草稿按会话 id 存；有附件
   // F1②：输入框里有附件时按 ↑ 不召回（草稿栈里还有一条可被误取）。
   await input(page).fill('');
   await input(page).fill('会被清掉的');
-  await doubleEsc(page);
+  await clear();
   await expect(input(page)).toHaveValue('');
   await input(page).evaluate((element, fileName) => {
     const data = new DataTransfer();
@@ -198,7 +220,10 @@ test('空输入两下 Esc：菜单列出说过的话，默认选最新；恢复�
 });
 
 test('恢复带附件/结果卡/画布的消息：原文回输入框，各是一张卡', async ({ page, request }) => {
+  const wire = observeRootWire(page);
   await openKind(page);
+  const { sessionId } = await wire.waitForReady();
+  await waitForKindReady(page);
   const put = await apiPost(request, fixture, {
     method: 'attachment-put',
     name: 'pic.png',
@@ -206,7 +231,7 @@ test('恢复带附件/结果卡/画布的消息：原文回输入框，各是一
   });
   const attachment = (await put.json()) as { id?: string };
   expect(attachment.id).toBeTruthy();
-  const before = await turnEnds(request);
+  const cursor = wire.cursor();
   const response = await apiPost(request, fixture, {
     method: 'send',
     requestId: 'rewind-rich-' + String(Date.now()),
@@ -217,9 +242,24 @@ test('恢复带附件/结果卡/画布的消息：原文回输入框，各是一
     canvases: [{ id: 'cv-a', title: '画布甲' }],
   });
   expect(response.ok()).toBeTruthy();
-  await waitTurns(request, before + 1);
-
-  await openMenu(page);
+  expect((await response.json()).accepted).toBe(true);
+  const user = await wire.waitForEvent(sessionId, cursor, (event) => {
+    const message = event.data?.message as { source?: { kind?: string }; content?: { type: string; text?: string }[] } | undefined;
+    return event.type === 'user/message' && message?.source?.kind === 'user' &&
+      message.content?.some((block) => block.type === 'text' && block.text === '带附件的话') === true;
+  }, '带附件的这句发出', 30_000);
+  const turn = user.data?.turn;
+  expect(Number(turn)).toBeGreaterThan(0);
+  const end = await wire.waitForEvent(sessionId, cursor, (event) =>
+    event.type === 'turn/end' && event.seq > user.seq && event.data?.turn === turn, '带附件的同轮结束', 30_000);
+  expect(end.data?.reason).toEqual({ kind: 'completed' });
+  await expect(page.locator('[data-kind="stop"]')).toHaveCount(0);
+  await expect(page.locator('[data-kind="send"]')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('[data-kind="esc-hint"]')).toHaveText('再按一次 Esc 回到之前说过的一句');
+  await page.keyboard.press('Escape');
+  await expect(menu(page)).toBeVisible({ timeout: 10_000 });
+  await expect(menu(page)).toHaveAttribute('data-phase', 'list');
   await selectRow(page, '带附件的话');
   await menu(page).locator('[data-kind="rewind-action"][data-action="restore"]').click();
   await expect(input(page)).toHaveValue('带附件的话');

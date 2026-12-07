@@ -4,7 +4,7 @@
  * 页面只本地走 elapsed，不轮询。
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { AlertCircle, ChevronRight, Sparkles, Terminal, Wrench } from 'lucide-react';
 import { go } from '@/app/navigate';
 import { useRouteStore } from '@/app/routeStore';
@@ -13,8 +13,7 @@ import { cn } from '@/lib/utils';
 import { useWorkPolling, useWorkStore } from '@/pages/work/workStore';
 import { matchesProject, useProjectName } from '@/pages/project/projectStore';
 import { detailKeyOf, useMonitorStore } from './monitorStore';
-import { monitorSnapshot } from '@/data/service';
-import type { MonitorDay, MonitorTaskSummary, ServiceEvent } from '@/data/service';
+import type { MonitorTaskSummary, ServiceEvent } from '@/data/service';
 import type { TaskFact } from '@/data/generated/TaskFact';
 import { useTaskHeaderEntry } from '@/data/taskHeaderFacts';
 import { Card, Kpi, Missing, StackBar, fmtClock, useTick } from './monitorParts';
@@ -224,41 +223,10 @@ function FinishedRow({ task }: { task: TaskFact }) {
   );
 }
 
-function timezone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
-
 /** 本地今天零点：实时「今天跑完的」固定按这条线筛，不跟消耗页所选范围。 */
 function startOfToday(): number {
   const now = new Date();
   return new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-}
-
-/** 在跑页切到别的范围时也单独读一份今天：今天合计只按今天那份说，不拿别的范围的环凑。 */
-function useTodayDays(range: string, fallback: MonitorDay[]): MonitorDay[] {
-  const [days, setDays] = useState<MonitorDay[] | null>(null);
-  useEffect(() => {
-    if (range === 'today') {
-      setDays(null);
-      return;
-    }
-    let alive = true;
-    void monitorSnapshot('today', timezone())
-      .then((snapshot) => {
-        if (alive) setDays(snapshot.days);
-      })
-      .catch(() => {
-        if (alive) setDays([]);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [range]);
-  return days ?? fallback;
 }
 
 export function LiveTab() {
@@ -268,10 +236,11 @@ export function LiveTab() {
   const workError = useWorkStore((state) => state.error);
   useWorkPolling();
   const projectFilter = route.query.get('p');
-  const todayDays = useTodayDays(snapshot?.range ?? 'today', snapshot?.days ?? []);
+  const liveTodayDays = useMonitorStore((state) => state.liveTodayDays);
   if (!snapshot) {
     return <div className="grid h-40 place-items-center text-2 text-ink-3">正在取在跑快照…</div>;
   }
+  const todayDays = snapshot.range === 'today' ? snapshot.days : liveTodayDays ?? snapshot.days;
   const today = todayAmountOf(todayDays, new Date().toLocaleDateString('sv-SE'));
   const todayCostText = today.costUsd == null
     ? (today.seen ? '没采到' : '没有')

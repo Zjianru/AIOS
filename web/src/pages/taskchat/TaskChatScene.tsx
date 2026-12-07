@@ -34,7 +34,7 @@ import type { RewindRow } from '@/pages/kind/rewind';
 import { rewindSourceOfMessage } from '@/pages/kind/rewind';
 import { SelectionQuote } from '@/pages/kind/SelectionQuote';
 import type { ComposerHandle, ComposerSendOptions } from '@/pages/kind/composer/Composer';
-import { mergeLiveEvent } from './taskLive';
+import { mergeLiveEvent, taskTurnState } from './taskLive';
 import { TaskStatsDock } from './TaskStatsDock';
 import { cn } from '@/lib/utils';
 
@@ -175,8 +175,18 @@ export function TaskChatScene() {
   /** 当前的连接函数（停下来以后说一句话：先断、发完再接）。 */
   const connectRef = useRef<(() => void) | null>(null);
   const lastSeqRef = useRef(0);
-  const liveTurnRef = useRef<number | null>(null);
+  // 这里只管实时文字接在哪一轮；回退/停止由合并后的正式轮次事实判定。
+  const streamTurnRef = useRef<number | null>(null);
   const streamTextRef = useRef('');
+  const resetStream = useCallback((turn: number | null) => {
+    streamTextRef.current = '';
+    streamTurnRef.current = turn;
+    useStreamStore.setState({
+      turnId: turn === null ? null : 'turn-' + String(turn),
+      itemId: null,
+      text: '',
+    });
+  }, []);
   const followBottomRef = useRef(true);
   /**
    * 页面正文（事件、账本、统计）已经按正式读对到的日志末端。
@@ -213,7 +223,7 @@ export function TaskChatScene() {
     // 按回包里的正式报告身份记这一轮接受：再次接受是另一个身份，不能被上一轮的 true 吞掉。
     acceptedProjectedRef.current = acceptanceOf(sharedHeader);
     setTask((current) => {
-      if (!current || current.id !== sharedHeader.id) return current;
+      if (!current || current.id !== sharedHeader.id || current.attempts > sharedHeader.attempts) return current;
       // running 是读那一刻的「宿主正在跑」，不是终态事实：同一条变化的投影可能比
       // 页面刚收到的 live turn/start 还晚到，读到的又正是 agent 尚未跑起来的一瞬。
       // 没有停止/打断/取消这些终态证据时，不用一次「没在跑」把 live 点亮的执行中
@@ -270,8 +280,7 @@ export function TaskChatScene() {
     restoreRef.current = null;
     followBottomRef.current = true;
     lastSeqRef.current = 0;
-    liveTurnRef.current = null;
-    streamTextRef.current = '';
+    resetStream(null);
     latestHeaderRef.current = null;
     bodySeqRef.current = 0;
     pendingFillRef.current = null;
@@ -284,24 +293,12 @@ export function TaskChatScene() {
     const previous = socketRef.current;
     socketRef.current = null;
     previous?.close();
-    useStreamStore.setState({ turnId: null, itemId: null, text: '' });
 
     if (!taskId) {
       setError('地址里没有任务 id');
       setPhase('error');
       return;
     }
-
-    /** 清掉当前这一段实时文字，并钉在指定的一轮上；工具调用开始时前面的说明不算回答。 */
-    const resetStream = (turn: number | null) => {
-      streamTextRef.current = '';
-      liveTurnRef.current = turn;
-      useStreamStore.setState({
-        turnId: turn === null ? null : 'turn-' + String(turn),
-        itemId: null,
-        text: '',
-      });
-    };
 
     /** 用户停在底部时跟着新事件走；往上翻的人不被打断。 */
     const stickToBottom = () => {
@@ -350,7 +347,7 @@ export function TaskChatScene() {
         if (event.type === 'tool/call') {
           const callId = String(event.data?.call_id ?? event.data?.callId ?? '');
           if (callId) toolNameOfCall.set(callId, String(event.data?.name ?? ''));
-          resetStream(liveTurnRef.current);
+          resetStream(streamTurnRef.current);
         }
         if (event.type === 'tool/result') {
           const callId = String(
@@ -362,13 +359,19 @@ export function TaskChatScene() {
           const name = callId ? toolNameOfCall.get(callId) : undefined;
           if (name === 'task_report' || name === 'task_handback') {
             // 报告落库后执行者会关掉会话（可能没有 turn/end），这里补一次刷新。
-            setTimeout(() => void refreshHeader(), 200);
+            setTimeout(() => {
+              if (!disposed) void refreshHeader();
+            }, 200);
           }
         }
         if (event.type === 'turn/end') {
-          setTask((current) => (current ? { ...current, running: false } : current));
-          resetStream(null);
-          // T039：一轮结束不能只信页面自己攒的事件：以任务库为准重拉一次页头事实。
+          // 终帧只结束自己那一轮；别的轮收尾不动这页的实时文字和「在跑」。
+          if (turn !== null && turn === streamTurnRef.current) {
+            setTask((current) => (current ? { ...current, running: false } : current));
+            resetStream(null);
+          }
+          // 页头仍按任务库刷新：报告先落库会把流清掉，终帧就匹配不上这一轮，
+          // 但页头要读到 turn/end 之后的正式事实。
           void refreshHeader();
         }
         stickToBottom();
@@ -377,14 +380,14 @@ export function TaskChatScene() {
       }
       if (frame.type !== 'agent') return;
       if (frame.event.type === 'tool-call-delta' || frame.event.type === 'retrying') {
-        resetStream(liveTurnRef.current);
+        resetStream(streamTurnRef.current);
         return;
       }
-      if (frame.event.type !== 'text-delta' || liveTurnRef.current === null) return;
+      if (frame.event.type !== 'text-delta' || streamTurnRef.current === null) return;
       streamTextRef.current += frame.event.text;
       stickToBottom();
       useStreamStore.setState({
-        turnId: 'turn-' + String(liveTurnRef.current),
+        turnId: 'turn-' + String(streamTurnRef.current),
         itemId: null,
         text: streamTextRef.current,
       });
@@ -449,15 +452,8 @@ export function TaskChatScene() {
         setEvents(response.events);
         setHasOlder(response.events.length > 0);
         lastSeqRef.current = response.lastSeq;
-        // 第一页末尾可能正处在一轮中间：把流式文字钉到这一轮上。
-        let running: number | null = null;
-        for (const event of response.events) {
-          const turn = typeof event.data?.turn === 'number' ? Number(event.data.turn) : null;
-          if (turn === null) continue;
-          if (event.type === 'turn/start') running = turn;
-          if (event.type === 'turn/end' && running === turn) running = null;
-        }
-        liveTurnRef.current = running;
+        // 第一页末尾可能正处在一轮中间：在线帧到达前也能接上实时文字。
+        resetStream(taskTurnState(response.events, header).runningTurn);
         setPhase('ready');
         connect();
         // 首屏读在途时投影先到：这里不拿旧 events/stats 当已补，交给 phase 变化的 effect
@@ -511,7 +507,7 @@ export function TaskChatScene() {
       setTaskTitle(null);
       useStreamStore.setState({ turnId: null, itemId: null, text: '' });
     };
-  }, [taskId]);
+  }, [taskId, resetStream]);
 
   // 首屏落到最新一条。
   useLayoutEffect(() => {
@@ -554,15 +550,20 @@ export function TaskChatScene() {
     return () => observer.disconnect();
   }, [phase, pinToLatest]);
 
-  const { paused, turnRunning, views, upstreamResults, queuedVisible } = useTaskChatSideData({
+  const { paused, runningTurn, reportClosedTurn, views, upstreamResults, queuedVisible } = useTaskChatSideData({
     events,
     task,
+    reportHeader: sharedHeader ?? task,
     taskId,
     saying,
     queued,
     refreshHeader,
     stopTurn,
   });
+  // HTTP 补帧或正式报告也会推进同一轮次；不留下旧流式文字供下一轮接着拼。
+  useLayoutEffect(() => {
+    if (streamTurnRef.current !== runningTurn) resetStream(runningTurn);
+  }, [runningTurn, resetStream]);
 
   /**
    * T028.5：新 Attempt 起来以后再接回实时帧。
@@ -693,7 +694,7 @@ export function TaskChatScene() {
       const seq = rewindSelected;
       if (seq === null || !taskId) return;
       const token = requestToken.current;
-      if (liveTurnRef.current !== null) {
+      if (runningTurn !== null) {
         setRewindNotice('任务正在做事。先点停止，再选。');
         setRewindPhase('list');
         return;
@@ -708,7 +709,7 @@ export function TaskChatScene() {
       try {
         // 任务停了/结束以后，这条 live WS 还握着会话宿主：服务端恢复要拿会话写者，
         // 等不到就拒。和 say() 一样先放开连接，退完再按新的 lastSeq 接回来。
-        if (!task?.running) await releaseTaskSocketRefs(socketRef, socketClosedRef);
+        if (!task?.running || reportClosedTurn) await releaseTaskSocketRefs(socketRef, socketClosedRef);
         const response = await rewindApply(action, seq, taskId);
         if (!response.applied) throw new Error('服务没有回写入结果');
         if (action === 'restore') {
@@ -740,7 +741,7 @@ export function TaskChatScene() {
         if (token === requestToken.current && !socketRef.current) connectRef.current?.();
       }
     },
-    [closeRewind, events, rewindSelected, task?.running, taskId],
+    [closeRewind, events, rewindSelected, task?.running, runningTurn, reportClosedTurn, taskId],
   );
 
   // 双 Esc 开面板：有弹层/菜单开着时让它们先处理 Esc。
@@ -749,10 +750,8 @@ export function TaskChatScene() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return;
       if (document.querySelector('[role="dialog"],[role="menu"]')) return;
-      // 任务还在跑、又有一轮在流式输出时，单 Esc 是「停下这一轮」，留给旁路数据的监听
-      // 处理；这里不抢事件，也不弹「再按一次」的提示。任务已经结束时，turnRunning 可能
-      // 停在最后一轮（没有 turn/end），双 Esc 的恢复照样要能开。
-      if (task?.running && turnRunning) return;
+      // 真有活轮时交给同一判定驱动的停止监听；报告收尾后双 Esc 才开菜单。
+      if (runningTurn !== null) return;
       event.preventDefault();
       window.clearTimeout(timer);
       const now = Date.now();
@@ -771,7 +770,7 @@ export function TaskChatScene() {
       window.clearTimeout(timer);
       window.removeEventListener('keydown', onKey);
     };
-  }, [openRewind, task?.running, turnRunning]);
+  }, [openRewind, runningTurn]);
 
   /**
    * 会话收尾后，投影已经看到变更、但页面正文（事件/账本/统计）还没对到那个末端：
@@ -813,6 +812,7 @@ export function TaskChatScene() {
    * 不能当「正文已补」签字，也不能拿它把统计盖回写前；正文留缺口，等在途结束后按正式末端补一次。
    */
   async function refreshHeader() {
+    const token = requestToken.current;
     const seq = ++headerRequest.current;
     fullReadInFlightRef.current += 1;
     const headerRead = beginTaskHeaderRead(taskId);
@@ -821,7 +821,8 @@ export function TaskChatScene() {
       const response = await taskRead(taskId);
       // 共享事实先按同任务代际裁决，再看页面自己的新旧：旧完整包不能盖掉新投影。
       const header = settleHeader(taskId, headerRead, response.task);
-      if (seq !== headerRequest.current) return;
+      if (token !== requestToken.current || seq !== headerRequest.current || header.id !== taskId ||
+          header.attempts < (taskRef.current?.attempts ?? 0)) return;
       const projectedNow = currentTaskHeaderSeq(taskId) ?? 0;
       const knownAtEnd = Math.max(knownAtStart, projectedNow);
       // 回包快照比已经收到的正式末端旧：正文这半份不算数。

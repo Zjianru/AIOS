@@ -13,7 +13,7 @@ import { cn } from '@/lib/utils';
 import { useRouteStore } from '@/app/routeStore';
 import { useMonitorStore } from './monitorStore';
 import { matchesProject, useProjectName, useProjectStore } from '@/pages/project/projectStore';
-import { memoryRead, monitorSnapshot } from '@/data/service';
+import { memoryRead } from '@/data/service';
 import type { MonitorDay, MonitorTaskSummary, MonitorUsageRow } from '@/data/service';
 import type { MonitorDayGroup } from '@/data/generated/MonitorDayGroup';
 import type { MonitorRings } from '@/data/generated/MonitorRings';
@@ -66,14 +66,6 @@ function stateLabel(state: string): string {
   return labels[state] ?? state;
 }
 
-function timezone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch {
-    return 'UTC';
-  }
-}
-
 function groupColor(projectId: string | null | undefined, projects: { id: string; name: string }[]): string {
   if (!projectId) return PERSONAL_COLOR;
   const index = projects.findIndex((project) => project.id === projectId);
@@ -83,26 +75,6 @@ function groupColor(projectId: string | null | undefined, projects: { id: string
 function groupName(group: MonitorDayGroup, projects: { id: string; name: string }[]): string {
   if (group.projectId) return projects.find((project) => project.id === group.projectId)?.name ?? group.projectId;
   return group.label || '个人';
-}
-
-function useMonthDays(range: 'today' | 'last7-days' | 'month'): MonitorDay[] {
-  const [days, setDays] = useState<MonitorDay[] | null>(null);
-  useEffect(() => {
-    if (range !== 'today') {
-      setDays(null);
-      return;
-    }
-    let alive = true;
-    void monitorSnapshot('month', timezone())
-      .then((snapshot) => {
-        if (alive) setDays(snapshot.days);
-      })
-      .catch(() => undefined);
-    return () => {
-      alive = false;
-    };
-  }, [range]);
-  return days ?? [];
 }
 
 function DailyBars({
@@ -202,8 +174,10 @@ function DailyBars({
                         data-kind="cost-bar-group"
                         data-project-id={item.key}
                         title={item.name + ' ' + formatUsd(item.value)}
-                        className={cn('block min-h-[2px] w-full', index === stack.length - 1 && 'rounded-t-[4px]')}
-                        style={{ flexGrow: item.value, flexBasis: 0, background: dim ? 'var(--line-2)' : item.color }}
+                        className={cn('block w-full', index === stack.length - 1 && 'rounded-t-[4px]')}
+                        // 父高已经按 total/top 定过；组段只用「组金额/当日总量」分父高，
+                        // 不能拿金额本身当 flex-grow，否则 total<$1 时因子和<1，整柱再缩一次。
+                        style={{ flexGrow: total > 0 ? item.value / total : 0, flexBasis: 0, background: dim ? 'var(--line-2)' : item.color }}
                       />
                     ))}
                   </div>
@@ -290,7 +264,7 @@ export function CostTab() {
   const range = useMonitorStore((state) => state.range);
   const setRange = useMonitorStore((state) => state.setRange);
   const [sort, setSort] = useState<'spend' | 'tokens' | 'busy'>('spend');
-  const monthDays = useMonthDays(range);
+  const monthHistory = useMonitorStore((state) => state.monthHistory);
   const projectsList = projects ?? [];
   // 做梦卡上的「最近几次」只读记忆页那份 runs[]，不在监控页另算。
   const [dreamRunCount, setDreamRunCount] = useState<number | null>(null);
@@ -401,7 +375,10 @@ export function CostTab() {
     if (sort === 'busy') return durationOf(right) - durationOf(left);
     return (right.costUsd ?? 0) - (left.costUsd ?? 0);
   });
-  const daysForBars = range === 'today' ? (monthDays.length ? monthDays : snapshot.days) : snapshot.days;
+  const todayBar = snapshot.range === 'today' ? snapshot.days[0] : undefined;
+  const daysForBars = todayBar && monthHistory
+    ? [...monthHistory.days, todayBar]
+    : snapshot.days;
   const rankProject = (row: MonitorUsageRow) =>
     row.isKind
       ? 'Kind 对话'

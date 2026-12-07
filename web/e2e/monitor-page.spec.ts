@@ -1,3 +1,5 @@
+import { mkdirSync } from 'node:fs';
+
 import { test, expect, type Page } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
 
@@ -473,6 +475,11 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
       todo: [{ content: '做一半', status: 'in_progress' }], events: [],
     };
     let monthCalls = 0;
+    const firstMonth = Promise.withResolvers<void>();
+    const releaseFirstMonth = Promise.withResolvers<void>();
+    const releaseLaterMonths = Promise.withResolvers<void>();
+    const nextToday = Promise.withResolvers<void>();
+    let changed = false;
     await page.route('**/api', async (route) => {
       let body: { method?: string; range?: string } = {};
       try {
@@ -482,10 +489,14 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
       }
       if (body.method === 'monitor-snapshot') {
         if (body.range === 'month') {
-          monthCalls += 1;
+          const first = ++monthCalls === 1;
+          if (first) firstMonth.resolve();
+          await (first ? releaseFirstMonth.promise : releaseLaterMonths.promise);
           await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(monthSnapshot) });
         } else {
+          const afterChange = changed;
           await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(snapshot) });
+          if (afterChange) nextToday.resolve();
         }
         return;
       }
@@ -497,6 +508,17 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     });
     await page.goto(urlOf(fixture, '#monitor'));
     await expect(page.locator('[data-page="monitor"]')).toBeVisible({ timeout: 30_000 });
+    await firstMonth.promise;
+    changed = true;
+    const renamed = await apiPost(request, fixture, { method: 'project_create', name: '触发监控更新', goal: '检查未返回的历史柱' });
+    expect(renamed.ok()).toBe(true);
+    await nextToday.promise;
+    releaseFirstMonth.resolve();
+    try {
+      await expect(page.locator('[data-kind="cost-day"]')).toHaveCount(8, { timeout: 3_000 });
+    } finally {
+      releaseLaterMonths.resolve();
+    }
 
     // 顶上五张卡；花费卡副标写 Kind 对话自己的数，不当全站合计。
     const kpis = page.locator('[data-kind="kpis"] [data-kind="kpi"]');
@@ -515,14 +537,17 @@ test('监控照原型：五卡、项目标签、日柱叠色、两环、排行�
     await expect(page.locator('[data-kind="monitor-project-tag"]').filter({ hasText: '项目甲' })).toBeVisible();
     await expect(page.locator('[data-tab-key="live"]')).toContainText('1');
 
-    // 今天也画整月：month 请求发生、柱数是 month 的 8 根；只有今天上色，其余置灰。
-    await expect.poll(() => monthCalls).toBeGreaterThan(0);
+    // 今天也画整月：历史柱取月读，但两份回包金额不一致时，今天柱仍跟当天快照。
     await expect(page.locator('[data-kind="cost-day"]')).toHaveCount(8);
+    expect(monthCalls).toBeGreaterThan(0);
     const todayBar = page.locator('[data-kind="cost-day"][data-day="' + today + '"]');
     await expect(todayBar).toHaveCount(1);
-    await expect(todayBar.locator('[data-kind="cost-bar-group"]').first()).not.toHaveAttribute('style', /line-2/);
+    const todayProject = todayBar.locator('[data-project-id="' + projectA + '"]');
+    await expect(todayProject).toHaveAttribute('title', '项目甲 $1.50');
+    await expect(todayProject).not.toHaveAttribute('style', /line-2/);
     const dimBars = page.locator('[data-kind="cost-day"]:not([data-day="' + today + '"]) [data-kind="cost-bar-group"]');
     await expect(dimBars).toHaveCount(7);
+    await expect(dimBars.first()).toHaveAttribute('title', '项目甲 $0.500');
     await expect(dimBars.first()).toHaveAttribute('style', /line-2/);
 
     // 两环：钱按项目/Kind；时间五段，缺的段照实写。
@@ -796,6 +821,179 @@ test('监控同名项目：项目叫「Kind 对话」也按 projectId 分开，�
     await expect(page.locator('[data-kind="cost-day"] [data-kind="cost-bar-group"][data-project-id="filter"]')).toHaveAttribute('title', /这个项目 \$1\.50/);
     await expect(page.locator('[data-kind="cost-bar-group"][data-project-id="kind"]')).toHaveCount(0);
     await expect(page.locator('[data-kind="donut"]').first()).toContainText('Kind 对话');
+  } finally {
+    await fixture.close();
+  }
+});
+
+/** 日柱几何：日容器、父容器、组间 gap、每组实际高度。 */
+async function dailyGeometry(page: Page, day: string) {
+  return page.evaluate((target) => {
+    const dayElement = [...document.querySelectorAll('[data-kind="cost-day"]')].find(
+      (element) => element.getAttribute('data-day') === target,
+    );
+    if (!dayElement) throw new Error('日柱不存在：' + target);
+    const stack = dayElement.firstElementChild as HTMLElement | null;
+    if (!stack) throw new Error('日柱父容器不存在：' + target);
+    const style = getComputedStyle(stack);
+    return {
+      dayHeight: dayElement.getBoundingClientRect().height,
+      stackHeight: stack.getBoundingClientRect().height,
+      gap: Number.parseFloat(style.rowGap || style.gap || '0') || 0,
+      bars: [...stack.children]
+        .filter((element) => element.getAttribute('data-kind') === 'cost-bar-group')
+        .map((element) => ({
+          key: element.getAttribute('data-project-id'),
+          height: element.getBoundingClientRect().height,
+        })),
+    };
+  }, day);
+}
+
+test('监控日柱：低金额按总额占比画满父高，多组按金额分，空日不画', async ({ page }) => {
+  test.setTimeout(180_000);
+  mkdirSync('test-results', { recursive: true });
+  type ReadDay = {
+    day: string;
+    costUsd?: number | null;
+    unpriced: number;
+    groups: {
+      projectId?: string | null;
+      label: string;
+      isDream: boolean;
+      costUsd?: number | null;
+      unpriced: number;
+    }[];
+  };
+  type Read = { days: ReadDay[] };
+  const captured: { today?: Read; month?: Read } = {};
+  const waitRead = (range: 'today' | 'month') =>
+    page.waitForResponse(async (response) => {
+      const request = response.request();
+      if (request.method() !== 'POST' || !request.url().endsWith('/api')) return false;
+      let body: { method?: string; range?: string } = {};
+      try {
+        body = request.postDataJSON() as { method?: string; range?: string };
+      } catch {
+        return false;
+      }
+      if (body.method !== 'monitor-snapshot' || body.range !== range) return false;
+      captured[range] = (await response.json()) as Read;
+      return true;
+    });
+  const fixture = await startKernelFixture({ t135DreamSeed: true });
+  try {
+    // 页面自己发的那两份读面就是期望值的出处：today 管今天，month 补月内空日。
+    const todayRead = waitRead('today');
+    const monthRead = waitRead('month');
+    await page.goto(urlOf(fixture, '#monitor?tab=cost'));
+    await expect(page.locator('[data-kind="cost-daily"]')).toBeVisible({ timeout: 30_000 });
+    await Promise.all([todayRead, monthRead]);
+    const month = captured.month;
+    const today = captured.today;
+    expect(month, '月读面').toBeTruthy();
+    expect(today, '今天读面').toBeTruthy();
+    const byDay = new Map<string, ReadDay>();
+    for (const day of month!.days) byDay.set(day.day, day);
+    for (const day of today!.days) byDay.set(day.day, day);
+    const displayed = [...byDay.values()].sort((left, right) => left.day.localeCompare(right.day));
+    const totalOf = (day: ReadDay) => day.groups.reduce((sum, group) => sum + (group.costUsd ?? 0), 0);
+    const dreamDay = displayed.find((day) => day.groups.some((group) => group.isDream && (group.costUsd ?? 0) > 0));
+    expect(dreamDay, '真种子里的做梦日').toBeTruthy();
+    const dayTotal = totalOf(dreamDay!);
+    const top = Math.ceil(Math.max(...displayed.map(totalOf), 0.01) * 2) / 2;
+    expect(dayTotal, '做梦 $0.150：金额照读面').toBeCloseTo(0.15, 6);
+    expect(top, '轴上限 $0.500：刻度照读面').toBe(0.5);
+    expect(displayed.length, '月读面按天补空柱').toBeGreaterThan(1);
+    await expect(page.locator('[data-kind="cost-day"]')).toHaveCount(displayed.length, { timeout: 10_000 });
+
+    const emptyDay = displayed.find((day) => totalOf(day) === 0);
+    expect(emptyDay, '月读面里有没事件的日').toBeTruthy();
+    const empty = await dailyGeometry(page, emptyDay!.day);
+    expect(empty.bars, '没数据的日不画组柱').toHaveLength(0);
+    expect(empty.stackHeight, '没数据的日父高为 0').toBeLessThan(0.5);
+
+    const dayBar = page.locator('[data-kind="cost-day"][data-day="' + dreamDay!.day + '"]');
+    await expect(dayBar.locator('[data-kind="cost-bar-group"]')).toHaveCount(1, { timeout: 10_000 });
+    const single = await dailyGeometry(page, dreamDay!.day);
+    expect(Math.abs(single.dayHeight - 147), '日容器 147px').toBeLessThan(1);
+    expect(Math.abs(single.stackHeight - (single.dayHeight * dayTotal) / top), '父高=容器×total/轴').toBeLessThan(0.6);
+    expect(single.bars).toHaveLength(1);
+    expect(single.bars[0]!.key, '单柱是做梦组').toBe('dream');
+    expect(Math.abs(single.bars[0]!.height - 44.09), '单柱 44.09px（不是 6.61px）').toBeLessThan(0.6);
+    expect(Math.abs(single.bars[0]!.height - single.stackHeight), '单柱填满父高').toBeLessThan(0.6);
+    console.log('T13514BM_SINGLE ' + JSON.stringify({ day: dreamDay!.day, dayTotal, top, emptyDay: emptyDay!.day, ...single }));
+
+    // 640/1440 截图：同一根低金额柱，宽度变了柱高不跟着缩。
+    const shot = async (width: number) => {
+      await page.setViewportSize({ width, height: 1600 });
+      await page.waitForTimeout(300);
+      await expect(dayBar.locator('[data-kind="cost-bar-group"]')).toHaveCount(1);
+      const geometry = await dailyGeometry(page, dreamDay!.day);
+      expect(Math.abs(geometry.bars[0]!.height - 44.09), width + ' 宽也是 44.09px').toBeLessThan(0.6);
+      await page.locator('[data-kind="cost-daily"]').screenshot({
+        path: 'test-results/t13514bm-monitor-daily-' + width + '.png',
+      });
+    };
+    await shot(1440);
+    await shot(640);
+    await page.setViewportSize({ width: 1440, height: 1100 });
+
+    // 多组：在页面真收到的回包上只改当日组，证明组段按「组金额/当日总量」分父高；
+    // 另放一条没价的组，未知价不进柱，只留当天的「+」。
+    await page.route('**/api', async (route) => {
+      let body: { method?: string } = {};
+      try {
+        body = route.request().postDataJSON() as { method?: string };
+      } catch {
+        await route.continue();
+        return;
+      }
+      if (body.method !== 'monitor-snapshot') {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      const read = (await response.json()) as Read;
+      for (const day of read.days) {
+        if (day.day !== dreamDay!.day) continue;
+        day.costUsd = 0.15;
+        day.unpriced = 1;
+        day.groups = [
+          { label: '个人', isDream: false, costUsd: 0.05, unpriced: 1 },
+          { label: 'Kind 对话', isDream: false, costUsd: 0.0999, unpriced: 1 },
+          // 一分钱的组也按真实比例画：不能靠 2px 最小高把它撑出父高。
+          { label: '做梦', isDream: true, costUsd: 0.0001, unpriced: 1 },
+          { label: '没价的事', isDream: false, costUsd: null, unpriced: 1 },
+        ];
+      }
+      await route.fulfill({ response, json: read });
+    });
+    await page.goto(urlOf(fixture, '#monitor?tab=cost'));
+    await expect(page.locator('[data-kind="cost-day"]')).toHaveCount(displayed.length, { timeout: 30_000 });
+    await expect(dayBar.locator('[data-kind="cost-bar-group"]')).toHaveCount(3, { timeout: 10_000 });
+    await expect(dayBar.locator(':scope > span'), '没价的日仍标 +').toHaveText('+');
+    const multi = await dailyGeometry(page, dreamDay!.day);
+    const available = multi.stackHeight - multi.gap * (multi.bars.length - 1);
+    const heights = new Map(multi.bars.map((bar) => [bar.key, bar.height]));
+    expect(Math.abs(heights.get('personal')! - available * (0.05 / 0.15)), '个人段按金额比').toBeLessThan(0.6);
+    expect(Math.abs(heights.get('kind')! - available * (0.0999 / 0.15)), 'Kind 段按金额比').toBeLessThan(0.6);
+    expect(Math.abs(heights.get('dream')! - available * (0.0001 / 0.15)), '一分钱段按金额比').toBeLessThan(0.6);
+    expect(heights.get('dream')!, '小段不靠 2px 最小高').toBeLessThan(0.1);
+    const sum = multi.bars.reduce((total, bar) => total + bar.height, 0);
+    expect(sum, '柱高合计不超父高').toBeLessThanOrEqual(multi.stackHeight + 0.01);
+    expect(Math.abs(sum + multi.gap * (multi.bars.length - 1) - multi.stackHeight), '柱高+组间 gap=父高').toBeLessThan(0.6);
+    expect(multi.bars.map((bar) => bar.key).sort()).toEqual(['dream', 'kind', 'personal']);
+    console.log('T13514BM_MULTI ' + JSON.stringify({ available, ...multi }));
+
+    // 筛选：只剩一个组时也填满父高（父高按筛选后的当日总额）。
+    await page.locator('[data-kind="monitor-project-tag"][data-project="personal"]').click();
+    await expect(dayBar.locator('[data-kind="cost-bar-group"]')).toHaveCount(1, { timeout: 10_000 });
+    const filtered = await dailyGeometry(page, dreamDay!.day);
+    expect(filtered.bars[0]!.key, '筛选后是 filter 组').toBe('filter');
+    expect(Math.abs(filtered.bars[0]!.height - filtered.stackHeight), '筛选后单组填满父高').toBeLessThan(0.6);
+    expect(Math.abs(filtered.stackHeight - (filtered.dayHeight * 0.05) / 0.5), '筛选后父高=容器×0.05/0.5').toBeLessThan(0.6);
+    console.log('T13514BM_FILTER ' + JSON.stringify(filtered));
   } finally {
     await fixture.close();
   }

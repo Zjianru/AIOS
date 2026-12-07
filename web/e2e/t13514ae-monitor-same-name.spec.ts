@@ -4,6 +4,7 @@
 //! （1440/640，无新增布局）。
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
 
 const TITLE = '用 bash 看一下 hello.txt 再改判重';
 const USER_TEXT = '用 bash 看一下 hello.txt 再改判重';
@@ -31,7 +32,7 @@ async function call<T = AnyJson>(
 
 async function sendKind(page: Page, text: string) {
   await page.getByPlaceholder('和 Kind 说…').fill(text);
-  await page.getByRole('button', { name: '发送', exact: true }).click();
+  await page.keyboard.press('Enter');
 }
 
 interface Snapshot {
@@ -48,41 +49,19 @@ interface Snapshot {
   tasks: { taskId: string; projectId?: string | null; costUsd?: number | null }[];
 }
 
-/**
- * 监控页 WS 的 ready 会补一次正式快照。等这个现有更新信号触发的读，
- * 取它回来的那一份（不是首屏那一发），不再反复调 monitor-snapshot。
- */
-async function snapshotAfterMonitorReady(
+async function waitForSnapshot(
   page: Page,
-  fixture: KernelFixture,
+  range: 'today' | 'month',
+  match: (snapshot: Snapshot) => boolean = () => true,
 ): Promise<Snapshot> {
-  let ready = false;
-  let wanted: import('@playwright/test').Request | null = null;
-  let settle = (_snapshot: Snapshot) => {};
-  const answered = new Promise<Snapshot>((resolve) => {
-    settle = resolve;
+  const response = await page.waitForResponse(async (response) => {
+    const request = response.request();
+    if (!response.ok() || request.method() !== 'POST' || !request.url().endsWith('/api')) return false;
+    const body = request.postDataJSON() as { method?: string; range?: string } | null;
+    if (body?.method !== 'monitor-snapshot' || body.range !== range) return false;
+    return match((await response.json()) as Snapshot);
   });
-  page.on('websocket', (socket) => {
-    if (!socket.url().includes('monitor=')) return;
-    socket.on('framereceived', (event) => {
-      if (String(event.payload).includes('"type":"ready"')) ready = true;
-    });
-  });
-  page.on('request', (request) => {
-    if (!ready || wanted || !request.url().endsWith('/api')) return;
-    try {
-      const body = request.postDataJSON() as { method?: string };
-      if (body?.method === 'monitor-snapshot') wanted = request;
-    } catch {
-      // 不是 JSON 请求体：不是监控读口。
-    }
-  });
-  page.on('response', async (response) => {
-    if (!wanted || response.request() !== wanted) return;
-    settle((await response.json()) as Snapshot);
-  });
-  await page.goto(urlOf(fixture, '#monitor?tab=cost'));
-  return answered;
+  return response.json() as Promise<Snapshot>;
 }
 
 test('监控同名项目：真内核里项目叫「Kind 对话」也不被算进 Kind（D190 1440/640）', async ({
@@ -105,7 +84,7 @@ test('监控同名项目：真内核里项目叫「Kind 对话」也不被算进
     });
 
     await page.goto(urlOf(fixture, '#kind'));
-    await expect(page.getByPlaceholder('和 Kind 说…')).toBeVisible({ timeout: 30_000 });
+    await waitForKindReady(page);
     await sendKind(page, USER_TEXT);
     await expect(page.locator('[data-kind="task-result"][data-state="review"]').first()).toBeVisible({
       timeout: 120_000,
@@ -133,6 +112,22 @@ test('监控同名项目：真内核里项目叫「Kind 对话」也不被算进
       goal: '同名项目监控',
     });
     const projectId = created.project.id;
+
+    // 先把真内核的旧月数据打开，再移任务。后面不刷新、不离开监控页。
+    const monitorReady = page.waitForEvent('websocket', {
+      predicate: (socket) => new URL(socket.url()).searchParams.has('monitor'),
+    }).then((socket) => socket.waitForEvent('framereceived', {
+      predicate: ({ payload }) => JSON.parse(String(payload)).type === 'ready',
+    }));
+    const initialMonth = waitForSnapshot(page, 'month');
+    await page.goto(urlOf(fixture, '#monitor?tab=cost'));
+    await monitorReady;
+    const before = await initialMonth;
+    expect(before.days.flatMap((day) => day.groups).filter((group) => group.projectId === projectId)).toEqual([]);
+    const costTab = page.locator('[data-tab="cost"]');
+    await expect(costTab.locator('[data-kind="cost-day"]')).toHaveCount(before.days.length);
+    const updatedToday = waitForSnapshot(page, 'today', (snapshot) =>
+      snapshot.tasks.some((entry) => entry.taskId === task!.id && entry.projectId === projectId));
     const moved = await call<{
       taskId: string;
       projectId?: string | null;
@@ -142,14 +137,15 @@ test('监控同名项目：真内核里项目叫「Kind 对话」也不被算进
       taskId: task!.id,
       projectId,
     });
-    // 写回执就是这次移项目的完成信号：核到了哪个任务，再读一次监控；
-    // 不再反复读 monitor-snapshot 等数字出现。
     expect(moved.taskId).toBe(task!.id);
     expect(moved.projectId).toBe(projectId);
     expect(moved.changed).toContain(task!.id);
 
-    const snapshot = await snapshotAfterMonitorReady(page, fixture);
-    const groups = snapshot.days.flatMap((day) => day.groups);
+    const snapshot = await updatedToday;
+    const today = new Date().toLocaleDateString('sv-SE');
+    const todayFacts = snapshot.days.find((day) => day.day === today);
+    expect(todayFacts, '按页面请求时区取同日事实').toBeDefined();
+    const groups = todayFacts!.groups;
     const projectCost = groups
       .filter((group) => group.projectId === projectId && !group.isDream)
       .reduce((sum, group) => sum + (group.costUsd ?? 0), 0);
@@ -167,29 +163,29 @@ test('监控同名项目：真内核里项目叫「Kind 对话」也不被算进
     await expect(spendKpi).toContainText('其中 Kind 对话 ' + formatUsd(kindCost));
     expect(formatUsd(kindCost)).not.toBe(formatUsd(projectCost + kindCost));
 
-    const today = new Date().toLocaleDateString('sv-SE');
-    const todayBar = page.locator('[data-kind="cost-day"][data-day="' + today + '"]');
+    const todayBar = costTab.locator('[data-kind="cost-day"][data-day="' + today + '"]');
     await expect(todayBar).toHaveCount(1);
-    await expect(
-      todayBar.locator('[data-kind="cost-bar-group"][data-project-id="' + projectId + '"]'),
-    ).toHaveAttribute('title', /Kind 对话 \$/);
-    await expect(
-      todayBar.locator('[data-kind="cost-bar-group"][data-project-id="kind"]'),
-    ).toHaveAttribute('title', /Kind 对话 \$/);
-
+    const projectTag = page.locator('[data-kind="monitor-project-tag"][data-project="' + projectId + '"]');
     // 选这个同名项目：只算 projectId 命中的组；真 Kind 和做梦不进筛选。
-    await page.locator('[data-kind="monitor-project-tag"][data-project="' + projectId + '"]').click();
+    await projectTag.click();
     await expect(page.locator('[data-kind="project-scope-note"]')).toHaveText(
       '选了项目时，每天的花费、排行、在忙和时间环都只算这个项目。',
     );
     await expect(spendKpi).toContainText(formatUsd(projectCost));
     await expect(spendKpi).not.toContainText('其中 Kind 对话');
     await expect(
-      page.locator('[data-kind="cost-day"] [data-kind="cost-bar-group"][data-project-id="filter"]'),
+      todayBar.locator('[data-kind="cost-bar-group"][data-project-id="filter"]'),
+      '不刷新页面：同日同项目的柱与今天的花费 KPI 同值',
     ).toHaveAttribute('title', '这个项目 ' + formatUsd(projectCost));
+    await expect(costTab.locator('[data-kind="cost-bar-group"][data-project-id="kind"]')).toHaveCount(0);
+
+    await page.locator('[data-kind="monitor-project-tag"][data-project="all"]').click();
     await expect(
-      page.locator('[data-kind="cost-bar-group"][data-project-id="kind"]'),
-    ).toHaveCount(0);
+      todayBar.locator('[data-kind="cost-bar-group"][data-project-id="' + projectId + '"]'),
+    ).toHaveAttribute('title', 'Kind 对话 ' + formatUsd(projectCost));
+    await expect(
+      todayBar.locator('[data-kind="cost-bar-group"][data-project-id="kind"]'),
+    ).toHaveAttribute('title', 'Kind 对话 ' + formatUsd(kindCost));
 
     // D190：1440/640 两档走查，页面只显示读面，没有新增布局或按钮。
     await page.setViewportSize({ width: 1440, height: 1100 });
