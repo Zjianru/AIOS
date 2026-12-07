@@ -166,16 +166,19 @@ test('看图显式选 none/high：写面按用户值存、读回来源是你改�
     const effort = vision.locator('[data-kind="vision-effort"]');
     const write = async (value: 'none' | 'high') => {
       await effort.selectOption(value);
-      await expect
-        .poll(async () => (await settingsOf(fixture, request)).visionModels?.[0]?.effort ?? null, {
-          timeout: 20_000,
-        })
-        .toBe(value);
-      await expect
-        .poll(async () => (await settingsOf(fixture, request)).visionModels?.[0]?.effortSource ?? null, {
-          timeout: 20_000,
-        })
-        .toBe('user');
+      // 写后页面自己取一份正式读、应用后才放开控件；等这行真的显示新档和来源、
+      // 下拉恢复可用，才算页面应用完成，不再拿反复读面充当完成信号。
+      await expect(vision.locator('[data-kind="vision-current-effort"]')).toHaveText(`当前 ${value}`);
+      await expect(vision.locator('[data-kind="vision-source"]').first()).toHaveText('你改的');
+      await expect(effort).toBeEnabled();
+      // 页面信号齐了只读一次正式读，同时核档、来源、连接和模型。
+      const settings = await settingsOf(fixture, request);
+      expect(settings.visionModels?.[0]).toMatchObject({
+        connection: 'deepseek',
+        model: 'deepseek-flash',
+        effort: value,
+        effortSource: 'user',
+      });
     };
 
     await write('none');
