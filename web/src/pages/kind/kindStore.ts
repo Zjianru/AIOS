@@ -178,6 +178,33 @@ function refreshCardViews(): void {
   });
 }
 
+/**
+ * 首屏视图里还在跑的轮：和 live 的 refreshTurn 同一判据（这一轮 status === 'inProgress'）。
+ * 只认最后一轮——首屏日志里已经有 turn/end 的轮不能回填成 running。
+ */
+function streamingTurnOf(views: TurnViewData[]): string | null {
+  for (let index = views.length - 1; index >= 0; index -= 1) {
+    const view = views[index];
+    if (view.compaction) continue;
+    return view.status === 'inProgress' ? view.id : null;
+  }
+  return null;
+}
+
+/**
+ * 首屏日志 + 载入期间已收到的实时尾帧。
+ * 初始响应可能是旧快照；同一轮 turn/end 若已经 live 到，不能又被旧视图盖回进行中。
+ * 尾帧必须从首屏最后一页的 seq 紧接着开始（同一会话的 seq 连续）；接不上就不拼，
+ * 交给重订阅按 lastSeq 补齐。
+ */
+function initialEventsOf(page: ServiceEvent[]): ServiceEvent[] {
+  const lastSeqOfPage = page[page.length - 1]?.seq ?? 0;
+  if (page.length === 0) return page;
+  const tail = liveEvents.filter((event) => event.seq > lastSeqOfPage);
+  if (tail.length === 0 || tail[0].seq !== lastSeqOfPage + 1) return page;
+  return page.concat(tail);
+}
+
 /** 一轮的最新日志事件 → 重建这一个 view（其它轮不动）。 */
 function refreshTurn(turn: number): void {
   // 记忆小卡是程序追加的一行，不带 turn；它属于当前最新一轮。turn/end 重建这一轮时
@@ -781,33 +808,33 @@ export const useKindStore = create<KindState>()((set, get) => ({
       inboxProjection = folded.projection;
       // 先换上这页日志再折视图：T054.2 F1 的「改要求回执 seq」等派生要读到这一页里的
       // card/decision，否则刷新后旧结果卡的按钮会先按旧规则出来、之后也没人重算。
-      liveEvents = page.events.slice();
+      // 旧快照接上载入期间已收到的实时尾帧：同一轮 turn/end 若已经到过，不能被首屏盖回进行中。
+      const events = initialEventsOf(page.events);
+      liveEvents = events;
       const views = placeManualDividers(
-        finishViews(mergeCcViews(deriveTurnViews(page.events, turnLabels()), page.events)),
+        finishViews(mergeCcViews(deriveTurnViews(events, turnLabels()), events)),
       );
-      const lastSeqOfPage = page.events[page.events.length - 1]?.seq ?? 0;
-      const oldestSeq = page.events[0]?.seq ?? null;
-      const contextEstimated = contextEstimatedFromLog(page.events);
-      liveTurn = null;
-      for (const event of page.events) {
-        if (event.type === 'turn/start' && typeof event.data.turn === 'number') {
-          liveTurn = Number(event.data.turn);
-        }
-      }
+      const oldestSeq = events[0]?.seq ?? null;
+      const contextEstimated = contextEstimatedFromLog(events);
+      // 首屏落在还在跑的轮时，停止入口和 live 投影同源：streamingTurnId 从这个视图初始化，
+      // Esc/按钮/发送互斥都复用原有的 stop 写路径。首屏已有 turn/end 的轮不是 running。
+      const streamingTurnId = streamingTurnOf(views);
+      liveTurn = streamingTurnId === null ? null : Number(streamingTurnId.split('-')[1]);
       liveStream = '';
       liveToolCalls.clear();
       useStreamStore.setState({ turnId: null, itemId: null, text: '' });
-      lastSeq = lastSeqOfPage;
+      lastSeq = events[events.length - 1]?.seq ?? 0;
       openSocket();
       mark('turns:loaded');
       set({
         views,
+        streamingTurnId,
         contextEstimated,
         queueRestores: folded.restores,
         restoreMissing: folded.missing > 0,
         byId: indexOf(views),
         ...decorate(views),
-        canvasTracks: canvasTracks(page.events),
+        canvasTracks: canvasTracks(events),
         drawingCanvas: null,
         firstItemIndex: FIRST_INDEX_BASE - views.length,
         oldestSeq,
