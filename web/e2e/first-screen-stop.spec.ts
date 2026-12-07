@@ -39,10 +39,15 @@ async function waitForTurnStarted(
           (event) => event.type === 'user/message' && JSON.stringify(event.data).includes(text),
         );
         const turn = Number(user?.data?.turn ?? 0);
-        const hasStart = log.some(
+        const start = log.find(
           (event) => event.type === 'turn/start' && Number(event.data?.turn) === turn,
         );
-        started = user && hasStart ? turn : 0;
+        // tool/registry 是模型回答开始流之前最后一条日志：快照越过它以后，首屏之后
+        // 不会再有 live 事件从别的路径把停止入口带出来（14bb harness 的红边界）。
+        const registry = log.find(
+          (event) => event.type === 'tool/registry' && (start?.seq ?? 0) < event.seq,
+        );
+        started = user && start && registry ? turn : 0;
         return started;
       },
       { timeout: 15_000 },
@@ -55,7 +60,18 @@ async function waitForTurnStarted(
   const start = log.find(
     (event) => event.type === 'turn/start' && Number(event.data?.turn) === started,
   );
-  console.log('TURN/START', JSON.stringify({ turn: started, userSeq: user?.seq, startSeq: start?.seq }));
+  const registry = log.find(
+    (event) => event.type === 'tool/registry' && (start?.seq ?? 0) < event.seq,
+  );
+  console.log(
+    'TURN/START',
+    JSON.stringify({
+      turn: started,
+      userSeq: user?.seq,
+      startSeq: start?.seq,
+      registrySeq: registry?.seq,
+    }),
+  );
   return started;
 }
 
