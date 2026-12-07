@@ -546,16 +546,6 @@ async fn connection_of(host: &RootHost, id: &str) -> credentials::ConnectionInfo
         .unwrap_or_else(|| panic!("没有连接 {id}"))
 }
 
-/// 把一次 available-models 响应里某个模型的 fresh 读出来。
-fn fresh_of(response: &service::AvailableModelsResponse, id: &str) -> bool {
-    response
-        .models
-        .iter()
-        .find(|row| row.model.id == id)
-        .unwrap_or_else(|| panic!("响应里没有 {id}"))
-        .fresh
-}
-
 fn fresh_ids(response: &service::AvailableModelsResponse) -> Vec<&str> {
     response
         .models
@@ -692,8 +682,11 @@ async fn 获取成功只存厂商列表且第二次只标新增() {
         "厂商列表和保存时一样：一条都不标新"
     );
     assert!(
-        !fresh_of(&first, "deepseek-v4-pro"),
-        "目录独有项不是厂商这次给的"
+        first
+            .models
+            .iter()
+            .all(|row| row.model.id != "deepseek-v4-pro"),
+        "目录独有项不是厂商这次给的：不进「获取」结果"
     );
     let (ids, first_fetched_at) = stored_live(dir.path(), "fresh");
     assert_eq!(
@@ -725,7 +718,8 @@ async fn 获取成功只存厂商列表且第二次只标新增() {
 }
 
 /// 列表跟厂商 live 顺序走（不按版本重排）；目录标 deprecated 的去掉，目录没有的保留；
-/// 目录里的字段照常合并，目录没有的模型没有标价。
+/// 「获取」只列厂商这次给的成员（目录独有项是 query 的合并行为，不进口）；目录里的字段
+/// 照常合并，目录没有的模型没有标价。
 #[tokio::test]
 async fn minimax_列表保留厂商顺序() {
     model::catalog::set_global(model::catalog::snapshot());
@@ -774,8 +768,8 @@ async fn minimax_列表保留厂商顺序() {
         .collect();
     assert_eq!(
         order,
-        vec!["MiniMax-M3.1-Flash", "MiniMax-M2.1-highspeed", "MiniMax-M3"],
-        "厂商顺序原样保留（M2 已下线被去掉），目录独有项排在后"
+        vec!["MiniMax-M3.1-Flash", "MiniMax-M2.1-highspeed"],
+        "厂商顺序原样保留（M2 已下线被去掉）；目录独有项不进「获取」结果"
     );
     assert!(
         find("MiniMax-M3.1-Flash").model.price_input.is_some(),
@@ -790,6 +784,147 @@ async fn minimax_列表保留厂商顺序() {
         "MiniMax-M3.1-Flash",
         "跟着厂商走时默认模型是厂商列表的第一个"
     );
+}
+
+/// 「获取」只列厂商这次给的成员（目录只补同名行资料）；「看一眼」仍合并目录独有项。
+/// 目录用真实 models.dev 截取，厂商列表固定：厂商独有的保留，目录独有的不进口，
+/// 同名模型的窗口/价格从目录补，顺序照厂商。
+#[tokio::test]
+async fn 获取只列厂商这次给的模型查询仍合并目录() {
+    let sample = model::catalog::deserialize_snapshot(include_str!(
+        "../../../model/tests/test_data/models.dev-20261204.json"
+    ));
+    model::catalog::set_global(std::sync::Arc::new(sample));
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [
+                {"id": "MiniMax-M4", "display_name": "MiniMax M4"},
+                {"id": "vendor-only", "display_name": "Vendor Only"},
+                {"id": "MiniMax-M3.1-Flash", "display_name": "MiniMax M3.1 Flash"}
+            ]
+        })))
+        // 保存新连接拉一次；按「获取」拉一次；看一眼再拉一次。
+        .expect(3)
+        .mount(&server)
+        .await;
+    let dir = tempdir().unwrap();
+    let host = host(dir.path()).await;
+    host.dispatch(Call::ConnectionSave(ConnectionSaveRequest {
+        id: "scope".to_owned(),
+        name: "Scope".to_owned(),
+        model: "MiniMax-M4".to_owned(),
+        endpoint: server.uri(),
+        api_key: TEST_KEY.to_owned(),
+        preset: Some("minimax-cn".to_owned()),
+        models: Some(Vec::new()),
+        ..Default::default()
+    }))
+    .await
+    .expect("save");
+
+    let fetched = available_models(&host, discover_request("scope")).await;
+    assert!(fetched.live, "厂商列表成功");
+    let fetched_ids: Vec<&str> = fetched
+        .models
+        .iter()
+        .map(|row| row.model.id.as_str())
+        .collect();
+    assert_eq!(
+        fetched_ids,
+        vec!["MiniMax-M4", "vendor-only", "MiniMax-M3.1-Flash"],
+        "只列厂商这次给的成员，顺序照厂商；目录独有项不进口"
+    );
+    let m4 = fetched
+        .models
+        .iter()
+        .find(|row| row.model.id == "MiniMax-M4")
+        .expect("M4");
+    assert_eq!(
+        m4.model.context_window,
+        Some(1_000_000),
+        "同名行的目录窗口照常补"
+    );
+    assert_eq!(m4.model.price_input, Some(0.7491), "同名行的目录价格照常补");
+    let vendor_only = fetched
+        .models
+        .iter()
+        .find(|row| row.model.id == "vendor-only")
+        .expect("目录没有的厂商模型");
+    assert!(
+        vendor_only.model.price_input.is_none(),
+        "目录没有的模型不编价"
+    );
+
+    let peeked = available_models(&host, query_request("scope")).await;
+    assert!(peeked.live, "看一眼也拿到厂商列表");
+    let peeked_ids: Vec<&str> = peeked
+        .models
+        .iter()
+        .map(|row| row.model.id.as_str())
+        .collect();
+    assert_eq!(
+        peeked_ids,
+        vec![
+            "MiniMax-M4",
+            "vendor-only",
+            "MiniMax-M3.1-Flash",
+            "MiniMax-M3"
+        ],
+        "query 仍合并目录独有项，且厂商成员顺序不变"
+    );
+}
+
+/// 拉不到厂商列表时仍用目录兜底（「获取」也一样），不把目录当成厂商成员。
+#[tokio::test]
+async fn 获取失败仍用目录兜底() {
+    let sample = model::catalog::deserialize_snapshot(include_str!(
+        "../../../model/tests/test_data/models.dev-20261204.json"
+    ));
+    model::catalog::set_global(std::sync::Arc::new(sample));
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(SequenceResponder::new(vec![
+            // 保存新连接时拉一次，连接存下这份厂商列表。
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "MiniMax-M3.1-Flash"}]
+            })),
+            // 用户按「获取」时厂商出错：退回目录。
+            ResponseTemplate::new(500),
+        ]))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let dir = tempdir().unwrap();
+    let host = host(dir.path()).await;
+    host.dispatch(Call::ConnectionSave(ConnectionSaveRequest {
+        id: "fallback".to_owned(),
+        name: "Fallback".to_owned(),
+        model: "MiniMax-M3.1-Flash".to_owned(),
+        endpoint: server.uri(),
+        api_key: TEST_KEY.to_owned(),
+        preset: Some("minimax-cn".to_owned()),
+        models: Some(Vec::new()),
+        ..Default::default()
+    }))
+    .await
+    .expect("save");
+
+    let fetched = available_models(&host, discover_request("fallback")).await;
+    assert!(!fetched.live, "厂商回 500：live=false");
+    let ids: Vec<&str> = fetched
+        .models
+        .iter()
+        .map(|row| row.model.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"],
+        "拉不到厂商列表仍用目录兜底（失败照旧），不是只列上次的厂商列表"
+    );
+    assert!(fresh_ids(&fetched).is_empty(), "失败兜底不标新");
 }
 
 #[tokio::test]
