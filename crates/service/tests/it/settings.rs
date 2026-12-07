@@ -546,16 +546,6 @@ async fn connection_of(host: &RootHost, id: &str) -> credentials::ConnectionInfo
         .unwrap_or_else(|| panic!("没有连接 {id}"))
 }
 
-/// 把一次 available-models 响应里某个模型的 fresh 读出来。
-fn fresh_of(response: &service::AvailableModelsResponse, id: &str) -> bool {
-    response
-        .models
-        .iter()
-        .find(|row| row.model.id == id)
-        .unwrap_or_else(|| panic!("响应里没有 {id}"))
-        .fresh
-}
-
 fn fresh_ids(response: &service::AvailableModelsResponse) -> Vec<&str> {
     response
         .models
