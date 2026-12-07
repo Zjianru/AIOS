@@ -1513,6 +1513,8 @@ pub enum FailureCause {
     Keyring,
     /// 模型在设置里被屏蔽：失败块给「换模型」和「去设置」，不重试。
     Masked,
+    /// 当前任务的授权暂时不能确认：这一轮没有继续，页面不说成模型故障。
+    TaskAuthorizationUnavailable,
 }
 
 /// 服务事件：严格来自会话日志事实（seq 连续、type 是日志事件类型、data 是事件字段）。

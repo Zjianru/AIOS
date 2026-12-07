@@ -75,6 +75,9 @@ pub enum AgentError {
         code: ManualCompactionErrorCode,
         message: String,
     },
+    /// 当前任务的授权读不出来/不能确认；不按基础工具表继续。
+    #[error("暂时无法确认这项任务的授权")]
+    TaskAuthorization,
 }
 
 impl AgentError {
@@ -89,6 +92,7 @@ impl AgentError {
             | Self::InvalidConfig { .. }
             | Self::Compaction(_)
             | Self::ManualCompaction { .. } => "AGENT".to_owned(),
+            Self::TaskAuthorization => "TASK_AUTHORIZATION".to_owned(),
         }
     }
 }

@@ -130,7 +130,10 @@ pub(super) async fn prepare_step(
         crate::tool_gate::loaded_skills(store.events(), None)
     };
     let tool_keys = inner.tool_keys.present();
-    let authorized = inner.authorized_tools.as_ref().and_then(|source| source());
+    let authorized = inner
+        .authorized_tools
+        .as_ref()
+        .and_then(|source| source().ok());
     // T046：路由没声明 addition-only（MiniMax 等）时，工具表从第一轮起就是该会话角色 ToolSet 的
     // 全量成员——skill 加载只加载内容、不再改变工具表，前缀（含工具表）全程稳定。技能条件不再筛选
     // 工具，但角色/安全边界在构造期 retain_named 已收窄，这里不会跨边界；执行门禁用同一份全量表，

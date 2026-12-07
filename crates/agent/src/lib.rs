@@ -169,7 +169,14 @@ pub type CompactionModelFactory =
 pub type CompactionRequestObserver = std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// 每步求值的授权工具名单；`None` = 这个会话不按能力授权收紧。
-pub type AuthorizedTools = Arc<dyn Fn() -> Option<BTreeSet<String>> + Send + Sync>;
+///
+/// `Err` = 当前任务的授权读不出来/不能确认；这不是「没有授权」，不能退回基础工具表。
+pub type AuthorizedTools =
+    Arc<dyn Fn() -> Result<BTreeSet<String>, AuthorizationUnavailable> + Send + Sync>;
+
+/// 任务授权不可确认。只表示「这次没读到」，不携带底层错误或路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorizationUnavailable;
 
 /// 一次工具结果交给服务记运维事件（写被拒）：会话 id、轮号、调用、结果。
 pub type ToolResultHook =

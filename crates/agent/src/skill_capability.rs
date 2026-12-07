@@ -76,7 +76,7 @@ impl SkillCapability {
 
     /// 能力授权允许出现的自带 skill；目录还要按凭证/插件把它们分成可用和缺项两种。
     fn authorized_bundled(&self) -> Vec<tools::BundledSkill> {
-        let authorized = self.authorized_tools.as_ref().and_then(|source| source());
+        let authorized = self.authorized_tools.as_ref().and_then(|source| source().ok());
         self.bundled
             .iter()
             .copied()

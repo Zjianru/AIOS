@@ -4833,21 +4833,21 @@ impl TaskRuntime {
                     Ok(store) => store,
                     Err(error) => {
                         eprintln!("任务 {} 的授权读不出来，按基础工具表走：{error}", task_id);
-                        return Some(all());
+                        return Ok(all());
                     }
                 };
                 match store.task(&task_id) {
-                    Ok(Some(task)) => Some(tools::capabilities::authorized_tool_names(
+                    Ok(Some(task)) => Ok(tools::capabilities::authorized_tool_names(
                         &base_tools,
                         task.authorized.as_deref(),
                     )),
                     Ok(None) => {
                         eprintln!("任务 {task_id} 不在了，按基础工具表走");
-                        Some(all())
+                        Ok(all())
                     }
                     Err(error) => {
                         eprintln!("任务 {task_id} 的授权读不出来，按基础工具表走：{error}");
-                        Some(all())
+                        Ok(all())
                     }
                 }
             }));
