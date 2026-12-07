@@ -4,6 +4,7 @@ mod agent_config;
 mod ask_user;
 mod assembly;
 mod assistant_stream;
+mod authorized_tools;
 mod bash_prompt;
 mod cache_prefix;
 mod canvas;

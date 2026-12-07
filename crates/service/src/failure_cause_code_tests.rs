@@ -59,3 +59,20 @@ fn failure_cause_masked_covers_hook_abort() {
         "hook: model-disabled 的 aborted 也归 masked（失败块同 MODEL_DISABLED）"
     );
 }
+
+#[test]
+fn failure_cause_task_authorization_has_its_own_class() {
+    assert_eq!(
+        failure_cause(&turn_end(
+            "TASK_AUTHORIZATION",
+            "暂时无法确认这项任务的授权"
+        )),
+        Some(FailureCause::TaskAuthorizationUnavailable),
+        "任务授权读不出来要单独归类，不能显示成模型失败"
+    );
+    assert_eq!(
+        failure_cause(&turn_end("PROVIDER_UNKNOWN", "any")),
+        Some(FailureCause::Model),
+        "没有专门分类的错误仍按通用 Model 默认"
+    );
+}
