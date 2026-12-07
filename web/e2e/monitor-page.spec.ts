@@ -961,7 +961,9 @@ test('监控日柱：低金额按总额占比画满父高，多组按金额分�
         day.unpriced = 1;
         day.groups = [
           { label: '个人', isDream: false, costUsd: 0.05, unpriced: 1 },
-          { label: 'Kind 对话', isDream: false, costUsd: 0.1, unpriced: 1 },
+          { label: 'Kind 对话', isDream: false, costUsd: 0.0999, unpriced: 1 },
+          // 一分钱的组也按真实比例画：不能靠 2px 最小高把它撑出父高。
+          { label: '做梦', isDream: true, costUsd: 0.0001, unpriced: 1 },
           { label: '没价的事', isDream: false, costUsd: null, unpriced: 1 },
         ];
       }
@@ -969,17 +971,19 @@ test('监控日柱：低金额按总额占比画满父高，多组按金额分�
     });
     await page.goto(urlOf(fixture, '#monitor?tab=cost'));
     await expect(page.locator('[data-kind="cost-day"]')).toHaveCount(displayed.length, { timeout: 30_000 });
-    await expect(dayBar.locator('[data-kind="cost-bar-group"]')).toHaveCount(2, { timeout: 10_000 });
+    await expect(dayBar.locator('[data-kind="cost-bar-group"]')).toHaveCount(3, { timeout: 10_000 });
     await expect(dayBar.locator(':scope > span'), '没价的日仍标 +').toHaveText('+');
     const multi = await dailyGeometry(page, dreamDay!.day);
     const available = multi.stackHeight - multi.gap * (multi.bars.length - 1);
     const heights = new Map(multi.bars.map((bar) => [bar.key, bar.height]));
     expect(Math.abs(heights.get('personal')! - available * (0.05 / 0.15)), '个人段按金额比').toBeLessThan(0.6);
-    expect(Math.abs(heights.get('kind')! - available * (0.1 / 0.15)), 'Kind 段按金额比').toBeLessThan(0.6);
+    expect(Math.abs(heights.get('kind')! - available * (0.0999 / 0.15)), 'Kind 段按金额比').toBeLessThan(0.6);
+    expect(Math.abs(heights.get('dream')! - available * (0.0001 / 0.15)), '一分钱段按金额比').toBeLessThan(0.6);
+    expect(heights.get('dream')!, '小段不靠 2px 最小高').toBeLessThan(0.1);
     const sum = multi.bars.reduce((total, bar) => total + bar.height, 0);
     expect(sum, '柱高合计不超父高').toBeLessThanOrEqual(multi.stackHeight + 0.01);
     expect(Math.abs(sum + multi.gap * (multi.bars.length - 1) - multi.stackHeight), '柱高+组间 gap=父高').toBeLessThan(0.6);
-    expect(multi.bars.map((bar) => bar.key).sort()).toEqual(['kind', 'personal']);
+    expect(multi.bars.map((bar) => bar.key).sort()).toEqual(['dream', 'kind', 'personal']);
     console.log('T13514BM_MULTI ' + JSON.stringify({ available, ...multi }));
 
     // 筛选：只剩一个组时也填满父高（父高按筛选后的当日总额）。

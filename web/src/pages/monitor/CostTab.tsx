@@ -174,8 +174,10 @@ function DailyBars({
                         data-kind="cost-bar-group"
                         data-project-id={item.key}
                         title={item.name + ' ' + formatUsd(item.value)}
-                        className={cn('block min-h-[2px] w-full', index === stack.length - 1 && 'rounded-t-[4px]')}
-                        style={{ flexGrow: item.value, flexBasis: 0, background: dim ? 'var(--line-2)' : item.color }}
+                        className={cn('block w-full', index === stack.length - 1 && 'rounded-t-[4px]')}
+                        // 父高已经按 total/top 定过；组段只用「组金额/当日总量」分父高，
+                        // 不能拿金额本身当 flex-grow，否则 total<$1 时因子和<1，整柱再缩一次。
+                        style={{ flexGrow: total > 0 ? item.value / total : 0, flexBasis: 0, background: dim ? 'var(--line-2)' : item.color }}
                       />
                     ))}
                   </div>
