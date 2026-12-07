@@ -364,10 +364,14 @@ export function TaskChatScene() {
             }, 200);
           }
         }
-        if (event.type === 'turn/end' && turn !== null && turn === streamTurnRef.current) {
-          setTask((current) => (current ? { ...current, running: false } : current));
-          resetStream(null);
-          // 终帧只结束自己那一轮；页头的任务事实仍按任务库刷新。
+        if (event.type === 'turn/end') {
+          // 终帧只结束自己那一轮；别的轮收尾不动这页的实时文字和「在跑」。
+          if (turn !== null && turn === streamTurnRef.current) {
+            setTask((current) => (current ? { ...current, running: false } : current));
+            resetStream(null);
+          }
+          // 页头仍按任务库刷新：报告先落库会把流清掉，终帧就匹配不上这一轮，
+          // 但页头要读到 turn/end 之后的正式事实。
           void refreshHeader();
         }
         stickToBottom();
