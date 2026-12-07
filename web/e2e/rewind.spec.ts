@@ -1,5 +1,6 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { waitForKindReady } from './support/kind-ready';
 
 // T095.5：双击 Esc（照 app-v14 c6c7073）——清空/↑ 找回、菜单、四个动作、被拒、跑着先停。
 
@@ -340,6 +341,7 @@ test('Kind 在跑：第一下 Esc 先停，再两下才开菜单', async ({ page
   const slow = await startKernelFixture({ slowMs: 4000 });
   try {
     await page.goto(slow.baseUrl + '/?token=' + encodeURIComponent(slow.token) + '#kind');
+    await waitForKindReady(page);
     const field = page.locator('[data-kind="composer-input"]');
     await field.fill('跑一会儿');
     await page.keyboard.press('Enter');
