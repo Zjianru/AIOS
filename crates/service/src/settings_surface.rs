@@ -430,6 +430,10 @@ impl RootHost {
     }
 
     /// 目录 + 厂商 GET /v1/models 合并；用户填的字段最后覆盖。
+    ///
+    /// 成功拉到厂商列表时，按「获取可用模型」（fetch）只列厂商这次给的成员：目录只补同名行
+    /// 的资料，目录独有、厂商没给的 id 不进口。「看一眼」（query）仍合并目录独有项，
+    /// 那是补价格/窗口/档的读面。拉不到厂商列表时两边都退回目录。
     pub async fn available_models(
         &self,
         request: AvailableModelsRequest,
@@ -487,6 +491,12 @@ impl RootHost {
             }
             live_ids = live_models.iter().map(|model| model.id.clone()).collect();
             models = model::catalog::merge_live(&catalog, &provider_id, live_models);
+            if mode == AvailableModelsMode::Fetch {
+                // 用户按了「获取可用模型」：面板只列厂商这次给的成员（目录独有、厂商没给的
+                // id 不进口）。「看一眼」还要目录独有项补价格/窗口/档，所以收窄只在
+                // fetch 分支里。
+                models.retain(|model| live_ids.contains(&model.id));
+            }
             live = true;
         }
         // 显式模型行不过滤：目录标了下线的也照样列；先补上目录字段，用户字段在下面覆盖。
