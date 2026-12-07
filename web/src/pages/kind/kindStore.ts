@@ -805,11 +805,20 @@ export const useKindStore = create<KindState>()((set, get) => ({
         });
         return { events: older.events, hasMore: older.hasMore };
       });
-      inboxProjection = folded.projection;
       // 先换上这页日志再折视图：T054.2 F1 的「改要求回执 seq」等派生要读到这一页里的
       // card/decision，否则刷新后旧结果卡的按钮会先按旧规则出来、之后也没人重算。
       // 旧快照接上载入期间已收到的实时尾帧：同一轮 turn/end 若已经到过，不能被首屏盖回进行中。
       const events = initialEventsOf(page.events);
+      const liveTail = events.length > page.events.length ? events.slice(page.events.length) : [];
+      // 这些尾帧不会再由重订阅重放（lastSeq 已越过它们），放回投影要在这里补上。
+      inboxProjection = folded.projection;
+      let queueRestores = folded.restores.slice();
+      let restoreMissing = folded.missing > 0;
+      for (const event of liveTail) {
+        const tail = applyInboxEvent(inboxProjection, event);
+        queueRestores = queueRestores.concat(tail.restores);
+        if (tail.missing > 0) restoreMissing = true;
+      }
       liveEvents = events;
       const views = placeManualDividers(
         finishViews(mergeCcViews(deriveTurnViews(events, turnLabels()), events)),
@@ -830,8 +839,8 @@ export const useKindStore = create<KindState>()((set, get) => ({
         views,
         streamingTurnId,
         contextEstimated,
-        queueRestores: folded.restores,
-        restoreMissing: folded.missing > 0,
+        queueRestores,
+        restoreMissing,
         byId: indexOf(views),
         ...decorate(views),
         canvasTracks: canvasTracks(events),
