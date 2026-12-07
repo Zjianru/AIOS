@@ -180,86 +180,91 @@ function ChainRow({
   const sourceTag = (source?: string | null) => (
     <span
       data-kind="vision-source"
-      className={cn('rounded-btn px-1 text-1', source === 'user' ? 'bg-hover text-ink' : 'text-ink-3')}
+      className={cn('whitespace-nowrap rounded-btn px-1 text-1', source === 'user' ? 'bg-hover text-ink' : 'text-ink-3')}
     >
       {visionSourceLabel(source)}
     </span>
   );
   return (
     <div
-      className={cn('flex items-start gap-3 px-4 py-3', index > 0 && 'border-t border-line')}
+      className={cn(
+        'flex flex-col gap-2 px-4 py-3 lg:flex-row lg:items-start lg:gap-3',
+        index > 0 && 'border-t border-line',
+      )}
       data-kind="vision-model"
       data-test-state={test.kind}
     >
-      <Dot tone={line.tone} pulse={test.kind === 'testing'} />
-      <div className="min-w-0">
-        <div className="flex items-center gap-2 text-3 text-ink">
-          <span className="grid size-[18px] shrink-0 place-items-center rounded-full bg-hover text-1 text-ink-2">{index + 1}</span>
-          {resolved?.resolution.name.value ?? row?.name ?? link.model}
-          <span className="text-2 text-ink-3">{(connection?.name ?? link.connection) + (index === 0 ? ' · 先用' : ' · 备用')}</span>
-        </div>
-        <div
-          className="mt-0.5 truncate text-1"
-          style={{ color: line.tone === 'idle' || line.tone === 'run' ? undefined : TONE[line.tone] }}
-        >
-          <span className={line.tone === 'idle' || line.tone === 'run' ? 'text-ink-3' : ''}>{line.text}</span>
-        </div>
-        <div className="mt-1 flex flex-wrap items-center gap-2 text-1 text-ink-3" data-kind="vision-options">
-          {!resolved ? (
-            <span data-kind="vision-no-value">这一轮还没有取值：档和上限等读面有了再显示，页面不自己拼。</span>
-          ) : (
-            <>
-              {thinks ? (
-                <>
-                  <span className="flex items-center gap-1">
-                    档
-                    <span data-kind="vision-current-effort">当前 {currentEffort ?? '—'}</span>
-                    {sourceTag(link.effortSource)}
-                  </span>
-                  <select
-                    className={cn(inputClass, 'w-auto px-1 py-0.5 text-1')}
-                    value={effortChoice}
+      <div className="flex min-w-0 flex-1 items-start gap-3">
+        <Dot tone={line.tone} pulse={test.kind === 'testing'} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-3 text-ink">
+            <span className="grid size-[18px] shrink-0 place-items-center rounded-full bg-hover text-1 text-ink-2">{index + 1}</span>
+            <span className="min-w-0 break-words">{resolved?.resolution.name.value ?? row?.name ?? link.model}</span>
+            <span className="text-2 text-ink-3">{(connection?.name ?? link.connection) + (index === 0 ? ' · 先用' : ' · 备用')}</span>
+          </div>
+          <div
+            className="mt-0.5 truncate text-1"
+            style={{ color: line.tone === 'idle' || line.tone === 'run' ? undefined : TONE[line.tone] }}
+          >
+            <span className={line.tone === 'idle' || line.tone === 'run' ? 'text-ink-3' : ''}>{line.text}</span>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-1 text-ink-3" data-kind="vision-options">
+            {!resolved ? (
+              <span data-kind="vision-no-value">这一轮还没有取值：档和上限等读面有了再显示，页面不自己拼。</span>
+            ) : (
+              <>
+                {thinks ? (
+                  <>
+                    <span className="flex items-center gap-1 whitespace-nowrap">
+                      档
+                      <span data-kind="vision-current-effort">当前 {currentEffort ?? '—'}</span>
+                      {sourceTag(link.effortSource)}
+                    </span>
+                    <select
+                      className={cn(inputClass, 'w-auto px-1 py-0.5 text-1')}
+                      value={effortChoice}
+                      disabled={saving}
+                      aria-label="改成哪一档"
+                      onChange={(event) => onOptions({ effort: event.target.value })}
+                      data-kind="vision-effort"
+                    >
+                      {effortChoice === '' ? (
+                        <option value="" disabled>改成…</option>
+                      ) : null}
+                      {levels.map((level) => (
+                        <option key={level} value={level}>{level}</option>
+                      ))}
+                    </select>
+                  </>
+                ) : (
+                  <span data-kind="vision-no-effort" className="whitespace-nowrap">不思考，不带档</span>
+                )}
+                <label className="flex items-center gap-1">
+                  <span className="whitespace-nowrap">输出上限</span>
+                  <input
+                    key={'vision-max-tokens-' + String(maxTokens)}
+                    className={cn(inputClass, 'brand-type w-[76px] px-1 py-0.5 text-1')}
+                    defaultValue={maxTokens.toLocaleString('en-US')}
+                    inputMode="numeric"
                     disabled={saving}
-                    aria-label="改成哪一档"
-                    onChange={(event) => onOptions({ effort: event.target.value })}
-                    data-kind="vision-effort"
-                  >
-                    {effortChoice === '' ? (
-                      <option value="" disabled>改成…</option>
-                    ) : null}
-                    {levels.map((level) => (
-                      <option key={level} value={level}>{level}</option>
-                    ))}
-                  </select>
-                </>
-              ) : (
-                <span data-kind="vision-no-effort">不思考，不带档</span>
-              )}
-              <label className="flex items-center gap-1">
-                输出上限
-                <input
-                  key={'vision-max-tokens-' + String(maxTokens)}
-                  className={cn(inputClass, 'brand-type w-[76px] px-1 py-0.5 text-1')}
-                  defaultValue={maxTokens.toLocaleString('en-US')}
-                  inputMode="numeric"
-                  disabled={saving}
-                  data-kind="vision-max-tokens"
-                  onBlur={(event) => {
-                    const parsed = Number(event.target.value.replace(/[,\s]/g, ''));
-                    if (!Number.isInteger(parsed) || parsed <= 0) {
-                      event.target.value = maxTokens.toLocaleString('en-US');
-                      return;
-                    }
-                    onOptions({ maxTokens: parsed });
-                  }}
-                />
-                {sourceTag(link.maxTokensSource)}
-              </label>
-            </>
-          )}
+                    data-kind="vision-max-tokens"
+                    onBlur={(event) => {
+                      const parsed = Number(event.target.value.replace(/[,\s]/g, ''));
+                      if (!Number.isInteger(parsed) || parsed <= 0) {
+                        event.target.value = maxTokens.toLocaleString('en-US');
+                        return;
+                      }
+                      onOptions({ maxTokens: parsed });
+                    }}
+                  />
+                  {sourceTag(link.maxTokensSource)}
+                </label>
+              </>
+            )}
+          </div>
         </div>
       </div>
-      <div className="ml-auto flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 lg:ml-auto">
         <Btn kind="quiet" disabled={test.kind === 'testing' || saving} onClick={onTest}>
           {test.kind === 'testing' ? '正在测试…' : test.kind === 'idle' ? '测试看图' : '重新测试'}
         </Btn>
