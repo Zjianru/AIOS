@@ -4818,22 +4818,18 @@ impl TaskRuntime {
         agent_config.skill_filter = role.as_ref().map(|role| role.profile.skills.clone());
         // 授权 ∩ 就绪：任务记录里的能力名单是上限，工具自己的 key/插件条件是就绪。
         // 每步读一次任务记录，运行中加能力（确认卡）下一次请求就按新名单拼表和目录。
+        // 读不出来（或任务不在了）返回不可确认：本步不做模型请求/工具动作，
+        // 不拿基础工具表当退路，也不缓存上一份名单。
         {
             let data_dir = self.data_dir.clone();
             let base_tools = effective_tools.clone();
             let task_id = task.id.clone();
             agent_config.authorized_tools = Some(std::sync::Arc::new(move || {
-                let all = || {
-                    base_tools
-                        .iter()
-                        .cloned()
-                        .collect::<std::collections::BTreeSet<_>>()
-                };
                 let store = match tasks::Store::open(data_dir.join(crate::TASKS_DB_FILE)) {
                     Ok(store) => store,
                     Err(error) => {
-                        eprintln!("任务 {} 的授权读不出来，按基础工具表走：{error}", task_id);
-                        return Ok(all());
+                        eprintln!("任务 {} 的授权读不出来：{error}", task_id);
+                        return Err(agent::AuthorizationUnavailable);
                     }
                 };
                 match store.task(&task_id) {
@@ -4842,12 +4838,12 @@ impl TaskRuntime {
                         task.authorized.as_deref(),
                     )),
                     Ok(None) => {
-                        eprintln!("任务 {task_id} 不在了，按基础工具表走");
-                        Ok(all())
+                        eprintln!("任务 {task_id} 不在了，授权不能确认");
+                        Err(agent::AuthorizationUnavailable)
                     }
                     Err(error) => {
-                        eprintln!("任务 {task_id} 的授权读不出来，按基础工具表走：{error}");
-                        Ok(all())
+                        eprintln!("任务 {task_id} 的授权读不出来：{error}");
+                        Err(agent::AuthorizationUnavailable)
                     }
                 }
             }));

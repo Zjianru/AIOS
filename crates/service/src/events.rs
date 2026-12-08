@@ -131,6 +131,8 @@ pub(crate) fn failure_cause(kind: &session::EventKind) -> Option<FailureCause> {
         "KEYRING" => FailureCause::Keyring,
         // QUOTA 归凭证类（下一步是检查账户）。
         "AUTH" | "MISSING_CREDENTIAL" | "QUOTA" => FailureCause::Credential,
+        // 任务授权读不出来：不是模型失败，也不按厂商错误重试。
+        "TASK_AUTHORIZATION" => FailureCause::TaskAuthorizationUnavailable,
         _ => FailureCause::Model,
     })
 }

@@ -881,11 +881,14 @@ export function deriveTurnViews(
             const cause = event.cause ?? 'model';
             raw.failure = {
               cause,
-              // 被屏蔽的说明只有服务端知道（模型名 + 规则）；其余按错误码表写。
+              // 任务授权不可确认：服务端单独归类，页面不按模型错误码猜；
+              // 原因只说「暂时无法确认这项任务的授权」，不带路径/底层错误。
               reason:
-                cause === 'masked'
-                  ? maskedReason(failure?.message)
-                  : modelErrorReason(failure?.code, connectionName),
+                cause === 'task-authorization-unavailable'
+                  ? '暂时无法确认这项任务的授权'
+                  : cause === 'masked'
+                    ? maskedReason(failure?.message)
+                    : modelErrorReason(failure?.code, connectionName),
               code: failure?.code,
             };
             break;

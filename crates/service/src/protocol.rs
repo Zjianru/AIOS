@@ -3532,6 +3532,8 @@ pub struct SkillFileReadView {
 ///   share-delete 五个命令和 share/changed 事件（只带 batchId），Share*View 全是新类型；
 ///   TeamPersonView 加 knowledge（角色当前版资料 id，只增字段）；导入记录写 share.sqlite。
 ///
+/// - 72：FailureCause 加 task-authorization-unavailable（任务记录暂时读不出来时这一轮
+///   以稳定原因失败；不是模型故障，页面不给换模型/重试。只增枚举值，旧页忽略）。
 /// - 71：task-read 可选头部投影——TaskReadRequest 加 view（TaskReadView："header"），
 ///   TaskReadResponse 加 view（只在该投影带）。缺省仍是原完整读（task/events/lastSeq/
 ///   stats/ledger、翻页和错误语义不变）；显式 header 复用同一份 TaskReadHeader 和用量，
@@ -3573,7 +3575,7 @@ pub struct SkillFileReadView {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 71;
+pub const PROTOCOL_VERSION: u64 = 72;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -1339,6 +1339,21 @@ export async function startKernelFixture(
       path.join(dataDir, 'kind-root.json'),
       JSON.stringify({ version: 1, sessionId: legacyId }),
     );
+  }
+  // T058.5：新隔离真服务测试目录。任务库路径用 symlink 指向 store/，root store 经 symlink 打开，
+  // WAL/-shm 落在目标目录并持有 fd；受控期只重命名目标目录，不开生产旁门。
+  if (options.taskDbSymlink) {
+    const dbFile = path.join(dataDir, 'tasks.sqlite');
+    const storeDir = path.join(dataDir, 'store');
+    const target = path.join(storeDir, 'tasks.sqlite');
+    await mkdir(storeDir, { recursive: true });
+    try {
+      await lstat(dbFile);
+      await rename(dbFile, target);
+    } catch {
+      // 没有预置任务库：让 serve 在目标目录新建。
+    }
+    await symlink(target, dbFile);
   }
   const serveArgs = ['serve', '--data-dir', dataDir, '--identity', identityPath, '--web-dist', path.join(repoRoot, 'web/dist')];
   if (options.routeModel) {

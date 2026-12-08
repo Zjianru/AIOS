@@ -387,24 +387,30 @@ function FailureBlock({ view, readOnly }: { view: TurnViewData; readOnly: boolea
   const failure = view.failure;
   if (!failure) return null;
   const masked = failure.cause === 'masked';
+  const authorizationUnavailable = failure.cause === 'task-authorization-unavailable';
   // 任务对话是只读的：失败原因照写，但不给换模型/去设置/再发一次这些会动 Kind 的按钮。
   const showPick = !readOnly && masked;
   const showSettings =
-    !readOnly && (failure.cause === 'keyring' || failure.cause === 'credential' || masked);
-  const showResend = !readOnly && Boolean(view.user) && !masked;
+    !readOnly &&
+    !authorizationUnavailable &&
+    (failure.cause === 'keyring' || failure.cause === 'credential' || masked);
+  const showResend =
+    !readOnly && Boolean(view.user) && !masked && !authorizationUnavailable;
   return (
     <div className="mt-2 flex items-start gap-2 rounded-card border border-fail/40 bg-fail-soft/50 px-3 py-2 text-2" data-kind="failure">
       <CircleAlert className="mt-[2px] size-3.5 shrink-0 text-fail" />
       <div className="min-w-0 flex-1">
         <div className="leading-5 text-fail">这一轮没做完：{failure.reason}</div>
         <div className="mt-0.5 leading-5 text-ink-3">
-          {failure.cause === 'keyring'
-            ? 'AIOS 不会改用别处的密钥。把钥匙文件找回来，或者在设置里重新填。'
-            : failure.cause === 'credential'
-              ? '换一把密钥，或者检查这个提供商的账户。'
-              : masked
-                ? '已经做的留着。换一个模型接着说，或者去设置解除屏蔽。'
-                : '内核已经按规矩重试过了。过一会儿再发一次，或者换个模型。'}
+          {authorizationUnavailable
+            ? '已经做的留着。读回来以后，从这里接着说。'
+            : failure.cause === 'keyring'
+              ? 'AIOS 不会改用别处的密钥。把钥匙文件找回来，或者在设置里重新填。'
+              : failure.cause === 'credential'
+                ? '换一把密钥，或者检查这个提供商的账户。'
+                : masked
+                  ? '已经做的留着。换一个模型接着说，或者去设置解除屏蔽。'
+                  : '内核已经按规矩重试过了。过一会儿再发一次，或者换个模型。'}
         </div>
       </div>
       {showPick ? (

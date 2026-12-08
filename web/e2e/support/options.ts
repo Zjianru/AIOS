@@ -165,6 +165,8 @@ export interface FixtureOptions {
  /// ：任务结果卡。前几种跑真 Kind + ThinAgent 两个会话（按请求体路由）；
  /// missing / bad-json 用预写好的根会话日志直接验卡与退回文本。
  /// live：同一个任务脚本放慢帧间隔，供「在跑时打开任务对话」的实时用例观察。
+  /** T058.5：新隔离真服务测试目录：tasks.sqlite 用 symlink 指向 store/，受控期只重命名目标目录。 */
+  taskDbSymlink?: boolean;
   taskResult?:
     | 'ready'
     | 'blocked'

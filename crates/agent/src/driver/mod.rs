@@ -596,7 +596,6 @@ impl Inner {
                 skill_roots,
                 bundled_skills,
                 skill_filter: config.skill_filter.clone(),
-                authorized_tools: config.authorized_tools.clone(),
                 plugin_switches,
                 fixed_block: fixed_block_state,
                 dynamic_block: dynamic_block_state,

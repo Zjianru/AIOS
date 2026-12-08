@@ -603,6 +603,14 @@ impl TaskRuntime {
             self.cancel_background_limit(attempt_id);
             return;
         }
+        // 本轮的授权不可确认：收尾的 Waiting 进展用这次失败原因，不继承上一段旧回复。
+        // 只改这一种已确认的失败收尾；正常 Waiting、过去报告、停/取消/用量等待分支不变。
+        let waiting_summary = match &outcome {
+            agent::TurnOutcome::Error { code, message, .. } if code == "TASK_AUTHORIZATION" => {
+                Some(message.clone())
+            }
+            _ => None,
+        };
         if let agent::TurnOutcome::Error {
             resume_at_ms: Some(resume_at),
             ..
@@ -655,7 +663,8 @@ impl TaskRuntime {
         }
         self.cancel_background_limit(attempt_id);
         self.release_seat(task_id.as_str());
-        self.record_waiting(task_id, attempt_id, conversation);
+        let summary = waiting_summary.unwrap_or_else(|| self.last_assistant_text(conversation));
+        self.record_waiting_summary(task_id, attempt_id, &summary);
         self.wake();
     }
 
