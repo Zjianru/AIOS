@@ -8,7 +8,7 @@ use model::UserMessage;
 use session::{EventKind, SessionStore, TurnEndReason};
 use tools::ToolSet;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer};
 
 use crate::common::{
     FINAL_TEXT_SSE, isolated_config, model_config, sse, test_credential, wait_idle,
