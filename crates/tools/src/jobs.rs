@@ -1563,12 +1563,59 @@ mod tests {
         assert!(owner_confirmed_end(JobStatus::Killed, true));
     }
 
+    /// F1 夹具的有界失败出口：起作业前先持有 FIFO 双向端（`O_RDWR` 的 open 立即返回，
+    /// 不做阻塞开握手）。提前 panic 时 `Drop` 主动写入放行 token；作业端的读取另有
+    /// 独立截止，所以即使本守卫未执行或写失败，普通子进程也不会无限挂住。
+    #[cfg(unix)]
+    struct ReleaseGuard {
+        file: std::fs::File,
+        released: bool,
+    }
+
+    #[cfg(unix)]
+    impl ReleaseGuard {
+        fn open(path: &std::path::Path) -> Self {
+            Self {
+                file: std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .expect("起作业前打开发布口"),
+                released: false,
+            }
+        }
+
+        fn release(&mut self) {
+            use std::io::Write as _;
+
+            self.file.write_all(b"release\n").expect("写发布口");
+            self.released = true;
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            use std::io::Write as _;
+
+            if !self.released {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "失败出口尽力放行；作业端读取的独立截止仍是兜底"
+                )]
+                let _ = self.file.write_all(b"release\n");
+            }
+        }
+    }
+
     /// 真实本地作业：owner 已记录 wait、输出仍被正常 IO 持住时，原停止接口必须报同 ID 未确认；
     /// 释放 IO、原结算完成后，同一 ID 必须报正式终态。
+    ///
+    /// 夹具两段有界：提前 panic 由 `ReleaseGuard::drop` 放行，持输出的作业端由自己的
+    /// `read -t 1` 独立截止收尾；成功路径必须读到显式释放后的标记，自然截止不能冒充成功。
     #[cfg(unix)]
     #[tokio::test]
     async fn termination_reports_unconfirmed_while_settlement_pending_then_terminated() {
-        use std::io::Write;
         use std::time::Duration;
 
         use super::{JobSpec, JobTermination, KILL_GRACE, LifecycleFact, TaskRegistry};
@@ -1582,13 +1629,16 @@ mod tests {
         assert!(made.success(), "mkfifo 应成功：{made:?}");
 
         let registry = TaskRegistry::detached(directory.path().join("jobs"));
+        // 起作业前先持有双向端；守卫在作用域退出/提前 panic 时都会放行。
+        let mut release = ReleaseGuard::open(&fifo);
         let job_id = registry
             .start(
                 JobSpec {
-                    command: "cat release.fifo &".to_owned(),
+                    // 后台子 shell 自持 fd3 读 FIFO：open 不阻塞；`-t 1` 是作业端独立截止。
+                    command: "( exec 3<> release.fifo; IFS= read -r -t 1 -u 3 line; printf 'released:%s\\n' \"$line\" ) &".to_owned(),
                     cwd: directory.path().to_path_buf(),
                     env: Vec::new(),
-                    label: "cat release.fifo &".to_owned(),
+                    label: "read release.fifo with deadline".to_owned(),
                     tool_call: None,
                     turn: 0,
                     sandbox: None,
@@ -1621,23 +1671,8 @@ mod tests {
             "owner 已记录 wait 但输出未收完时不能报已终止：{unconfirmed:?}"
         );
 
-        // 正常 IO 释放：cat 读到 EOF 退出，两个输出流收完，原 owner 结算。
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::task::spawn_blocking({
-                let fifo = fifo.clone();
-                move || {
-                    let mut release = std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&fifo)
-                        .expect("打开发布口");
-                    release.write_all(b"release\n").expect("写发布口");
-                }
-            }),
-        )
-        .await
-        .expect("发布口应在截止前可用")
-        .expect("发布口任务不应 panic");
+        // 主动放行：写明确 token，守卫保持打开到断言后，FIFO 数据不会被提前丢弃。
+        release.release();
 
         let settled = registry
             .wait_async(&job_id, Duration::from_secs(10))
@@ -1646,6 +1681,10 @@ mod tests {
         assert!(
             settled.view.status.is_terminal(),
             "释放后必须由原 owner 结算：{settled:?}"
+        );
+        assert!(
+            settled.stdout.contains("released:release"),
+            "必须读出显式释放后的独立输出，自然截止不能冒充成功：{settled:?}"
         );
         let terminated = registry
             .await_termination(&job_id, KILL_GRACE)
