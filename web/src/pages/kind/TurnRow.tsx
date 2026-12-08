@@ -401,17 +401,17 @@ function FailureBlock({ view, readOnly }: { view: TurnViewData; readOnly: boolea
       <CircleAlert className="mt-[2px] size-3.5 shrink-0 text-fail" />
       <div className="min-w-0 flex-1">
         <div className="leading-5 text-fail">这一轮没做完：{failure.reason}</div>
-        <div className="mt-0.5 leading-5 text-ink-3">
-          {authorizationUnavailable
-            ? '已经做的留着。读回来以后，从这里接着说。'
-            : failure.cause === 'keyring'
+        {!authorizationUnavailable ? (
+          <div className="mt-0.5 leading-5 text-ink-3">
+            {failure.cause === 'keyring'
               ? 'AIOS 不会改用别处的密钥。把钥匙文件找回来，或者在设置里重新填。'
               : failure.cause === 'credential'
                 ? '换一把密钥，或者检查这个提供商的账户。'
                 : masked
                   ? '已经做的留着。换一个模型接着说，或者去设置解除屏蔽。'
                   : '内核已经按规矩重试过了。过一会儿再发一次，或者换个模型。'}
-        </div>
+          </div>
+        ) : null}
       </div>
       {showPick ? (
         <button

@@ -1,16 +1,19 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { renameSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { observeRootWire } from './support/root-wire';
+import { observeTaskWire, watchTaskWire, type TaskWireEvent } from './support/task-wire';
 
 const TITLE = '查一下新闻归档里重复链接的判重规则和影响范围';
 const REASON = '暂时无法确认这项任务的授权';
 const EXA_KEY = 'w49-1-exa-test-key';
 const WEB_TOOLS = ['web_search_sources', 'web_search', 'web_fetch'];
 const WEB_SKILL = 'Inspect search sources, search the web for current information';
+/** 本票协议版本 72（crates/service/src/protocol.rs 的 PROTOCOL_VERSION；任务 WS 的 ready 帧带同一版本）。 */
+const READY_PROTOCOL_VERSION = 72;
 
 type EventMessage = {
   id?: string;
@@ -46,15 +49,6 @@ type TaskReadBody = {
   lastSeq: number;
 };
 
-type Frame = { type: string; event?: ServiceEvent; protocolVersion?: number };
-
-type TaskWire = {
-  events: ServiceEvent[];
-  closes: number;
-  readies: number;
-  lastReadyProtocol?: number;
-};
-
 type ReplayRequest = { tools?: { name?: string }[] };
 
 const urlOf = (fixture: { baseUrl: string; token: string }, hash: string) =>
@@ -74,29 +68,33 @@ async function sendKind(request: APIRequestContext, fixture: KernelFixture, text
   expect(response.ok(), 'Kind 受理 ' + text).toBeTruthy();
 }
 
-async function taskIdOf(fixture: KernelFixture): Promise<string> {
-  for (let attempt = 0; attempt < 400; attempt += 1) {
-    try {
-      const root = JSON.parse(
-        await readFile(path.join(fixture.dataDir, 'kind-root.json'), 'utf8'),
-      ) as { sessionId: string };
-      const text = await readFile(
-        path.join(fixture.dataDir, 'sessions', root.sessionId + '.jsonl'),
-        'utf8',
-      );
-      const match = /已派出任务 ([0-9a-f]+)。/.exec(text);
-      if (match) return match[1];
-    } catch {
-      // 根会话还没写出来；继续等。
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error('根会话日志里等不到 task_accept 的任务 id');
-}
-
-async function dispatchTask(request: APIRequestContext, fixture: KernelFixture): Promise<string> {
+/**
+ * 派任务：从根 WS 的 task_accept 正式回执（tool/result）拿任务 id，不扫根会话文件。
+ * 回执在 runtime.accept 返回 Ok((task, true)) 之后才发出，说明任务已落库并 launch；
+ * 收到回执后一次正式 task-read 就能读到任务，不按固定间隔重读任务库。
+ */
+async function dispatchTask(
+  page: Page,
+  request: APIRequestContext,
+  fixture: KernelFixture,
+): Promise<string> {
+  const root = observeRootWire(page);
+  await page.goto(urlOf(fixture, '#kind'));
+  const { sessionId } = await root.waitForReady();
+  const cursor = root.cursor();
   await sendKind(request, fixture, '帮我查一下新闻归档里的判重规则');
-  return taskIdOf(fixture);
+  const receipt = await root.waitForEvent(
+    sessionId,
+    cursor,
+    (event) =>
+      event.type === 'tool/result' &&
+      /已派出任务 ([0-9a-f]+)。/.test(JSON.stringify(event.data)),
+    'task_accept 派出回执',
+    60_000,
+  );
+  const match = /已派出任务 ([0-9a-f]+)。/.exec(JSON.stringify(receipt.data));
+  expect(match, 'task_accept 回执带任务 id').toBeTruthy();
+  return match![1];
 }
 
 async function readTask(
@@ -111,43 +109,36 @@ async function readTask(
   return (await response.json()) as TaskReadBody;
 }
 
-async function waitTaskReadable(
-  request: APIRequestContext,
-  fixture: KernelFixture,
-  taskId: string,
-) {
-  for (let attempt = 0; attempt < 300; attempt += 1) {
-    const response = await apiPost(request, fixture, { method: 'task-read', taskId });
-    if (response.ok()) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error('task-read 一直打不开：' + taskId);
-}
+type TurnWire = {
+  waitFor(
+    match: (event: TaskWireEvent) => boolean,
+    label: string,
+    timeoutMs?: number,
+  ): Promise<TaskWireEvent>;
+};
 
-async function waitForTurnEnd(
+/**
+ * 等任务 WS 的真 turn/end，再只做一次正式 task-read。
+ * 正式读必须回读到同一个 type/seq；不按固定间隔重读任务库。
+ */
+async function waitTurn(
+  wire: TurnWire,
   request: APIRequestContext,
   fixture: KernelFixture,
   taskId: string,
-  predicate: (event: ServiceEvent, read: TaskReadBody) => boolean,
+  predicate: (event: TaskWireEvent) => boolean,
   label: string,
   timeoutMs = 30_000,
-): Promise<{ read: TaskReadBody; event: ServiceEvent }> {
-  const deadline = Date.now() + timeoutMs;
-  let last: TaskReadBody | null = null;
-  while (Date.now() < deadline) {
-    try {
-      const read = await readTask(request, fixture, taskId);
-      last = read;
-      const event = read.events.filter((item) => item.type === 'turn/end').find((item) => predicate(item, read));
-      if (event) return { read, event };
-    } catch {
-      // 故障窗口里读口可能短暂失败；继续等。
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(
-    label + ' 超时；最后事件=' + JSON.stringify(last?.events?.slice(-10) ?? null),
+): Promise<{ read: TaskReadBody; event: ServiceEvent; frame: TaskWireEvent }> {
+  const frame = await wire.waitFor(
+    (event) => event.type === 'turn/end' && predicate(event),
+    label,
+    timeoutMs,
   );
+  const read = await readTask(request, fixture, taskId);
+  const event = read.events.find((item) => item.type === 'turn/end' && item.seq === frame.seq);
+  expect(event, '正式 task-read 读回同一个 ' + label).toEqual(frame as unknown as ServiceEvent);
+  return { read, event: event!, frame };
 }
 
 async function sayTask(
@@ -274,29 +265,21 @@ function requestedToolNames(request: ReplayRequest | undefined): string[] {
   return (request?.tools ?? []).map((tool) => tool.name ?? '');
 }
 
-/** 把真实任务记录的 authorized 字段删掉：旧任务/合法未指定不是显式空名单。 */
+/** 把真实任务记录的 authorized 字段删掉：旧任务/合法未指定不是显式空名单。只做一次阻塞写，不重试。 */
 function clearTaskAuthorization(dataDir: string, taskId: string) {
-  const file = path.join(dataDir, 'tasks.sqlite');
-  for (let attempt = 0; attempt < 80; attempt += 1) {
-    const db = new DatabaseSync(file);
-    try {
-      db.exec('PRAGMA busy_timeout = 2000');
-      const row = db.prepare('SELECT value FROM task WHERE id = ?').get(taskId) as
-        | { value: string }
-        | undefined;
-      expect(row, '任务记录还在').toBeTruthy();
-      const task = JSON.parse(row!.value) as Record<string, unknown>;
-      delete task.authorized;
-      db.prepare('UPDATE task SET value = ? WHERE id = ?').run(JSON.stringify(task), taskId);
-      return;
-    } catch {
-      // serve 占着库时重试。
-    } finally {
-      db.close();
-    }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  const db = new DatabaseSync(path.join(dataDir, 'tasks.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    const row = db.prepare('SELECT value FROM task WHERE id = ?').get(taskId) as
+      | { value: string }
+      | undefined;
+    expect(row, '任务记录还在').toBeTruthy();
+    const task = JSON.parse(row!.value) as Record<string, unknown>;
+    delete task.authorized;
+    db.prepare('UPDATE task SET value = ? WHERE id = ?').run(JSON.stringify(task), taskId);
+  } finally {
+    db.close();
   }
-  throw new Error('改任务库的 authorized 写不进去');
 }
 
 async function openTaskChat(page: Page, fixture: KernelFixture, taskId: string) {
@@ -309,33 +292,7 @@ async function openTaskChat(page: Page, fixture: KernelFixture, taskId: string) 
   return pane;
 }
 
-function watchTaskWire(page: Page): TaskWire {
-  const wire: TaskWire = { events: [], closes: 0, readies: 0 };
-  page.on('websocket', (socket) => {
-    const url = new URL(socket.url());
-    if (url.pathname !== '/ws' || !url.searchParams.has('task')) return;
-    socket.on('close', () => {
-      wire.closes += 1;
-    });
-    socket.on('framereceived', ({ payload }) => {
-      let frame: Frame;
-      try {
-        frame = JSON.parse(String(payload)) as Frame;
-      } catch {
-        return;
-      }
-      if (frame.type === 'ready') {
-        wire.readies += 1;
-        wire.lastReadyProtocol = frame.protocolVersion;
-        return;
-      }
-      if (frame.type === 'event' && frame.event) wire.events.push(frame.event);
-    });
-  });
-  return wire;
-}
-
-test('正常任务：授权与就绪交集决定实际请求的联网工具', async ({ request }) => {
+test('正常任务：授权与就绪交集决定实际请求的联网工具', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({
     taskResult: 'chat',
@@ -344,9 +301,10 @@ test('正常任务：授权与就绪交集决定实际请求的联网工具', as
   });
   try {
     await enableExa(request, fixture);
-    const taskId = await dispatchTask(request, fixture);
-    await waitTaskReadable(request, fixture, taskId);
-    const done = await waitForTurnEnd(
+    const taskId = await dispatchTask(page, request, fixture);
+    const wire = await watchTaskWire(page, taskId);
+    const done = await waitTurn(
+      wire,
       request,
       fixture,
       taskId,
@@ -360,12 +318,13 @@ test('正常任务：授权与就绪交集决定实际请求的联网工具', as
       expect(done.read.task.tools, '正常任务的任务工具表含 ' + tool).toContain(tool);
       expect(requestedToolNames(firstRequest), '正常任务的真实请求含 ' + tool).toContain(tool);
     }
+    await wire.close();
   } finally {
     await fixture.close();
   }
 });
 
-test('合法未指定：旧任务记录没有授权字段时保留基础工具', async ({ request }) => {
+test('合法未指定：旧任务记录没有授权字段时保留基础工具', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({
     taskResult: 'resume',
@@ -374,9 +333,10 @@ test('合法未指定：旧任务记录没有授权字段时保留基础工具',
   });
   try {
     await enableExa(request, fixture);
-    const taskId = await dispatchTask(request, fixture);
-    await waitTaskReadable(request, fixture, taskId);
-    const first = await waitForTurnEnd(
+    const taskId = await dispatchTask(page, request, fixture);
+    const wire = await watchTaskWire(page, taskId);
+    const first = await waitTurn(
+      wire,
       request,
       fixture,
       taskId,
@@ -393,15 +353,18 @@ test('合法未指定：旧任务记录没有授权字段时保留基础工具',
       );
     }
 
+    await wire.close();
     clearTaskAuthorization(fixture.dataDir, taskId);
     const baselineSeq = first.read.lastSeq;
     const baselineRequests = (await thinRequests(request, fixture)).length;
     await sayTask(request, fixture, taskId, '接着做吧');
-    const second = await waitForTurnEnd(
+    const secondWire = await watchTaskWire(page, taskId);
+    const second = await waitTurn(
+      secondWire,
       request,
       fixture,
       taskId,
-      (event, read) => event.seq > baselineSeq && event.data?.reason?.kind === 'completed',
+      (event) => event.seq > baselineSeq && event.data?.reason?.kind === 'completed',
       '合法未指定下接续完成',
     );
     expect(second.read.task.tools).toEqual(expect.arrayContaining(WEB_TOOLS));
@@ -417,6 +380,7 @@ test('合法未指定：旧任务记录没有授权字段时保留基础工具',
         '合法未指定的真实请求含 ' + tool,
       ).toContain(tool);
     }
+    await secondWire.close();
   } finally {
     await fixture.close();
   }
@@ -449,15 +413,22 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
   };
   try {
     await enableExa(request, fixture);
-    const taskId = await dispatchTask(request, fixture);
-    await waitTaskReadable(request, fixture, taskId);
-    const first = await waitForTurnEnd(
-      request,
-      fixture,
-      taskId,
-      (event) => event.data?.reason?.kind === 'completed',
-      '显式空名单的第一轮完成',
-    );
+    const taskId = await dispatchTask(page, request, fixture);
+    const first = await (async () => {
+      const firstWire = await watchTaskWire(page, taskId);
+      try {
+        return await waitTurn(
+          firstWire,
+          request,
+          fixture,
+          taskId,
+          (event) => event.data?.reason?.kind === 'completed',
+          '显式空名单的第一轮完成',
+        );
+      } finally {
+        await firstWire.close();
+      }
+    })();
     expect(first.read.task.tools).not.toEqual(expect.arrayContaining(WEB_TOOLS));
     const emptyRequest = (await thinRequests(request, fixture)).at(-1);
     expect(JSON.stringify(emptyRequest)).not.toContain(WEB_SKILL);
@@ -468,7 +439,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
       );
     }
 
-    const wire = watchTaskWire(page);
+    const taskWire = observeTaskWire(page, taskId);
     const pane = await openTaskChat(page, fixture, taskId);
     await expect(pane.locator('[data-kind="failure"]')).toHaveCount(0);
 
@@ -512,11 +483,13 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     const accepted = await sayTask(request, fixture, taskId, '接着做吧');
     expect(accepted.inputId, 'task-say 已受理（root 写还可用）').toBeTruthy();
 
-    const failed = await waitForTurnEnd(
+    const failed = await waitTurn(
+      taskWire,
       request,
       fixture,
       taskId,
-      (event) => event.seq > baselineSeq && event.cause === 'task-authorization-unavailable',
+      (event) =>
+        event.seq > baselineSeq && event.cause === 'task-authorization-unavailable',
       '授权不可确认的同轮失败',
       30_000,
     );
@@ -557,6 +530,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     await expect(failure).not.toContainText('去设置');
     await expect(failure).not.toContainText('tasks.sqlite');
     await expect(failure).not.toContainText('/Users/');
+    await expect(failure).not.toContainText('已经做的留着');
     await expect(
       pane.locator('[data-kind="user-bubble"]').filter({ hasText: '接着做吧' }),
     ).toHaveCount(1);
@@ -571,11 +545,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     expect(failed.read.task.report?.summary ?? '').toContain(REASON);
 
     // 同一失败：任务 WS 的帧与完整 task-read 是同一投影，按 task/Attempt/轮次/序号绑定。
-    await expect.poll(() => wire.events.some((event) => event.seq === failed.event.seq), {
-      timeout: 10_000,
-    }).toBe(true);
-    const wsEvent = wire.events.find((event) => event.seq === failed.event.seq);
-    expect(wsEvent, '任务 WS 上有同一失败帧').toEqual(failed.event);
+    expect(failed.frame, '任务 WS 上有同一失败帧').toEqual(failed.event);
     expect(failed.read.task.id).toBe(taskId);
     expect(failed.read.task.attempts).toBe(2);
     expect(failed.event.data?.turn).toBeGreaterThan(0);
@@ -591,16 +561,13 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     await expect(
       reloaded.locator('[data-kind="user-bubble"]').filter({ hasText: '接着做吧' }),
     ).toHaveCount(1);
-    const afterReload = await waitForTurnEnd(
-      request,
-      fixture,
-      taskId,
-      (event) => event.seq === failed.event.seq,
-      '刷新后读回同一失败轮',
+    const afterReload = await readTask(request, fixture, taskId);
+    const afterReloadEvent = afterReload.events.find(
+      (event) => event.type === 'turn/end' && event.seq === failed.event.seq,
     );
-    expect(afterReload.event).toEqual(failed.event);
+    expect(afterReloadEvent, '刷新后读回同一失败轮').toEqual(failed.event);
     const reloadedInput = acceptedUserMessage(
-      afterReload.read,
+      afterReload,
       accepted.inputId,
       taskId,
       '接着做吧',
@@ -612,27 +579,28 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
 
     // 断线接回：服务端事实不变，页面重连后仍显示同一轮失败。
     // 用任务 WS 的真实断开与新连接的 ready 帧作信号，不用固定等待。
-    const closesBefore = wire.closes;
+    const closesBefore = taskWire.closes;
     await fixture.dropProxy?.();
-    await expect.poll(() => wire.closes, { timeout: 15_000 }).toBeGreaterThan(closesBefore);
-    const readiesAfterDrop = wire.readies;
+    await taskWire.waitForClose(closesBefore, '任务 WS 断开', 15_000);
+    const readiesAfterDrop = taskWire.readies;
     await fixture.restoreProxy?.();
-    await expect
-      .poll(() => wire.readies, { timeout: 30_000 })
-      .toBeGreaterThan(readiesAfterDrop);
-    expect(typeof wire.lastReadyProtocol, '重连后收到 ready 帧').toBe('number');
+    const readyProtocol = await taskWire.waitForReady(
+      readiesAfterDrop,
+      '任务 WS 重连 ready',
+      30_000,
+    );
+    expect(readyProtocol, '重连后收到与协议 72 一致的 ready 帧').toBe(
+      READY_PROTOCOL_VERSION,
+    );
     await expect(reloaded.locator('[data-kind="failure"]')).toHaveCount(1, { timeout: 30_000 });
     await expect(reloaded.locator('[data-kind="failure"]')).toContainText(REASON);
-    const afterReconnect = await waitForTurnEnd(
-      request,
-      fixture,
-      taskId,
-      (event) => event.seq === failed.event.seq,
-      '断线接回后读回同一失败轮',
+    const afterReconnect = await readTask(request, fixture, taskId);
+    const afterReconnectEvent = afterReconnect.events.find(
+      (event) => event.type === 'turn/end' && event.seq === failed.event.seq,
     );
-    expect(afterReconnect.event).toEqual(failed.event);
+    expect(afterReconnectEvent, '断线接回后读回同一失败轮').toEqual(failed.event);
     const reconnectedInput = acceptedUserMessage(
-      afterReconnect.read,
+      afterReconnect,
       accepted.inputId,
       taskId,
       '接着做吧',
@@ -650,7 +618,8 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     const recoveryInput = reloaded.locator('[data-kind="composer-input"]');
     await recoveryInput.fill('接着做吧');
     await recoveryInput.press('Enter');
-    const recovered = await waitForTurnEnd(
+    const recovered = await waitTurn(
+      taskWire,
       request,
       fixture,
       taskId,
