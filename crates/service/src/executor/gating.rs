@@ -236,6 +236,7 @@ pub(crate) async fn run_gate_commands(
                 let read = registry
                     .await_termination(&job_id, tools::KILL_GRACE)
                     .await
+                    .map(|termination| termination.into_read())
                     .unwrap_or(read);
                 let outcome = if running.cancelled.load(Ordering::SeqCst) {
                     GateCheckOutcome::Stopped

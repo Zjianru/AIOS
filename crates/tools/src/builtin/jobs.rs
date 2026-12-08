@@ -289,10 +289,11 @@ async fn job_kill(arguments: &str, context: &ToolContext) -> Result<String, Tool
     // request_kill 的同一临界区里置 killedByModel（结算不再投完成通知），再等 SIGTERM→grace→SIGKILL。
     let registry = registry(context);
     let _requested = registry.request_kill(id, reason, true)?;
-    let read = registry
+    let termination = registry
         .await_termination(id, crate::jobs::KILL_GRACE)
         .await?;
-    let body = body_of(&read);
+    let read = termination.read();
+    let body = body_of(read);
     let body = if body == "(no output)" {
         String::new()
     } else {

@@ -61,6 +61,33 @@ impl JobStatus {
     }
 }
 
+/// 收束动作的正式结果：绑定同一工作身份（job id）的终态或明确未确认。
+#[derive(Debug, Clone)]
+pub enum JobTermination {
+    /// 真实结束：结算线程从 `child.wait()` 得到退出状态，`status` 是终态。
+    Terminated(JobRead),
+    /// 未确认：仍在活动、`reaped` 未结算，或结算观察失败（wait 出错）；不能证明真正结束。
+    Unconfirmed(JobRead),
+}
+
+impl JobTermination {
+    pub fn read(&self) -> &JobRead {
+        match self {
+            Self::Terminated(read) | Self::Unconfirmed(read) => read,
+        }
+    }
+
+    pub fn into_read(self) -> JobRead {
+        match self {
+            Self::Terminated(read) | Self::Unconfirmed(read) => read,
+        }
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        matches!(self, Self::Terminated(_))
+    }
+}
+
 /// 注册回调（agent 用它写 job/registered 会话事件；照 DSH jobs-local 的 recordSessionEvent）。
 pub type JobRegisteredCallback = Arc<dyn Fn(&JobRegistered) + Send + Sync>;
 /// 结算回调（agent 用它写 job/settled 会话事件；每次结算恰一次，与 await/通知无关）。
@@ -811,20 +838,20 @@ impl TaskRegistry {
         &self,
         id: &str,
         grace: Duration,
-    ) -> Result<JobRead, ToolFailure> {
+    ) -> Result<JobTermination, ToolFailure> {
         let record = self.record(id)?;
         if self.settled(&record) {
-            return Ok(read_of(&record));
+            return Ok(termination_of(&record));
         }
         if record.state.lock().expect("job 状态锁被毒化").reaped {
-            return Ok(read_of(&record));
+            return Ok(termination_of(&record));
         }
         Self::signal_group(&record, "-TERM");
         if !Self::wait_terminal(&record, grace).await {
             Self::signal_group(&record, "-KILL");
             let _ = Self::wait_terminal(&record, Duration::from_secs(5)).await;
         }
-        Ok(read_of(&record))
+        Ok(termination_of(&record))
     }
 
     /// 结束任务（请求取消 + 等终止的组合；旧入口保留，行为不变）。
@@ -839,7 +866,7 @@ impl TaskRegistry {
             let record = self.record(id)?;
             return Ok(read_of(&record));
         }
-        self.await_termination(id, grace).await
+        Ok(self.await_termination(id, grace).await?.into_read())
     }
 
     /// 这个会话有没有还在跑的后台命令；有就返回它起的轮号。
@@ -1381,6 +1408,11 @@ pub fn render_model_delta(read: &JobOutputRead) -> String {
         body.push_str(&format!("[output file error: {error}]"));
     }
     body
+}
+
+/// 收束动作的正式分类：默认骨架先按实际结束返回，具体判定由后续实现补齐。
+fn termination_of(record: &JobRecord) -> JobTermination {
+    JobTermination::Terminated(read_of(record))
 }
 
 fn read_of(record: &JobRecord) -> JobRead {

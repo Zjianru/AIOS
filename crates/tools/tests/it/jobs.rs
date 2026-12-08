@@ -754,12 +754,13 @@ async fn request_kill_marks_killed_by_model_atomically_on_fast_natural_finish() 
     assert!(requested, "任务在跑时应是 requested");
     // kill 请求之后立刻自然完成：命令自己看到 go 后 exit 0（不依赖 SIGTERM 生效）。
     std::fs::write(dir.path().join("go"), "").unwrap();
-    let read = context
+    let termination = context
         .session()
         .tasks()
         .await_termination(&job_id, std::time::Duration::from_secs(3))
         .await
         .unwrap();
+    let read = termination.read();
     assert_eq!(
         read.view.status,
         tools::JobStatus::Completed,
@@ -820,6 +821,87 @@ async fn operator_kill_still_notifies() {
         fired.ok().as_deref(),
         Some(job_id.as_str()),
         "非模型 kill 的结算仍应投完成通知"
+    );
+}
+
+/// 收束动作的正式结果：真实退出返回终态，`reaped` 未结算返回未确认，并绑定同一 job id。
+#[cfg(unix)]
+#[tokio::test]
+async fn await_termination_reports_terminal_or_unconfirmed() {
+    use tools::JobTermination;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let context = session_context(dir.path(), data_dir.path(), "sess-await-terminal");
+    let registry = context.session().tasks();
+
+    // 真实退出：SIGTERM 后进程组实际终止，结算线程从 wait 拿到退出信号。
+    let started = bash(
+        json!({"description": "long", "command": "sleep 30", "run_in_background": true}),
+        &context,
+    )
+    .await;
+    assert!(!started.is_error, "{}", started.content);
+    let job_id = extract_job_id(&started.content);
+    let termination = registry
+        .await_termination(&job_id, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(
+        matches!(termination, JobTermination::Terminated(_)),
+        "真实退出应报终态：{termination:?}"
+    );
+    assert_eq!(termination.read().view.id, job_id);
+    assert!(
+        termination.read().view.status.is_terminal(),
+        "终态必须带终态标签：{termination:?}"
+    );
+
+    // 缺终态：shell 先退出，后台循环还握着输出口，结算未完成；`reaped` 不能当终态。
+    let release = dir.path().join("release");
+    let started = bash(
+        json!({
+            "description": "reaped but unsettled",
+            "command": "n=0; while [ ! -f release ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done &",
+            "run_in_background": true
+        }),
+        &context,
+    )
+    .await;
+    assert!(!started.is_error, "{}", started.content);
+    let job_id = extract_job_id(&started.content);
+    wait_until(|| registry.is_reaped(&job_id).expect("job 还在")).await;
+    let termination = registry
+        .await_termination(&job_id, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(
+        matches!(termination, JobTermination::Unconfirmed(_)),
+        "`reaped` 未结算不能报终态：{termination:?}"
+    );
+    assert_eq!(termination.read().view.id, job_id);
+    assert!(
+        !termination.read().view.status.is_terminal(),
+        "缺终态不能带终态标签：{termination:?}"
+    );
+
+    // 同一资源：后台循环退出、结算完成后，再收束一次必须报真实终态。
+    std::fs::write(&release, "").unwrap();
+    let settled = registry
+        .wait_async(&job_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        settled.view.status.is_terminal(),
+        "后台循环退出后应结算：{settled:?}"
+    );
+    let termination = registry
+        .await_termination(&job_id, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(
+        matches!(termination, JobTermination::Terminated(_)),
+        "结算完成后应收束为终态：{termination:?}"
     );
 }
 
