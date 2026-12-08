@@ -86,6 +86,23 @@ impl JobTermination {
     pub fn is_terminated(&self) -> bool {
         matches!(self, Self::Terminated(_))
     }
+
+    /// 归到停止结果的分类；不携带输出快照，由调用方保留 job id。
+    pub fn stop_outcome(self) -> JobStopOutcome {
+        match self {
+            Self::Terminated(_) => JobStopOutcome::Terminated,
+            Self::Unconfirmed(_) => JobStopOutcome::Unconfirmed,
+        }
+    }
+}
+
+/// 一次停止请求后，一个已选 job 的正式结果；job id 由调用方的结果键保留。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobStopOutcome {
+    /// 原 job owner 从成功 wait 确认进程已结束。
+    Terminated,
+    /// 未确认：记录读不出、仍在活动或观察失败。
+    Unconfirmed,
 }
 
 /// 注册回调（agent 用它写 job/registered 会话事件；照 DSH jobs-local 的 recordSessionEvent）。
@@ -924,12 +941,12 @@ impl TaskRegistry {
     }
 
     /// 杀掉某一轮起的全部还在跑的后台命令；已收的不发信号。
-    /// 返回每个已请求取消的 job 的正式收束结果（找不到或等不到记录的 job 不冒充结果）。
+    /// 返回每个已选 job 的身份与正式收束结果；找不到或等不到记录的 job 明确未确认。
     pub async fn kill_turn(
         &self,
         turn: u64,
         reason: Option<String>,
-    ) -> Vec<(String, JobTermination)> {
+    ) -> Vec<(String, JobStopOutcome)> {
         let ids: Vec<String> = {
             let jobs = self.jobs.lock().expect("jobs 表锁被毒化");
             jobs.values()
@@ -947,11 +964,14 @@ impl TaskRegistry {
         };
         let mut outcomes = Vec::new();
         for id in ids {
-            if let Ok(true) = self.request_kill(&id, reason.clone(), true)
-                && let Ok(termination) = self.await_termination(&id, KILL_GRACE).await
-            {
-                outcomes.push((id, termination));
-            }
+            let outcome = match self.request_kill(&id, reason.clone(), true) {
+                Ok(_) => match self.await_termination(&id, KILL_GRACE).await {
+                    Ok(termination) => termination.stop_outcome(),
+                    Err(_) => JobStopOutcome::Unconfirmed,
+                },
+                Err(_) => JobStopOutcome::Unconfirmed,
+            };
+            outcomes.push((id, outcome));
         }
         outcomes
     }
@@ -1424,10 +1444,14 @@ pub fn render_model_delta(read: &JobOutputRead) -> String {
 }
 
 /// 收束动作的正式分类：只有结算线程从成功 wait 拿到退出状态的终态才算结束。
+fn owner_confirmed_end(status: JobStatus, end_observed: bool) -> bool {
+    status.is_terminal() && end_observed
+}
+
 fn termination_of(record: &JobRecord) -> JobTermination {
     let state = record.state.lock().expect("job 状态锁被毒化");
     let read = read_of_locked(record, &state);
-    if state.status.is_terminal() && state.end_observed {
+    if owner_confirmed_end(state.status, state.end_observed) {
         JobTermination::Terminated(read)
     } else {
         JobTermination::Unconfirmed(read)
@@ -1508,7 +1532,23 @@ pub fn child_env(context: &ToolContext) -> Vec<(String, String)> {
 }
 #[cfg(test)]
 mod tests {
-    use super::{is_sensitive_env_var, open_output};
+    use super::{JobStatus, is_sensitive_env_var, open_output, owner_confirmed_end};
+
+    /// 收束分类的两个条件缺一不可：仍在跑（含 `reaped` 未结算）不能报终态，
+    /// 结算线程没从成功 wait 拿到退出状态时，即使标了 Failed 也不能当结束证据。
+    #[test]
+    fn stop_requires_terminal_status_and_waited_child() {
+        assert!(
+            !owner_confirmed_end(JobStatus::Running, false),
+            "仍在跑不能报终态"
+        );
+        assert!(
+            !owner_confirmed_end(JobStatus::Completed, false),
+            "wait 没拿到退出状态不能报终态"
+        );
+        assert!(owner_confirmed_end(JobStatus::Completed, true));
+        assert!(owner_confirmed_end(JobStatus::Killed, true));
+    }
 
     #[test]
     fn output_file_open_failures_are_reported() {

@@ -12,17 +12,17 @@ pub(crate) struct RunningGate {
     pub(crate) cancelled: AtomicBool,
 }
 
-/// 停程序门/里程碑检查命令的正式结果：绑定本次 Attempt 的工作身份。
-#[derive(Debug, Clone)]
+/// 停程序门/里程碑检查命令的正式结果：绑定本次 Attempt 与它当前登记的命令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GateStopOutcome {
     /// 没有找到与这次 Attempt 匹配的在跑检查。
     NotRunning,
     /// 找到检查，但命令作业尚未登记（准备执行）；不能确认命令已停。
     Preparing,
-    /// 命令作业已登记，但收束结果读不出来；不能确认已停。
+    /// 命令作业已登记，但收束未确认（仍在活动、观察失败或记录读不出）。
     Unconfirmed,
-    /// 命令作业已登记：正式收束结果（可能仍未确认）。
-    Stopped(tools::JobTermination),
+    /// 命令作业已登记，收束已由原 job owner 确认为终态。
+    Stopped,
 }
 
 impl GateStopOutcome {
@@ -255,7 +255,7 @@ pub(crate) async fn run_gate_commands(
                 let read = registry
                     .await_termination(&job_id, tools::KILL_GRACE)
                     .await
-                    .map(|termination| termination.into_read())
+                    .map(tools::JobTermination::into_read)
                     .unwrap_or(read);
                 let outcome = if running.cancelled.load(Ordering::SeqCst) {
                     GateCheckOutcome::Stopped
@@ -1214,7 +1214,7 @@ impl TaskRuntime {
     }
 
     /// 程序门与里程碑共用：置停因、结束当前命令进程组；返回命令收束的正式结果。
-    async fn stop_gate_commands(
+    pub(crate) async fn stop_gate_commands(
         &self,
         id: &TaskId,
         attempt_id: AttemptId,
@@ -1241,16 +1241,21 @@ impl TaskRuntime {
             {
                 eprintln!("停程序门命令失败：{}", error.message);
             }
-            let termination = running
+            let termination = match running
                 .registry
                 .await_termination(&job_id, tools::KILL_GRACE)
-                .await;
-            if let Err(error) = &termination {
-                eprintln!("等程序门命令结束失败：{}", error.message);
-            }
-            return match termination {
-                Ok(termination) => GateStopOutcome::Stopped(termination),
-                Err(_) => GateStopOutcome::Unconfirmed,
+                .await
+            {
+                Ok(termination) => termination,
+                Err(error) => {
+                    eprintln!("等程序门命令结束失败：{}", error.message);
+                    return GateStopOutcome::Unconfirmed;
+                }
+            };
+            return if termination.is_terminated() {
+                GateStopOutcome::Stopped
+            } else {
+                GateStopOutcome::Unconfirmed
             };
         }
         GateStopOutcome::Preparing

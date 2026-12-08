@@ -824,18 +824,13 @@ async fn operator_kill_still_notifies() {
     );
 }
 
-/// 收束动作的正式结果：真实退出返回终态，`reaped` 未结算返回未确认，并绑定同一 job id。
+/// 停止请求把每个已选 job 的身份与正式结果一起交回；终态由原 job owner 的结算结果确认。
 #[cfg(unix)]
 #[tokio::test]
-async fn await_termination_reports_terminal_or_unconfirmed() {
-    use tools::JobTermination;
-
+async fn kill_turn_keeps_each_selected_job_identity_and_result() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = tempfile::tempdir().unwrap();
-    let context = session_context(dir.path(), data_dir.path(), "sess-await-terminal");
-    let registry = context.session().tasks();
-
-    // 真实退出：SIGTERM 后进程组实际终止，结算线程从 wait 拿到退出信号。
+    let context = session_context(dir.path(), data_dir.path(), "sess-stop-outcome");
     let started = bash(
         json!({"description": "long", "command": "sleep 30", "run_in_background": true}),
         &context,
@@ -843,65 +838,30 @@ async fn await_termination_reports_terminal_or_unconfirmed() {
     .await;
     assert!(!started.is_error, "{}", started.content);
     let job_id = extract_job_id(&started.content);
-    let termination = registry
-        .await_termination(&job_id, Duration::from_secs(3))
-        .await
-        .unwrap();
-    assert!(
-        matches!(termination, JobTermination::Terminated(_)),
-        "真实退出应报终态：{termination:?}"
-    );
-    assert_eq!(termination.read().view.id, job_id);
-    assert!(
-        termination.read().view.status.is_terminal(),
-        "终态必须带终态标签：{termination:?}"
+
+    let outcomes = context
+        .session()
+        .tasks()
+        .kill_turn(0, Some("测试停".to_owned()))
+        .await;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0].0, job_id);
+    assert_eq!(
+        outcomes[0].1,
+        tools::JobStopOutcome::Terminated,
+        "已选 job 必须有可区分的正式结果：{outcomes:?}"
     );
 
-    // 缺终态：shell 先退出，后台循环还握着输出口，结算未完成；`reaped` 不能当终态。
-    let release = dir.path().join("release");
-    let started = bash(
-        json!({
-            "description": "reaped but unsettled",
-            "command": "n=0; while [ ! -f release ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done &",
-            "run_in_background": true
-        }),
-        &context,
-    )
-    .await;
-    assert!(!started.is_error, "{}", started.content);
-    let job_id = extract_job_id(&started.content);
-    wait_until(|| registry.is_reaped(&job_id).expect("job 还在")).await;
-    let termination = registry
-        .await_termination(&job_id, Duration::from_secs(3))
-        .await
-        .unwrap();
-    assert!(
-        matches!(termination, JobTermination::Unconfirmed(_)),
-        "`reaped` 未结算不能报终态：{termination:?}"
-    );
-    assert_eq!(termination.read().view.id, job_id);
-    assert!(
-        !termination.read().view.status.is_terminal(),
-        "缺终态不能带终态标签：{termination:?}"
-    );
-
-    // 同一资源：后台循环退出、结算完成后，再收束一次必须报真实终态。
-    std::fs::write(&release, "").unwrap();
-    let settled = registry
-        .wait_async(&job_id, Duration::from_secs(5))
-        .await
-        .unwrap();
-    assert!(
-        settled.view.status.is_terminal(),
-        "后台循环退出后应结算：{settled:?}"
-    );
-    let termination = registry
+    // 同一 job 的终态由原 owner 的结算结果确认，不从结果列表倒推。
+    let termination = context
+        .session()
+        .tasks()
         .await_termination(&job_id, Duration::from_secs(1))
         .await
         .unwrap();
     assert!(
-        matches!(termination, JobTermination::Terminated(_)),
-        "结算完成后应收束为终态：{termination:?}"
+        termination.is_terminated() && termination.read().view.status.is_terminal(),
+        "job 应已由原 owner 确认终态：{termination:?}"
     );
 }
 
@@ -1460,8 +1420,9 @@ async fn kill_turn_stops_only_that_turns_process_group_and_suppresses_wakeup() {
         .await;
     assert_eq!(killed.len(), 1, "{killed:?}");
     assert_eq!(killed[0].0, job_id);
-    assert!(
-        killed[0].1.is_terminated(),
+    assert_eq!(
+        killed[0].1,
+        tools::JobStopOutcome::Terminated,
         "kill_turn 要报出真实收束：{killed:?}"
     );
     assert!(

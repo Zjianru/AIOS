@@ -28,19 +28,33 @@ pub struct CompactionWindow {
     pub end_seq: u64,
 }
 
+/// 收尾时手动压缩的原生命周期状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionShutdown {
+    /// 收尾时没有在飞的手动压缩。
+    Idle,
+    /// 收尾时有在飞的手动压缩；收尾不能确认这次压缩完成。
+    Active,
+}
+
 /// 停服务收尾的正式结果：绑定这个会话/宿主。
+///
+/// 只报本地 owner 能确认的事实；本次外部效果不在这些 owner 的证明范围，
+/// 调用方必须按未知处理，不能当作已撤销。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostShutdown {
     /// 驱动已空闲（没有在跑的轮次，也没有会唤醒它的排队输入）。
     pub idle: bool,
     /// 会话单写者锁已显式放下，别的宿主可以立刻重开。
     pub writer_closed: bool,
+    /// 手动压缩是否已在收尾时收束；`Active` 明确未确认。
+    pub compaction: CompactionShutdown,
 }
 
 impl HostShutdown {
-    /// 宿主收尾是否已由空闲与放锁两个 owner 事实同时确认。
+    /// 宿主本地收尾是否已由空闲、放锁与无在飞压缩三个 owner 事实同时确认。
     pub fn is_confirmed(&self) -> bool {
-        self.idle && self.writer_closed
+        self.idle && self.writer_closed && matches!(self.compaction, CompactionShutdown::Idle)
     }
 }
 
@@ -527,9 +541,15 @@ impl ServiceHost {
         let idle = !self.agent.is_running();
         // 放锁是 shutdown 的一部分：即使别处还拿着宿主 Arc，返回后会话也能立刻重开。
         self.agent.close_session_writer();
+        let compaction = if self.agent.manual_compaction_in_flight() {
+            CompactionShutdown::Active
+        } else {
+            CompactionShutdown::Idle
+        };
         HostShutdown {
             idle,
             writer_closed: self.agent.session_writer_closed(),
+            compaction,
         }
     }
 
@@ -624,5 +644,178 @@ impl Drop for ServiceHost {
         {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use agent::{AgentConfig, Delivery, Deps};
+    use model::UserMessage;
+    use session::SessionStore;
+    use tools::ToolSet;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    const FINAL_TEXT_SSE: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_final","type":"message","role":"assistant","model":"deepseek-flash","content":[],"usage":{"input_tokens":50,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好了。"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+    struct TestCredential;
+
+    impl model::CredentialSource for TestCredential {
+        fn issue(
+            &self,
+            _purpose: &str,
+            _context: &model::CredentialContext,
+        ) -> Result<String, model::ModelError> {
+            Ok("test-key".to_owned())
+        }
+    }
+
+    fn sse(body: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(body)
+    }
+
+    struct SequenceResponder {
+        responses: Mutex<VecDeque<ResponseTemplate>>,
+    }
+
+    impl SequenceResponder {
+        fn new(responses: Vec<ResponseTemplate>) -> Self {
+            Self {
+                responses: Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    impl Respond for SequenceResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            self.responses
+                .lock()
+                .expect("mock 响应锁被毒化")
+                .pop_front()
+                .expect("mock 请求多于脚本")
+        }
+    }
+
+    async fn host_with_mock(
+        server: &MockServer,
+    ) -> (ServiceHost, tempfile::TempDir, tempfile::TempDir) {
+        let data_dir = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(data_dir.path(), cwd.path()).unwrap();
+        let config = AgentConfig {
+            instruction_roots: vec![data_dir.path().join("agents-home")],
+            skill_roots: vec![data_dir.path().join("skills-home")],
+            ..AgentConfig::default()
+        };
+        let model = model::DeepSeek::with_catalog_resolution(
+            model::DeepSeekConfig {
+                provider: "deepseek".to_owned(),
+                base_url: server.uri(),
+                model: "deepseek-flash".to_owned(),
+                max_tokens: 2048,
+                context_window: 1_000_000,
+                effort: model::Effort::new("high"),
+                tool_update: Some(model::ToolUpdate::AdditionOnly),
+                supports_images: false,
+            },
+            Arc::new(TestCredential),
+        )
+        .unwrap();
+        let agent = Agent::create(
+            config,
+            Deps {
+                model,
+                tools: ToolSet::builtin(),
+                store,
+            },
+        )
+        .await
+        .unwrap();
+        (ServiceHost::new(agent), data_dir, cwd)
+    }
+
+    /// 收尾不能拿驱动空闲代签独立运行的手动压缩：在飞时必须明确未确认。
+    #[tokio::test]
+    async fn shutdown_reports_active_manual_compaction_as_unconfirmed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(SequenceResponder::new(vec![
+                sse(FINAL_TEXT_SSE),
+                sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(2)),
+            ]))
+            .mount(&server)
+            .await;
+        let (host, _data_dir, _cwd) = host_with_mock(&server).await;
+
+        let mut events = host.agent().subscribe();
+        host.agent()
+            .send(UserMessage::text("先跑一轮"), Delivery::FollowUp)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), host.agent().idle())
+            .await
+            .expect("首轮应在超时前空闲");
+
+        let agent = host.agent().clone();
+        let compaction = tokio::spawn(async move { agent.compact(None).await });
+        loop {
+            match events.recv().await.expect("事件流不应关闭") {
+                agent::AgentEvent::CompactionStarted {
+                    trigger: agent::CompactionTrigger::Manual,
+                    ..
+                } => break,
+                _ => continue,
+            }
+        }
+        assert!(
+            host.agent().manual_compaction_in_flight(),
+            "压缩开始后原生命周期应报告在飞"
+        );
+
+        let shutdown = host.shutdown().await;
+        assert!(shutdown.idle, "驱动已空闲");
+        assert!(shutdown.writer_closed, "写者已放下");
+        assert_eq!(
+            shutdown.compaction,
+            CompactionShutdown::Active,
+            "独立手动压缩在飞时收尾不能报确认"
+        );
+        assert!(!shutdown.is_confirmed(), "在飞压缩使本地收尾未确认");
+
+        // 压缩任务可能因写者已放下而失败；这里只要求它确实结束（不是被 abort/panic）。
+        let finished = tokio::time::timeout(Duration::from_secs(5), compaction)
+            .await
+            .expect("压缩应在超时前结束");
+        if let Err(join) = finished {
+            panic!("压缩任务不应 panic：{join}");
+        }
+        let after = host.shutdown().await;
+        assert_eq!(after.compaction, CompactionShutdown::Idle);
+        assert!(after.is_confirmed(), "压缩结束后本地收尾应确认");
     }
 }

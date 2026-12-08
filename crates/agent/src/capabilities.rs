@@ -422,12 +422,15 @@ pub(crate) struct CapabilityStates {
 /// per-Agent 构造：ZST 能力每 Agent Box 一份，ask 能力持有该 Agent 的 AskState。
 pub(crate) struct CapabilityRegistry {
     capabilities: Vec<Box<dyn Capability>>,
+    /// 手动压缩互斥状态与能力共用；收尾只读这个原生命周期事实。
+    manual_compaction: Arc<AtomicBool>,
 }
 
 impl CapabilityRegistry {
     pub(crate) fn production(states: CapabilityStates) -> Self {
+        let manual_compaction = Arc::new(AtomicBool::new(false));
         let mut capabilities: Vec<Box<dyn Capability>> = vec![
-            Box::new(CompactionCapability::new()),
+            Box::new(CompactionCapability::new(Arc::clone(&manual_compaction))),
             Box::new(PruneCapability),
             Box::new(InstructionsCapability::new((
                 states.instructions,
@@ -468,7 +471,16 @@ impl CapabilityRegistry {
                 dynamic_block,
             )));
         }
-        Self { capabilities }
+        Self {
+            capabilities,
+            manual_compaction,
+        }
+    }
+
+    /// 手动压缩是否在飞（原生命周期互斥状态；收尾只读，不改时序）。
+    pub(crate) fn manual_compaction_in_flight(&self) -> bool {
+        self.manual_compaction
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) async fn answer(
@@ -557,7 +569,10 @@ impl CapabilityRegistry {
 
     #[cfg(test)]
     fn from_capabilities(capabilities: Vec<Box<dyn Capability>>) -> Self {
-        Self { capabilities }
+        Self {
+            capabilities,
+            manual_compaction: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// 按注册顺序派发；首个 Err 短路（之前的功能已执行完，不回滚）。

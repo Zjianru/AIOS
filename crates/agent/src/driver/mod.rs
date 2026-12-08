@@ -1068,12 +1068,12 @@ impl Inner {
     }
 
     /// 杀掉某一轮起的后台命令（含进程组），标记 killedByModel 抑制完成通知。
-    /// 返回每个已请求取消的 job 的正式收束结果。
+    /// 返回每个已选 job 的身份与正式收束结果。
     pub(crate) async fn kill_turn(
         &self,
         turn: u64,
         reason: &str,
-    ) -> Vec<(String, tools::JobTermination)> {
+    ) -> Vec<(String, tools::JobStopOutcome)> {
         self.tool_session
             .tasks()
             .kill_turn(turn, Some(reason.to_owned()))
@@ -1096,7 +1096,7 @@ impl Inner {
     pub(crate) async fn stop_background_jobs(
         &self,
         reason: &str,
-    ) -> Vec<(String, tools::JobTermination)> {
+    ) -> Vec<(String, tools::JobStopOutcome)> {
         let tasks = self.job_session().tasks();
         let running: Vec<String> = tasks
             .list()
@@ -1106,21 +1106,26 @@ impl Inner {
             .collect();
         let mut outcomes = Vec::new();
         for id in running {
-            match tasks.request_kill(&id, Some(reason.to_owned()), true) {
-                Ok(true) => match tasks.await_termination(&id, tools::KILL_GRACE).await {
-                    Ok(termination) => outcomes.push((id, termination)),
-                    Err(error) => warn(format!(
-                        "[jobs] failed to stop background job {id}: {}",
-                        error.message
-                    )),
+            let outcome = match tasks.request_kill(&id, Some(reason.to_owned()), true) {
+                Ok(_) => match tasks.await_termination(&id, tools::KILL_GRACE).await {
+                    Ok(termination) => termination.stop_outcome(),
+                    Err(error) => {
+                        warn(format!(
+                            "[jobs] failed to stop background job {id}: {}",
+                            error.message
+                        ));
+                        tools::JobStopOutcome::Unconfirmed
+                    }
                 },
-                // 请求前已经结算：没有要停的。
-                Ok(false) => {}
-                Err(error) => warn(format!(
-                    "[jobs] failed to request stop for job {id}: {}",
-                    error.message
-                )),
-            }
+                Err(error) => {
+                    warn(format!(
+                        "[jobs] failed to request stop for job {id}: {}",
+                        error.message
+                    ));
+                    tools::JobStopOutcome::Unconfirmed
+                }
+            };
+            outcomes.push((id, outcome));
         }
         outcomes
     }
@@ -1271,6 +1276,11 @@ impl Inner {
 
     pub(crate) fn clear_in_flight_request_at(&self) {
         *self.in_flight_request_at.lock().expect("在飞请求锁被毒化") = None;
+    }
+
+    /// 手动压缩是否在飞（收尾结果读原生命周期状态，不等待）。
+    pub(crate) fn manual_compaction_in_flight(&self) -> bool {
+        self.capabilities.manual_compaction_in_flight()
     }
 
     /// 手动 /compact：入口在 compaction 能力，driver 只派发（DoD1）。

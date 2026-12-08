@@ -904,3 +904,102 @@ async fn candidate_changes_while_gate_runs_then_new_candidate_gets_verdict() {
     }
     assert!(seen, "门跑完后应自动对最新候选再跑并出判定");
 }
+
+fn insert_gate(
+    runtime: &Arc<TaskRuntime>,
+    id: &TaskId,
+    attempt_id: AttemptId,
+    registry: &Arc<TaskRegistry>,
+    job_id: Option<String>,
+) {
+    let running = Arc::new(RunningGate {
+        attempt_id,
+        registry: Arc::clone(registry),
+        job_id: Mutex::new(job_id),
+        current_index: Mutex::new(None),
+        stop_reason: Mutex::new(None),
+        cancelled: AtomicBool::new(false),
+    });
+    runtime
+        .gate_jobs
+        .lock()
+        .expect("程序门表锁被毒化")
+        .insert(id.as_str().to_owned(), running);
+}
+
+#[tokio::test]
+async fn stop_gate_reports_not_running_for_another_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = open_runtime(directory.path());
+    let id = TaskId::from("gate-stop-attempt");
+    let registry = Arc::new(TaskRegistry::detached(directory.path().join("jobs")));
+    insert_gate(&runtime, &id, AttemptId(7), &registry, None);
+    let outcome = runtime
+        .stop_gate_commands(&id, AttemptId(8), "测试停")
+        .await;
+    assert_eq!(outcome, GateStopOutcome::NotRunning);
+}
+
+#[tokio::test]
+async fn stop_gate_reports_preparing_before_command_registration() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = open_runtime(directory.path());
+    let id = TaskId::from("gate-stop-preparing");
+    let registry = Arc::new(TaskRegistry::detached(directory.path().join("jobs")));
+    insert_gate(&runtime, &id, AttemptId(7), &registry, None);
+    let outcome = runtime
+        .stop_gate_commands(&id, AttemptId(7), "测试停")
+        .await;
+    assert_eq!(outcome, GateStopOutcome::Preparing);
+}
+
+#[tokio::test]
+async fn stop_gate_reports_unconfirmed_for_missing_command_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = open_runtime(directory.path());
+    let id = TaskId::from("gate-stop-missing");
+    let registry = Arc::new(TaskRegistry::detached(directory.path().join("jobs")));
+    insert_gate(
+        &runtime,
+        &id,
+        AttemptId(7),
+        &registry,
+        Some("bash-missing".to_owned()),
+    );
+    let outcome = runtime
+        .stop_gate_commands(&id, AttemptId(7), "测试停")
+        .await;
+    assert_eq!(outcome, GateStopOutcome::Unconfirmed);
+}
+
+#[tokio::test]
+async fn stop_gate_reports_stopped_after_real_command_terminates() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = open_runtime(directory.path());
+    let id = TaskId::from("gate-stop-real");
+    let registry = Arc::new(TaskRegistry::detached(directory.path().join("jobs")));
+    let job_id = registry
+        .start(
+            tools::JobSpec {
+                command: "sleep 30".to_owned(),
+                cwd: directory.path().to_path_buf(),
+                env: Vec::new(),
+                label: "sleep 30".to_owned(),
+                tool_call: None,
+                turn: 0,
+                sandbox: None,
+            },
+            true,
+        )
+        .expect("起检查命令");
+    insert_gate(&runtime, &id, AttemptId(7), &registry, Some(job_id.clone()));
+    let outcome = runtime
+        .stop_gate_commands(&id, AttemptId(7), "测试停")
+        .await;
+    assert_eq!(outcome, GateStopOutcome::Stopped, "真实收束应报已停");
+    let read = registry.output(&job_id).expect("job 还在表里");
+    assert!(
+        read.view.status.is_terminal(),
+        "停后命令必须真的到终态：{read:?}"
+    );
+}

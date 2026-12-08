@@ -879,8 +879,8 @@ impl Agent {
         self.inner.background_labels(turn)
     }
 
-    /// 杀掉某一轮起的后台命令；返回每个已请求取消的 job 的正式收束结果。
-    pub async fn kill_turn(&self, turn: u64, reason: &str) -> Vec<(String, tools::JobTermination)> {
+    /// 杀掉某一轮起的后台命令；返回每个已选 job 的身份与正式收束结果。
+    pub async fn kill_turn(&self, turn: u64, reason: &str) -> Vec<(String, tools::JobStopOutcome)> {
         self.inner.kill_turn(turn, reason).await
     }
 
@@ -897,8 +897,8 @@ impl Agent {
     /// 停掉这个会话还在跑的后台任务：立即停任务时连后台命令一起停（D85）。
     ///
     /// 请求取消后等进程退出（SIGTERM → 宽限期 → SIGKILL）；结算不再投完成通知。
-    /// 返回每个已请求取消的 job 的正式收束结果；单个停不下来的留一条警告，不挡住其余任务。
-    pub async fn stop_background_jobs(&self, reason: &str) -> Vec<(String, tools::JobTermination)> {
+    /// 返回每个已选 job 的身份与正式收束结果；单个停不下来的留一条警告，不挡住其余任务。
+    pub async fn stop_background_jobs(&self, reason: &str) -> Vec<(String, tools::JobStopOutcome)> {
         self.inner.stop_background_jobs(reason).await
     }
 
@@ -1029,6 +1029,11 @@ impl Agent {
             .lock()
             .expect("会话 store 锁被毒化")
             .writer_closed()
+    }
+
+    /// 手动压缩是否在飞（收尾结果的一部分；只读原生命周期状态，不等待）。
+    pub fn manual_compaction_in_flight(&self) -> bool {
+        self.inner.manual_compaction_in_flight()
     }
 
     /// 手动压缩（chat 的 /compact，照 DSH command-compact）：空闲时立刻执行，运行中排到
