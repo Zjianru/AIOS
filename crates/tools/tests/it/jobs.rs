@@ -1458,7 +1458,12 @@ async fn kill_turn_stops_only_that_turns_process_group_and_suppresses_wakeup() {
         .tasks()
         .kill_turn(7, Some("测试停".to_owned()))
         .await;
-    assert_eq!(killed, vec![job_id.clone()]);
+    assert_eq!(killed.len(), 1, "{killed:?}");
+    assert_eq!(killed[0].0, job_id);
+    assert!(
+        killed[0].1.is_terminated(),
+        "kill_turn 要报出真实收束：{killed:?}"
+    );
     assert!(
         context.session().tasks().take_killed_by_model(&job_id),
         "杀掉要抑制完成通知"

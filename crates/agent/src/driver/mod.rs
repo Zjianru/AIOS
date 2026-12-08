@@ -1068,12 +1068,16 @@ impl Inner {
     }
 
     /// 杀掉某一轮起的后台命令（含进程组），标记 killedByModel 抑制完成通知。
-    pub(crate) async fn kill_turn(&self, turn: u64, reason: &str) {
-        let _ = self
-            .tool_session
+    /// 返回每个已请求取消的 job 的正式收束结果。
+    pub(crate) async fn kill_turn(
+        &self,
+        turn: u64,
+        reason: &str,
+    ) -> Vec<(String, tools::JobTermination)> {
+        self.tool_session
             .tasks()
             .kill_turn(turn, Some(reason.to_owned()))
-            .await;
+            .await
     }
 
     /// 任务结束/停下时收进程组漏掉的 Setsid 后代（照 Bun 的跟踪）；返回收掉的和没收掉的。
@@ -1089,7 +1093,10 @@ impl Inner {
         self.job_session().tasks().set_on_orphans(callback);
     }
 
-    pub(crate) async fn stop_background_jobs(&self, reason: &str) {
+    pub(crate) async fn stop_background_jobs(
+        &self,
+        reason: &str,
+    ) -> Vec<(String, tools::JobTermination)> {
         let tasks = self.job_session().tasks();
         let running: Vec<String> = tasks
             .list()
@@ -1097,16 +1104,16 @@ impl Inner {
             .filter(|job| !job.status.is_terminal())
             .map(|job| job.id)
             .collect();
+        let mut outcomes = Vec::new();
         for id in running {
             match tasks.request_kill(&id, Some(reason.to_owned()), true) {
-                Ok(true) => {
-                    if let Err(error) = tasks.await_termination(&id, tools::KILL_GRACE).await {
-                        warn(format!(
-                            "[jobs] failed to stop background job {id}: {}",
-                            error.message
-                        ));
-                    }
-                }
+                Ok(true) => match tasks.await_termination(&id, tools::KILL_GRACE).await {
+                    Ok(termination) => outcomes.push((id, termination)),
+                    Err(error) => warn(format!(
+                        "[jobs] failed to stop background job {id}: {}",
+                        error.message
+                    )),
+                },
                 // 请求前已经结算：没有要停的。
                 Ok(false) => {}
                 Err(error) => warn(format!(
@@ -1115,6 +1122,7 @@ impl Inner {
                 )),
             }
         }
+        outcomes
     }
 
     /// 结算回调回到 runtime 上下文后唤醒驱动。

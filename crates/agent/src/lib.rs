@@ -879,9 +879,9 @@ impl Agent {
         self.inner.background_labels(turn)
     }
 
-    /// 杀掉某一轮起的后台命令。
-    pub async fn kill_turn(&self, turn: u64, reason: &str) {
-        self.inner.kill_turn(turn, reason).await;
+    /// 杀掉某一轮起的后台命令；返回每个已请求取消的 job 的正式收束结果。
+    pub async fn kill_turn(&self, turn: u64, reason: &str) -> Vec<(String, tools::JobTermination)> {
+        self.inner.kill_turn(turn, reason).await
     }
 
     /// 报告后保留宿主，命令结束不叫醒模型。
@@ -897,9 +897,9 @@ impl Agent {
     /// 停掉这个会话还在跑的后台任务：立即停任务时连后台命令一起停（D85）。
     ///
     /// 请求取消后等进程退出（SIGTERM → 宽限期 → SIGKILL）；结算不再投完成通知。
-    /// 返回时这些任务已经不再跑（单个停不下来的留一条警告，不挡住其余任务）。
-    pub async fn stop_background_jobs(&self, reason: &str) {
-        self.inner.stop_background_jobs(reason).await;
+    /// 返回每个已请求取消的 job 的正式收束结果；单个停不下来的留一条警告，不挡住其余任务。
+    pub async fn stop_background_jobs(&self, reason: &str) -> Vec<(String, tools::JobTermination)> {
+        self.inner.stop_background_jobs(reason).await
     }
 
     /// 任务结束/停下时收进程组漏掉的 setsid 后代（照 Bun 的跟踪）。
@@ -1020,6 +1020,15 @@ impl Agent {
             .lock()
             .expect("会话 store 锁被毒化")
             .close_writer();
+    }
+
+    /// 停服务收尾后检查：单写者锁是否已经显式放下（收尾结果的一部分）。
+    pub fn session_writer_closed(&self) -> bool {
+        self.inner
+            .store
+            .lock()
+            .expect("会话 store 锁被毒化")
+            .writer_closed()
     }
 
     /// 手动压缩（chat 的 /compact，照 DSH command-compact）：空闲时立刻执行，运行中排到

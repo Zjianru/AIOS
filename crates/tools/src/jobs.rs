@@ -240,6 +240,8 @@ struct JobState {
     kill_requested: bool,
     /// 结算线程已收走子进程；kill 看到它就不再发信号（防 pid 复用）。
     reaped: bool,
+    /// 结算线程从 `child.wait()` 拿到退出状态；wait 出错时结算的 Failed 不算结束证据。
+    end_observed: bool,
     /// 前台 bash 在 start 时标记：结算时不再发完成通知（照 DSH awaited）。
     awaited: bool,
     /// 完成通知已发出（或已补发）；保证最多一次。
@@ -576,6 +578,7 @@ impl TaskRegistry {
                 stderr_error: None,
                 kill_requested: false,
                 reaped: false,
+                end_observed: false,
                 awaited: foreground,
                 notified: false,
                 stdout_spill: None,
@@ -649,6 +652,7 @@ impl TaskRegistry {
                 .take()
                 .expect("结算线程只起一次");
             let waited = child.wait();
+            let end_observed = waited.is_ok();
             // 先在同一把状态锁里标「已收」，kill 看到这个标记就不再发信号（防 pid 复用）。
             monitored.state.lock().expect("job 状态锁被毒化").reaped = true;
             // 两个读线程都结束（完整流已落盘/spill）后再结算。
@@ -675,6 +679,7 @@ impl TaskRegistry {
                 state.exit_code = exit_code;
                 state.signal = signal;
                 state.finished_at = Some(now_millis());
+                state.end_observed = end_observed;
                 state.stdout_spill = spills[0].take();
                 state.stderr_spill = spills[1].take();
                 // DSH jobs-local settle：producer 事实在前（exit code / signal），killed 结算再追加
@@ -919,7 +924,12 @@ impl TaskRegistry {
     }
 
     /// 杀掉某一轮起的全部还在跑的后台命令；已收的不发信号。
-    pub async fn kill_turn(&self, turn: u64, reason: Option<String>) -> Vec<String> {
+    /// 返回每个已请求取消的 job 的正式收束结果（找不到或等不到记录的 job 不冒充结果）。
+    pub async fn kill_turn(
+        &self,
+        turn: u64,
+        reason: Option<String>,
+    ) -> Vec<(String, JobTermination)> {
         let ids: Vec<String> = {
             let jobs = self.jobs.lock().expect("jobs 表锁被毒化");
             jobs.values()
@@ -935,12 +945,15 @@ impl TaskRegistry {
                 .map(|record| record.id.clone())
                 .collect()
         };
-        for id in &ids {
-            if let Ok(true) = self.request_kill(id, reason.clone(), true) {
-                drop(self.await_termination(id, KILL_GRACE).await);
+        let mut outcomes = Vec::new();
+        for id in ids {
+            if let Ok(true) = self.request_kill(&id, reason.clone(), true)
+                && let Ok(termination) = self.await_termination(&id, KILL_GRACE).await
+            {
+                outcomes.push((id, termination));
             }
         }
-        ids
+        outcomes
     }
 
     /// 前台 bash 超时转后台：原子地清掉 awaited；若在超时与这里之间已经结算且还没通知，
@@ -1410,25 +1423,25 @@ pub fn render_model_delta(read: &JobOutputRead) -> String {
     body
 }
 
-/// 收束动作的正式分类：默认骨架先按实际结束返回，具体判定由后续实现补齐。
+/// 收束动作的正式分类：只有结算线程从成功 wait 拿到退出状态的终态才算结束。
 fn termination_of(record: &JobRecord) -> JobTermination {
-    JobTermination::Terminated(read_of(record))
+    let state = record.state.lock().expect("job 状态锁被毒化");
+    let read = read_of_locked(record, &state);
+    if state.status.is_terminal() && state.end_observed {
+        JobTermination::Terminated(read)
+    } else {
+        JobTermination::Unconfirmed(read)
+    }
 }
 
 fn read_of(record: &JobRecord) -> JobRead {
     let state = record.state.lock().expect("job 状态锁被毒化");
+    read_of_locked(record, &state)
+}
+
+fn read_of_locked(record: &JobRecord, state: &JobState) -> JobRead {
     JobRead {
-        view: JobView {
-            id: record.id.clone(),
-            kind: record.kind,
-            label: record.label.clone(),
-            status: state.status,
-            exit_code: state.exit_code,
-            signal: state.signal,
-            started_at: state.started_at,
-            finished_at: state.finished_at,
-            detail: state.detail.clone(),
-        },
+        view: view_locked(record, state),
         stdout: String::from_utf8_lossy(&state.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&state.stderr).into_owned(),
         stdout_dropped: state.stdout_dropped,

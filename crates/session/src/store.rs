@@ -244,6 +244,11 @@ impl SessionStore {
         self.writer_closed = true;
     }
 
+    /// 停服务收尾后检查：单写者锁是否已经显式放下。
+    pub fn writer_closed(&self) -> bool {
+        self.writer_closed
+    }
+
     /// 追加一批事件：先写入、再 fsync；任何一步失败都回滚到写之前的长度。
     pub fn append(&mut self, kinds: &[EventKind]) -> Result<Vec<u64>, SessionError> {
         self.append_with_time(kinds, now_ms())

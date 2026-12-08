@@ -12,6 +12,25 @@ pub(crate) struct RunningGate {
     pub(crate) cancelled: AtomicBool,
 }
 
+/// 停程序门/里程碑检查命令的正式结果：绑定本次 Attempt 的工作身份。
+#[derive(Debug, Clone)]
+pub(crate) enum GateStopOutcome {
+    /// 没有找到与这次 Attempt 匹配的在跑检查。
+    NotRunning,
+    /// 找到检查，但命令作业尚未登记（准备执行）；不能确认命令已停。
+    Preparing,
+    /// 命令作业已登记，但收束结果读不出来；不能确认已停。
+    Unconfirmed,
+    /// 命令作业已登记：正式收束结果（可能仍未确认）。
+    Stopped(tools::JobTermination),
+}
+
+impl GateStopOutcome {
+    pub(crate) fn is_found(&self) -> bool {
+        !matches!(self, Self::NotRunning)
+    }
+}
+
 /// 门跑命令的目录：被把关任务开了工作树时，换到工作树里的同样相对位置跑
 /// （D86/D183：门核的必须是工作树里的成果）。
 fn gate_run_cwd(store: &tasks::Store, gate: &tasks::Task) -> std::path::PathBuf {
@@ -1135,7 +1154,8 @@ impl TaskRuntime {
         attempt_id: AttemptId,
         reason: &str,
     ) -> Result<crate::protocol::TaskStopResponse, ServiceError> {
-        if !self.stop_gate_commands(id, attempt_id, reason).await {
+        let outcome = self.stop_gate_commands(id, attempt_id, reason).await;
+        if !outcome.is_found() {
             let stage = self
                 .store
                 .stage(id)
@@ -1167,7 +1187,8 @@ impl TaskRuntime {
         id: &TaskId,
         attempt_id: AttemptId,
     ) -> Result<crate::protocol::TaskStopResponse, ServiceError> {
-        if !self.stop_gate_commands(id, attempt_id, "被停").await {
+        let outcome = self.stop_gate_commands(id, attempt_id, "被停").await;
+        if !outcome.is_found() {
             let stage = self
                 .store
                 .stage(id)
@@ -1192,8 +1213,13 @@ impl TaskRuntime {
         })
     }
 
-    /// 程序门与里程碑共用：置停因、结束当前命令进程组；返回是否找到在跑的检查。
-    async fn stop_gate_commands(&self, id: &TaskId, attempt_id: AttemptId, reason: &str) -> bool {
+    /// 程序门与里程碑共用：置停因、结束当前命令进程组；返回命令收束的正式结果。
+    async fn stop_gate_commands(
+        &self,
+        id: &TaskId,
+        attempt_id: AttemptId,
+        reason: &str,
+    ) -> GateStopOutcome {
         let running = self
             .gate_jobs
             .lock()
@@ -1202,28 +1228,32 @@ impl TaskRuntime {
             .filter(|running| running.attempt_id == attempt_id)
             .cloned();
         let Some(running) = running else {
-            return false;
+            return GateStopOutcome::NotRunning;
         };
         *running.stop_reason.lock().expect("程序门停因锁被毒化") = Some(reason.to_owned());
         running.cancelled.store(true, Ordering::SeqCst);
         let job = running.job_id.lock().expect("程序门 job 锁被毒化").clone();
-        if let Some(job_id) = job {
-            if let Err(error) =
-                running
-                    .registry
-                    .request_kill(&job_id, Some(STOPPED_JOB_REASON.to_owned()), false)
-            {
-                eprintln!("停程序门命令失败：{}", error.message);
-            }
-            if let Err(error) = running
+        let Some(job_id) = job else {
+            return GateStopOutcome::Preparing;
+        };
+        if let Err(error) =
+            running
                 .registry
-                .await_termination(&job_id, tools::KILL_GRACE)
-                .await
-            {
+                .request_kill(&job_id, Some(STOPPED_JOB_REASON.to_owned()), false)
+        {
+            eprintln!("停程序门命令失败：{}", error.message);
+        }
+        match running
+            .registry
+            .await_termination(&job_id, tools::KILL_GRACE)
+            .await
+        {
+            Ok(termination) => GateStopOutcome::Stopped(termination),
+            Err(error) => {
                 eprintln!("等程序门命令结束失败：{}", error.message);
+                GateStopOutcome::Unconfirmed
             }
         }
-        true
     }
 
     /// ：结果卡上的里程碑事实（门卡 = 等你判 + 核查对象；被把关卡 = 等核查）。

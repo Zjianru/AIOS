@@ -28,6 +28,22 @@ pub struct CompactionWindow {
     pub end_seq: u64,
 }
 
+/// 停服务收尾的正式结果：绑定这个会话/宿主。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostShutdown {
+    /// 驱动已空闲（没有在跑的轮次，也没有会唤醒它的排队输入）。
+    pub idle: bool,
+    /// 会话单写者锁已显式放下，别的宿主可以立刻重开。
+    pub writer_closed: bool,
+}
+
+impl HostShutdown {
+    /// 宿主收尾是否已由空闲与放锁两个 owner 事实同时确认。
+    pub fn is_confirmed(&self) -> bool {
+        self.idle && self.writer_closed
+    }
+}
+
 /// 与载体无关的服务宿主：绑定一个 Agent/会话，调用经 dispatch 进入，事件从广播流出。
 pub struct ServiceHost {
     agent: Agent,
@@ -500,15 +516,21 @@ impl ServiceHost {
     }
 
     /// 停服务收尾——取消正在跑的一轮、等驱动空闲（日志收尾完整、写锁随 Agent drop 释放）。
-    pub async fn shutdown(&self) {
+    /// 返回这次收尾的正式结果：空闲与放锁分别由原 owner 确认。
+    pub async fn shutdown(&self) -> HostShutdown {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "停服务收尾；取消失败也要继续等 idle"
         )]
         let _ = self.agent.cancel().await;
         self.agent.idle().await;
+        let idle = !self.agent.is_running();
         // 放锁是 shutdown 的一部分：即使别处还拿着宿主 Arc，返回后会话也能立刻重开。
         self.agent.close_session_writer();
+        HostShutdown {
+            idle,
+            writer_closed: self.agent.session_writer_closed(),
+        }
     }
 
     /// follow（DSH :607）：按调用方最后的序号补齐日志事件（连续、不重复；重连带 lastSeq 即可）。
