@@ -1233,27 +1233,27 @@ impl TaskRuntime {
         *running.stop_reason.lock().expect("程序门停因锁被毒化") = Some(reason.to_owned());
         running.cancelled.store(true, Ordering::SeqCst);
         let job = running.job_id.lock().expect("程序门 job 锁被毒化").clone();
-        let Some(job_id) = job else {
-            return GateStopOutcome::Preparing;
-        };
-        if let Err(error) =
-            running
-                .registry
-                .request_kill(&job_id, Some(STOPPED_JOB_REASON.to_owned()), false)
-        {
-            eprintln!("停程序门命令失败：{}", error.message);
-        }
-        match running
-            .registry
-            .await_termination(&job_id, tools::KILL_GRACE)
-            .await
-        {
-            Ok(termination) => GateStopOutcome::Stopped(termination),
-            Err(error) => {
-                eprintln!("等程序门命令结束失败：{}", error.message);
-                GateStopOutcome::Unconfirmed
+        if let Some(job_id) = job {
+            if let Err(error) =
+                running
+                    .registry
+                    .request_kill(&job_id, Some(STOPPED_JOB_REASON.to_owned()), false)
+            {
+                eprintln!("停程序门命令失败：{}", error.message);
             }
+            let termination = running
+                .registry
+                .await_termination(&job_id, tools::KILL_GRACE)
+                .await;
+            if let Err(error) = &termination {
+                eprintln!("等程序门命令结束失败：{}", error.message);
+            }
+            return match termination {
+                Ok(termination) => GateStopOutcome::Stopped(termination),
+                Err(_) => GateStopOutcome::Unconfirmed,
+            };
         }
+        GateStopOutcome::Preparing
     }
 
     /// ：结果卡上的里程碑事实（门卡 = 等你判 + 核查对象；被把关卡 = 等核查）。
