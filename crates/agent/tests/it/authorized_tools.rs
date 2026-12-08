@@ -3,16 +3,16 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use agent::{
-    Agent, AgentConfig, AgentEvent, AuthorizationUnavailable, Delivery, TurnOutcome,
-};
+use agent::{Agent, AgentConfig, AgentEvent, AuthorizationUnavailable, Delivery, TurnOutcome};
 use model::UserMessage;
 use session::{EventKind, SessionStore, TurnEndReason};
 use tools::ToolSet;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::common::{FINAL_TEXT_SSE, isolated_config, model_config, sse, test_credential, wait_idle};
+use crate::common::{
+    FINAL_TEXT_SSE, isolated_config, model_config, sse, test_credential, wait_idle,
+};
 
 #[tokio::test]
 async fn task_authorization_unavailable_fails_turn_before_model_request() {
