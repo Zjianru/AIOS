@@ -273,6 +273,22 @@ struct JobState {
     read_stderr: usize,
 }
 
+/// 原 job 生命周期里可等待的事实；都从同一 `JobState` 派生，不另存副本或事件。
+#[derive(Clone, Copy)]
+enum LifecycleFact {
+    /// 结算线程已从 `child.wait()` 拿到结果；成功与否仍由结算后的 `end_observed` 区分。
+    WaitRecorded,
+    /// 两个输出流已收完，状态已写成终态。
+    Settled,
+}
+
+fn lifecycle_holds(state: &JobState, fact: LifecycleFact) -> bool {
+    match fact {
+        LifecycleFact::WaitRecorded => state.reaped,
+        LifecycleFact::Settled => state.status.is_terminal(),
+    }
+}
+
 struct JobRecord {
     id: String,
     kind: &'static str,
@@ -671,7 +687,12 @@ impl TaskRegistry {
             let waited = child.wait();
             let end_observed = waited.is_ok();
             // 先在同一把状态锁里标「已收」，kill 看到这个标记就不再发信号（防 pid 复用）。
-            monitored.state.lock().expect("job 状态锁被毒化").reaped = true;
+            {
+                monitored.state.lock().expect("job 状态锁被毒化").reaped = true;
+            }
+            // 发布原状态变化：wait 已有结果，但输出与结算仍可能未完成；
+            // 订阅者仍在同一状态锁里复查，通知只作唤醒。
+            monitored.notify.notify_waiters();
             // 两个读线程都结束（完整流已落盘/spill）后再结算。
             let mut spills: [Option<PathBuf>; 2] = [None, None];
             for _ in 0..2 {
@@ -792,37 +813,47 @@ impl TaskRegistry {
     }
 
     /// 异步等结算（tokio Notify；不阻塞 runtime）。
+    /// 与停止后的等待共用同一私有观察；只在已结算或原截止时间返回。
     pub async fn wait_async(&self, id: &str, timeout: Duration) -> Result<JobRead, ToolFailure> {
         let record = self.record(id)?;
         let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if self.settled(&record) {
-                return Ok(read_of(&record));
-            }
-            let notified = record.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.settled(&record) {
-                return Ok(read_of(&record));
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                break;
-            }
-        }
+        let _settled = Self::observe_lifecycle(&record, deadline, LifecycleFact::Settled).await;
         Ok(read_of(&record))
     }
 
-    fn settled(&self, record: &Arc<JobRecord>) -> bool {
-        record
-            .state
-            .lock()
-            .expect("job 状态锁被毒化")
-            .status
-            .is_terminal()
+    /// 私有生命周期观察：先登记原 `Notify`，再在同一状态锁读事实；
+    /// 只在事实成立或到达原截止时间返回。普通异步等待与停止后的等待共用。
+    /// 通知只作唤醒，事实始终从原 `JobState` 派生，不另存副本。
+    async fn observe_lifecycle(
+        record: &Arc<JobRecord>,
+        deadline: tokio::time::Instant,
+        fact: LifecycleFact,
+    ) -> bool {
+        loop {
+            let notified = record.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = record.state.lock().expect("job 状态锁被毒化");
+                if lifecycle_holds(&state, fact) {
+                    return true;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// 停止前同一快照：已结算或 owner 已记录 wait，都能直接回读正式结果（不再发信号）。
+    fn lifecycle_direct_read(record: &Arc<JobRecord>) -> bool {
+        let state = record.state.lock().expect("job 状态锁被毒化");
+        lifecycle_holds(&state, LifecycleFact::Settled)
+            || lifecycle_holds(&state, LifecycleFact::WaitRecorded)
     }
 
     /// 请求取消（DSH registry.kill 的同步前半）：已终态返回 false（already-finished），
@@ -862,10 +893,7 @@ impl TaskRegistry {
         grace: Duration,
     ) -> Result<JobTermination, ToolFailure> {
         let record = self.record(id)?;
-        if self.settled(&record) {
-            return Ok(termination_of(&record));
-        }
-        if record.state.lock().expect("job 状态锁被毒化").reaped {
+        if Self::lifecycle_direct_read(&record) {
             return Ok(termination_of(&record));
         }
         Self::signal_group(&record, "-TERM");
@@ -1033,30 +1061,15 @@ impl TaskRegistry {
         }
     }
 
-    /// 等任务进入终态（tokio Notify；返回 true=已终态）。
+    /// 等任务进入终态（返回 true=已终态）。
+    /// 与原异步等待同一观察：先登记再复查，只在结算或截止时间返回。
     async fn wait_terminal(record: &Arc<JobRecord>, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if record
-                .state
-                .lock()
-                .expect("job 状态锁被毒化")
-                .status
-                .is_terminal()
-            {
-                return true;
-            }
-            let notified = record.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                return false;
-            }
-        }
+        Self::observe_lifecycle(
+            record,
+            tokio::time::Instant::now() + timeout,
+            LifecycleFact::Settled,
+        )
+        .await
     }
 
     /// 给整个进程组发信号（/bin/kill 的负 pid；子进程 start 时 process_group(0)）。
@@ -1548,6 +1561,101 @@ mod tests {
         );
         assert!(owner_confirmed_end(JobStatus::Completed, true));
         assert!(owner_confirmed_end(JobStatus::Killed, true));
+    }
+
+    /// 真实本地作业：owner 已记录 wait、输出仍被正常 IO 持住时，原停止接口必须报同 ID 未确认；
+    /// 释放 IO、原结算完成后，同一 ID 必须报正式终态。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn termination_reports_unconfirmed_while_settlement_pending_then_terminated() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        use super::{JobSpec, JobTermination, KILL_GRACE, LifecycleFact, TaskRegistry};
+
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("release.fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("起 mkfifo");
+        assert!(made.success(), "mkfifo 应成功：{made:?}");
+
+        let registry = TaskRegistry::detached(directory.path().join("jobs"));
+        let job_id = registry
+            .start(
+                JobSpec {
+                    command: "cat release.fifo &".to_owned(),
+                    cwd: directory.path().to_path_buf(),
+                    env: Vec::new(),
+                    label: "cat release.fifo &".to_owned(),
+                    tool_call: None,
+                    turn: 0,
+                    sandbox: None,
+                },
+                false,
+            )
+            .expect("起正常本地作业");
+        let record = registry.record(&job_id).expect("job 在表里");
+
+        // 先订阅原 Notify，再在同一状态锁读事实：owner 已从 child.wait 拿到结果。
+        let recorded = TaskRegistry::observe_lifecycle(
+            &record,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            LifecycleFact::WaitRecorded,
+        )
+        .await;
+        assert!(recorded, "owner 应在截止前记录 wait");
+
+        let unconfirmed = registry
+            .await_termination(&job_id, KILL_GRACE)
+            .await
+            .expect("收束结果读得出");
+        assert_eq!(
+            unconfirmed.read().view.id,
+            job_id,
+            "停止结果必须绑定同一 job id"
+        );
+        assert!(
+            matches!(unconfirmed, JobTermination::Unconfirmed(_)),
+            "owner 已记录 wait 但输出未收完时不能报已终止：{unconfirmed:?}"
+        );
+
+        // 正常 IO 释放：cat 读到 EOF 退出，两个输出流收完，原 owner 结算。
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking({
+                let fifo = fifo.clone();
+                move || {
+                    let mut release = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&fifo)
+                        .expect("打开发布口");
+                    release.write_all(b"release\n").expect("写发布口");
+                }
+            }),
+        )
+        .await
+        .expect("发布口应在截止前可用")
+        .expect("发布口任务不应 panic");
+
+        let settled = registry
+            .wait_async(&job_id, Duration::from_secs(10))
+            .await
+            .expect("等原结算");
+        assert!(
+            settled.view.status.is_terminal(),
+            "释放后必须由原 owner 结算：{settled:?}"
+        );
+        let terminated = registry
+            .await_termination(&job_id, KILL_GRACE)
+            .await
+            .expect("再收束");
+        assert_eq!(terminated.read().view.id, job_id, "终态必须绑定同一 job id");
+        assert!(
+            matches!(terminated, JobTermination::Terminated(_)),
+            "同 id 结算后应报正式终态：{terminated:?}"
+        );
     }
 
     #[test]
