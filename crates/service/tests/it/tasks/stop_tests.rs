@@ -596,6 +596,14 @@ async fn deadline_change_settles_the_active_host_same_request() {
         turn_end.data["reason"]["kind"], "aborted",
         "原轮必须以取消收尾：{turn_end:?}"
     );
+    assert_eq!(
+        turn_end.data["reason"]["reason"]["kind"], "hook",
+        "红线停不是用户按停止：{turn_end:?}"
+    );
+    assert_eq!(
+        turn_end.data["reason"]["reason"]["reason"], "red-line-pause:deadline",
+        "程序停原因要带实际触发原因：{turn_end:?}"
+    );
     let read_after = host
         .dispatch(Call::TaskRead(TaskReadRequest {
             view: None,

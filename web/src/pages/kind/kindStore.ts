@@ -461,6 +461,7 @@ function applyLiveEvent(event: ServiceEvent): void {
         card: null,
         delivery: null,
         stoppedAt: null,
+        stoppedBy: null,
       };
       const exists = state.views.some((item) => item.id === id);
       const merged = exists

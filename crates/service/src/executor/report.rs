@@ -641,8 +641,11 @@ impl TaskRuntime {
             self.notify_changed(task_id);
             return;
         }
-        // 用户自己停下这一轮：不算 ThinAgent 没上报，不合成 waiting，Attempt 留着接着做。
-        if self.last_turn_was_user_aborted(conversation) {
+        // 用户自己停或红线控制停：都不算 ThinAgent 没上报，不合成 waiting；
+        // 后续准入由同一暂停/原 owner 处理。
+        if self.last_turn_was_user_aborted(conversation)
+            || self.last_turn_was_red_line_aborted(conversation)
+        {
             self.release_seat(task_id.as_str());
             self.cancel_background_limit(attempt_id);
             return;
@@ -683,6 +686,27 @@ impl TaskRuntime {
                     session::TurnEndReason::Aborted {
                         reason: session::AbortCause::User
                     }
+                )),
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// 这个会话最后一轮是不是红线控制停的（不是用户停；立即停会先把 Attempt 记成结束）。
+    pub(crate) fn last_turn_was_red_line_aborted(&self, conversation: &SessionId) -> bool {
+        let Ok(store) = session::SessionStore::open_read_only(&self.data_dir, conversation) else {
+            return false;
+        };
+        store
+            .events()
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                session::EventKind::TurnEnd { reason, .. } => Some(matches!(
+                    reason,
+                    session::TurnEndReason::Aborted {
+                        reason: session::AbortCause::Hook { reason },
+                    } if reason.starts_with(super::RED_LINE_ABORT_REASON_PREFIX)
                 )),
                 _ => None,
             })

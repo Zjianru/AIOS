@@ -598,10 +598,13 @@ pub(super) async fn mount(server: &MockServer, router: &Router) {
         .await;
 }
 
-/// 用真实 Kind 会话走 bundled guide → aios_query(work) → 收尾，返回工具结果 JSON。
-/// 调用前测试要保证原 Kind 轮已经空闲；否则这次发送会排在既有轮后面，按轮数等到的
-/// 可能不是这一次查询。
-pub(super) async fn kind_work_snapshot(host: &RootHost, data: &Path, router: &Router) -> Value {
+/// 用真实 Kind 会话走 bundled guide → aios_query(work) → 收尾，返回工具结果的正文与
+/// is_error。调用前测试要保证原 Kind 轮已经空闲；否则这次发送会排在既有轮后面。
+pub(super) async fn kind_work_tool_result(
+    host: &RootHost,
+    data: &Path,
+    router: &Router,
+) -> (String, Option<bool>) {
     let before_kind = crate::common::wait_turns(host, data, 2).await;
     let turns_before = before_kind
         .iter()
@@ -640,7 +643,12 @@ pub(super) async fn kind_work_snapshot(host: &RootHost, data: &Path, router: &Ro
         _ => None,
     });
     assert_eq!(call_name, Some("aios_query"), "本轮必须真的调用 aios_query");
-    let (content, is_error) = tool_result(&kind_events, "call-work-query");
+    tool_result(&kind_events, "call-work-query")
+}
+
+/// 成功路径：真实 Kind 的 aios_query(work) 必须返回 JSON 工作快照。
+pub(super) async fn kind_work_snapshot(host: &RootHost, data: &Path, router: &Router) -> Value {
+    let (content, is_error) = kind_work_tool_result(host, data, router).await;
     assert_ne!(
         is_error,
         Some(true),

@@ -1133,3 +1133,304 @@ async fn graph_confirm_while_paused_queues_then_runs_in_order_after_unpause() {
     let total = store.task(&root.id).expect("读任务").expect("总任务");
     assert!(total.latest_attempt().is_none(), "总任务始终不跑");
 }
+
+/// 此前真的执行过、最后一次接续在建好 Attempt 后合法缺项收成 NotOpened 时，
+/// 范围不能只看 latest 就把整个根签成「从未派送」。
+#[tokio::test]
+async fn prior_execution_with_latest_not_opened_is_not_reported_paused() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = tasks_store(fixture.data());
+    let task_cwd = fixture.cwd.path().join("sub");
+    std::fs::create_dir(&task_cwd).expect("任务 cwd");
+    std::fs::write(task_cwd.join("app.py"), "old\n").expect("任务文件");
+
+    let title = "历史执行后到线";
+    fixture.router.push_thin_for_title(
+        title,
+        report_sse(2, "call-report", "ready", "第一轮答案", None),
+    );
+    fixture
+        .router
+        .push_thin_for_title(title, crate::common::text_sse("第一轮收尾"));
+    let task = fixture
+        .accept_args(
+            false,
+            serde_json::json!({
+                "title": title,
+                "quote": "改一下",
+                "requirement": "改一件事",
+                "dod": "改完",
+                "cwd": "sub",
+                "write_scope": "app.py",
+            }),
+            1,
+        )
+        .await;
+    wait_until("第一轮真的报 ready 并结束", || {
+        reported_ready(&store, &task.id)
+            && attempt_end(&store, &task.id) == Some(tasks::AttemptEnd::Reported)
+    })
+    .await;
+    let attempts_after_first = store
+        .task(&task.id)
+        .expect("读任务")
+        .expect("任务")
+        .runs
+        .iter()
+        .map(|run| run.attempts.len())
+        .sum::<usize>();
+    assert_eq!(attempts_after_first, 1, "第一轮必须留下一个正式 Attempt");
+
+    // 合法本地失败：任务目录消失后「接着做」仍先建 Attempt，再在 prepare 的缺项处
+    // 以 NotOpened 收尾；此时 latest 只证明这一次没开成，不能盖掉第一轮执行。
+    std::fs::remove_dir_all(&task_cwd).expect("移除任务 cwd");
+    say_in_task_dialog(&fixture.host, &task, "接着做").await;
+    wait_until("接续 Attempt 记 NotOpened", || {
+        let stored = store.task(&task.id).expect("读任务").expect("任务");
+        let attempts: Vec<_> = stored
+            .runs
+            .iter()
+            .flat_map(|run| run.attempts.iter())
+            .collect();
+        attempts.len() == 2
+            && attempts
+                .last()
+                .is_some_and(|attempt| attempt.end == Some(tasks::AttemptEnd::NotOpened))
+    })
+    .await;
+
+    let deadline_secs = chrono::Local::now().timestamp() - 60;
+    let past = {
+        use chrono::TimeZone as _;
+        chrono::Local
+            .timestamp_opt(deadline_secs, 0)
+            .earliest()
+            .expect("已知整秒的本地时刻")
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    };
+    fixture
+        .host
+        .dispatch(Call::ActionAct(service::ActionActRequest {
+            action: "task_red_lines".to_owned(),
+            details: serde_json::json!({"task_id": task.id.as_str(), "deadline_local": past}),
+        }))
+        .await
+        .expect("通过正式动作改硬期限");
+    fixture
+        .host
+        .dispatch(Call::ExecLinesUpdate(service::ExecLinesUpdateRequest {
+            yellow_pct: None,
+            red_pct: None,
+            color: None,
+            notify: None,
+        }))
+        .await
+        .expect("同步完成一次红线检查");
+
+    let stored = store.task(&task.id).expect("读任务").expect("任务");
+    let result = stored
+        .red_line
+        .paused
+        .as_ref()
+        .and_then(|pause| pause.result.clone())
+        .expect("同一次暂停结果应保存");
+    assert_eq!(
+        result.outcome,
+        tasks::RedLinePauseOutcome::FailedToSettle,
+        "第一轮执行存在时不能签已暂停：{result:?}"
+    );
+    assert!(
+        result.reason.contains("旧 Attempt"),
+        "原因要能看出更早的 Attempt 只证明自身结局：{}",
+        result.reason
+    );
+    assert!(
+        result.reason.contains("外部动作覆盖没有正式来源"),
+        "已执行但外部覆盖无正式来源要保留未确认：{}",
+        result.reason
+    );
+    assert!(
+        !result.reason.contains("没有实际派送执行"),
+        "不能把历史执行说成未派送：{}",
+        result.reason
+    );
+    assert_eq!(
+        store
+            .task(&task.id)
+            .expect("读任务")
+            .expect("任务")
+            .runs
+            .iter()
+            .map(|run| run.attempts.len())
+            .sum::<usize>(),
+        2,
+        "原历史 Attempt 不能被收窄或删除"
+    );
+
+    let Response::Work(work) = fixture
+        .host
+        .dispatch(Call::Work(service::WorkRequest {}))
+        .await
+        .expect("工作快照")
+    else {
+        panic!("工作快照响应");
+    };
+    let control = work
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == task.id.as_str())
+        .unwrap_or_else(|| panic!("Work 缺原根控制摘要：{work:?}"));
+    assert_eq!(control.state, "failedToSettle");
+    assert!(
+        work.wait.iter().all(|item| item.kind != "paused"),
+        "有历史执行时不能生成已暂停等待项：{:?}",
+        work.wait
+    );
+}
+
+/// 正对照：完整范围里的 Attempt 都只有 NotOpened，且没有起跑准备/原资源观察时，
+/// 仍应按 NeverDispatched 签已暂停。
+#[tokio::test]
+async fn never_dispatched_scope_with_only_not_opened_attempts_still_pauses() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = tasks_store(fixture.data());
+    let task_cwd = fixture.cwd.path().join("sub");
+    std::fs::create_dir(&task_cwd).expect("任务 cwd");
+    std::fs::write(task_cwd.join("app.py"), "old\n").expect("任务文件");
+
+    let task = fixture
+        .accept_args(
+            true,
+            serde_json::json!({
+                "title": "从未开成会话",
+                "quote": "改一下",
+                "requirement": "改一件事",
+                "dod": "改完",
+                "cwd": "sub",
+                "write_scope": "app.py",
+            }),
+            1,
+        )
+        .await;
+    // 合法本地失败：开跑前目录消失，唯一 Attempt 在 prepare 缺项处收成 NotOpened。
+    std::fs::remove_dir_all(&task_cwd).expect("移除任务 cwd");
+    fixture
+        .host
+        .task_runtime()
+        .expect("任务运行时")
+        .set_pump_paused(false);
+    wait_until("唯一 Attempt 记 NotOpened", || {
+        let stored = store.task(&task.id).expect("读任务").expect("任务");
+        stored
+            .latest_attempt()
+            .is_some_and(|attempt| attempt.end == Some(tasks::AttemptEnd::NotOpened))
+            && stored
+                .runs
+                .iter()
+                .map(|run| run.attempts.len())
+                .sum::<usize>()
+                == 1
+    })
+    .await;
+
+    let deadline_secs = chrono::Local::now().timestamp() - 60;
+    let past = {
+        use chrono::TimeZone as _;
+        chrono::Local
+            .timestamp_opt(deadline_secs, 0)
+            .earliest()
+            .expect("已知整秒的本地时刻")
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    };
+    fixture
+        .host
+        .dispatch(Call::ActionAct(service::ActionActRequest {
+            action: "task_red_lines".to_owned(),
+            details: serde_json::json!({"task_id": task.id.as_str(), "deadline_local": past}),
+        }))
+        .await
+        .expect("通过正式动作改硬期限");
+    fixture
+        .host
+        .dispatch(Call::ExecLinesUpdate(service::ExecLinesUpdateRequest {
+            yellow_pct: None,
+            red_pct: None,
+            color: None,
+            notify: None,
+        }))
+        .await
+        .expect("同步完成一次红线检查");
+
+    let stored = store.task(&task.id).expect("读任务").expect("任务");
+    let result = stored
+        .red_line
+        .paused
+        .as_ref()
+        .and_then(|pause| pause.result.clone())
+        .expect("同一次暂停结果应保存");
+    assert_eq!(
+        result.outcome,
+        tasks::RedLinePauseOutcome::Paused,
+        "只有 NotOpened 的完整范围仍应签已暂停：{result:?}"
+    );
+    assert!(
+        result.reason.contains("未开成会话") || result.reason.contains("没有实际派送执行"),
+        "已暂停原因要指出只见到未派送 Attempt：{}",
+        result.reason
+    );
+}
+
+/// 真 Kind 的 aios_query(work) 遇到任务库读失败时必须返回工具错误，不能回健康空快照。
+#[tokio::test]
+async fn kind_work_query_reports_store_read_failure_not_healthy_empty() {
+    let fixture = Fixture::new_with_actions().await;
+    // 先让根会话有两轮，kind_work_tool_result 才能按既有轮数等到本次查询。
+    kind_turn(
+        &fixture.host,
+        &fixture.router,
+        fixture.data(),
+        "kind-warm-1",
+        "你好",
+        1,
+        vec![crate::common::text_sse("好")],
+    )
+    .await;
+    kind_turn(
+        &fixture.host,
+        &fixture.router,
+        fixture.data(),
+        "kind-warm-2",
+        "再说一句",
+        2,
+        vec![crate::common::text_sse("好")],
+    )
+    .await;
+
+    // 隔离任务库里放一条无法反序列化的真实行；运行时的 Store 读到它就会失败。
+    let conn = rusqlite::Connection::open(fixture.data().join(service::TASKS_DB_FILE))
+        .expect("打开隔离任务库");
+    conn.execute(
+        "INSERT INTO task (id, value) VALUES (?1, ?2)",
+        rusqlite::params!["corrupt-w49-2-2", "{not a task row"],
+    )
+    .expect("写损坏任务行");
+    drop(conn);
+
+    let (content, is_error) =
+        kind_work_tool_result(&fixture.host, fixture.data(), &fixture.router).await;
+    assert_eq!(
+        is_error,
+        Some(true),
+        "任务库读失败必须是工具错误，不能回健康空：{content}"
+    );
+    assert!(
+        content.contains("工作快照读不出来"),
+        "错误原因要指出工作快照读失败：{content}"
+    );
+    assert!(
+        !content.contains("\"controls\"") && !content.contains("\"wait\""),
+        "读失败不能返回健康空的工作快照：{content}"
+    );
+}

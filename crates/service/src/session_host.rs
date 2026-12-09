@@ -400,7 +400,7 @@ impl ServiceHost {
         let admission = match acquire {
             Some(acquire) => {
                 self.agent
-                    .send_with_request_id_guarded(request_id, message, delivery, move || acquire())
+                    .send_with_request_id_guarded(request_id, message, delivery, acquire)
                     .await?
             }
             None => {

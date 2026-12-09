@@ -703,7 +703,15 @@ export const TurnRow = memo(function TurnRow({
           {view.status === 'interrupted' && view.stoppedAt ? (
             <div className="mt-1 flex items-center gap-1.5 text-2 text-ink-3" data-kind="stopped">
               <Square className="size-3 fill-current" />
-              你在 <span className="brand-type">{view.stoppedAt}</span> 停下了这一轮，已经做的留着
+              {view.stoppedBy === 'red-line-deadline' ? (
+                <>到了硬期限，程序停下了这一轮，已经做的留着</>
+              ) : view.stoppedBy === 'red-line-cost' ? (
+                <>花费到了上限，程序停下了这一轮，已经做的留着</>
+              ) : (
+                <>
+                  你在 <span className="brand-type">{view.stoppedAt}</span> 停下了这一轮，已经做的留着
+                </>
+              )}
             </div>
           ) : null}
           <FailureBlock view={view} readOnly={readOnly} />

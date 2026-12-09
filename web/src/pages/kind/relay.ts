@@ -179,5 +179,6 @@ export function ccViewOf(cc: TaskCcView, at: number): TurnViewData {
     card: null,
     delivery: null,
     stoppedAt: null,
+    stoppedBy: null,
   };
 }

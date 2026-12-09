@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test';
-import type { Frame } from '../../src/data/generated/Frame';
+import type { Frame as WireFrame } from '../../src/data/generated/Frame';
 
 export interface RootEvent {
   seq: number;
@@ -71,7 +71,7 @@ export function observeRootWire(page: Page) {
 
 interface WorkRootSeenFrame {
   connection: number;
-  frame: Frame;
+  frame: WireFrame;
   at: number;
 }
 
@@ -109,9 +109,9 @@ export function observeWorkRootWire(page: Page) {
       for (const listener of closeListeners) listener(closes);
     });
     socket.on('framereceived', ({ payload }) => {
-      let frame: Frame;
+      let frame: WireFrame;
       try {
-        frame = JSON.parse(String(payload)) as Frame;
+        frame = JSON.parse(String(payload)) as WireFrame;
       } catch {
         return;
       }

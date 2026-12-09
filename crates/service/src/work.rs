@@ -1261,9 +1261,9 @@ fn snapshot_with(
             (
                 "花费到了上限或到了硬期限，已暂停".to_owned(),
                 if cause == "deadline" {
-                    "到了硬期限，程序把它停了；接着做、改线还是取消，你定".to_owned()
+                    "到了硬期限，程序把它停了".to_owned()
                 } else {
-                    "花费到了上限，程序把它停了；接着做、改线还是取消，你定".to_owned()
+                    "花费到了上限，程序把它停了".to_owned()
                 },
             )
         } else {

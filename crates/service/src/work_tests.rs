@@ -1684,6 +1684,35 @@ fn settled_pause_result_drives_the_original_paused_or_control_wait() {
     assert_eq!(item.task_id.as_deref(), Some(root.id.as_str()));
     assert_eq!(item.need, "花费到了上限或到了硬期限，已暂停");
     assert_eq!(item.at, T0 + 2_000);
+    assert_eq!(item.body, "到了硬期限，程序把它停了");
+    assert!(
+        !item.body.contains("接着做") && !item.body.contains("改线") && !item.body.contains("取消"),
+        "已暂停正文只说实际触发原因，不承诺本切片未实现的接续/改线：{}",
+        item.body
+    );
+
+    // cost 触发走同一族文案，同样只说实际原因。
+    store
+        .update_red_line(&root.id, |line| {
+            line.paused.as_mut().unwrap().cause = "cost".to_owned();
+        })
+        .unwrap();
+    let response =
+        snapshot_with_settings(&store, &[], &[], T0 + 2_100, &settings::Settings::default())
+            .unwrap();
+    let cost_item = response
+        .wait
+        .iter()
+        .find(|item| item.kind == "paused")
+        .expect("cost 已暂停等待项");
+    assert_eq!(cost_item.body, "花费到了上限，程序把它停了");
+    assert!(
+        !cost_item.body.contains("接着做")
+            && !cost_item.body.contains("改线")
+            && !cost_item.body.contains("取消"),
+        "cost 已暂停正文只说实际触发原因：{}",
+        cost_item.body
+    );
 
     // 同一行换成失败结果：不进 paused，改走原优先级 1 的 control，原因用公共摘要。
     store

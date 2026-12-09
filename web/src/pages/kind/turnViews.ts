@@ -131,6 +131,7 @@ function dividerViewOf(
     card: null,
     delivery: null,
     stoppedAt: null,
+    stoppedBy: null,
   };
 }
 
@@ -200,6 +201,7 @@ export function deriveTurnViews(
     answered: AskAnswer[];
     cancelled: number;
     stoppedAt: string | null;
+    stoppedBy: TurnViewData['stoppedBy'];
   }
   const turns = new Map<number, Raw>();
   // 确认卡：提议是出卡工具（propose_action 或 compact_thread）的 tool/call +
@@ -303,6 +305,7 @@ export function deriveTurnViews(
         answered: [],
         cancelled: 0,
         stoppedAt: null,
+        stoppedBy: null,
       };
       turns.set(turn, raw);
     }
@@ -846,7 +849,13 @@ export function deriveTurnViews(
       case 'turn/end': {
         const raw = ensure(turn);
         raw.endedAt = event.time;
-        const reason = data.reason as { kind?: string; error?: { message?: string } } | undefined;
+        const reason = data.reason as
+          | {
+              kind?: string;
+              error?: { message?: string };
+              reason?: { kind?: string; reason?: string };
+            }
+          | undefined;
         switch (reason?.kind) {
           case 'completed':
             raw.status = 'completed';
@@ -857,6 +866,13 @@ export function deriveTurnViews(
             const masked = event.cause === 'masked';
             raw.status = masked ? 'failed' : 'interrupted';
             raw.stoppedAt = clock();
+            const abort =
+              reason.reason?.kind === 'hook' ? reason.reason.reason : undefined;
+            raw.stoppedBy = abort?.startsWith('red-line-pause:deadline')
+              ? 'red-line-deadline'
+              : abort?.startsWith('red-line-pause:cost')
+                ? 'red-line-cost'
+                : 'user';
             for (const tool of raw.tools) {
               if (tool.state === 'running') tool.state = 'stopped';
             }
@@ -1054,6 +1070,7 @@ export function deriveTurnViews(
       card: raw.card,
       delivery: null,
       stoppedAt: raw.stoppedAt,
+      stoppedBy: raw.stoppedBy,
     }));
   for (const item of orphanDividers) {
     const id = 'turn-' + String(item.seq + 0.5) + '-compaction-' + String(item.seq);

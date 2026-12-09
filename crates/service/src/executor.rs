@@ -597,6 +597,10 @@ enum RedLinePauseScopeShape {
 const RED_LINE_EXTERNAL_COVERAGE_GAP: &str =
     "已发生执行，但外部动作覆盖没有正式来源，不能确认没有活动效果";
 
+/// 红线控制停的会话原因前缀；`AbortCause::Hook` 的既有开放字符串，
+/// 后接实际触发原因（deadline/cost），供轮次与任务对话按程序控制停分类。
+pub(crate) const RED_LINE_ABORT_REASON_PREFIX: &str = "red-line-pause:";
+
 /// 一次到线暂停的真实收束生命周期。
 ///
 /// 只在 `check_red_lines` 已持有原 Attempt 的在办宿主、保留后台或检查并实际进入
@@ -3343,6 +3347,7 @@ impl TaskRuntime {
                                             &member.id,
                                             &attempt_now,
                                             &running,
+                                            Some(cause),
                                             || {
                                                 self.note_red_line_settling(
                                                     &mut settling,
@@ -3405,6 +3410,7 @@ impl TaskRuntime {
                                             &member.id,
                                             &attempt_now,
                                             &running,
+                                            Some(cause),
                                             || {
                                                 self.note_red_line_settling(
                                                     &mut settling,
@@ -3620,10 +3626,6 @@ impl TaskRuntime {
             {
                 gaps.push("有成员的原检查登记未覆盖，收束未确认".to_owned());
             }
-            let Some(attempt) = member.latest_attempt() else {
-                continue;
-            };
-            any_attempt = true;
             // 同任务仍在登记的原宿主/保留后台按原会话核：本次 stop 已观察到的会话
             // 才算覆盖；门/里程碑身份不能代替宿主收束。
             let live_hosts: Vec<(AttemptId, String)> = {
@@ -3653,37 +3655,45 @@ impl TaskRuntime {
             }) {
                 gaps.push("有成员的原宿主仍未按原 owner 收束".to_owned());
             }
-            if covered_attempt(&member.id, attempt.id) {
-                continue;
-            }
-            // 本次 stop 没观察到的 Attempt：按结束原因核它实际证明的事实，不把
-            // 「有结局/有时间戳/空活表」当成原执行或外部资源已终态。
-            match attempt.end {
-                Some(AttemptEnd::NotOpened) => {}
-                Some(AttemptEnd::Interrupted) => {
-                    execution_seen = true;
-                    gaps.push(
-                        "有成员被启动扫描记为 Interrupted，等待恢复链收尾；原执行/外部资源终态未确认"
-                            .to_owned(),
-                    );
+            // 同一任务的全部 Run/Attempt 都属于这次暂停的历史范围；不能只看 latest。
+            // 一个更早的真执行 Attempt 仍可能留下没有正式归属的外部效果，除非它已被
+            // 本次 stop 按原身份观察（covered），否则不能由后来的 NotOpened 代签。
+            for attempt in member.runs.iter().flat_map(|run| run.attempts.iter()) {
+                any_attempt = true;
+                if covered_attempt(&member.id, attempt.id) {
+                    continue;
                 }
-                Some(AttemptEnd::Deferred) => {
-                    execution_seen = true;
-                    gaps.push(
-                        "有成员的用量等待只证明等待状态，未取得本次暂停同请求的原执行/外部终态"
-                            .to_owned(),
-                    );
-                }
-                Some(AttemptEnd::Reported | AttemptEnd::Stopped) => {
-                    execution_seen = true;
-                    gaps.push(
-                        "有成员的旧 Attempt 只有结束原因自身，未取得本次暂停同请求的原 owner 收束"
-                            .to_owned(),
-                    );
-                }
-                None => {
-                    execution_seen = true;
-                    gaps.push("有成员的 Attempt 没有可核结束原因，未取得原 owner 收束".to_owned());
+                // 本次 stop 没观察到的 Attempt：按结束原因核它实际证明的事实，不把
+                // 「有结局/有时间戳/空活表」当成原执行或外部资源已终态。
+                match attempt.end {
+                    Some(AttemptEnd::NotOpened) => {}
+                    Some(AttemptEnd::Interrupted) => {
+                        execution_seen = true;
+                        gaps.push(
+                            "有成员被启动扫描记为 Interrupted，等待恢复链收尾；原执行/外部资源终态未确认"
+                                .to_owned(),
+                        );
+                    }
+                    Some(AttemptEnd::Deferred) => {
+                        execution_seen = true;
+                        gaps.push(
+                            "有成员的用量等待只证明等待状态，未取得本次暂停同请求的原执行/外部终态"
+                                .to_owned(),
+                        );
+                    }
+                    Some(AttemptEnd::Reported | AttemptEnd::Stopped) => {
+                        execution_seen = true;
+                        gaps.push(
+                            "有成员的旧 Attempt 只有结束原因自身，未取得本次暂停同请求的原 owner 收束"
+                                .to_owned(),
+                        );
+                    }
+                    None => {
+                        execution_seen = true;
+                        gaps.push(
+                            "有成员的 Attempt 没有可核结束原因，未取得原 owner 收束".to_owned(),
+                        );
+                    }
                 }
             }
         }
@@ -5185,7 +5195,7 @@ impl TaskRuntime {
             return Err("原宿主已不在原 Attempt 的登记里，本地收尾未确认".to_owned());
         };
         let stop = self
-            .stop_active_host(task_id, &attempt, &running, || {})
+            .stop_active_host(task_id, &attempt, &running, None, || {})
             .await;
         // 以停止写后的实际持久状态为准；停止前的快照和 shutdown 返回都不能单独代签。
         let shutdown = stop.host_shutdown;
@@ -7144,11 +7154,15 @@ impl TaskRuntime {
     ///
     /// `on_owner_held` 只在原宿主 Arc 与原 Attempt 的正式会话绑定匹配、即将写停止
     /// 事实之前调用一次；普通停止传空操作。
+    ///
+    /// `red_line_cause` 是本次红线暂停的实际触发原因；红线控制停用既有
+    /// `AbortCause::Hook` 带该原因收尾，普通停止/部分接续传 None 保持 User。
     async fn stop_active_host(
         &self,
         task_id: &TaskId,
         attempt: &Attempt,
         running: &RunningThin,
+        red_line_cause: Option<&str>,
         on_owner_held: impl FnOnce(),
     ) -> ActiveHostStop {
         let conversation = running.host.agent().id().as_str().to_owned();
@@ -7172,7 +7186,13 @@ impl TaskRuntime {
             .map(|job| (job.id, job.turn))
             .collect();
         let agent = running.host.agent();
-        agent.cancel_with(session::AbortCause::User);
+        let abort = match red_line_cause {
+            Some(cause) => session::AbortCause::Hook {
+                reason: format!("{RED_LINE_ABORT_REASON_PREFIX}{cause}"),
+            },
+            None => session::AbortCause::User,
+        };
+        agent.cancel_with(abort);
         let outcomes = agent.stop_background_jobs(STOPPED_JOB_REASON).await;
         self.cancel_background_limit(attempt.id);
         let host_shutdown = Self::settle_host_bounded(&running.host).await;
