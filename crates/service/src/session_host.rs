@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use agent::{Agent, AgentError, SendAdmission};
+use agent::{Agent, AgentError, SendAdmission, TurnStopMode, TurnStopQueue, TurnStopTarget};
 use model::{ContentBlock, Message, UserMessage};
 use tokio::sync::broadcast;
 
@@ -15,7 +15,8 @@ use crate::protocol::{
     DismissQuestionsResponse, EventsRequest, EventsResponse, FollowRequest, FollowResponse,
     HostLocation, MonitorReportResponse, Object, RecheckResponse, Response, RewindAction,
     RewindApplied, RewindRequest, RewindResponse, RootState, SendRequest, SendResponse,
-    ServiceEvent, StatusRequest, StatusResponse,
+    ServiceEvent, StatusRequest, StatusResponse, TurnStopJobOutcomeView, TurnStopJobView,
+    TurnStopReceiptView, TurnStopSettlementView,
 };
 
 /// 一次总结事务在放写锁前固定下来的用量区间。
@@ -55,6 +56,32 @@ impl HostShutdown {
     /// 宿主本地收尾是否已由空闲、放锁与无在飞压缩三个 owner 事实同时确认。
     pub fn is_confirmed(&self) -> bool {
         self.idle && self.writer_closed && matches!(self.compaction, CompactionShutdown::Idle)
+    }
+}
+
+/// agent 的按轮停止结果转成线上附加回执；旧布尔和旧字段的含义不动。
+pub(crate) fn turn_stop_receipt(result: agent::TurnStopResult) -> TurnStopReceiptView {
+    let settlement = match result.conclusion {
+        agent::TurnStopConclusion::Stopped => TurnStopSettlementView::Stopped,
+        agent::TurnStopConclusion::TurnEnded => TurnStopSettlementView::TurnEnded,
+        agent::TurnStopConclusion::Unconfirmed => TurnStopSettlementView::Unconfirmed,
+        agent::TurnStopConclusion::NoTarget => TurnStopSettlementView::NoTarget,
+    };
+    TurnStopReceiptView {
+        turn: result.turn,
+        settlement,
+        message: result.message,
+        jobs: result
+            .jobs
+            .into_iter()
+            .map(|job| TurnStopJobView {
+                id: job.id,
+                outcome: match job.outcome {
+                    agent::TurnStopJobOutcome::Terminated => TurnStopJobOutcomeView::Terminated,
+                    agent::TurnStopJobOutcome::Unconfirmed => TurnStopJobOutcomeView::Unconfirmed,
+                },
+            })
+            .collect(),
     }
 }
 
@@ -429,11 +456,28 @@ impl ServiceHost {
     }
 
     /// 取消当前轮（只清用户自己排队的消息；程序消息留在队列，照旧送到；再中止正在跑的轮）。
-    pub async fn cancel(&self, _request: CancelRequest) -> Result<CancelResponse, ServiceError> {
-        self.agent.cancel().await?;
+    ///
+    /// 有界等到原轮结束记录和同轮命令 owner 的正式结果；回执绑定接纳点的原轮。
+    pub async fn cancel(&self, request: CancelRequest) -> Result<CancelResponse, ServiceError> {
+        let target = match request.turn {
+            Some(turn) => TurnStopTarget::Turn(turn),
+            None => TurnStopTarget::AdmissionPoint,
+        };
+        let admission = self
+            .agent
+            .request_turn_stop(
+                target,
+                TurnStopQueue::ClearUserMessages,
+                TurnStopMode::CancelTurn,
+            )
+            .await?;
+        let settlement = self
+            .agent
+            .settle_turn_stop(admission, "用户停下这一轮")
+            .await;
         Ok(CancelResponse {
             cancelled: true,
-            stop: None,
+            stop: Some(turn_stop_receipt(settlement)),
         })
     }
 

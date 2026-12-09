@@ -232,11 +232,21 @@ async fn ctrl_c_settles_the_bound_turn_while_the_input_loop_keeps_reading() {
         .expect("起 aios-dev chat");
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
     let (line_tx, line_rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
             if line_tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let (err_tx, err_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            if err_tx.send(line).is_err() {
                 return;
             }
         }
@@ -326,7 +336,20 @@ async fn ctrl_c_settles_the_bound_turn_while_the_input_loop_keeps_reading() {
 
     stdin.write_all("/exit\n".as_bytes()).expect("退出");
     stdin.flush().expect("flush");
-    let status = child.wait().expect("等 CLI 退出");
+    // 关掉输入管，Ctrl-D 也和 /exit 一样走收尾。
+    drop(stdin);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            drop(child.kill());
+            let errors: Vec<String> = err_rx.try_iter().collect();
+            panic!("CLI 没有退出；stdout={output}\nstderr={errors:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(status.success(), "CLI 正常退出：{status:?}");
     replay_server.shutdown();
 }

@@ -38,8 +38,8 @@ pub use fs::{check_write, resolve_read_path};
 pub use jobs::{
     JobCause, JobNotifyCallback, JobOutputRead, JobRead, JobRegistered, JobRegisteredCallback,
     JobSettled, JobSettledCallback, JobSpec, JobStatus, JobStopOutcome, JobTermination,
-    JobToolCall, JobView, KILL_GRACE, MAX_WAIT_MS, RunningJob, TaskRegistry, command_env,
-    render_model_delta,
+    JobToolCall, JobView, KILL_GRACE, MAX_WAIT_MS, RunningJob, TaskRegistry, TurnJobScope,
+    command_env, render_model_delta,
 };
 pub use orphans::{OrphanCallback, OrphanProcess, OrphanScope, OrphanSweep};
 pub use plugins::{PluginId, PluginSwitches};

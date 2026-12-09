@@ -74,6 +74,7 @@ import type { SettingsUpdateResponse } from './generated/SettingsUpdateResponse'
 import type { PluginListResponse } from './generated/PluginListResponse';
 import type { FileReadBytesRequest } from './generated/FileReadBytesRequest';
 import type { FileReadBytesResponse } from './generated/FileReadBytesResponse';
+import type { CancelResponse } from './generated/CancelResponse';
 import type { OfficePreviewRequest } from './generated/OfficePreviewRequest';
 import type { OfficePreviewResponse } from './generated/OfficePreviewResponse';
 import type { PluginSetRequest } from './generated/PluginSetRequest';
@@ -346,8 +347,8 @@ export async function memoryAction(action: MemoryActionKind): Promise<MemoryActi
 }
 
 /** 取消当前轮（T007.5 停止按钮 / Esc；服务端取消正在跑的一轮并保留已做的）。 */
-export async function cancelTurn(): Promise<void> {
-  await post({ method: 'cancel' });
+export async function cancelTurn(turn?: number): Promise<CancelResponse> {
+  return post({ method: 'cancel', ...(turn === undefined ? {} : { turn }) });
 }
 
 /** question/answered 的回答形状（按问题 id）；线上回答用 ServiceAnswer（questionId）。 */
@@ -474,9 +475,18 @@ export async function taskSay(
   });
 }
 
-/** T028.5：停下这一轮（不结束 Attempt，不出卡）；Esc 和输入框旁的停止都走这里。 */
-export async function taskInterrupt(taskId: string): Promise<TaskInterruptResponse> {
-  return post({ method: 'task-interrupt', taskId });
+/** 停下这一轮（不结束 Attempt、不出卡）；Esc 和输入框旁的停止都走这里。
+ *  页面带上它看到的那一轮/Attempt；旧调用不带，服务端按接纳点绑定。 */
+export async function taskInterrupt(
+  taskId: string,
+  seen: { turn?: number; attempt?: number } = {},
+): Promise<TaskInterruptResponse> {
+  return post({
+    method: 'task-interrupt',
+    taskId,
+    ...(seen.turn === undefined ? {} : { turn: seen.turn }),
+    ...(seen.attempt === undefined ? {} : { attempt: seen.attempt }),
+  });
 }
 
 /** events：往回翻一页日志（T006.16c 的轮对齐预算；打开/往上翻用）。 */

@@ -67,6 +67,15 @@ pub enum TurnStopQueue {
     Keep,
 }
 
+/// 停这一轮的动作范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopMode {
+    /// 原轮还在跑就取消它，再收束它名下的命令。
+    CancelTurn,
+    /// 只收束原轮名下的命令，不取消还在跑的这一轮（报告后保留后台的既有路径）。
+    JobsOnly,
+}
+
 /// 一次按轮停止的结论类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnStopConclusion {
@@ -969,8 +978,9 @@ impl Agent {
         &self,
         target: TurnStopTarget,
         queue: TurnStopQueue,
+        mode: TurnStopMode,
     ) -> Result<TurnStopAdmission, AgentError> {
-        self.inner.request_turn_stop(target, queue).await
+        self.inner.request_turn_stop(target, queue, mode).await
     }
 
     /// 有界等原轮结束记录和命令 owner 的正式结果；同一个结论给页面、任务对话和 CLI。

@@ -66,6 +66,21 @@ fn sse(body: &str) -> ResponseTemplate {
         .set_body_string(body.to_owned())
 }
 
+/// 等模型请求真的到了 provider（外部观察；不拿 turn/start 代签在途请求）。
+async fn wait_for_model_request(server: &MockServer) {
+    for _ in 0..500 {
+        if server
+            .received_requests()
+            .await
+            .is_some_and(|requests| !requests.is_empty())
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("模型请求没有到");
+}
+
 async fn mount(server: &MockServer, responses: Vec<ResponseTemplate>, expected: u64) {
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
@@ -324,6 +339,7 @@ async fn cancel_returns_a_bound_stopped_receipt() {
         .await
         .unwrap();
     wait_for(&mut events, "turn/start", 1).await;
+    wait_for_model_request(&server).await;
 
     let response = service
         .cancel(CancelRequest { turn: Some(1) })
@@ -424,6 +440,7 @@ async fn cancel_reports_unconfirmed_when_the_end_record_cannot_commit() {
         .await
         .unwrap();
     wait_for(&mut events, "turn/start", 1).await;
+    wait_for_model_request(&server).await;
     // 会话写者被显式放掉（停服务收尾同一接口）：这一轮的结束记录不可能提交。
     agent.close_session_writer();
 
@@ -458,9 +475,10 @@ async fn cancel_stops_the_turns_background_command_and_reports_it() {
         "run_in_background": true
     })
     .to_string();
-    mount(
-        &server,
-        vec![
+    // 第二个请求可能还没发出就被取消打断：provider 收到 1 或 2 次都合法。
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
             sse(&crate::common::tool_use_sse(
                 1,
                 "call-kind-bg",
@@ -468,12 +486,14 @@ async fn cancel_stops_the_turns_background_command_and_reports_it() {
                 &command,
             )),
             sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10)),
-        ],
-        2,
-    )
-    .await;
+        ]))
+        .expect(1..=2_u64)
+        .mount(&server)
+        .await;
     let (agent, data_dir, id) = setup(&server).await;
     let cwd = agent.cwd().to_path_buf();
+    // setup 的临时 cwd 在装配返回时已经删掉；命令要在一个真实目录里跑。
+    std::fs::create_dir_all(&cwd).expect("重建测试 cwd");
     let service = ServiceHost::new(agent.clone());
     let mut events = service.subscribe_events();
     service

@@ -89,6 +89,8 @@ pub(super) fn settle_idle(inner: &Arc<Inner>) {
     inner.model.end_turn();
     drop(state);
     inner.idle_notify.notify_waiters();
+    // 空闲也是原轮结束追加已经返回的事实：按轮停止的等待者据此复查日志。
+    inner.turn_settled.notify_waiters();
 }
 
 pub(super) fn restart_kick(inner: &Arc<Inner>, turn: u64) {
@@ -163,6 +165,8 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
         })
         .await?;
     let appended = inner.append(&[EventKind::TurnEnd { turn, reason }]).await;
+    // 结束追加已经返回（成功或失败）：唤醒按轮停止的等待者；事实仍从日志读。
+    inner.turn_settled.notify_waiters();
     #[expect(
         clippy::let_underscore_must_use,
         reason = "轮次结束事件只作展示；收尾写入结果仍照常返回"

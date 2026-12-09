@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use agent::{
     Agent, AgentConfig, AgentEvent, AgentOpenOptions, CompactionOutcome, Delivery, JobStatus,
-    TurnOutcome,
+    TurnOutcome, TurnStopMode, TurnStopQueue, TurnStopTarget,
 };
 use clap::{Args, Parser, Subcommand};
 use model::{DEFAULT_MAX_TOKENS, DeepSeekConfig, Effort, UserMessage};
@@ -1179,10 +1179,24 @@ async fn chat(args: ChatArgs) -> Result<(), CliError> {
         }
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
-                // 清空收件箱并中止当前一轮；已流出的文字按 interrupted 收尾。
-                agent.cancel().await?;
+                // 接纳点绑定原轮、清 user 队列并立即请求取消；有界结算放到后台，
+                // 输入循环在等待期间照常读下一行。
+                let admission = agent
+                    .request_turn_stop(
+                        TurnStopTarget::AdmissionPoint,
+                        TurnStopQueue::ClearUserMessages,
+                        TurnStopMode::CancelTurn,
+                    )
+                    .await?;
                 pending_questions.clear();
                 println!();
+                let agent = agent.clone();
+                tokio::spawn(async move {
+                    let settlement = agent
+                        .settle_turn_stop(admission, "用户停下这一轮")
+                        .await;
+                    println!("{}", settlement.message);
+                });
             }
             line = line_rx.recv() => {
                 let Some(line) = line else {

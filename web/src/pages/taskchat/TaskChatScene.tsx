@@ -652,9 +652,17 @@ export function TaskChatScene() {
   /** T028.5：停下这一轮（不结束 Attempt、不出卡）；再说一句还是这次 Attempt 接着做。 */
   async function stopTurn() {
     try {
-      const response = await taskInterrupt(taskId);
-      if (!response.interrupted) {
-        toast('这个任务没在跑', { description: response.message });
+      const response = await taskInterrupt(taskId, {
+        turn: runningTurn ?? undefined,
+        attempt: task?.attempts,
+      });
+      const stop = response.stop;
+      if (stop?.settlement === 'unconfirmed') {
+        toast('停下没确认', { description: stop.message });
+      } else if (stop?.settlement === 'turn-ended') {
+        toast('这一轮已经结束', { description: stop.message });
+      } else if (!response.interrupted) {
+        toast('这个任务没在跑', { description: stop?.message ?? response.message });
       }
       await refreshHeader();
     } catch (error) {

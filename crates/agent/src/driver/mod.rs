@@ -21,6 +21,8 @@ use crate::{AgentConfig, AgentEvent, CompactionTrigger, Deps};
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 /// 服务事件面：会话事件的 live 广播；容量照订阅者可能落后的距离取 1024。
 const SESSION_EVENT_CHANNEL_CAPACITY: usize = 1024;
+/// 按轮停止等原轮结束记录成功提交的上界；超时或观察不到都按未确认，不代签完成。
+const TURN_STOP_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 驱动阶段。
 enum Phase {
@@ -37,6 +39,120 @@ struct RunState {
     phase: Phase,
     wake_requested: bool,
     last_turn: u64,
+}
+
+/// 按轮停止里原 job owner 观察到的范围结果。
+enum TurnObservedJobs {
+    /// 原 job owner 正面确认这一轮没有在跑的作业。
+    NoJobs,
+    /// 本次停止的作业结果全由原 owner 确认。
+    Stopped(Vec<crate::TurnStopJobResult>),
+    /// 有无法确认的作业结果。
+    Unconfirmed(Vec<crate::TurnStopJobResult>),
+}
+
+impl TurnObservedJobs {
+    fn problematic(&self) -> bool {
+        matches!(self, Self::Unconfirmed(_))
+    }
+
+    fn attempted(&self) -> bool {
+        !matches!(self, Self::NoJobs)
+    }
+
+    fn into_results(self) -> Vec<crate::TurnStopJobResult> {
+        match self {
+            Self::NoJobs => Vec::new(),
+            Self::Stopped(results) | Self::Unconfirmed(results) => results,
+        }
+    }
+
+    fn result_count(&self) -> usize {
+        match self {
+            Self::NoJobs => 0,
+            Self::Stopped(results) | Self::Unconfirmed(results) => results.len(),
+        }
+    }
+
+    fn unconfirmed_count(&self) -> usize {
+        match self {
+            Self::NoJobs | Self::Stopped(_) => 0,
+            Self::Unconfirmed(results) => results
+                .iter()
+                .filter(|job| job.outcome == crate::TurnStopJobOutcome::Unconfirmed)
+                .count(),
+        }
+    }
+}
+
+fn job_result(id: String, outcome: tools::JobStopOutcome) -> crate::TurnStopJobResult {
+    let outcome = match outcome {
+        tools::JobStopOutcome::Terminated => crate::TurnStopJobOutcome::Terminated,
+        tools::JobStopOutcome::Unconfirmed => crate::TurnStopJobOutcome::Unconfirmed,
+    };
+    crate::TurnStopJobResult { id, outcome }
+}
+
+fn unconfirmed_job(id: String) -> crate::TurnStopJobResult {
+    crate::TurnStopJobResult {
+        id,
+        outcome: crate::TurnStopJobOutcome::Unconfirmed,
+    }
+}
+
+/// 原轮以用户取消收尾；只有这一种结局能说是本次停止把它停下的。
+fn is_user_abort(reason: &session::TurnEndReason) -> bool {
+    matches!(
+        reason,
+        session::TurnEndReason::Aborted {
+            reason: AbortCause::User
+        }
+    )
+}
+
+/// 按轮停止给页面和终端的固定说明；不替未确认的结果补成功。
+fn turn_stop_message(
+    turn: u64,
+    conclusion: crate::TurnStopConclusion,
+    jobs: &TurnObservedJobs,
+    end_committed: bool,
+) -> String {
+    let label = format!("（第 {turn} 轮）");
+    match conclusion {
+        crate::TurnStopConclusion::NoTarget => "没有可停的一轮。".to_owned(),
+        crate::TurnStopConclusion::Unconfirmed => {
+            if !end_committed && jobs.problematic() {
+                format!("停下未确认{label}：原轮结束记录没有提交，命令结果也没有全部确认。")
+            } else if !end_committed {
+                format!("停下未确认{label}：原轮结束记录没有提交。")
+            } else {
+                format!(
+                    "停下未确认{label}：{} 个命令没有确认结束。",
+                    jobs.unconfirmed_count()
+                )
+            }
+        }
+        crate::TurnStopConclusion::Stopped => {
+            if matches!(jobs, TurnObservedJobs::NoJobs) {
+                format!("已停下这一轮{label}：原轮结束记录已提交，没有在跑的命令。")
+            } else {
+                format!(
+                    "已停下这一轮{label}：原轮结束记录已提交，{} 个命令已确认结束。",
+                    jobs.result_count()
+                )
+            }
+        }
+        crate::TurnStopConclusion::TurnEnded => {
+            if matches!(jobs, TurnObservedJobs::NoJobs) {
+                format!("这一轮{label}已经结束；原结局保留，没有在跑的命令。")
+            } else {
+                format!(
+                    "这一轮{label}已经结束；原结局保留，停掉了它留下的 {} 个命令。",
+                    jobs.result_count()
+                )
+            }
+        }
+    }
 }
 
 /// 一个 step 的结束方式。
@@ -913,23 +1029,26 @@ impl Inner {
     /// 删除都落日志（removedCount + outcome=canceled）。页面读这条 splice 把被清的
     /// 字放回输入框；「保留 next-turn」的临时语义已撤回。
     pub(crate) async fn cancel(&self) -> Result<(), AgentError> {
-        {
-            let _gate = self.inbox_mutations.lock().await;
-            // 只清用户自己发的排队消息；程序消息（任务报回、固定块等）留在队列，
-            // 之后照旧送到。连续区段各落一条 InboxSpliced（outcome=canceled）；从后往前删，
-            // 前面的下标不受影响。
-            for target in [InboxTarget::NextTurn, InboxTarget::NextStep] {
-                let runs = {
-                    let inbox = self.inbox.lock().expect("agent 收件箱锁被毒化");
-                    inbox.user_message_runs(target)
-                };
-                for (start, len) in runs.into_iter().rev() {
-                    self.inbox_splice(target, start as i64, len as i64, Vec::new(), true)
-                        .await?;
-                }
+        self.clear_user_inbox().await?;
+        self.cancel_with(AbortCause::User);
+        Ok(())
+    }
+
+    /// 照 DSH clear：只清用户自己发的排队消息；程序消息（任务报回、固定块等）留在队列，
+    /// 之后照旧送到。连续区段各落一条 InboxSpliced（outcome=canceled）；从后往前删，
+    /// 前面的下标不受影响。
+    async fn clear_user_inbox(&self) -> Result<(), AgentError> {
+        let _gate = self.inbox_mutations.lock().await;
+        for target in [InboxTarget::NextTurn, InboxTarget::NextStep] {
+            let runs = {
+                let inbox = self.inbox.lock().expect("agent 收件箱锁被毒化");
+                inbox.user_message_runs(target)
+            };
+            for (start, len) in runs.into_iter().rev() {
+                self.inbox_splice(target, start as i64, len as i64, Vec::new(), true)
+                    .await?;
             }
         }
-        self.cancel_with(AbortCause::User);
         Ok(())
     }
 
@@ -1172,29 +1291,237 @@ impl Inner {
     /// 接纳点绑定原轮、按需清用户排队消息并请求取消；结算交回 `settle_turn_stop`。
     pub(crate) async fn request_turn_stop(
         &self,
-        _target: crate::TurnStopTarget,
-        _queue: crate::TurnStopQueue,
+        target: crate::TurnStopTarget,
+        queue: crate::TurnStopQueue,
+        mode: crate::TurnStopMode,
     ) -> Result<crate::TurnStopAdmission, AgentError> {
-        Ok(crate::TurnStopAdmission {
-            turn: None,
-            accepted: false,
-            cancelling: false,
-            running_at_admission: false,
-        })
+        if matches!(queue, crate::TurnStopQueue::ClearUserMessages) {
+            self.clear_user_inbox().await?;
+        }
+        Ok(self.bind_turn_stop(target, mode))
+    }
+
+    /// 在同一把状态锁里绑定目标并请求取消：页面带来的原轮已经变了就不拿后继轮顶替。
+    fn bind_turn_stop(
+        &self,
+        target: crate::TurnStopTarget,
+        mode: crate::TurnStopMode,
+    ) -> crate::TurnStopAdmission {
+        let mut state = self.state.lock().expect("agent 状态锁被毒化");
+        state.wake_requested = false;
+        let last_turn = state.last_turn;
+        let mut cancelling = false;
+        let mut running_at_admission = false;
+        let cancel_turn = matches!(mode, crate::TurnStopMode::CancelTurn);
+        let turn = match (&state.phase, target) {
+            (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::AdmissionPoint) => {
+                if cancel_turn {
+                    *cause.lock().expect("agent 中断原因锁被毒化") = Some(AbortCause::User);
+                    abort.store(true, Ordering::SeqCst);
+                    cancelling = true;
+                }
+                running_at_admission = true;
+                Some(*turn)
+            }
+            (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::Turn(seen))
+                if seen == *turn =>
+            {
+                if cancel_turn {
+                    *cause.lock().expect("agent 中断原因锁被毒化") = Some(AbortCause::User);
+                    abort.store(true, Ordering::SeqCst);
+                    cancelling = true;
+                }
+                running_at_admission = true;
+                Some(*turn)
+            }
+            // 原轮已经变了：只按页面看到的那一轮结算，不碰正在跑的后继轮。
+            (Phase::Running { turn, .. }, crate::TurnStopTarget::Turn(seen)) => {
+                (seen > 0 && seen < *turn).then_some(seen)
+            }
+            (Phase::Idle, crate::TurnStopTarget::AdmissionPoint) => {
+                (last_turn > 0).then_some(last_turn)
+            }
+            (Phase::Idle, crate::TurnStopTarget::Turn(seen)) => {
+                (seen > 0 && seen <= last_turn).then_some(seen)
+            }
+        };
+        drop(state);
+        if cancelling {
+            self.cancel_notify.notify_waiters();
+            self.capabilities.cancel_questions();
+        }
+        crate::TurnStopAdmission {
+            turn,
+            accepted: cancelling,
+            cancelling,
+            running_at_admission,
+        }
     }
 
     /// 有界等原轮结束记录和命令 owner 的正式结果。
     pub(crate) async fn settle_turn_stop(
         &self,
         admission: crate::TurnStopAdmission,
-        _jobs_reason: &str,
+        jobs_reason: &str,
     ) -> crate::TurnStopResult {
+        let Some(turn) = admission.turn else {
+            return crate::TurnStopResult {
+                turn: None,
+                conclusion: crate::TurnStopConclusion::NoTarget,
+                jobs: Vec::new(),
+                accepted: false,
+                message: "没有可停的一轮。".to_owned(),
+            };
+        };
+        let (end, jobs) = if admission.running_at_admission && !admission.cancelling {
+            // 报告后保留后台：只停命令，不取消还在跑的这一轮；命令照旧立即发控制。
+            tokio::join!(
+                self.observed_turn_end(turn, admission.running_at_admission),
+                self.stop_turn_jobs(turn, jobs_reason)
+            )
+        } else {
+            let end = self
+                .observed_turn_end(turn, admission.running_at_admission)
+                .await;
+            let jobs = self.stop_turn_jobs(turn, jobs_reason).await;
+            (end, jobs)
+        };
+        let end_committed = end.is_some();
+        let conclusion = if !end_committed || jobs.problematic() {
+            crate::TurnStopConclusion::Unconfirmed
+        } else if admission.cancelling && end.as_ref().is_some_and(is_user_abort) {
+            crate::TurnStopConclusion::Stopped
+        } else {
+            crate::TurnStopConclusion::TurnEnded
+        };
+        let message = turn_stop_message(turn, conclusion, &jobs, end_committed);
+        let accepted = admission.cancelling || jobs.attempted();
         crate::TurnStopResult {
-            turn: admission.turn,
-            conclusion: crate::TurnStopConclusion::NoTarget,
-            jobs: Vec::new(),
-            accepted: admission.accepted,
-            message: "没有可停的一轮。".to_owned(),
+            turn: Some(turn),
+            conclusion,
+            jobs: jobs.into_results(),
+            accepted,
+            message,
+        }
+    }
+
+    /// 原轮结束记录是否已成功提交；事实只从会话日志读。
+    fn committed_turn_end(&self, turn: u64) -> Option<session::TurnEndReason> {
+        let store = self.store.lock().expect("agent 会话锁被毒化");
+        store
+            .events()
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                session::EventKind::TurnEnd {
+                    turn: ended,
+                    reason,
+                } if *ended == turn => Some(reason.clone()),
+                _ => None,
+            })
+    }
+
+    /// 有界等原轮结束记录提交；结束靠提交完成通知和日志事实，不按间隔查。
+    async fn observed_turn_end(
+        &self,
+        turn: u64,
+        running_at_admission: bool,
+    ) -> Option<session::TurnEndReason> {
+        if let Some(reason) = self.committed_turn_end(turn) {
+            return Some(reason);
+        }
+        if !running_at_admission {
+            return None;
+        }
+        let deadline = tokio::time::Instant::now() + TURN_STOP_END_TIMEOUT;
+        loop {
+            let notified = self.turn_settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(reason) = self.committed_turn_end(turn) {
+                return Some(reason);
+            }
+            let (current, last_turn) = {
+                let state = self.state.lock().expect("agent 状态锁被毒化");
+                let current = match &state.phase {
+                    Phase::Running { turn: current, .. } => Some(*current),
+                    Phase::Idle => None,
+                };
+                (current, state.last_turn)
+            };
+            // 后继轮已开跑或驱动已空闲，说明原轮的结束追加已经返回；日志里没有就是没提交。
+            let done = match current {
+                Some(current) => current > turn,
+                None => last_turn >= turn,
+            };
+            if done {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return None;
+            }
+        }
+    }
+
+    /// 原 job owner 观察并停止这一轮的作业；范围只用原 owner 的正面观察。
+    async fn stop_turn_jobs(&self, turn: u64, reason: &str) -> TurnObservedJobs {
+        let tasks = self.tool_session.tasks();
+        match tasks.turn_job_scope(turn) {
+            tools::TurnJobScope::NoRunning => TurnObservedJobs::NoJobs,
+            tools::TurnJobScope::Running(ids) => {
+                let mut results = Vec::with_capacity(ids.len());
+                let mut confirmed = true;
+                for id in ids {
+                    match tasks.request_kill(&id, Some(reason.to_owned()), true) {
+                        Ok(true) => match tasks.await_termination(&id, tools::KILL_GRACE).await {
+                            Ok(termination) => {
+                                let outcome = termination.stop_outcome();
+                                if outcome != tools::JobStopOutcome::Terminated {
+                                    confirmed = false;
+                                }
+                                results.push(job_result(id, outcome));
+                            }
+                            Err(_) => {
+                                confirmed = false;
+                                results.push(unconfirmed_job(id));
+                            }
+                        },
+                        // 请求前已经结算：读同一作业的原 owner 正式结果，不另存副本。
+                        Ok(false) => match tasks.job_termination(&id) {
+                            Ok(termination) => {
+                                let outcome = termination.stop_outcome();
+                                if outcome != tools::JobStopOutcome::Terminated {
+                                    confirmed = false;
+                                }
+                                results.push(job_result(id, outcome));
+                            }
+                            Err(_) => {
+                                confirmed = false;
+                                results.push(unconfirmed_job(id));
+                            }
+                        },
+                        Err(_) => {
+                            confirmed = false;
+                            results.push(unconfirmed_job(id));
+                        }
+                    }
+                }
+                // 原 owner 再核一次：还有在跑的同轮作业就不能算确认。
+                if let tools::TurnJobScope::Running(remain) = tasks.turn_job_scope(turn)
+                    && !remain.is_empty()
+                {
+                    confirmed = false;
+                }
+                if confirmed {
+                    TurnObservedJobs::Stopped(results)
+                } else {
+                    TurnObservedJobs::Unconfirmed(results)
+                }
+            }
         }
     }
 

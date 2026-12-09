@@ -4,15 +4,15 @@ use std::fs;
 use std::time::Duration;
 
 use agent::{
-    Delivery, TurnStopAdmission, TurnStopConclusion, TurnStopJobOutcome, TurnStopQueue,
-    TurnStopTarget,
+    Delivery, TurnStopAdmission, TurnStopConclusion, TurnStopJobOutcome, TurnStopMode,
+    TurnStopQueue, TurnStopTarget,
 };
 use model::UserMessage;
 use serde_json::json;
 use session::SessionStore;
 use tools::ToolSet;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer};
 
 use crate::common::{
     FINAL_TEXT_SSE, PARTIAL_TEXT_SSE, ScriptedSseServer, SequenceResponder, SseScript, setup_agent,
@@ -96,7 +96,11 @@ async fn stopping_a_running_turn_settles_the_committed_end_and_its_background_co
     let pid = wait_pid(&cwd.path().join("job-pid")).await;
 
     let admission = agent
-        .request_turn_stop(TurnStopTarget::Turn(1), TurnStopQueue::ClearUserMessages)
+        .request_turn_stop(
+            TurnStopTarget::Turn(1),
+            TurnStopQueue::ClearUserMessages,
+            TurnStopMode::CancelTurn,
+        )
         .await
         .expect("接纳停止");
     assert_eq!(admission.turn(), Some(1));
@@ -154,7 +158,11 @@ async fn a_late_stop_for_an_ended_turn_leaves_the_successor_running() {
     wait_turn_start(&agent, 2).await;
 
     let admission = agent
-        .request_turn_stop(TurnStopTarget::Turn(1), TurnStopQueue::Keep)
+        .request_turn_stop(
+            TurnStopTarget::Turn(1),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
         .await
         .expect("接纳停止");
     assert_eq!(admission.turn(), Some(1));
@@ -195,7 +203,11 @@ async fn a_stop_whose_end_record_cannot_commit_stays_unconfirmed() {
     agent.close_session_writer();
 
     let admission: TurnStopAdmission = agent
-        .request_turn_stop(TurnStopTarget::Turn(1), TurnStopQueue::Keep)
+        .request_turn_stop(
+            TurnStopTarget::Turn(1),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
         .await
         .expect("接纳停止");
     let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
@@ -222,6 +234,7 @@ async fn stopping_without_a_turn_is_no_target() {
         .request_turn_stop(
             TurnStopTarget::AdmissionPoint,
             TurnStopQueue::ClearUserMessages,
+            TurnStopMode::CancelTurn,
         )
         .await
         .expect("接纳停止");
@@ -254,7 +267,11 @@ async fn an_ended_turn_with_no_jobs_is_confirmed_by_the_job_owner() {
     agent.idle().await;
 
     let admission = agent
-        .request_turn_stop(TurnStopTarget::Turn(1), TurnStopQueue::Keep)
+        .request_turn_stop(
+            TurnStopTarget::Turn(1),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
         .await
         .expect("接纳停止");
     let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
@@ -288,7 +305,11 @@ async fn a_seen_turn_ahead_of_the_session_is_no_target() {
     agent.idle().await;
 
     let admission = agent
-        .request_turn_stop(TurnStopTarget::Turn(9), TurnStopQueue::Keep)
+        .request_turn_stop(
+            TurnStopTarget::Turn(9),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
         .await
         .expect("接纳停止");
     let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;

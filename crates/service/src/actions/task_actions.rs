@@ -133,7 +133,11 @@ impl ActionKind for TaskInterruptAction {
                 .task_runtime()
                 .ok_or_else(|| "任务执行者没起来，停不了".to_owned())?;
             let response = runtime
-                .interrupt_task(&task_id(details)?)
+                .interrupt_task(crate::TaskInterruptRequest {
+                    task_id: task_id(details)?,
+                    turn: None,
+                    attempt: None,
+                })
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(ActionOutcome {
