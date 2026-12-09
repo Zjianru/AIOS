@@ -11,7 +11,7 @@ import type { ConfirmCardFact, ConfirmDecision } from './cards/model';
 import { dispatchedTaskIdOf, parseRestartNotice, parseTaskRelay, taskDispatchFactOf } from '../../data/taskResult.ts';
 import { foldedTaskCard } from './taskCardFold.ts';
 import { contextTokens, emptyUsage, mergeUsage, modelLabel, reasoningSpanMs, thinkingSeconds as thinkingSecondsOf } from '../../data/turnUsage.ts';
-import { contextPairFromParts } from './contextFacts';
+import { contextPairFromParts } from './contextFacts.ts';
 
 import type { CanvasViewDoc } from './canvas.ts';
 import { gateVerdictOf, upstreamChangedOf, userRpcIdOf } from './relay.ts';
