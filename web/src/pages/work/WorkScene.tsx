@@ -23,12 +23,13 @@ import { cn } from '@/lib/utils';
 import { CalendarPage } from '@/pages/calendar/CalendarPane';
 import { GraphPane } from './GraphPane';
 import { StartThingDialog } from './StartThingDialog';
-import { WaitList, openWaitItem } from './WaitList';
+import { WaitList, WorkStatus, openWaitItem } from './WaitList';
 import {
   DONE_RANGES,
   DONE_RANGE_KEY,
   type DoneRange,
   boardOf,
+  controlNotesWithoutWait,
   filterDone,
   filterWorkForProject,
 } from './workModel';
@@ -42,6 +43,8 @@ const WAIT_WORD: Record<string, string> = {
   answer: '有问题要你答',
   judge: '里程碑等你判',
   accept: '结果等你接受',
+  paused: '已暂停',
+  control: '控制结果待确认',
 };
 
 function readDoneRange(): DoneRange {
@@ -192,6 +195,10 @@ function BoardPane() {
     [work, projectFilter],
   );
   const board = useMemo(() => boardOf(filtered.tasks, filtered.wait), [filtered]);
+  const controlNotes = useMemo(
+    () => controlNotesWithoutWait(work, filtered.roots),
+    [work, filtered.roots],
+  );
   const done = useMemo(() => filterDone(board.done, doneRange, now), [board.done, doneRange, now]);
   const projectLabel =
     projectFilter === 'personal'
@@ -208,7 +215,7 @@ function BoardPane() {
   if (!work) {
     return (
       <div className="grid h-full place-items-center text-2 text-ink-3">
-        {error ?? '正在取工作页…'}
+        {error ? '读取失败：' + error : '正在取工作页…'}
       </div>
     );
   }
@@ -284,6 +291,7 @@ function BoardPane() {
         <GraphPane selected={selectedTask} onSelect={setSelectedTask} onClose={() => setSelectedTask(null)} />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
+        <WorkStatus notes={controlNotes} className="shrink-0 px-3 pt-2" />
         <div className="grid min-h-0 flex-1 grid-cols-4 gap-2.5 overflow-hidden p-3" data-kind="work-board">
           {groups.map((group) => (
             <section
@@ -360,10 +368,15 @@ function BoardPane() {
 function WaitingPane() {
   // 轮询由 WorkScene 根挂一次（workStore 引用计数只留一个 interval）；这里只读同一份 store。
   const work = useWorkStore((state) => state.work);
+  const error = useWorkStore((state) => state.error);
   const route = useRouteStore((state) => state.route);
   const filtered = useMemo(
     () => filterWorkForProject(work?.tasks ?? [], work?.wait ?? [], route.query.get('p')),
     [work, route.query],
+  );
+  const controlNotes = useMemo(
+    () => controlNotesWithoutWait(work, filtered.roots),
+    [work, filtered.roots],
   );
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-content" data-pane="waiting">
@@ -374,8 +387,13 @@ function WaitingPane() {
           <span className="ml-auto text-1 text-ink-3">只放需要你的</span>
         </div>
       </header>
+      <WorkStatus notes={controlNotes} className="shrink-0 px-3 pt-2" />
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        {!work ? <div className="text-2 text-ink-3">正在取…</div> : <WaitList items={filtered.wait} />}
+        {!work ? (
+          <div className="text-2 text-ink-3">{error ? '读取失败：' + error : '正在取…'}</div>
+        ) : (
+          <WaitList items={filtered.wait} />
+        )}
       </div>
       <footer
         data-kind="waiting-footer"

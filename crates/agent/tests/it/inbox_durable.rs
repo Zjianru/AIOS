@@ -11,7 +11,7 @@ use crate::common::{
     FINAL_TEXT_SSE, PARTIAL_TEXT_SSE, ScriptedSseServer, SequenceResponder, SseScript,
     isolated_config, model_config, sse, wait_idle,
 };
-use agent::{Agent, AgentError, AgentEvent, Delivery, Deps};
+use agent::{Agent, AgentError, AgentEvent, Delivery, Deps, SendAdmission};
 use model::{DeepSeek, Message, Role, UserMessage};
 use serde_json::Value;
 use session::{EventKind, InboxOutcome, InboxTarget, SessionId, SessionSnapshot, SessionStore};
@@ -232,6 +232,132 @@ async fn inject_send_is_durable_and_notifies_inserted() {
     assert_eq!(rows[0]["data"]["inserted"][0]["role"], "user");
     assert!(rows[0]["data"].get("removedCount").is_none());
     assert!(rows[0]["data"].get("outcome").is_none());
+}
+
+#[tokio::test]
+async fn guarded_send_rejects_without_durable_append_and_admits_duplicate_once() {
+    let server = MockServer::start().await;
+    let data_dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let (agent, id) = create_agent(data_dir.path(), cwd.path(), &server.uri()).await;
+    let mut changes = agent.subscribe();
+
+    // 受管新请求：闭锁发生在真实同步 append 之前，不写 splice、不发通知、不触发模型。
+    let rejected = agent
+        .send_with_request_id_guarded(
+            "guarded-denied",
+            UserMessage::text("不能进队"),
+            Delivery::FollowUp,
+            || -> Result<(), AgentError> {
+                Err(AgentError::SendAdmissionClosed {
+                    reason: "受管范围已关闭".to_owned(),
+                })
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            rejected,
+            Err(AgentError::SendAdmissionClosed { ref reason })
+                if reason.contains("受管范围")
+        ),
+        "必须是专门的发送闭锁错误，不能是 Store I/O 或 Duplicate：{rejected:?}"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "拒绝不能触发模型请求"
+    );
+    assert!(
+        changes.try_recv().is_err(),
+        "拒绝不能发 insert/claim/任何 inbox 通知"
+    );
+    let rejected_snapshot = read_snapshot(data_dir.path(), &id);
+    assert!(
+        splices(&rejected_snapshot).is_empty(),
+        "拒绝不能落任何 inbox splice：{:?}",
+        splices(&rejected_snapshot)
+    );
+    assert!(
+        rejected_snapshot.events().iter().all(|event| {
+            !matches!(
+                &event.kind,
+                EventKind::UserMessage { message, .. }
+                    if message_text(message) == "不能进队"
+                        || matches!(
+                            &message.source,
+                            model::MessageSource::User { rpc_id: Some(rpc_id) }
+                                if rpc_id == "guarded-denied"
+                        )
+            )
+        }),
+        "拒绝不能留下该 rpcId 的 user/message 或输入"
+    );
+
+    // 同一夹具合法受理：只写不唤醒的 Inject 也必须在真实同步 append 后读到 durable splice。
+    let permit = std::sync::Mutex::new(());
+    let admitted = agent
+        .send_with_request_id_guarded(
+            "guarded-ok",
+            UserMessage::text("可以进队"),
+            Delivery::Inject,
+            || Ok(permit.lock().unwrap()),
+        )
+        .await
+        .expect("合法受理要成功");
+    assert_eq!(admitted, SendAdmission::Admitted);
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "Inject 合法受理只写不唤醒"
+    );
+    let admitted_snapshot = read_snapshot(data_dir.path(), &id);
+    let admitted_splices = splices(&admitted_snapshot);
+    assert_eq!(
+        admitted_splices.len(),
+        1,
+        "合法受理要恰有一条持久 splice：{admitted_splices:?}"
+    );
+    assert_eq!(admitted_splices[0].target, InboxTarget::NextStep);
+    assert_eq!(admitted_splices[0].inserted.len(), 1);
+    assert_eq!(message_text(&admitted_splices[0].inserted[0]), "可以进队");
+    assert_eq!(
+        admitted_splices[0].inserted[0].source,
+        model::MessageSource::User {
+            rpc_id: Some("guarded-ok".to_owned())
+        },
+        "合法受理要保留原 rpcId 来源"
+    );
+    let events_before_duplicate = admitted_snapshot.events().len();
+
+    let duplicate = agent
+        .send_with_request_id_guarded(
+            "guarded-ok",
+            UserMessage::text("重复进队"),
+            Delivery::Inject,
+            || Ok(permit.lock().unwrap()),
+        )
+        .await
+        .expect("重复 id 是已收语义，不是闭锁错误");
+    assert_eq!(duplicate, SendAdmission::Duplicate);
+    let after_duplicate = read_snapshot(data_dir.path(), &id);
+    assert_eq!(
+        after_duplicate.events().len(),
+        events_before_duplicate,
+        "重复 id 不能再写 splice 或输入"
+    );
+    assert_eq!(
+        splices(&after_duplicate).len(),
+        1,
+        "重复 id 只能保留第一次的 durable splice"
+    );
+    assert_eq!(
+        count_text(&logged_user_texts(&after_duplicate), "重复进队"),
+        0,
+        "重复 id 不能成为新消息"
+    );
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "重复 id 不能再触发模型"
+    );
 }
 
 #[tokio::test]

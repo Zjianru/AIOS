@@ -825,6 +825,24 @@ impl Agent {
             .await
     }
 
+    /// 受管发送：在现有 inbox 异步串行锁内、真实同步持久追加之前调用 `acquire`
+    /// 取短同步许可；许可只在同步提交栈上活到 `SessionStore::append` 完成，
+    /// 不跨 broadcast、SessionEvent hooks 或任何 await。
+    ///
+    /// 许可未获时返回 `SendAdmissionClosed`，不写队列、不发布、不唤醒；同一个
+    /// requestId 已受理仍返回 `Duplicate`，不因本次闭锁变成新投递。
+    pub async fn send_with_request_id_guarded<G>(
+        &self,
+        request_id: &str,
+        message: UserMessage,
+        delivery: Delivery,
+        acquire: impl FnOnce() -> Result<G, AgentError> + Send,
+    ) -> Result<SendAdmission, AgentError> {
+        self.inner
+            .send_with_request_id_guarded(request_id, message, delivery, acquire)
+            .await
+    }
+
     /// 追加一条只属于会话日志的事件（程序写的记忆小卡等）：不投给模型，只落日志/广播。
     pub async fn append_event(&self, kind: session::EventKind) -> Result<(), AgentError> {
         self.inner.append(&[kind]).await

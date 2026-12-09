@@ -78,6 +78,9 @@ pub enum AgentError {
     /// 当前任务的授权读不出来/不能确认；不按基础工具表继续。
     #[error("暂时无法确认这项任务的授权")]
     TaskAuthorization,
+    /// 发送在真实持久追加前没有取得短同步许可；不是 SessionStore I/O 错误。
+    #[error("发送未获准入：{reason}")]
+    SendAdmissionClosed { reason: String },
 }
 
 impl AgentError {
@@ -93,6 +96,7 @@ impl AgentError {
             | Self::Compaction(_)
             | Self::ManualCompaction { .. } => "AGENT".to_owned(),
             Self::TaskAuthorization => "TASK_AUTHORIZATION".to_owned(),
+            Self::SendAdmissionClosed { .. } => "SEND_ADMISSION_CLOSED".to_owned(),
         }
     }
 }

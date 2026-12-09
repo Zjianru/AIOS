@@ -444,6 +444,7 @@ pub(crate) async fn open_root_session_with_settings(
                 options.identity.clone(),
                 std::sync::Arc::clone(&model_settings),
             )
+            .with_task_runtime(options.task_runtime.as_ref().map(std::sync::Arc::downgrade))
             .with_tool_names(kind_tool_names(options.task_runtime.is_some())),
         ) as std::sync::Arc<dyn tools::Tool>,
         std::sync::Arc::new(crate::propose::ProposeActionTool::new(

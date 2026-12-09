@@ -18,8 +18,10 @@ use tasks::{
     BootId, BootScan, Cancellation, CancellationReason, ContinueCause, ConversationId, EffectClaim,
     EffectKind, EffectPayload, GateCandidate, GateCheck, GateCheckOutcome, GateCommand,
     GateConclusion, Handoff, Input, InputAttachment, MissingItem, ModelChoice, NewGraph, NewInput,
-    NewReport, NewSubtask, NewTask, Report, ReportId, ReportOrigin, ReportState, RoundEnd,
-    SlotKind, Stage, StopAttempt, Store, Task, TaskError, TaskId, TaskPolicy, WorkerSlots,
+    NewReport, NewSubtask, NewTask, RedLinePauseHost, RedLinePauseHostCompaction,
+    RedLinePauseOutcome, RedLinePauseOwnerResult, RedLinePauseResource, RedLinePauseResult, Report,
+    ReportId, ReportOrigin, ReportState, RoundEnd, SlotKind, Stage, StopAttempt, Store, Task,
+    TaskError, TaskId, TaskPolicy, WorkerSlots,
 };
 use tokio::sync::broadcast;
 use tools::{
@@ -38,7 +40,7 @@ use crate::protocol::{
     TaskReadUsageWait, TaskReadView, TaskSayRequest, TaskSayResponse, TaskStopResponse,
 };
 use crate::root::RootSessionOptions;
-use crate::session_host::{CompactionWindow, ServiceHost};
+use crate::session_host::{CompactionShutdown, CompactionWindow, HostShutdown, ServiceHost};
 
 mod calendar_api;
 mod calendar_cycle;
@@ -297,6 +299,10 @@ const WORKTREE_NOT_A_REPO: &str = "这个目录不是 git 仓库，开不了工�
 const STOPPED_JOB_REASON: &str = "任务被立即停了";
 /// ThinAgent 一轮结束后等后台命令的上限；不进设置。
 const BACKGROUND_LIMIT_MS: i64 = 30 * 60 * 1000;
+/// 红线等在办宿主本地 idle/写者收尾的上限；超时只记未知，不关闭仍在写的宿主。
+const ACTIVE_HOST_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 启动复核到线暂停时没有旧 owner 可代签的公开原因；与 E3a 的读回共用。
+const STARTUP_RED_LINE_UNCONFIRMED_REASON: &str = "服务重新启动；无法确认原执行的收束结果";
 const BACKGROUND_STOPPED_NOTE: &str = "这些命令跑过 30 分钟被停了";
 
 /// 确认接续后给 ThinAgent 的第一条输入（照 DSH RECOVERY_NOTE，换成 AIOS 的话；spec v1）。
@@ -314,6 +320,57 @@ struct RunningThin {
     attempt_id: AttemptId,
     /// 报告后还有后台命令，宿主保留着只为停/等最后一条命令。
     retained: bool,
+}
+
+/// `open_attempt` 的三种真实结局：调用方不能把准入闭锁混进普通启动失败。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenAttemptOutcome {
+    /// assignment 已经真实提交进新会话。
+    Dispatched,
+    /// 普通启动失败：已按既有路径写失败报告并把 Attempt 收尾。
+    StartupFailed,
+    /// 同步发送准入闭锁（包括无法确认）：输入没有提交；只收本次新开的宿主/会话写者，
+    /// 同一未派送 Attempt 按既有 NotOpened 收尾，不写普通失败报告，也不结算 Launch。
+    AdmissionRejected,
+}
+
+/// 一次任务发送的短同步许可：核过真实 Task/Attempt/在跑宿主后，持有失败表和
+/// 在跑表两把原同步锁到 `SessionStore::append` 返回；只在同步提交栈上使用。
+pub(crate) struct TaskSendPermit<'a> {
+    _failures: std::sync::MutexGuard<'a, std::collections::HashMap<String, RedLinePauseFailure>>,
+    _running: std::sync::MutexGuard<'a, std::collections::HashMap<String, RunningThin>>,
+}
+
+/// 一次保留后台停止拿到的原工作身份与 owner 结果，供红线暂停按同一操作汇总。
+struct RetainedBackgroundStop {
+    task_id: TaskId,
+    attempt_id: AttemptId,
+    conversation: String,
+    turn: u64,
+    /// 停之前从原宿主看到的同轮作业 ID；只是最低核对集合，不当作完整覆盖。
+    observed_jobs: Vec<String>,
+    /// 原 `kill_turn` 的作业键与正式收束结果；可能多于观察集合，不能漏掉。
+    outcomes: Vec<(String, tools::JobStopOutcome)>,
+    /// 原宿主句柄，供红线检查 shutdown/reap；普通停止不用。
+    host: Arc<ServiceHost>,
+    /// 红线对原宿主做的有界本地收尾观察；普通停止不填，保持既有合同。
+    host_shutdown: Option<HostShutdown>,
+}
+
+/// 一次在办宿主的红线收束：原 Attempt stop 事实、取消后的原 job owner 结果，
+/// 以及有界等待得到的本地宿主观察；超时或缺证时 `host_shutdown` 为 None。
+struct ActiveHostStop {
+    task_id: TaskId,
+    attempt_id: AttemptId,
+    conversation: String,
+    active_turn: Option<u64>,
+    observed_jobs: Vec<(String, u64)>,
+    outcomes: Vec<(String, tools::JobStopOutcome)>,
+    stop_write_error: Option<String>,
+    host: Arc<ServiceHost>,
+    host_shutdown: Option<HostShutdown>,
+    /// 有界本地收尾之后唯一一次孤儿检查的结果；结果汇总只读这一笔。
+    orphans_remain: bool,
 }
 
 /// 这次准备是去调模型，还是只把原会话接回来退文件。
@@ -364,6 +421,8 @@ pub(crate) struct PreparedAttempt {
 struct OpenedResume {
     host: Arc<ServiceHost>,
     attempt_id: AttemptId,
+    /// 重开前那个真在等用量的旧 Attempt；合法提交后才删它的 UsageResume 效果。
+    waiting_usage: Option<AttemptId>,
 }
 
 /// Kind 的 task_accept 解析后的参数：建任务并冻结执行策略需要的全部字段。
@@ -461,6 +520,9 @@ enum ResumeBlock {
     AlreadyStarted,
     /// 没有可续的会话；原因给用户看。
     NoSession(String),
+    /// 所属总任务已收到到线暂停要求，或本次运行里暂停没能持久保存：不接新工作。
+    /// 与 `Later`/`NoSession` 不同，自动路径不完成、不退避效果，原因给用户看。
+    AdmissionClosed(String),
     /// 任务包缺项；缺项报告已经写好。
     PackageMissing,
 }
@@ -507,6 +569,60 @@ enum AgentInterrupt {
     Cancel,
     /// 一轮已结束但后台命令还在跑：杀那一轮命令。
     KillTurn(u64),
+}
+
+/// 到线暂停失败的两类事实：请求没写进库，或请求已存但结果没写进库。
+/// 只在本次运行内保留，按根归属同一次暂停请求，不伪造任务行。
+struct RedLinePauseFailure {
+    kind: crate::work::RedLinePauseFailureKind,
+    cause: String,
+    at: i64,
+    request_id: String,
+}
+
+/// 本次到线暂停的完整受管范围形状；只在成功写请求后从原 Store 重读与席位快照得出。
+enum RedLinePauseScopeShape {
+    /// 完整范围从未建立任何 Attempt，也没有起跑准备。
+    NeverStarted(String),
+    /// 完整范围里的 Attempt 都只证明从未开成会话（NotOpened）；没有实际派送执行。
+    NeverDispatched(String),
+    /// 范围读不回、外部覆盖不可证，或存在只证明自身结局的历史/中断/未收束事实；
+    /// 逐条列出具体未确认。
+    Incomplete(Vec<String>),
+}
+
+/// 已发生执行时，外部动作没有正式归属来源的固定未确认句。
+///
+/// 只说明覆盖不足，不推断外部效果有或无；本地 owner 的已核结果另保留在结果里。
+const RED_LINE_EXTERNAL_COVERAGE_GAP: &str =
+    "已发生执行，但外部动作覆盖没有正式来源，不能确认没有活动效果";
+
+/// 一次到线暂停的真实收束生命周期。
+///
+/// 只在 `check_red_lines` 已持有原 Attempt 的在办宿主、保留后台或检查并实际进入
+/// 原 owner 收尾时登记；完成、结果写失败或异常退出时只清同一根、同一 requestId。
+/// 不是账本、状态机或持久事实：不跨请求、不跨重启，读面只在同一已存请求且无结论时
+/// 把它读成 `settling`。
+struct RedLineSettlingGuard<'a> {
+    runtime: &'a TaskRuntime,
+    root: String,
+    request_id: String,
+}
+
+impl Drop for RedLineSettlingGuard<'_> {
+    fn drop(&mut self) {
+        let mut settling = self
+            .runtime
+            .red_line_settling
+            .lock()
+            .expect("到线收束表锁被毒化");
+        if settling
+            .get(&self.root)
+            .is_some_and(|request_id| request_id == &self.request_id)
+        {
+            settling.remove(&self.root);
+        }
+    }
 }
 
 pub struct TaskRuntime {
@@ -567,6 +683,13 @@ pub struct TaskRuntime {
     watch_http: std::sync::Mutex<Option<model::http::HttpEnv>>,
     /// 上一次检查红线（到线暂停/越线提醒）的时刻；生产里节流，测试钩子直接调。
     red_line_checked_at: AtomicI64,
+    /// 改线保存成功后请求立刻重算红线的待处理标记；由效果泵取走，绕过 5 秒检查节流。
+    red_line_recompute: AtomicBool,
+    /// 到线暂停请求写入失败时按根保留的临时身份；只在本次运行有效，正常已保存的暂停不复制。
+    red_line_pause_failures: Mutex<std::collections::HashMap<String, RedLinePauseFailure>>,
+    /// 正在真实收束的到线暂停：根 id → 同次 request id。只在本次运行有效，
+    /// 不跨请求/重启；读面按同一已存请求匹配，不作为持久事实。
+    red_line_settling: Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// 任务 trace：会话开出来后，把 Attempt 的 trace 登记给监控写线程。
@@ -852,6 +975,9 @@ impl TaskRuntime {
             global_pause_since: AtomicI64::new(0),
             trigger_turns: Mutex::new(std::collections::HashMap::new()),
             red_line_checked_at: AtomicI64::new(0),
+            red_line_recompute: AtomicBool::new(false),
+            red_line_pause_failures: Mutex::new(std::collections::HashMap::new()),
+            red_line_settling: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -987,6 +1113,26 @@ impl TaskRuntime {
         Ok(acceptance)
     }
 
+    /// 接续入口的红线守卫：所属总任务仍在到线暂停时，没有有效接续许可就不开新工作。
+    ///
+    /// 只沿任务库里的实际父链找根；父链读失败、不存在或成环都拒绝，不拿展示用的根兜底。
+    /// 本次运行里写失败的同一次暂停请求按根归属，和已保存的暂停一样挡接续。
+    fn red_line_continue_rejection(&self, task: &tasks::Task) -> Result<(), String> {
+        // 与开新 Attempt 同一条共享准入：真实父链任一行暂停或本轮写失败都拒绝；
+        // 失败表锁在返回前已释放，再按既有口径读原因。
+        match self.admission_root(&task.id) {
+            Ok(_) => Ok(()),
+            Err(TaskError::RedLineAdmissionClosed { root }) => {
+                Err(self.red_line_admission_reason(&TaskId::from(root)))
+            }
+            Err(TaskError::ParentChainCycle { .. }) => {
+                Err("任务所属总任务的父链成环，不能接着做".to_owned())
+            }
+            Err(TaskError::TaskNotFound(_)) => Err("任务所属总任务读不出来，不能接着做".to_owned()),
+            Err(error) => Err(format!("任务所属总任务读不出来，不能接着做：{error}")),
+        }
+    }
+
     /// T053：Kind 让任务在原要求里接着做（用户判了需修正 / 最近报告卡住失败等）。
     ///
     /// 同一 Task、原会话、新 Attempt；不改要求、不改写集、不开 bash。
@@ -1010,25 +1156,7 @@ impl TaskRuntime {
         if task.is_graph_root() {
             return Err("总任务没有执行承载，不能接着做".to_owned());
         }
-        // 用户让接着做，清掉所属总任务的到线暂停；再越过线要等改线以后才重新暂停。
-        {
-            let mut root = task.clone();
-            while let Some(parent) = root.parent.clone() {
-                match self.store.task(&parent) {
-                    Ok(Some(next)) => root = next,
-                    _ => break,
-                }
-            }
-            if root.red_line.paused.is_some() {
-                if let Err(error) = self.store.update_red_line(&root.id, |line| {
-                    line.paused = None;
-                    line.resumed_at = Some(Self::now());
-                }) {
-                    eprintln!("清到线暂停没写进任务库：{error}");
-                }
-                self.notify_changed(&root.id);
-            }
-        }
+        self.red_line_continue_rejection(&task)?;
         if task
             .latest_attempt()
             .is_some_and(|attempt| attempt.ended_at.is_none())
@@ -1077,26 +1205,44 @@ impl TaskRuntime {
                 return Err("现在接不上这个任务（没有空位或会话还在收尾），稍后再试一次".to_owned());
             }
             Err(ResumeBlock::AlreadyStarted) => return Err("已经接着做了".to_owned()),
+            Err(ResumeBlock::AdmissionClosed(reason)) => return Err(reason),
             Err(ResumeBlock::PackageMissing) => {
                 return Err("任务包缺了东西，接不上；看任务里的缺项".to_owned());
             }
             Err(ResumeBlock::NoSession(reason)) => return Err(reason),
         };
+        let request_id = format!("continue:{}:{}", task.id, opened.attempt_id);
+        let sent = opened
+            .host
+            .send_message_guarded(
+                &request_id,
+                UserMessage::text(package).as_program("follow-up"),
+                DeliveryMode::FollowUp,
+                || self.task_send_permit(&task.id, opened.attempt_id, &opened.host),
+            )
+            .await;
+        if let Err(error) = &sent
+            && matches!(
+                error,
+                ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+            )
+        {
+            // 真同步准入拒绝：说明没有提交；只收本次新开、还没派送的 Attempt/宿主/预约，
+            // 原 Deferred 和用量效果留给撤销暂停后的原路径。
+            self.discard_send_rejected_attempt(&task.id, &opened.host, opened.attempt_id)
+                .await;
+            return Err(format!(
+                "接着做的说明没送进任务会话：{}",
+                self.send_admission_reason(&task.id, error)
+            ));
+        }
+        // 普通成功与 I/O 失败照旧在会话/席位确认打开后再删提前继续的用量效果。
         if let Some(attempt_id) = waiting_usage {
             best_effort(
                 "提前继续后删用量效果",
                 self.store.clear_usage_wait_for(&task.id, attempt_id),
             );
         }
-        let request_id = format!("continue:{}:{}", task.id, opened.attempt_id);
-        let sent = opened
-            .host
-            .send_message(
-                &request_id,
-                UserMessage::text(package).as_program("follow-up"),
-                DeliveryMode::FollowUp,
-            )
-            .await;
         if let Err(error) = sent {
             opened.host.shutdown().await;
             self.forget_running(opened.host.agent().id().as_str());
@@ -2138,6 +2284,214 @@ impl TaskRuntime {
         self.store.scan_at_boot(boot_id, Self::now())
     }
 
+    /// 启动复核：先按 E3a 把已持久、带非空 requestId、尚无 result 的无父红根暂停
+    /// 记为未确认；再按当前生效硬线和真实用量补一次当前到线请求。只读现存的根任务行，
+    /// 不补造 owner 结果，也不把启动扫描或活表当终态。
+    ///
+    /// 已存结果和旧的无 requestId 行跳过；这里不重试旧执行，也不另发暂停操作。新请求
+    /// 提交后没有旧 owner 可代签，按 E3a 同一原因写未确认；请求或结果本身落库失败时只
+    /// 保留原要求和诊断，读面仍按对应运行期失败事实显示未确认，不打开准入。
+    pub(crate) fn recheck_red_line_pauses_at_startup(&self) {
+        let all = match self.store.all_tasks() {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                eprintln!("服务启动复核到线暂停读任务库失败：{error}");
+                return;
+            }
+        };
+        let settings = crate::settings::load(&self.data_dir);
+        let usage = crate::red_line::DiskUsage::new(&self.data_dir);
+        let now = Self::now();
+        for task in all
+            .iter()
+            .filter(|task| task.parent.is_none() && task.cancelled.is_none())
+        {
+            if let Some(pause) = task.red_line.paused.as_ref() {
+                let Some(request_id) = pause
+                    .request_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|request_id| !request_id.is_empty())
+                else {
+                    continue;
+                };
+                if pause.result.is_some() {
+                    continue;
+                }
+                self.save_red_line_pause_result(
+                    &task.id,
+                    request_id,
+                    &pause.cause,
+                    pause.at,
+                    Self::startup_red_line_unconfirmed_result(),
+                );
+                continue;
+            }
+            if !task.red_line.has_line() || task.red_line.resumed_at.is_some() {
+                continue;
+            }
+            if self
+                .store
+                .stage(&task.id)
+                .is_ok_and(|stage| stage == tasks::Stage::Closed)
+            {
+                continue;
+            }
+            let members: Vec<&tasks::Task> = all
+                .iter()
+                .filter(|candidate| crate::red_line::is_under(candidate, &all, task.id.as_str()))
+                .collect();
+            let line = crate::red_line::effective_line(task, &settings);
+            let used = crate::red_line::root_usage(&members, &usage);
+            let Some(cause) = crate::red_line::pause_cause(&line, used, now) else {
+                continue;
+            };
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let request_blocked = {
+                let failures = self
+                    .red_line_pause_failures
+                    .lock()
+                    .expect("到线暂停失败表锁被毒化");
+                failures.get(task.id.as_str()).is_some_and(|failure| {
+                    failure.kind == crate::work::RedLinePauseFailureKind::RequestWrite
+                })
+            };
+            if request_blocked {
+                continue;
+            }
+            match self.store.request_red_line_pause(
+                &task.id,
+                cause,
+                line.cost_limit_cents,
+                line.deadline_at,
+                &request_id,
+                now,
+            ) {
+                Ok(Some(pause)) => {
+                    let Some(request_id) = pause
+                        .request_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|request_id| !request_id.is_empty())
+                    else {
+                        continue;
+                    };
+                    self.save_red_line_pause_result(
+                        &task.id,
+                        request_id,
+                        &pause.cause,
+                        pause.at,
+                        Self::startup_red_line_unconfirmed_result(),
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let failure = RedLinePauseFailure {
+                        kind: crate::work::RedLinePauseFailureKind::RequestWrite,
+                        cause: cause.to_owned(),
+                        at: now,
+                        request_id,
+                    };
+                    let message = format!(
+                        "到线暂停请求没写进任务库：原因 {}，时刻 {}，请求 {}，错误 {error}",
+                        failure.cause, failure.at, failure.request_id
+                    );
+                    eprintln!("{message}");
+                    self.red_line_pause_failures
+                        .lock()
+                        .expect("到线暂停失败表锁被毒化")
+                        .insert(task.id.as_str().to_owned(), failure);
+                    self.notify_changed(&task.id);
+                }
+            }
+        }
+    }
+
+    /// 到线暂停结果的唯一写入收口：沿用 Store 的 requestId 条件写。
+    ///
+    /// 只有 `Ok(Some(_))` 表示这次结果已落库，Store 已发原 task-changed；
+    /// `Ok(None)` 只表示同次条件未命中（请求已变或已有结果），不是成功落库，
+    /// 不补结果也不补通知。写失败按原请求 id/cause/at 发布本次运行的失败事实，
+    /// 供 Work/Kind 读到同一未确认，再走原通知通道；失败表锁只在发布时短拿，
+    /// 不跨 Store 写，也不在锁里 await。
+    fn save_red_line_pause_result(
+        &self,
+        root: &TaskId,
+        request_id: &str,
+        cause: &str,
+        at: i64,
+        result: RedLinePauseResult,
+    ) {
+        match self
+            .store
+            .record_red_line_pause_result(root, request_id, result)
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("到线暂停结果没写进任务库：根 {root}，请求 {request_id}，错误 {error}");
+                let failure = RedLinePauseFailure {
+                    kind: crate::work::RedLinePauseFailureKind::ResultWrite,
+                    cause: cause.to_owned(),
+                    at,
+                    request_id: request_id.to_owned(),
+                };
+                self.red_line_pause_failures
+                    .lock()
+                    .expect("到线暂停失败表锁被毒化")
+                    .insert(root.as_str().to_owned(), failure);
+                self.notify_changed(root);
+            }
+        }
+    }
+
+    /// 进入原 owner 收尾时登记本次请求的短生命周期 settling，并走既有 task-changed。
+    ///
+    /// 只有 `check_red_lines` 在确实持有原 Attempt 的在办宿主/保留后台/检查、即将调用
+    /// 原停止入口时才调用；只写请求、只走通用停止入口或从未启动都不登记。guard 在
+    /// 本次根处理结束（完成、结果写失败或异常退出）时只清同一 requestId。
+    fn begin_red_line_settling(&self, root: &TaskId, request_id: &str) -> RedLineSettlingGuard<'_> {
+        self.red_line_settling
+            .lock()
+            .expect("到线收束表锁被毒化")
+            .insert(root.as_str().to_owned(), request_id.to_owned());
+        self.notify_changed(root);
+        RedLineSettlingGuard {
+            runtime: self,
+            root: root.as_str().to_owned(),
+            request_id: request_id.to_owned(),
+        }
+    }
+
+    /// 原资源 owner 已拿住并即将进入原停止入口时，为同一请求登记一次收束生命周期。
+    ///
+    /// 同一根只留一个 guard：第一次实际持有原 Arc 的停止入口负责登记，后面的原 owner
+    /// 不再替换 guard（替换会先 Drop 掉同一 requestId 的旧 guard，把登记清掉）。
+    fn note_red_line_settling<'a>(
+        &'a self,
+        settling: &mut Option<RedLineSettlingGuard<'a>>,
+        root: &TaskId,
+        request_id: Option<&str>,
+    ) {
+        if settling.is_none()
+            && let Some(request_id) = request_id
+        {
+            *settling = Some(self.begin_red_line_settling(root, request_id));
+        }
+    }
+
+    /// 启动复核到已存/新写的未结暂停时，当前 runtime 看不到旧 owner 的正式结果。
+    fn startup_red_line_unconfirmed_result() -> RedLinePauseResult {
+        RedLinePauseResult {
+            outcome: RedLinePauseOutcome::FailedToSettle,
+            reason: STARTUP_RED_LINE_UNCONFIRMED_REASON.to_owned(),
+            resources: Vec::new(),
+            hosts: Vec::new(),
+            gates: Vec::new(),
+            milestones: Vec::new(),
+        }
+    }
+
     /// 测试用：暂停整个效果泵（launch/relay 都不跑）。
     #[doc(hidden)]
     pub fn set_pump_paused(&self, paused: bool) {
@@ -2528,17 +2882,213 @@ impl TaskRuntime {
         used < self.exec_seats.load(Ordering::SeqCst)
     }
 
+    /// 起跑前的同一红线准入判定：真实父链根 + 本次运行里写失败的同一次暂停请求。
+    ///
+    /// 失败表与到线暂停写入共用一把锁；读失败不兜底成允许，按原 `TaskError` 返回。
+    fn admission_root(&self, task_id: &TaskId) -> Result<TaskId, TaskError> {
+        let failures = self
+            .red_line_pause_failures
+            .lock()
+            .expect("到线暂停失败表锁被毒化");
+        self.admission_root_locked(task_id, &failures)
+    }
+
+    /// 已持有失败表锁时的同一条判定；调用方在同一锁内继续写 Attempt。
+    fn admission_root_locked(
+        &self,
+        task_id: &TaskId,
+        failures: &std::collections::HashMap<String, RedLinePauseFailure>,
+    ) -> Result<TaskId, TaskError> {
+        let root = self.store.red_line_admission_root(task_id)?;
+        if failures.get(root.as_str()).is_some_and(|failure| {
+            failure.kind == crate::work::RedLinePauseFailureKind::RequestWrite
+        }) {
+            return Err(TaskError::RedLineAdmissionClosed {
+                root: root.to_string(),
+            });
+        }
+        Ok(root)
+    }
+
+    /// 构造一次任务发送的短同步许可：在失败表原锁内走同一准入，再核真实 Task 的
+    /// 当前 Attempt/会话和 running 表里的同一 Task/Attempt/宿主 Arc，任一不符即闭锁。
+    ///
+    /// 锁顺序固定为 failures → running → Store；方法本身不 await，许可只由调用方
+    /// 放进真实同步 append 的栈上，写完即释放。
+    pub(crate) fn task_send_permit(
+        &self,
+        task_id: &TaskId,
+        attempt_id: AttemptId,
+        host: &Arc<ServiceHost>,
+    ) -> Result<TaskSendPermit<'_>, agent::AgentError> {
+        let closed = |reason: String| agent::AgentError::SendAdmissionClosed { reason };
+        let failures = self
+            .red_line_pause_failures
+            .lock()
+            .expect("到线暂停失败表锁被毒化");
+        let running = self.running.lock().expect("thinagent 表锁被毒化");
+        let Some(entry) = running
+            .values()
+            .find(|entry| entry.task_id == *task_id && entry.attempt_id == attempt_id)
+        else {
+            return Err(closed("任务对话当前没有同一 Attempt 的执行宿主".to_owned()));
+        };
+        if entry.retained {
+            return Err(closed("任务对话当前只有保留宿主，不能发送".to_owned()));
+        }
+        if !Arc::ptr_eq(&entry.host, host) {
+            return Err(closed(
+                "任务对话的执行宿主已经变化，不能按旧宿主发送".to_owned(),
+            ));
+        }
+        let Some(task) = self
+            .store
+            .task(task_id)
+            .map_err(|error| closed(format!("任务读不出来：{error}")))?
+        else {
+            return Err(closed("任务不存在".to_owned()));
+        };
+        if task.cancelled.is_some() {
+            return Err(closed("任务已经取消".to_owned()));
+        }
+        if task.latest_attempt().map(|attempt| attempt.id) != Some(attempt_id) {
+            return Err(closed("任务当前 Attempt 已经变化".to_owned()));
+        }
+        let Some(attempt) = task.latest_attempt() else {
+            return Err(closed("任务没有当前 Attempt".to_owned()));
+        };
+        if attempt.ended_at.is_some() || attempt.end.is_some() || !attempt.stops.is_empty() {
+            return Err(closed("任务当前 Attempt 已经终结或停止".to_owned()));
+        }
+        let Some(conversation) = attempt.conversation.as_ref() else {
+            return Err(closed("任务当前 Attempt 没有绑定会话".to_owned()));
+        };
+        if conversation.as_str() != host.agent().id().as_str() {
+            return Err(closed("任务当前 Attempt 的会话和执行宿主不一致".to_owned()));
+        }
+        self.admission_root_locked(task_id, &failures)
+            .map_err(|error| closed(format!("任务发送准入不可用：{error}")))?;
+        Ok(TaskSendPermit {
+            _failures: failures,
+            _running: running,
+        })
+    }
+
+    /// 接续被红线拒绝时的诚实原因：持久写成功的只报收到暂停要求；仅本次运行失败表命中
+    /// 明确「暂停没能持久保存」，都不说「已暂停」。
+    fn red_line_admission_reason(&self, root: &TaskId) -> String {
+        let paused_cause = match self.store.task(root) {
+            Ok(Some(task)) => task
+                .red_line
+                .paused
+                .as_ref()
+                .map(|pause| pause.cause.clone()),
+            Ok(None) => None,
+            Err(error) => return format!("任务所属总任务读不出来，不能接着做：{error}"),
+        };
+        if let Some(cause) = paused_cause {
+            return format!(
+                "总任务收到到线暂停要求（原因 {cause}），没有有效的红线接续，不能接着做"
+            );
+        }
+        let failure_cause = self
+            .red_line_pause_failures
+            .lock()
+            .expect("到线暂停失败表锁被毒化")
+            .get(root.as_str())
+            .filter(|failure| failure.kind == crate::work::RedLinePauseFailureKind::RequestWrite)
+            .map(|failure| failure.cause.clone());
+        if let Some(cause) = failure_cause {
+            return format!(
+                "总任务暂停没能持久保存（原因 {cause}），没有有效的红线接续，不能接着做"
+            );
+        }
+        "任务所属总任务读不出来，不能接着做".to_owned()
+    }
+
+    /// 同步准入拒绝的可读原因：红线暂停用既有诚实口径；其它闭锁保留原错误。
+    ///
+    /// 调用时发送许可已经释放，失败表锁不在这条读原因的路径上。
+    fn send_admission_reason(&self, task_id: &TaskId, error: &ServiceError) -> String {
+        if matches!(
+            error,
+            ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+        ) && let Err(TaskError::RedLineAdmissionClosed { root }) = self.admission_root(task_id)
+        {
+            return self.red_line_admission_reason(&TaskId::from(root));
+        }
+        error.to_string()
+    }
+
+    /// 接续前的同一红线准入判定；目标本身缺失按原 NoSession 清理，其它拒绝带诚实原因。
+    fn resume_admission(&self, task_id: &TaskId) -> Result<TaskId, ResumeBlock> {
+        match self.admission_root(task_id) {
+            Ok(root) => Ok(root),
+            Err(TaskError::RedLineAdmissionClosed { root }) => Err(ResumeBlock::AdmissionClosed(
+                self.red_line_admission_reason(&TaskId::from(root)),
+            )),
+            Err(TaskError::TaskNotFound(missing)) if missing == task_id.as_str() => {
+                Err(ResumeBlock::NoSession(format!("任务不存在：{task_id}")))
+            }
+            Err(TaskError::TaskNotFound(missing)) => Err(ResumeBlock::AdmissionClosed(format!(
+                "任务所属总任务读不出来（缺 {missing}），不能接着做"
+            ))),
+            Err(error) => Err(ResumeBlock::AdmissionClosed(format!(
+                "任务所属总任务的准入读不出来，不能接着做：{error}"
+            ))),
+        }
+    }
+
+    /// 在红线准入锁内检查真实父链与本次运行写失败表，再写同一个 Attempt；不跨 await。
+    fn begin_attempt_admitted(
+        &self,
+        id: &TaskId,
+        now: i64,
+        trigger: AttemptTrigger,
+        handoffs: Vec<Handoff>,
+    ) -> Result<AttemptId, TaskError> {
+        let failures = self
+            .red_line_pause_failures
+            .lock()
+            .expect("到线暂停失败表锁被毒化");
+        self.admission_root_locked(id, &failures)?;
+        self.store.begin_attempt_with(id, now, trigger, handoffs)
+    }
+
+    /// 在红线准入锁内检查真实父链与本次运行写失败表，再写同一次接续 Attempt；不跨 await。
+    fn begin_followup_admitted(
+        &self,
+        id: &TaskId,
+        trigger: AttemptTrigger,
+        handoffs: Vec<Handoff>,
+        after_not_opened: bool,
+    ) -> Result<Option<AttemptId>, TaskError> {
+        let failures = self
+            .red_line_pause_failures
+            .lock()
+            .expect("到线暂停失败表锁被毒化");
+        self.admission_root_locked(id, &failures)?;
+        if after_not_opened {
+            self.store.begin_followup_with_handoffs_after_not_opened(
+                id,
+                trigger,
+                handoffs,
+                Self::now(),
+            )
+        } else {
+            self.store
+                .begin_followup_with_handoffs(id, trigger, handoffs, Self::now())
+        }
+    }
+
     /// （D160 第二条）：席位空出来时按线的紧度挑一个到期 launch，而不是按进队先后。
     ///
     /// 红的先，同色里越过黄点多的先，再按总任务开跑早晚；新开的总任务排在已开跑的后面；
-    /// 关了变色的按 rank 0 照排；已经到线暂停的总任务先压着，等用户处理。
+    /// 关了变色的按 rank 0 照排；到线暂停的 Launch 不执行、不推迟，等外层处理。
     fn pick_launch(&self, now: i64) -> Result<Option<tasks::EffectClaim>, tasks::TaskError> {
         let claims = self.store.due_effects(EffectKind::Launch, now)?;
-        let Some(first) = claims.first().cloned() else {
+        if claims.is_empty() {
             return Ok(None);
-        };
-        if claims.len() == 1 {
-            return Ok(Some(first));
         }
         let all = self.store.all_tasks()?;
         let settings = crate::settings::load(&self.data_dir);
@@ -2549,17 +3099,24 @@ impl TaskRuntime {
                 continue;
             };
             let Some(task) = all.iter().find(|task| task.id == *task_id) else {
-                continue;
+                // 目标已经不存在：交给原有 launch 入口把效果行收掉，不按暂停或祖先缺失处理。
+                return Ok(Some(claim));
             };
-            let root = crate::red_line::root_of(task, &all);
-            // 到线暂停的总任务：先压着，等用户改线/接着做/取消；5 秒后再看（不空转）。
-            if root.red_line.paused.is_some() {
-                best_effort(
-                    "暂停的 launch 推迟没写进任务库",
-                    self.store.defer_effect(&claim, now),
-                );
-                continue;
+            // 同一启动判定：Store 的真实父链 + 本次运行写失败表；任何失败都不执行，
+            // 也不把暂停的 Launch 写回 due（不空转）。
+            match self.admission_root(task_id) {
+                Ok(_) => {}
+                Err(TaskError::TaskNotFound(missing)) if missing == task_id.as_str() => {
+                    // 加载全表后目标刚被删掉：保留原有清理路径。
+                    return Ok(Some(claim));
+                }
+                Err(TaskError::RedLineAdmissionClosed { .. }) => continue,
+                Err(error) => {
+                    eprintln!("任务 {task_id} 的启动准入读失败：{error}");
+                    continue;
+                }
             }
+            let root = crate::red_line::root_of(task, &all);
             let members: Vec<&tasks::Task> = all
                 .iter()
                 .filter(|candidate| crate::red_line::is_under(candidate, &all, root.id.as_str()))
@@ -2570,7 +3127,7 @@ impl TaskRuntime {
                 best = Some((order, claim));
             }
         }
-        Ok(Some(best.map(|(_, claim)| claim).unwrap_or(first)))
+        Ok(best.map(|(_, claim)| claim))
     }
 
     /// 红线检查——到硬期限/花费到上限就经正常控制路径暂停，越过黄/红各发一次「只要知道」。
@@ -2659,22 +3216,865 @@ impl TaskRuntime {
             let Some(cause) = crate::red_line::pause_cause(&line, used, now) else {
                 continue;
             };
-            let _ = self.store.update_red_line(&root.id, |line| {
-                line.paused = Some(tasks::RedLinePause {
-                    cause: cause.to_owned(),
-                    at: now,
-                });
-            });
+            let pause = {
+                let mut failures = self
+                    .red_line_pause_failures
+                    .lock()
+                    .expect("到线暂停失败表锁被毒化");
+                // 同一根这次运行里已经写失败过：不重复发新请求身份，也不按旧观察再收束一轮。
+                if failures.get(root.id.as_str()).is_some_and(|failure| {
+                    failure.kind == crate::work::RedLinePauseFailureKind::RequestWrite
+                }) {
+                    continue;
+                }
+                let request_id = uuid::Uuid::new_v4().to_string();
+                // 失败记录与 Store 写结果在同一短锁里串起来；写成功的暂停由 Store 自己
+                // 在提交后发原 task-changed（executor.rs:816 的回调只广播，不回头拿这把锁），
+                // 这里不复制正常持久状态。
+                match self.store.request_red_line_pause(
+                    &root.id,
+                    cause,
+                    line.cost_limit_cents,
+                    line.deadline_at,
+                    &request_id,
+                    now,
+                ) {
+                    Ok(result) => Ok(result),
+                    Err(error) => {
+                        let failure = RedLinePauseFailure {
+                            kind: crate::work::RedLinePauseFailureKind::RequestWrite,
+                            cause: cause.to_owned(),
+                            at: now,
+                            request_id,
+                        };
+                        let message = format!(
+                            "到线暂停请求没写进任务库：原因 {}，时刻 {}，请求 {}，错误 {error}",
+                            failure.cause, failure.at, failure.request_id
+                        );
+                        failures.insert(root.id.as_str().to_owned(), failure);
+                        Err(message)
+                    }
+                }
+            };
+            let request_id = match pause {
+                // Store 提交后已经发过原 task-changed；不重发。
+                Ok(Some(pause)) => pause.request_id.clone().filter(|id| !id.is_empty()),
+                // 根已变/已有暂停/不合条件：不按旧观察再杀一轮。
+                Ok(None) => continue,
+                // 不伪造任务行或成功；发原广播与诊断，仍走下面的尽力收束。
+                Err(message) => {
+                    eprintln!("{message}");
+                    self.notify_changed(&root.id);
+                    None
+                }
+            };
+            // 只有实际进入原 owner 收尾才登记 settling；只写请求或只走通用停止入口不算。
+            let mut settling: Option<RedLineSettlingGuard<'_>> = None;
             // 经正常控制路径暂停：在跑的成员 Attempt 全部立即停（留接续点，转「等你决定」）。
+            // 已报回但还保留后台命令的成员也要收束：同一 Attempt 沿原停止入口停它的作业。
             // 唯一例外是真在等用量的那个成员（D119）：它没有在跑宿主，不误停；其余成员照常停。
+            let mut retained_stops = Vec::new();
+            let mut active_stops = Vec::new();
+            let mut gate_stops = Vec::new();
+            let mut milestone_stops = Vec::new();
+            let mut gaps = Vec::new();
             for member in self.members_to_stop(&members) {
-                if member
-                    .latest_attempt()
-                    .is_some_and(|attempt| attempt.ended_at.is_none())
-                {
-                    let _ = self.stop_task(member.id.as_str(), StopMode::Now).await;
+                let Some(attempt) = member.latest_attempt().cloned() else {
+                    continue;
+                };
+                let gate_is_running = self
+                    .gate_jobs
+                    .lock()
+                    .expect("程序门表锁被毒化")
+                    .get(member.id.as_str())
+                    .is_some_and(|running| running.attempt_id == attempt.id);
+                if member.is_program_gate() && (attempt.ended_at.is_none() || gate_is_running) {
+                    // 登记由原 owner 入口在真的拿到同 Attempt 的 RunningGate、订阅同一
+                    // runner 之后、停命令之前完成；门表没在跑的 NotRunning 不登记。
+                    gate_stops.push(
+                        self.stop_program_gate_for_red_line(&member.id, attempt.id, || {
+                            self.note_red_line_settling(
+                                &mut settling,
+                                &root.id,
+                                request_id.as_deref(),
+                            );
+                        })
+                        .await,
+                    );
+                    continue;
+                }
+                if member.is_gate() && member.has_gate_checks() && gate_is_running {
+                    // 原检查在跑，即将停 runner/命令；runner 和核验宿主是同一 Attempt
+                    // 的两个原 owner，登记从原 runner 的实际持有处开始。停 runner 前
+                    // 先持住此刻仍以该 Attempt 登记的核验宿主 Arc；runner 的停止分支
+                    // 可能取消并移出登记，不能只凭停后的在跑表为空代签。
+                    let verifier = self
+                        .running_for(&member.id, attempt.id)
+                        .filter(|running| !running.retained);
+                    let milestone_stop = self
+                        .stop_milestone_checks_for_red_line(&member.id, attempt.id, || {
+                            self.note_red_line_settling(
+                                &mut settling,
+                                &root.id,
+                                request_id.as_deref(),
+                            );
+                        })
+                        .await;
+                    milestone_stops.push(milestone_stop);
+                    // 停后按原 Attempt 重读正式会话绑定（扫描前的 Attempt 快照可能还
+                    // 没写入核验会话）；原 Arc 或停后仍登记的原宿主交给同一 Attempt
+                    // 的既有有界收束，门/命令终态与核验宿主结果分别保留。
+                    let verifier = verifier.or_else(|| {
+                        self.running_for(&member.id, attempt.id)
+                            .filter(|running| !running.retained)
+                    });
+                    if let Some(running) = verifier {
+                        match self.original_attempt(&member.id, attempt.id) {
+                            Some(attempt_now) => {
+                                let conversation_matches = attempt_now
+                                    .conversation
+                                    .as_ref()
+                                    .is_some_and(|conversation| {
+                                        conversation.as_str() == running.host.agent().id().as_str()
+                                    });
+                                if conversation_matches {
+                                    active_stops.push(
+                                        self.stop_active_host(
+                                            &member.id,
+                                            &attempt_now,
+                                            &running,
+                                            || {
+                                                self.note_red_line_settling(
+                                                    &mut settling,
+                                                    &root.id,
+                                                    request_id.as_deref(),
+                                                );
+                                            },
+                                        )
+                                        .await,
+                                    );
+                                } else {
+                                    gaps.push(
+                                        "核验宿主与 Attempt 会话不一致，未用后来身份补签"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            None => {
+                                gaps.push("任务的原 Attempt 已变化，未用后来身份补签".to_owned())
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let retained_running = self.background_running(&member.id, attempt.id);
+                if attempt.ended_at.is_none() || retained_running {
+                    // 保留后台的登记在共用停止入口里、拿到原 RunningThin 并实际观察到
+                    // 同轮作业之后、kill_turn 之前完成；看不到原作业时不登记。
+                    if let Some(stop) = self
+                        .kill_retained_background(&member.id, attempt.id, "到线暂停", || {
+                            self.note_red_line_settling(
+                                &mut settling,
+                                &root.id,
+                                request_id.as_deref(),
+                            );
+                        })
+                        .await
+                    {
+                        retained_stops.push(stop);
+                        continue;
+                    }
+                    // 在办非 retained 宿主先持住原 Arc，按任务库重读原 Attempt 的
+                    // 正式会话绑定；不调用只会重查最新 Attempt 的 stop_task 代签。
+                    if let Some(running) = self.running_for(&member.id, attempt.id)
+                        && !running.retained
+                    {
+                        match self.original_attempt(&member.id, attempt.id) {
+                            Some(attempt_now) => {
+                                let conversation_matches = attempt_now
+                                    .conversation
+                                    .as_ref()
+                                    .is_some_and(|conversation| {
+                                        conversation.as_str() == running.host.agent().id().as_str()
+                                    });
+                                if conversation_matches {
+                                    // 原 Arc、原会话都对上，即将沿原停止入口收束；登记
+                                    // 在 stop_active_host 里拿住原 Arc 和会话匹配处完成。
+                                    active_stops.push(
+                                        self.stop_active_host(
+                                            &member.id,
+                                            &attempt_now,
+                                            &running,
+                                            || {
+                                                self.note_red_line_settling(
+                                                    &mut settling,
+                                                    &root.id,
+                                                    request_id.as_deref(),
+                                                );
+                                            },
+                                        )
+                                        .await,
+                                    );
+                                } else {
+                                    gaps.push(
+                                        "在办宿主与 Attempt 会话不一致，未用后来身份补签"
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                            None => {
+                                gaps.push("任务的原 Attempt 已变化，未用后来身份补签".to_owned())
+                            }
+                        }
+                        continue;
+                    }
+                    // 其它资源仍按原停止入口尽力收；原 Attempt 已切换时不能用后来身份补签。
+                    let latest_is_original = self
+                        .store
+                        .task(&member.id)
+                        .ok()
+                        .flatten()
+                        .and_then(|task| task.latest_attempt().map(|attempt| attempt.id))
+                        == Some(attempt.id);
+                    if !latest_is_original {
+                        gaps.push("任务的原 Attempt 已变化，未用后来身份补签".to_owned());
+                        continue;
+                    }
+                    if let Err(error) = self.stop_task(member.id.as_str(), StopMode::Now).await {
+                        eprintln!("任务 {} 的原停止入口失败：{error:?}", member.id);
+                    }
+                    gaps.push("有成员的原执行未取得原 owner 正式收束结果".to_owned());
                 }
             }
+            // 保留后台的红线收尾也走同一有界本地 close：原 Arc、原会话，不取消已受理
+            // 输入；超时只留 None，结果汇总随后按未确认处理。
+            for stop in &mut retained_stops {
+                stop.host_shutdown = Self::settle_host_bounded(&stop.host).await;
+            }
+            // 在办宿主在各自有界收尾之后只再做一次孤儿检查：晚到的本地资源在这里收，
+            // 交付报告与暂停结果共用这一笔；请求写失败时也保留原交付记录。
+            for stop in &mut active_stops {
+                let sweep = stop
+                    .host
+                    .agent()
+                    .reap_background_processes(tools::OrphanScope::All);
+                self.record_leftovers_on_delivery(&stop.task_id, &sweep);
+                stop.orphans_remain = !sweep.leftovers.is_empty();
+            }
+            if let Some(request_id) = request_id {
+                // 本次已实际观察/收束的原资源身份；范围完整性只把这些资源当作已覆盖，
+                // 其余成员按原 Store 重读的 Attempt/宿主/检查登记逐类核。
+                let covered: Vec<(TaskId, AttemptId)> = retained_stops
+                    .iter()
+                    .map(|stop| (stop.task_id.clone(), stop.attempt_id))
+                    .chain(
+                        active_stops
+                            .iter()
+                            .map(|stop| (stop.task_id.clone(), stop.attempt_id)),
+                    )
+                    .chain(
+                        gate_stops
+                            .iter()
+                            .map(|stop| (stop.task_id.clone(), stop.attempt_id)),
+                    )
+                    .chain(
+                        milestone_stops
+                            .iter()
+                            .map(|stop| (stop.task_id.clone(), stop.attempt_id)),
+                    )
+                    .collect();
+                // 宿主覆盖单独按原会话核：门/里程碑 stop 不能替在办宿主签字。
+                let covered_hosts: Vec<(TaskId, AttemptId, String)> = retained_stops
+                    .iter()
+                    .map(|stop| {
+                        (
+                            stop.task_id.clone(),
+                            stop.attempt_id,
+                            stop.conversation.clone(),
+                        )
+                    })
+                    .chain(active_stops.iter().map(|stop| {
+                        (
+                            stop.task_id.clone(),
+                            stop.attempt_id,
+                            stop.conversation.clone(),
+                        )
+                    }))
+                    .collect();
+                let scope =
+                    self.red_line_scope_shape(&root.id, &request_id, &covered, &covered_hosts);
+                let result = self
+                    .red_line_pause_result(
+                        &retained_stops,
+                        &active_stops,
+                        &gate_stops,
+                        &milestone_stops,
+                        gaps,
+                        scope,
+                    )
+                    .await;
+                self.save_red_line_pause_result(&root.id, &request_id, cause, now, result);
+            }
+            for stop in retained_stops {
+                self.finish_red_line_host(
+                    &stop.task_id,
+                    stop.attempt_id,
+                    &stop.conversation,
+                    &stop.host,
+                    stop.host_shutdown,
+                );
+            }
+            for stop in active_stops {
+                self.finish_red_line_host(
+                    &stop.task_id,
+                    stop.attempt_id,
+                    &stop.conversation,
+                    &stop.host,
+                    stop.host_shutdown,
+                );
+            }
+            // 本次根的收束生命周期到这里结束；guard 只清同一 requestId。
+            drop(settling);
+        }
+    }
+
+    /// 成功保存请求后的完整受管范围形状。重读原 Store，把每个 `is_under` 成员分成：
+    /// 本次 stop 已实际观察的原资源（`covered`，其终态由结果逐项确认）、真在等用量
+    /// 的已核成员（D119 不误停），以及已有 Attempt 均正式收尾且没有仍登记宿主/检查/
+    /// 起跑准备的成员；其余逐条列具体缺口。
+    ///
+    /// 只用同一请求身份下的持久事实与同步 `WorkerSlots::starting()` 快照；提交前的
+    /// members、空 running、排队效果或缺失回执都不作判据。范围读不回也列缺口，不把
+    /// 读不到写成没有活动执行。
+    fn red_line_scope_shape(
+        &self,
+        root_id: &TaskId,
+        request_id: &str,
+        covered: &[(TaskId, AttemptId)],
+        covered_hosts: &[(TaskId, AttemptId, String)],
+    ) -> RedLinePauseScopeShape {
+        let all = match self.store.all_tasks() {
+            Ok(tasks) => tasks,
+            Err(_) => {
+                return RedLinePauseScopeShape::Incomplete(vec![
+                    "本次暂停范围的完整形状读不回".to_owned(),
+                ]);
+            }
+        };
+        let Some(root) = all.iter().find(|task| task.id == *root_id) else {
+            return RedLinePauseScopeShape::Incomplete(vec![
+                "原总任务已不可读，收束结果未确认".to_owned(),
+            ]);
+        };
+        if root.cancelled.is_some() {
+            return RedLinePauseScopeShape::Incomplete(vec![
+                "原总任务已取消，收束结果未确认".to_owned(),
+            ]);
+        }
+        let Some(pause) = root.red_line.paused.as_ref() else {
+            return RedLinePauseScopeShape::Incomplete(vec![
+                "原暂停要求已不可读，收束结果未确认".to_owned(),
+            ]);
+        };
+        if pause.result.is_some() || pause.request_id.as_deref() != Some(request_id) {
+            return RedLinePauseScopeShape::Incomplete(vec![
+                "原暂停要求已变化，本次收束结果未确认".to_owned(),
+            ]);
+        }
+        // 只短拿席位锁取一次快照，随即释放；不与 Store 锁嵌套，也不等待 IO。
+        let starting = self.slots.lock().expect("席位表锁被毒化").starting();
+        let members: Vec<&Task> = all
+            .iter()
+            .filter(|candidate| crate::red_line::is_under(candidate, &all, root_id.as_str()))
+            .collect();
+        if members.is_empty() {
+            return RedLinePauseScopeShape::Incomplete(vec![
+                "本次暂停范围为空，收束结果未确认".to_owned(),
+            ]);
+        }
+        let covered_attempt = |task_id: &TaskId, attempt_id: AttemptId| {
+            covered
+                .iter()
+                .any(|(task, attempt)| task == task_id && *attempt == attempt_id)
+        };
+        let mut gaps = Vec::new();
+        let mut any_attempt = false;
+        let mut execution_seen = false;
+        for member in members {
+            if starting.iter().any(|task_id| task_id == member.id.as_str()) {
+                gaps.push("本次暂停范围内仍有起跑准备在途".to_owned());
+                continue;
+            }
+            // 原检查登记按任务 id 查；同一 Attempt 已被本次 stop 观察过才算覆盖。
+            let gate_live = self
+                .gate_jobs
+                .lock()
+                .expect("程序门表锁被毒化")
+                .get(member.id.as_str())
+                .map(|running| running.attempt_id);
+            if gate_live.is_some() {
+                execution_seen = true;
+            }
+            if let Some(gate_attempt) = gate_live
+                && !covered_attempt(&member.id, gate_attempt)
+            {
+                gaps.push("有成员的原检查登记未覆盖，收束未确认".to_owned());
+            }
+            let Some(attempt) = member.latest_attempt() else {
+                continue;
+            };
+            any_attempt = true;
+            // 同任务仍在登记的原宿主/保留后台按原会话核：本次 stop 已观察到的会话
+            // 才算覆盖；门/里程碑身份不能代替宿主收束。
+            let live_hosts: Vec<(AttemptId, String)> = {
+                let running = self.running.lock().expect("thinagent 表锁被毒化");
+                running
+                    .values()
+                    .filter(|entry| entry.task_id == member.id)
+                    .map(|entry| {
+                        (
+                            entry.attempt_id,
+                            entry.host.agent().id().as_str().to_owned(),
+                        )
+                    })
+                    .collect()
+            };
+            if !live_hosts.is_empty() {
+                execution_seen = true;
+            }
+            if live_hosts.iter().any(|(attempt_id, conversation)| {
+                !covered_hosts
+                    .iter()
+                    .any(|(task_id, covered_attempt_id, covered_conversation)| {
+                        task_id == &member.id
+                            && covered_attempt_id == attempt_id
+                            && covered_conversation == conversation
+                    })
+            }) {
+                gaps.push("有成员的原宿主仍未按原 owner 收束".to_owned());
+            }
+            if covered_attempt(&member.id, attempt.id) {
+                continue;
+            }
+            // 本次 stop 没观察到的 Attempt：按结束原因核它实际证明的事实，不把
+            // 「有结局/有时间戳/空活表」当成原执行或外部资源已终态。
+            match attempt.end {
+                Some(AttemptEnd::NotOpened) => {}
+                Some(AttemptEnd::Interrupted) => {
+                    execution_seen = true;
+                    gaps.push(
+                        "有成员被启动扫描记为 Interrupted，等待恢复链收尾；原执行/外部资源终态未确认"
+                            .to_owned(),
+                    );
+                }
+                Some(AttemptEnd::Deferred) => {
+                    execution_seen = true;
+                    gaps.push(
+                        "有成员的用量等待只证明等待状态，未取得本次暂停同请求的原执行/外部终态"
+                            .to_owned(),
+                    );
+                }
+                Some(AttemptEnd::Reported | AttemptEnd::Stopped) => {
+                    execution_seen = true;
+                    gaps.push(
+                        "有成员的旧 Attempt 只有结束原因自身，未取得本次暂停同请求的原 owner 收束"
+                            .to_owned(),
+                    );
+                }
+                None => {
+                    execution_seen = true;
+                    gaps.push("有成员的 Attempt 没有可核结束原因，未取得原 owner 收束".to_owned());
+                }
+            }
+        }
+        if execution_seen {
+            gaps.push(RED_LINE_EXTERNAL_COVERAGE_GAP.to_owned());
+        }
+        gaps.sort();
+        gaps.dedup();
+        if !gaps.is_empty() {
+            return RedLinePauseScopeShape::Incomplete(gaps);
+        }
+        if any_attempt {
+            RedLinePauseScopeShape::NeverDispatched(
+                "本次暂停范围内已有 Attempt 都未开成会话，没有实际派送执行".to_owned(),
+            )
+        } else {
+            RedLinePauseScopeShape::NeverStarted(
+                "本次暂停前完整范围内没有任务开始执行，也没有起跑准备在途".to_owned(),
+            )
+        }
+    }
+
+    /// 汇总本次到线暂停能核到的原 owner 结果，并按可证矩阵给出唯一结论。
+    ///
+    /// - Paused：完整受管范围从未建立可执行的 Attempt（从未启动，或仅有 NotOpened 的
+    ///   未派送 Attempt），没有起跑准备、没有原资源观察与缺口，结果成功落库。
+    /// - PausedWithUnresolvedEffects：只用于能确实归到同一原操作的外部动作终态未知。
+    ///   本切片没有这种归属的正式 owner 来源；不新增外部效果台账，也不从工具事件、
+    ///   本地关停回执或空记录推断外部效果有无，因此这里不生产该分类。
+    /// - FailedToSettle：本地观察失败、历史/中断 Attempt 只证明自身结局、范围不完整，
+    ///   或已发生执行但外部动作覆盖没有正式来源；逐条写具体未确认。已核的本地
+    ///   owner 结果（作业/宿主/门/里程碑）保留在结果与 reason 里，不泛作外部已停。
+    ///
+    /// 结果只保存最小工作身份（Task/Attempt/会话/turn/job）和 owner 分类，不复制
+    /// stdout、命令或执行日志。保留后台之外没有同一操作终态的资源由调用方列入 gaps。
+    async fn red_line_pause_result(
+        &self,
+        stops: &[RetainedBackgroundStop],
+        active_stops: &[ActiveHostStop],
+        gate_stops: &[RedLineGateStop],
+        milestone_stops: &[RedLineMilestoneStop],
+        mut gaps: Vec<String>,
+        scope: RedLinePauseScopeShape,
+    ) -> RedLinePauseResult {
+        // 宿主本地收尾的分类检查：确认返回 true；未确认时按原 owner 类别写原 gap 文案。
+        fn host_shutdown_confirmed(
+            owner: &str,
+            shutdown: Option<HostShutdown>,
+            gaps: &mut Vec<String>,
+        ) -> bool {
+            match shutdown {
+                Some(shutdown) if !shutdown.is_confirmed() => {
+                    if shutdown.idle
+                        && shutdown.writer_closed
+                        && matches!(shutdown.compaction, CompactionShutdown::Active)
+                    {
+                        gaps.push(format!("{owner}已空闲并关闭写者，手动压缩仍未确认"));
+                    } else {
+                        gaps.push(format!("{owner}本地收尾未确认"));
+                    }
+                    false
+                }
+                None => {
+                    gaps.push(format!("{owner}本地收尾未确认"));
+                    false
+                }
+                Some(_) => true,
+            }
+        }
+        // 两类宿主共用同一份观察投影；取不到关停结果时 idle/writerClosed 为 None，
+        // 压缩为 Unknown。
+        fn red_line_host(
+            task_id: &TaskId,
+            attempt_id: AttemptId,
+            conversation: &str,
+            shutdown: Option<HostShutdown>,
+        ) -> RedLinePauseHost {
+            match shutdown {
+                Some(shutdown) => RedLinePauseHost {
+                    task_id: task_id.clone(),
+                    attempt_id,
+                    conversation: conversation.to_owned(),
+                    idle: Some(shutdown.idle),
+                    writer_closed: Some(shutdown.writer_closed),
+                    compaction: Some(match shutdown.compaction {
+                        CompactionShutdown::Idle => RedLinePauseHostCompaction::Idle,
+                        CompactionShutdown::Active => RedLinePauseHostCompaction::Active,
+                    }),
+                },
+                None => RedLinePauseHost {
+                    task_id: task_id.clone(),
+                    attempt_id,
+                    conversation: conversation.to_owned(),
+                    idle: None,
+                    writer_closed: None,
+                    compaction: Some(RedLinePauseHostCompaction::Unknown),
+                },
+            }
+        }
+        let mut resources = Vec::new();
+        let mut hosts = Vec::new();
+        let mut gates = Vec::new();
+        let mut milestones = Vec::new();
+        let mut background_confirmed = true;
+        let mut retained_hosts_confirmed = true;
+        let mut active_hosts_confirmed = true;
+        let mut gates_confirmed = true;
+        let mut milestones_confirmed = true;
+        for stop in stops {
+            if stop.observed_jobs.is_empty() {
+                gaps.push("原后台作业没有取到收束结果".to_owned());
+                background_confirmed = false;
+            }
+            for (job_id, outcome) in &stop.outcomes {
+                if *outcome != tools::JobStopOutcome::Terminated {
+                    gaps.push("原后台作业未能确认结束".to_owned());
+                    background_confirmed = false;
+                }
+                resources.push(RedLinePauseResource {
+                    task_id: stop.task_id.clone(),
+                    attempt_id: stop.attempt_id,
+                    conversation: stop.conversation.clone(),
+                    turn: stop.turn,
+                    job_id: job_id.clone(),
+                    owner_result: match outcome {
+                        tools::JobStopOutcome::Terminated => RedLinePauseOwnerResult::Terminated,
+                        tools::JobStopOutcome::Unconfirmed => RedLinePauseOwnerResult::Unconfirmed,
+                    },
+                });
+            }
+            for observed in &stop.observed_jobs {
+                if !stop.outcomes.iter().any(|(job_id, _)| job_id == observed) {
+                    gaps.push("原后台作业没有取到收束结果".to_owned());
+                    background_confirmed = false;
+                }
+            }
+            hosts.push(red_line_host(
+                &stop.task_id,
+                stop.attempt_id,
+                &stop.conversation,
+                stop.host_shutdown,
+            ));
+            if !host_shutdown_confirmed("保留后台宿主", stop.host_shutdown, &mut gaps) {
+                retained_hosts_confirmed = false;
+            }
+            // 有界 close 之后的唯一一次孤儿检查：晚到的本地资源在这里收，结果也只算这一笔。
+            let sweep = stop
+                .host
+                .agent()
+                .reap_background_processes(tools::OrphanScope::All);
+            if !sweep.leftovers.is_empty() {
+                gaps.push("保留后台宿主仍有未收束进程".to_owned());
+                retained_hosts_confirmed = false;
+            }
+        }
+        for stop in active_stops {
+            if let Some(error) = &stop.stop_write_error {
+                gaps.push(error.clone());
+            }
+            let turn_for = |job_id: &str| {
+                stop.observed_jobs
+                    .iter()
+                    .find(|(observed_id, _)| observed_id == job_id)
+                    .map(|(_, turn)| *turn)
+                    .or(stop.active_turn)
+                    .unwrap_or(0)
+            };
+            for (job_id, outcome) in &stop.outcomes {
+                if *outcome != tools::JobStopOutcome::Terminated {
+                    gaps.push("原后台作业未能确认结束".to_owned());
+                    background_confirmed = false;
+                }
+                resources.push(RedLinePauseResource {
+                    task_id: stop.task_id.clone(),
+                    attempt_id: stop.attempt_id,
+                    conversation: stop.conversation.clone(),
+                    turn: turn_for(job_id),
+                    job_id: job_id.clone(),
+                    owner_result: match outcome {
+                        tools::JobStopOutcome::Terminated => RedLinePauseOwnerResult::Terminated,
+                        tools::JobStopOutcome::Unconfirmed => RedLinePauseOwnerResult::Unconfirmed,
+                    },
+                });
+            }
+            for (observed_id, observed_turn) in &stop.observed_jobs {
+                if !stop
+                    .outcomes
+                    .iter()
+                    .any(|(job_id, _)| job_id == observed_id)
+                {
+                    gaps.push("原后台作业没有取到收束结果".to_owned());
+                    background_confirmed = false;
+                    resources.push(RedLinePauseResource {
+                        task_id: stop.task_id.clone(),
+                        attempt_id: stop.attempt_id,
+                        conversation: stop.conversation.clone(),
+                        turn: *observed_turn,
+                        job_id: observed_id.clone(),
+                        owner_result: RedLinePauseOwnerResult::Unconfirmed,
+                    });
+                }
+            }
+            hosts.push(red_line_host(
+                &stop.task_id,
+                stop.attempt_id,
+                &stop.conversation,
+                stop.host_shutdown,
+            ));
+            if !host_shutdown_confirmed("在办宿主", stop.host_shutdown, &mut gaps) {
+                active_hosts_confirmed = false;
+            }
+            // 有界本地收尾之后的唯一一次孤儿检查已在汇总前记进结果；这里只读那一笔。
+            if stop.orphans_remain {
+                gaps.push("在办宿主仍有未收束进程".to_owned());
+                active_hosts_confirmed = false;
+            }
+        }
+        for stop in gate_stops {
+            let completion = stop.completion.as_ref();
+            let runner = match completion {
+                Some(completion) if completion.confirmed => {
+                    tasks::RedLinePauseGateRunner::Confirmed
+                }
+                Some(_) => tasks::RedLinePauseGateRunner::Unconfirmed,
+                None if stop.outcome == GateStopOutcome::NotRunning => {
+                    tasks::RedLinePauseGateRunner::NotObserved
+                }
+                None => tasks::RedLinePauseGateRunner::Unconfirmed,
+            };
+            if stop.outcome == GateStopOutcome::NotRunning && completion.is_none() {
+                gaps.push("程序门原检查登记没找到，未确认".to_owned());
+                gates_confirmed = false;
+            }
+            if stop.outcome == GateStopOutcome::Preparing && completion.is_none() {
+                gaps.push("程序门准备阶段未确认".to_owned());
+                gates_confirmed = false;
+            }
+            if stop.outcome == GateStopOutcome::Unconfirmed {
+                gaps.push("程序门原命令收束未确认".to_owned());
+                gates_confirmed = false;
+            }
+            if stop.outcome == GateStopOutcome::Stopped && completion.is_none() {
+                gaps.push("程序门正式检查结果未确认".to_owned());
+                gates_confirmed = false;
+            }
+            if completion.is_some_and(|completion| !completion.confirmed) {
+                gaps.push("程序门正式检查结果未确认".to_owned());
+                gates_confirmed = false;
+            }
+            gates.push(tasks::RedLinePauseGate {
+                task_id: stop.task_id.clone(),
+                attempt_id: stop.attempt_id,
+                job_id: stop.job_id.clone(),
+                command: match stop.outcome {
+                    GateStopOutcome::NotRunning => tasks::RedLinePauseGateCommand::NotRunning,
+                    GateStopOutcome::Preparing => tasks::RedLinePauseGateCommand::Preparing,
+                    GateStopOutcome::Unconfirmed => tasks::RedLinePauseGateCommand::Unconfirmed,
+                    GateStopOutcome::Stopped => tasks::RedLinePauseGateCommand::Stopped,
+                },
+                report_id: completion.and_then(|completion| completion.report_id.clone()),
+                conclusion: completion.and_then(|completion| completion.conclusion),
+                runner,
+            });
+        }
+        for stop in milestone_stops {
+            let completion = stop.completion.as_ref();
+            if stop.outcome == GateStopOutcome::NotRunning && completion.is_none() {
+                gaps.push("里程碑检查原登记没找到，未确认".to_owned());
+            }
+            if stop.outcome == GateStopOutcome::Preparing && completion.is_none() {
+                gaps.push("里程碑检查准备阶段未确认".to_owned());
+            }
+            if stop.outcome == GateStopOutcome::Unconfirmed {
+                gaps.push("里程碑检查原命令收束未确认".to_owned());
+            }
+            if !completion.is_some_and(|completion| {
+                completion.confirmed && completion.attempt_end == Some(AttemptEnd::Stopped)
+            }) {
+                gaps.push("里程碑检查 Attempt 收尾未确认".to_owned());
+                milestones_confirmed = false;
+            }
+            milestones.push(tasks::RedLinePauseMilestone {
+                task_id: stop.task_id.clone(),
+                attempt_id: stop.attempt_id,
+                job_id: stop.job_id.clone(),
+                command: match stop.outcome {
+                    GateStopOutcome::NotRunning => tasks::RedLinePauseGateCommand::NotRunning,
+                    GateStopOutcome::Preparing => tasks::RedLinePauseGateCommand::Preparing,
+                    GateStopOutcome::Unconfirmed => tasks::RedLinePauseGateCommand::Unconfirmed,
+                    GateStopOutcome::Stopped => tasks::RedLinePauseGateCommand::Stopped,
+                },
+                attempt_end: completion.and_then(|completion| completion.attempt_end),
+            });
+        }
+        // 本地 owner 的终态保留在 resources/hosts/gates/milestones 与 parts 里；它
+        // 只证明本地事实，不代替外部动作终态。外部覆盖没有正式来源时另列具体缺口。
+        let mut parts = Vec::new();
+        if !resources.is_empty() && background_confirmed {
+            parts.push("原后台作业已结束".to_owned());
+        }
+        if !milestone_stops.is_empty() {
+            parts.push(
+                if milestones_confirmed {
+                    "里程碑检查 Attempt 已停止"
+                } else {
+                    "里程碑检查收尾未确认"
+                }
+                .to_owned(),
+            );
+        }
+        if !gate_stops.is_empty() {
+            parts.push(
+                if gates_confirmed {
+                    "程序门检查已交回正式结果"
+                } else {
+                    "程序门检查结果未确认"
+                }
+                .to_owned(),
+            );
+        }
+        if !active_stops.is_empty() {
+            parts.push(
+                if active_hosts_confirmed {
+                    "在办宿主已确认空闲且关闭写者"
+                } else {
+                    "在办宿主本地收尾未确认"
+                }
+                .to_owned(),
+            );
+        }
+        if !stops.is_empty() {
+            parts.push(
+                if retained_hosts_confirmed {
+                    "保留后台宿主已确认空闲且关闭写者"
+                } else {
+                    "保留后台宿主本地收尾未确认"
+                }
+                .to_owned(),
+            );
+        }
+        let never_reason = match &scope {
+            RedLinePauseScopeShape::NeverStarted(reason)
+            | RedLinePauseScopeShape::NeverDispatched(reason) => Some(reason.clone()),
+            RedLinePauseScopeShape::Incomplete(_) => None,
+        };
+        if let RedLinePauseScopeShape::Incomplete(scope_gaps) = scope {
+            gaps.extend(scope_gaps);
+        } else if (!resources.is_empty()
+            || !hosts.is_empty()
+            || !gates.is_empty()
+            || !milestones.is_empty())
+            && !gaps.iter().any(|gap| gap == RED_LINE_EXTERNAL_COVERAGE_GAP)
+        {
+            // 有实际 owner 观察时仍不能把本地关停回执泛作外部已停。
+            gaps.push(RED_LINE_EXTERNAL_COVERAGE_GAP.to_owned());
+        }
+        gaps.sort();
+        gaps.dedup();
+        if gaps.is_empty() {
+            // 只有从未启动/未派送的完整范围、且没有原资源观察时才能签已暂停。
+            if let Some(reason) = never_reason {
+                return RedLinePauseResult {
+                    outcome: RedLinePauseOutcome::Paused,
+                    reason,
+                    resources,
+                    hosts,
+                    gates,
+                    milestones,
+                };
+            }
+            return RedLinePauseResult {
+                outcome: RedLinePauseOutcome::FailedToSettle,
+                reason: "本次暂停范围内没有取到可核的原 owner 结果".to_owned(),
+                resources,
+                hosts,
+                gates,
+                milestones,
+            };
+        }
+        parts.extend(gaps);
+        // 分类摘要与具体缺口可能说同一句（例如宿主本地收尾未确认）；按首次出现去重，
+        // 保留本地已核事实的顺序，再接具体未确认。
+        let mut seen = std::collections::HashSet::new();
+        parts.retain(|part| seen.insert(part.clone()));
+        RedLinePauseResult {
+            outcome: RedLinePauseOutcome::FailedToSettle,
+            reason: parts.join("；"),
+            resources,
+            hosts,
+            gates,
+            milestones,
         }
     }
 
@@ -2747,12 +4147,20 @@ impl TaskRuntime {
     /// 最近一个还没处理的总任务硬期限（效果泵的定时器到点也看它）。
     fn next_red_line_deadline(&self) -> Option<i64> {
         let all = self.store.all_tasks().ok()?;
+        let failures = self
+            .red_line_pause_failures
+            .lock()
+            .expect("到线暂停失败表锁被毒化");
         all.iter()
             .filter(|task| {
                 task.parent.is_none()
                     && task.cancelled.is_none()
                     && task.red_line.paused.is_none()
                     && task.red_line.resumed_at.is_none()
+                    // 这次运行里请求已经写失败：不再拿过期硬期限把泵叫醒自旋。
+                    && !failures.get(task.id.as_str()).is_some_and(|failure| {
+                        failure.kind == crate::work::RedLinePauseFailureKind::RequestWrite
+                    })
             })
             .filter_map(|task| task.red_line.deadline_at)
             .min()
@@ -2852,9 +4260,72 @@ impl TaskRuntime {
         &self.store
     }
 
+    /// 页面与 Kind 共用的工作快照装配：同一 Store、设置、用量、日历合并和运行期写失败摘要。
+    ///
+    /// 两个调用方只各自提供根会话已有的事件与待答事实，不另开库、不另算一遍。
+    pub(crate) fn work_snapshot(
+        &self,
+        events: &[session::Event],
+        pending_questions: &[agent::Question],
+    ) -> Result<crate::protocol::WorkResponse, TaskError> {
+        let settings = crate::settings::load(&self.data_dir);
+        let now = Self::now();
+        let usage = crate::red_line::DiskUsage::new(&self.data_dir);
+        let pause_failures = {
+            let failures = self
+                .red_line_pause_failures
+                .lock()
+                .expect("到线暂停失败表锁被毒化");
+            failures
+                .iter()
+                .map(|(root, failure)| {
+                    (
+                        root.clone(),
+                        crate::work::RedLinePauseFailureFact {
+                            kind: failure.kind,
+                            cause: failure.cause.clone(),
+                            at: failure.at,
+                            request_id: failure.request_id.clone(),
+                        },
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        // 同一根只有一条正在收束的请求；读面按已存 requestId 精确匹配。
+        let settling = self
+            .red_line_settling
+            .lock()
+            .expect("到线收束表锁被毒化")
+            .clone();
+        let mut response = crate::work::snapshot_with_usage_and_controls(
+            &self.store,
+            events,
+            pending_questions,
+            now,
+            &settings,
+            &usage,
+            &crate::work::RedLineRuntimeControls {
+                pause_failures: &pause_failures,
+                settling: &settling,
+            },
+        )?;
+        if let Ok(waits) = self.calendar_pause_waits() {
+            crate::work::merge_waits(&mut response, waits, &self.store, &settings, &usage, now)?;
+        }
+        Ok(response)
+    }
+
     pub(crate) fn wake(&self) {
         crate::notify_test_waiters();
         self.notify.notify_one();
+    }
+
+    /// 改线保存成功后请求原运行时立刻重算一次红线；多次请求合并成一次。
+    ///
+    /// 只置标记并叫醒效果泵；不在动作回执的调用栈上等重算。
+    pub(crate) fn request_red_line_recompute(&self) {
+        self.red_line_recompute.store(true, Ordering::SeqCst);
+        self.wake();
     }
 
     pub(crate) fn now() -> i64 {
@@ -2862,6 +4333,99 @@ impl TaskRuntime {
             .duration_since(UNIX_EPOCH)
             .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or_default()
+    }
+
+    /// 按同一启动判定找第一条未被挡的 Launch due；读失败或被挡都不算可醒时间。
+    fn next_launch_due(&self) -> Option<i64> {
+        let candidates = match self.store.launch_effect_due_candidates() {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                eprintln!("启动唤醒读 Launch 效果失败：{error}");
+                return None;
+            }
+        };
+        for (key, due) in candidates {
+            let task_id = TaskId::from(key);
+            match self.admission_root(&task_id) {
+                Ok(_) => return Some(due),
+                // 目标本身已经不在了：留给原有 launch 清理路径，到点把它收掉。
+                Err(TaskError::TaskNotFound(missing)) if missing == task_id.as_str() => {
+                    return Some(due);
+                }
+                Err(TaskError::RedLineAdmissionClosed { .. }) => {}
+                Err(error) => {
+                    eprintln!("启动唤醒查任务 {task_id} 的红线准入失败：{error}");
+                }
+            }
+        }
+        None
+    }
+
+    /// UsageResume 与 Delivery 共用的候选过滤：按载荷里的真实任务 id 过同一红线准入。
+    ///
+    /// 红线拒绝、读失败都不进候选（原行留库，不改写 due）；目标本身缺失保留旧清理路径，
+    /// 缺祖先不当作缺目标。
+    fn admitted_effect_candidates(
+        &self,
+        claims: Vec<tasks::EffectClaim>,
+    ) -> Vec<tasks::EffectClaim> {
+        let mut admitted = Vec::new();
+        for claim in claims {
+            let task_id = match &claim.payload {
+                EffectPayload::UsageResume { task_id, .. }
+                | EffectPayload::Delivery { task_id } => task_id,
+                _ => continue,
+            };
+            match self.admission_root(task_id) {
+                Ok(_) => admitted.push(claim),
+                // 目标本身已经不在了：留给原有入口的清理路径，到点把它收掉。
+                Err(TaskError::TaskNotFound(missing)) if missing == task_id.as_str() => {
+                    admitted.push(claim);
+                }
+                Err(TaskError::RedLineAdmissionClosed { .. }) => {}
+                Err(error) => {
+                    eprintln!(
+                        "{:?} 效果的目标 {task_id} 准入读失败：{error}",
+                        claim.payload.kind()
+                    );
+                }
+            }
+        }
+        admitted
+    }
+
+    /// 用量到点的同一候选判定：只放行准入允许的行，被挡的行不当作到点唤醒。
+    fn usage_resume_candidates(&self, until: i64) -> Result<Vec<tasks::EffectClaim>, TaskError> {
+        Ok(
+            self.admitted_effect_candidates(
+                self.store.due_effects(EffectKind::UsageResume, until)?,
+            ),
+        )
+    }
+
+    /// Delivery 的队头：按 seq 的第一条准入放行行；更早的被挡行跳过、原样留库。
+    fn delivery_head(&self) -> Result<Option<tasks::EffectClaim>, TaskError> {
+        Ok(self
+            .admitted_effect_candidates(self.store.due_effects(EffectKind::Delivery, i64::MAX)?)
+            .into_iter()
+            .next())
+    }
+
+    /// 按 ordered 队列领一条可投递的 Delivery：只有队头到期才领；
+    /// 队头没到点就整队不动，不越过它领后面的。
+    fn claim_delivery(&self, now: i64) -> Result<Option<tasks::EffectClaim>, TaskError> {
+        Ok(self.delivery_head()?.filter(|claim| claim.due <= now))
+    }
+
+    /// 下一次用量到点：从全部存量里取可准入候选的最早 due；被挡的旧行不挡住无关项。
+    fn next_usage_resume_due(&self) -> Option<i64> {
+        match self.usage_resume_candidates(i64::MAX) {
+            Ok(candidates) => candidates.iter().map(|claim| claim.due).min(),
+            Err(error) => {
+                eprintln!("用量等待唤醒读效果失败：{error}");
+                None
+            }
+        }
     }
 
     /// 下一次该醒来的时刻：日历下次到点和效果最近到期的较早者；暂停时没有到点。
@@ -2875,24 +4439,29 @@ impl TaskRuntime {
             .and_then(|store| store.next_wake_at().ok().flatten());
         let other_effect_due = self
             .store
-            .next_effect_due_excluding(EffectKind::UsageResume)
+            .next_effect_due_excluding_launch_usage_and_delivery()
             .ok()
             .flatten();
+        let has_launch_room = self.has_launch_room();
         // 席位满时不把 UsageResume 的 due 当可醒时间：效果留库，等 release_seat 叫醒。
-        let usage_due = self
-            .has_launch_room()
-            .then(|| {
-                self.store
-                    .next_effect_due_of(EffectKind::UsageResume)
-                    .ok()
-                    .flatten()
-            })
+        // 到点的行还要过同一红线准入；被挡的早行不占唤醒，未来候选也覆盖。
+        let usage_due = has_launch_room
+            .then(|| self.next_usage_resume_due())
             .flatten();
-        let effect_due = match (other_effect_due, usage_due) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (Some(at), None) | (None, Some(at)) => Some(at),
-            (None, None) => None,
+        // Launch 同样只在有席位时看，并且要过同一启动准入；被挡的 due 不叫醒。
+        let launch_due = has_launch_room.then(|| self.next_launch_due()).flatten();
+        // Delivery 只看队头的 due：队头没到点不越过它，被挡的早行不占唤醒。
+        let delivery_due = match self.delivery_head() {
+            Ok(head) => head.map(|claim| claim.due),
+            Err(error) => {
+                eprintln!("投递唤醒读 Delivery 效果失败：{error}");
+                None
+            }
         };
+        let effect_due = [other_effect_due, delivery_due, usage_due, launch_due]
+            .into_iter()
+            .flatten()
+            .min();
         let red_line_due = self.next_red_line_deadline();
         let due = match (calendar_due, effect_due) {
             (Some(left), Some(right)) => Some(left.min(right)),
@@ -2923,8 +4492,13 @@ impl TaskRuntime {
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
-                // 到硬期限/花费到上限就暂停，越过黄红各发一次提醒（生产里节流 5 秒）。
-                self.red_line_tick(Self::now()).await;
+                // 改线请求：泵取走标记后立刻按新线重算，5 秒节流不能把这次请求吞掉；
+                // 其余时候照常到硬期限/花费到上限就暂停，越过黄红各发一次提醒（生产里节流 5 秒）。
+                if self.red_line_recompute.swap(false, Ordering::SeqCst) {
+                    self.check_red_lines_now(Self::now()).await;
+                } else {
+                    self.red_line_tick(Self::now()).await;
+                }
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
@@ -2991,11 +4565,9 @@ impl TaskRuntime {
                     return;
                 }
                 // delivery 受全局暂停管：暂停时上限 0，效果留在库里，开闸后按 seq 再领。
+                // 被红线挡的行跳过、不挡其它根；队头没到点不越过它。
                 if !self.exec_paused.load(Ordering::SeqCst) {
-                    match self
-                        .store
-                        .claim_effect_ordered(EffectKind::Delivery, Self::now())
-                    {
+                    match self.claim_delivery(Self::now()) {
                         Ok(Some(claim)) => {
                             worked = true;
                             self.deliver_delivery(claim).await;
@@ -3025,16 +4597,15 @@ impl TaskRuntime {
                     return;
                 }
                 // 用量到点：席位满不领，等 release_seat 叫醒；全局暂停不领。
+                // 只领真实父链与本次运行失败表允许的候选，被挡的行原样留着、不占泵。
                 if !self.exec_paused.load(Ordering::SeqCst) && self.has_launch_room() {
-                    match self
-                        .store
-                        .claim_effect(EffectKind::UsageResume, Self::now())
-                    {
-                        Ok(Some(claim)) => {
-                            worked = true;
-                            self.deliver_usage_resume(claim).await;
+                    match self.usage_resume_candidates(Self::now()) {
+                        Ok(candidates) => {
+                            if let Some(claim) = candidates.into_iter().next() {
+                                worked = true;
+                                self.deliver_usage_resume(claim).await;
+                            }
                         }
-                        Ok(None) => {}
                         Err(error) => eprintln!("用量等待到点领取失败：{error}"),
                     }
                 }
@@ -3143,6 +4714,19 @@ impl TaskRuntime {
             self.finish_or_fail(&claim, Ok(()));
             return;
         }
+        // 选择与真正接续之间再同步查一次红线准入；暂停或读不出来都保留原效果。
+        match self.admission_root(&task_id) {
+            Ok(_) => {}
+            Err(TaskError::RedLineAdmissionClosed { .. }) => return,
+            Err(TaskError::TaskNotFound(missing)) if missing == task_id.as_str() => {
+                self.finish_or_fail(&claim, Ok(()));
+                return;
+            }
+            Err(error) => {
+                eprintln!("用量等待到点重验任务 {task_id} 的红线准入失败：{error}");
+                return;
+            }
+        }
         if self.shutting_down.load(Ordering::SeqCst) || !self.has_launch_room() {
             return;
         }
@@ -3162,6 +4746,10 @@ impl TaskRuntime {
                 self.finish_or_fail(&claim, Ok(()));
                 return;
             }
+            Err(ResumeBlock::AdmissionClosed(_)) => {
+                // 红线拒绝不算失败：原效果与 Deferred 都留着，暂停解除后再由原路径接。
+                return;
+            }
             Err(ResumeBlock::PackageMissing) | Err(ResumeBlock::NoSession(_)) => {
                 // 会话/任务包接不上：效果收掉，任务交给现有缺项/失败事实；不无限重试。
                 self.finish_or_fail(&claim, Ok(()));
@@ -3171,13 +4759,41 @@ impl TaskRuntime {
         let request_id = format!("usage-resume:{task_id}:{}", opened.attempt_id.0);
         let sent = opened
             .host
-            .send_message(
+            .send_message_guarded(
                 &request_id,
                 UserMessage::text(USAGE_RESUME_NOTE).as_program("steer"),
                 DeliveryMode::Steer,
+                || self.task_send_permit(&task_id, opened.attempt_id, &opened.host),
             )
             .await;
         if let Err(error) = sent {
+            // 真同步准入拒绝：输入没有提交，原效果和原 Deferred 都留着；不能走普通
+            // I/O 失败收尾，也不结算这条效果。
+            if matches!(
+                &error,
+                ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+            ) {
+                opened.host.shutdown().await;
+                let conversation = opened.host.agent().id().as_str().to_owned();
+                self.forget_running_if_same(&conversation, &opened.host);
+                self.end_admission_rejected_attempt(&task_id, opened.attempt_id);
+                // 只释放本次新 Attempt 仍是最新 Attempt 时的预约；后来宿主接手后
+                // 同键预约不属于这次拒绝收尾。
+                let owns_latest_attempt =
+                    self.store
+                        .task(&task_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|task| {
+                            task.latest_attempt()
+                                .is_some_and(|attempt| attempt.id == opened.attempt_id)
+                        });
+                if owns_latest_attempt {
+                    self.release_seat(task_id.as_str());
+                }
+                self.notify_changed(&task_id);
+                return;
+            }
             opened.host.shutdown().await;
             self.forget_running(opened.host.agent().id().as_str());
             best_effort(
@@ -3364,17 +4980,17 @@ impl TaskRuntime {
             .open_resume(task, attempt, trigger, slot, Vec::new())
             .await
         {
-            Ok(opened) => {
-                if let Some(attempt_id) = waiting_usage {
-                    best_effort(
-                        "任务对话提前继续后删用量效果",
-                        self.store.clear_usage_wait_for(&task.id, attempt_id),
-                    );
-                }
+            Ok(mut opened) => {
+                // 旧 UsageResume 等实际输入合法提交后再删；这里只把旧 Attempt 带出去。
+                opened.waiting_usage = waiting_usage;
                 Some(opened)
             }
             Err(ResumeBlock::Later | ResumeBlock::AlreadyStarted) => {
                 self.later(claim);
+                None
+            }
+            Err(ResumeBlock::AdmissionClosed(_)) => {
+                // 红线拒绝不完成、不按失败退避，也不改原 due；原效果留库，暂停解除后再送。
                 None
             }
             Err(ResumeBlock::PackageMissing) => {
@@ -3436,28 +5052,85 @@ impl TaskRuntime {
                 return Err("现在接不上这个任务（没有空位或会话还在收尾），稍后再点一次".to_owned());
             }
             Err(ResumeBlock::AlreadyStarted) => return Err("已经接着做了".to_owned()),
+            Err(ResumeBlock::AdmissionClosed(reason)) => return Err(reason),
             Err(ResumeBlock::PackageMissing) => {
                 return Err("任务包缺了东西，接不上；看任务里的缺项".to_owned());
             }
             Err(ResumeBlock::NoSession(reason)) => return Err(reason),
         };
         // T052：接续前先把最新的上游结果交进会话（图子任务才有一段）。
-        if let Err(error) = self
-            .send_upstream_note(&opened.host, &task, opened.attempt_id)
+        let upstream_sent = match self
+            .send_upstream_note_guarded(&opened.host, &task, opened.attempt_id)
             .await
         {
-            eprintln!("上游结果没送进任务会话：{error}");
-        }
+            Ok(sent) => sent,
+            Err(error)
+                if matches!(
+                    &error,
+                    ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+                ) =>
+            {
+                // 上游结果没有提交：这次接续的输入一条都没进会话，按未派送收尾。
+                self.discard_send_rejected_attempt(task_id, &opened.host, opened.attempt_id)
+                    .await;
+                return Err(format!(
+                    "上游结果没送进任务会话：{}",
+                    self.send_admission_reason(task_id, &error)
+                ));
+            }
+            Err(error) => {
+                // 普通发送失败照旧只记日志：恢复说明仍按原路送。
+                eprintln!("上游结果没送进任务会话：{error}");
+                false
+            }
+        };
         let request_id = format!("resume:{task_id}:{}", opened.attempt_id);
         let sent = opened
             .host
-            .send_message(
+            .send_message_guarded(
                 &request_id,
                 UserMessage::text(self.resume_note(&task)).as_program("steer"),
                 DeliveryMode::Steer,
+                || self.task_send_permit(task_id, opened.attempt_id, &opened.host),
             )
             .await;
         if let Err(error) = sent {
+            let admission_closed = matches!(
+                &error,
+                ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+            );
+            if upstream_sent {
+                // 上游结果已经真实提交：这个 Attempt 不能记成「没开成会话」。
+                // 按同一 Task/Attempt 记正式停止，再对原宿主做有界本地收尾；确认不了
+                // 就明确未确认，原宿主留在在跑表里交给正在处理同一批资源的红线/原 owner。
+                let reason = if admission_closed {
+                    self.send_admission_reason(task_id, &error)
+                } else {
+                    error.to_string()
+                };
+                let settled = self
+                    .settle_partial_resume_delivery(task_id, opened.attempt_id, &opened.host)
+                    .await;
+                return Err(match settled {
+                    Ok(None) => format!(
+                        "恢复说明没送进任务会话：{reason}；上游结果已经送进这个 Attempt，原 Attempt 停止事实已保存，原宿主已确认空闲并关闭会话写者"
+                    ),
+                    Ok(Some(note)) => format!(
+                        "恢复说明没送进任务会话：{reason}；上游结果已经送进这个 Attempt，原 Attempt 停止事实已保存，原宿主已确认空闲并关闭会话写者；{note}"
+                    ),
+                    Err(gap) => format!(
+                        "恢复说明没送进任务会话：{reason}；上游结果已经送进这个 Attempt，停止事实或原宿主收尾还没确认：{gap}"
+                    ),
+                });
+            }
+            if admission_closed {
+                self.discard_send_rejected_attempt(task_id, &opened.host, opened.attempt_id)
+                    .await;
+                return Err(format!(
+                    "恢复说明没送进任务会话：{}",
+                    self.send_admission_reason(task_id, &error)
+                ));
+            }
             // 恢复说明没送出去：别留一个没人做的空 Attempt。
             opened.host.shutdown().await;
             self.forget_running(opened.host.agent().id().as_str());
@@ -3475,6 +5148,92 @@ impl TaskRuntime {
         }
         self.wake();
         Ok(opened.attempt_id)
+    }
+
+    /// 上游说明已提交、恢复说明没送成的正式终点。
+    ///
+    /// 沿原 `Store::stop_attempt` 先记停止，再按 `stop_active_host` 的有界本地收尾处理
+    /// 同一宿主。只有原 Task/Attempt、正式会话绑定和原宿主 Arc 都对上、停止事实写成功
+    /// 且原宿主确认空闲并关闭会话写者时才移出登记和放席位；任何一步不能确认都保留原
+    /// 工作（宿主留在在跑表里），交正在处理同一批资源的红线或原 owner。已持久终态原样，
+    /// 不用停止前的探测或 shutdown 返回代签，也不改后来身份。
+    ///
+    /// `Ok(None)`：停止事实、宿主空闲和写者关闭都确认，观察到的后台作业与手动压缩也都
+    /// 有收束结果；`Ok(Some(note))`：这三项确认，但 note 列的本地资源还不能确认；
+    /// `Err(gap)`：停止事实或原宿主收尾不能确认，调用方保留原工作。
+    async fn settle_partial_resume_delivery(
+        &self,
+        task_id: &TaskId,
+        attempt_id: AttemptId,
+        host: &Arc<ServiceHost>,
+    ) -> Result<Option<String>, String> {
+        let Some(attempt) = self.original_attempt(task_id, attempt_id) else {
+            return Err("原 Attempt 已不在任务库，停止事实没有按原身份写入".to_owned());
+        };
+        if attempt.conversation.as_ref().map(ConversationId::as_str)
+            != Some(host.agent().id().as_str())
+        {
+            return Err("原宿主与原 Attempt 的正式会话不一致，未用后来身份补签".to_owned());
+        }
+        if attempt.ended_at.is_some() {
+            return Err("原 Attempt 已有正式终态，本次未改动；本地收尾由原执行处理".to_owned());
+        }
+        let Some(running) = self
+            .running_for(task_id, attempt_id)
+            .filter(|running| !running.retained && Arc::ptr_eq(&running.host, host))
+        else {
+            return Err("原宿主已不在原 Attempt 的登记里，本地收尾未确认".to_owned());
+        };
+        let stop = self
+            .stop_active_host(task_id, &attempt, &running, || {})
+            .await;
+        // 以停止写后的实际持久状态为准；停止前的快照和 shutdown 返回都不能单独代签。
+        let shutdown = stop.host_shutdown;
+        let persisted_terminal = self
+            .original_attempt(task_id, attempt_id)
+            .is_some_and(|attempt| attempt.ended_at.is_some());
+        let host_confirmed =
+            shutdown.is_some_and(|shutdown| shutdown.idle && shutdown.writer_closed);
+        if stop.stop_write_error.is_none() && persisted_terminal && host_confirmed {
+            self.finish_red_line_host(
+                &stop.task_id,
+                stop.attempt_id,
+                &stop.conversation,
+                &stop.host,
+                stop.host_shutdown,
+            );
+            let mut unconfirmed = Vec::new();
+            if shutdown.is_some_and(|shutdown| shutdown.compaction != CompactionShutdown::Idle) {
+                unconfirmed.push("原宿主的手动压缩还没确认");
+            }
+            if stop
+                .outcomes
+                .iter()
+                .any(|(_, outcome)| *outcome != tools::JobStopOutcome::Terminated)
+            {
+                unconfirmed.push("原后台作业没有确认全部结束");
+            }
+            if stop.observed_jobs.iter().any(|(job_id, _)| {
+                !stop
+                    .outcomes
+                    .iter()
+                    .any(|(stopped_id, _)| stopped_id == job_id)
+            }) {
+                unconfirmed.push("原后台作业没有取到收束结果");
+            }
+            return if unconfirmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(unconfirmed.join("；")))
+            };
+        }
+        // 停止写不成或原宿主还没确认：不移出登记、不放席位，正在处理的红线仍能拿到原宿主。
+        self.notify_changed(task_id);
+        Err(match stop.stop_write_error {
+            Some(error) => error,
+            None if !persisted_terminal => "停止事实写后仍读不到正式终态".to_owned(),
+            None => "原宿主没有确认空闲并关闭会话写者".to_owned(),
+        })
     }
 
     /// 重开同一会话前，如果这个会话的宿主是保留状态（报告后后台还在跑），
@@ -3541,6 +5300,8 @@ impl TaskRuntime {
                 "原会话 id 不合法：{conversation}"
             )));
         };
+        // 红线准入预验：必须在停保留宿主、占席位等副作用之前；暂停或读不出来都不接新工作。
+        self.resume_admission(&task.id)?;
         // 同一会话的 5 条重开路径都在这里汇合：先停掉保留宿主里的后台命令、
         // 关宿主，再走现有的锁通知，避免报「会话写锁没让出来」。
         self.stop_retained_for_reopen(&task.id, conversation.as_str())
@@ -3570,21 +5331,8 @@ impl TaskRuntime {
         let after_not_opened = task
             .latest_attempt()
             .is_some_and(|latest| latest.end == Some(AttemptEnd::NotOpened));
-        let begun = if after_not_opened {
-            self.store.begin_followup_with_handoffs_after_not_opened(
-                &task.id,
-                trigger.clone(),
-                handoffs,
-                Self::now(),
-            )
-        } else {
-            self.store.begin_followup_with_handoffs(
-                &task.id,
-                trigger.clone(),
-                handoffs,
-                Self::now(),
-            )
-        };
+        let begun =
+            self.begin_followup_admitted(&task.id, trigger.clone(), handoffs, after_not_opened);
         let attempt_id = match begun {
             Ok(Some(attempt_id)) => {
                 self.record_attempt_trace(task, attempt_id, &trigger);
@@ -3593,6 +5341,12 @@ impl TaskRuntime {
             Ok(None) => {
                 self.release_seat(&key);
                 return Err(ResumeBlock::AlreadyStarted);
+            }
+            Err(TaskError::RedLineAdmissionClosed { root }) => {
+                self.release_seat(&key);
+                return Err(ResumeBlock::AdmissionClosed(
+                    self.red_line_admission_reason(&TaskId::from(root)),
+                ));
             }
             Err(error) => {
                 self.release_seat(&key);
@@ -3729,7 +5483,11 @@ impl TaskRuntime {
         );
         self.monitor(task.id.clone(), attempt_id, conversation, events);
         self.notify_changed(&task.id);
-        Ok(OpenedResume { host, attempt_id })
+        Ok(OpenedResume {
+            host,
+            attempt_id,
+            waiting_usage: None,
+        })
     }
 
     /// 抄送 Kind：Inject 进发起任务的 Kind 会话，不唤醒；不在当前根会话时 Later。
@@ -3823,8 +5581,9 @@ impl TaskRuntime {
 
     /// 执行一次 launch：重查、查任务包、开 ThinAgent、写回会话 id、发 assignment。
     ///
-    /// 返回 true 表示开了会话并把 assignment 送进去了（席位留到轮次结束）；
-    /// 其余情况返回 false，由调用方释放起跑预约。
+    /// 返回 true 表示开了会话并把 assignment 送进去了（席位留到轮次结束）；普通启动
+    /// 失败写失败报告并结算原 Launch，同步准入拒绝只释放本次新开的宿主/会话写者，
+    /// 原 Launch 留着等下一次，两者都返回 false。其余 false 由调用方释放起跑预约。
     async fn launch(self: &Arc<Self>, claim: EffectClaim) -> bool {
         let EffectPayload::Launch { task_id } = &claim.payload else {
             self.finish_or_fail(&claim, Err("launch 载荷不是 launch".to_owned()));
@@ -3844,6 +5603,19 @@ impl TaskRuntime {
                 return false;
             }
         };
+        // 选择与真正执行之间再同步查一次红线准入；暂停或读失败都不能开 Attempt。
+        match self.admission_root(task_id) {
+            Ok(_) => {}
+            Err(TaskError::RedLineAdmissionClosed { .. }) => return false,
+            Err(TaskError::TaskNotFound(missing)) if missing == task_id.as_str() => {
+                self.finish_or_fail(&claim, Ok(()));
+                return false;
+            }
+            Err(error) => {
+                self.finish_or_fail(&claim, Err(error.to_string()));
+                return false;
+            }
+        }
         // T052：总任务不跑；图没确认、或上游还没全有 ready 结果的子任务不跑。
         // 重启扫描、开闸、崩溃重放都走这个入口，所以只挡这一处。
         if task.is_graph_root() {
@@ -3881,11 +5653,9 @@ impl TaskRuntime {
             }
         }
         // T053：门的重检是新 Attempt，允许同任务之前开过会话；别的任务重跑效果只把行收掉。
-        if !task.is_gate()
-            && task
-                .latest_attempt()
-                .is_some_and(|attempt| attempt.conversation.is_some())
-        {
+        // 只认真正开过会话的 Attempt：同步准入拒绝留下的同一 Attempt 可能已 attach
+        // 会话 id，但确认没有派送（NotOpened），不能让它把原 Launch 当成「已有会话」收掉。
+        if !task.is_gate() && task.latest_conversation_attempt().is_some() {
             self.finish_or_fail(&claim, Ok(()));
             return false;
         }
@@ -3986,18 +5756,16 @@ impl TaskRuntime {
             let trigger = AttemptTrigger::GateRecheck {
                 candidate: candidate.clone(),
             };
-            let attempt_id = match self.store.begin_attempt_with(
-                &task.id,
-                Self::now(),
-                trigger.clone(),
-                handoffs,
-            ) {
-                Ok(attempt_id) => attempt_id,
-                Err(error) => {
-                    self.finish_or_fail(&claim, Err(error.to_string()));
-                    return false;
-                }
-            };
+            let attempt_id =
+                match self.begin_attempt_admitted(&task.id, Self::now(), trigger.clone(), handoffs)
+                {
+                    Ok(attempt_id) => attempt_id,
+                    Err(TaskError::RedLineAdmissionClosed { .. }) => return false,
+                    Err(error) => {
+                        self.finish_or_fail(&claim, Err(error.to_string()));
+                        return false;
+                    }
+                };
             self.record_attempt_trace(&task, attempt_id, &trigger);
             self.record_attempt_rules(&task.id, attempt_id);
             // 检查/门任务不派角色（只读检查不许指派）；这里明确记空，和任务记录一致。
@@ -4007,14 +5775,7 @@ impl TaskRuntime {
                 .join("gate-checks")
                 .join(format!("{}-{}", task.id, attempt_id.0));
             let registry = Arc::new(TaskRegistry::detached(root));
-            let running = Arc::new(RunningGate {
-                attempt_id,
-                registry: Arc::clone(&registry),
-                job_id: Mutex::new(None),
-                current_index: Mutex::new(None),
-                stop_reason: Mutex::new(None),
-                cancelled: AtomicBool::new(false),
-            });
+            let running = Arc::new(RunningGate::new(attempt_id, Arc::clone(&registry)));
             self.gate_jobs
                 .lock()
                 .expect("程序门表锁被毒化")
@@ -4039,7 +5800,9 @@ impl TaskRuntime {
             let prepared = match self.prepare(&task, None, PrepareMode::NeedsModel) {
                 Ok(prepared) => prepared,
                 Err(missing) => {
-                    self.record_missing(&task, missing);
+                    if !self.record_missing(&task, missing) {
+                        return false;
+                    }
                     self.finish_or_fail(&claim, Ok(()));
                     return false;
                 }
@@ -4059,18 +5822,16 @@ impl TaskRuntime {
             let trigger = AttemptTrigger::GateRecheck {
                 candidate: candidate.clone(),
             };
-            let attempt_id = match self.store.begin_attempt_with(
-                &task.id,
-                Self::now(),
-                trigger.clone(),
-                handoffs,
-            ) {
-                Ok(attempt_id) => attempt_id,
-                Err(error) => {
-                    self.finish_or_fail(&claim, Err(error.to_string()));
-                    return false;
-                }
-            };
+            let attempt_id =
+                match self.begin_attempt_admitted(&task.id, Self::now(), trigger.clone(), handoffs)
+                {
+                    Ok(attempt_id) => attempt_id,
+                    Err(TaskError::RedLineAdmissionClosed { .. }) => return false,
+                    Err(error) => {
+                        self.finish_or_fail(&claim, Err(error.to_string()));
+                        return false;
+                    }
+                };
             self.record_attempt_trace(&task, attempt_id, &trigger);
             self.record_attempt_rules(&task.id, attempt_id);
             // 检查/门任务不派角色（只读检查不许指派）；这里明确记空，和任务记录一致。
@@ -4080,14 +5841,7 @@ impl TaskRuntime {
                 .join("gate-checks")
                 .join(format!("{}-{}", task.id, attempt_id.0));
             let registry = Arc::new(TaskRegistry::detached(root));
-            let running = Arc::new(RunningGate {
-                attempt_id,
-                registry: Arc::clone(&registry),
-                job_id: Mutex::new(None),
-                current_index: Mutex::new(None),
-                stop_reason: Mutex::new(None),
-                cancelled: AtomicBool::new(false),
-            });
+            let running = Arc::new(RunningGate::new(attempt_id, Arc::clone(&registry)));
             // 检查命令阶段登记进 gate_jobs：运行中点立即停能结束进程组（D183/D186）。
             self.gate_jobs
                 .lock()
@@ -4107,7 +5861,9 @@ impl TaskRuntime {
         let prepared = match self.prepare(&task, None, PrepareMode::NeedsModel) {
             Ok(prepared) => prepared,
             Err(missing) => {
-                self.record_missing(&task, missing);
+                if !self.record_missing(&task, missing) {
+                    return false;
+                }
                 self.finish_or_fail(&claim, Ok(()));
                 return false;
             }
@@ -4127,12 +5883,16 @@ impl TaskRuntime {
                     }
                 },
                 Err(crate::worktree::WorktreeIssue::NotRepository) => {
-                    self.record_missing(&task, vec![missing_item(WORKTREE_NOT_A_REPO)]);
+                    if !self.record_missing(&task, vec![missing_item(WORKTREE_NOT_A_REPO)]) {
+                        return false;
+                    }
                     self.finish_or_fail(&claim, Ok(()));
                     return false;
                 }
                 Err(crate::worktree::WorktreeIssue::Failed(message)) => {
-                    self.record_missing(&task, vec![missing_item(message)]);
+                    if !self.record_missing(&task, vec![missing_item(message)]) {
+                        return false;
+                    }
                     self.finish_or_fail(&claim, Ok(()));
                     return false;
                 }
@@ -4156,11 +5916,9 @@ impl TaskRuntime {
             None => AttemptTrigger::Launch,
         };
         let attempt_id =
-            match self
-                .store
-                .begin_attempt_with(&task.id, Self::now(), trigger.clone(), handoffs)
-            {
+            match self.begin_attempt_admitted(&task.id, Self::now(), trigger.clone(), handoffs) {
                 Ok(attempt_id) => attempt_id,
+                Err(TaskError::RedLineAdmissionClosed { .. }) => return false,
                 Err(error) => {
                     self.finish_or_fail(&claim, Err(error.to_string()));
                     return false;
@@ -4181,24 +5939,33 @@ impl TaskRuntime {
             );
         }
         let assignment = self.assignment_text(&task, false);
-        let opened = self
+        let outcome = self
             .open_attempt(&task, attempt_id, prepared, assignment)
             .await;
-        self.finish_or_fail(&claim, Ok(()));
-        opened
+        match outcome {
+            // 同步准入拒绝：输入没有提交，原 Launch 的 key/due/seq/generation/payload
+            // 一律原样留在效果表里，等暂停解除后同一行再试；这里不结算、不写失败。
+            OpenAttemptOutcome::AdmissionRejected => false,
+            // 已派发和普通启动失败都按原路径结算 Launch；普通失败报告由 open_attempt 写。
+            OpenAttemptOutcome::Dispatched | OpenAttemptOutcome::StartupFailed => {
+                self.finish_or_fail(&claim, Ok(()));
+                matches!(outcome, OpenAttemptOutcome::Dispatched)
+            }
+        }
     }
 
     /// 开一个已经开好的 Attempt 的 ThinAgent：重查还是最新、接上会话、登记在跑表、送任务书。
     ///
-    /// 起跑（launch）与「里程碑可执行检查跑完」共用这一段；失败时照统一口径写失败报告并收尾，
-    /// 返回 false 表示没开成（调用方释放席位）。
+    /// 起跑（launch）与「里程碑可执行检查跑完」共用这一段；普通失败时照统一口径写失败报告
+    /// 并收尾。同步发送准入拒绝时输入没有提交，只收本次新开的宿主/会话写者，并把同一个
+    /// 未派送 Attempt 按 NotOpened 收尾，交调用方保住原 Launch/席位。
     async fn open_attempt(
         self: &Arc<Self>,
         task: &Task,
         attempt_id: AttemptId,
         prepared: PreparedAttempt,
         assignment: String,
-    ) -> bool {
+    ) -> OpenAttemptOutcome {
         let host = match self.open_thin(task, attempt_id, prepared, None).await {
             Ok(host) => Arc::new(host),
             Err(error) => {
@@ -4226,7 +5993,7 @@ impl TaskRuntime {
                         AttemptEnd::NotOpened,
                     ),
                 );
-                return false;
+                return OpenAttemptOutcome::StartupFailed;
             }
         };
         // 每次 await 之后重查：没在关机、任务还在、这次仍是最新的 Attempt。
@@ -4245,7 +6012,7 @@ impl TaskRuntime {
                 self.store
                     .end_attempt(&task.id, attempt_id, Self::now(), AttemptEnd::NotOpened),
             );
-            return false;
+            return OpenAttemptOutcome::StartupFailed;
         }
         let conversation = host.agent().id().clone();
         if let Err(error) = self.store.attach_session(
@@ -4260,7 +6027,7 @@ impl TaskRuntime {
                     .end_attempt(&task.id, attempt_id, Self::now(), AttemptEnd::NotOpened),
             );
             eprintln!("任务 {} 的会话没接上：{error}", task.id);
-            return false;
+            return OpenAttemptOutcome::StartupFailed;
         }
         // 先订阅、登记、再发：turn 结束的事实和「会话还开着」都在第一条消息之前就位，
         // 免得报得比登记快的终态报告留下一个永远不释放的会话。
@@ -4277,13 +6044,26 @@ impl TaskRuntime {
         self.monitor(task.id.clone(), attempt_id, conversation.clone(), events);
         self.notify_changed(&task.id);
         let sent = host
-            .send_message(
+            .send_message_guarded(
                 &format!("assignment:{}", task.id),
                 UserMessage::text(assignment).as_program("follow-up"),
                 DeliveryMode::FollowUp,
+                || self.task_send_permit(&task.id, attempt_id, &host),
             )
             .await;
         if let Err(error) = sent {
+            // 真同步准入拒绝：真实同步 append 之前就闭锁，输入没有提交，也不触发模型请求。
+            // 不能走普通派发失败：那会写失败报告、把原 Attempt 记 Reported 并结算 Launch。
+            if matches!(
+                &error,
+                ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+            ) {
+                self.forget_running_if_same(conversation.as_str(), &host);
+                host.shutdown().await;
+                self.end_admission_rejected_attempt(&task.id, attempt_id);
+                self.notify_changed(&task.id);
+                return OpenAttemptOutcome::AdmissionRejected;
+            }
             self.forget_running(conversation.as_str());
             best_effort(
                 "派发失败的失败报告没写进去",
@@ -4305,23 +6085,94 @@ impl TaskRuntime {
                 self.store
                     .end_attempt(&task.id, attempt_id, Self::now(), AttemptEnd::Reported),
             );
-            return false;
+            return OpenAttemptOutcome::StartupFailed;
         }
-        true
+        OpenAttemptOutcome::Dispatched
+    }
+
+    /// 只移除本次 `open_attempt` 自己登记的那个宿主：同一会话如果已被后来宿主接管，
+    /// 后续宿主留在表里，不能被这次拒绝顺手清掉。返回是否真的移除了本次 Arc。
+    fn forget_running_if_same(&self, conversation: &str, host: &Arc<ServiceHost>) -> bool {
+        let removed = {
+            let mut running = self.running.lock().expect("thinagent 表锁被毒化");
+            let same = running
+                .get(conversation)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.host, host));
+            if same {
+                running.remove(conversation);
+            }
+            same
+        };
+        if removed {
+            self.session_relinquished.notify_waiters();
+            crate::notify_test_waiters();
+        }
+        removed
+    }
+
+    /// 同步准入拒绝只表达「已建、已确认没有派送」的同一个 Attempt。
+    ///
+    /// 别的路径已经正式写过 stop/report（`ended_at` 已填）就保持原样；最新 Attempt
+    /// 已不是它也不动。`Store::end_attempt` 本身是幂等只写第一次，不会覆盖终态。
+    fn end_admission_rejected_attempt(&self, task_id: &TaskId, attempt_id: AttemptId) {
+        let still_current = self.store.task(task_id).ok().flatten().is_some_and(|task| {
+            task.latest_attempt()
+                .is_some_and(|attempt| attempt.id == attempt_id && attempt.ended_at.is_none())
+        });
+        if still_current {
+            best_effort(
+                "准入拒绝的 Attempt 没收尾",
+                self.store
+                    .end_attempt(task_id, attempt_id, Self::now(), AttemptEnd::NotOpened),
+            );
+        }
+    }
+
+    /// 同步准入拒绝的收尾：只清本次新开、还没派送的 Attempt、宿主和预约。
+    ///
+    /// 同宿主 Arc 才移出在跑表；最新 Attempt 已换成别的 owner 时不覆盖、也不释放
+    /// 它那次的预约。已经正式写下的终态由 `end_attempt` 的第一次写保护。
+    async fn discard_send_rejected_attempt(
+        &self,
+        task_id: &TaskId,
+        host: &Arc<ServiceHost>,
+        attempt_id: AttemptId,
+    ) {
+        host.shutdown().await;
+        let conversation = host.agent().id().as_str().to_owned();
+        self.forget_running_if_same(&conversation, host);
+        self.end_admission_rejected_attempt(task_id, attempt_id);
+        let owns_latest_attempt = self.store.task(task_id).ok().flatten().is_some_and(|task| {
+            task.latest_attempt()
+                .is_some_and(|attempt| attempt.id == attempt_id)
+        });
+        if owns_latest_attempt {
+            self.release_seat(task_id.as_str());
+        }
+        self.notify_changed(task_id);
     }
 
     /// 任务包缺项先记事实、再按程序事实写一张 blocked 报告并排 relay；不开任务会话。
-    fn record_missing(&self, task: &Task, missing: Vec<MissingItem>) {
-        let attempt = match self.store.begin_attempt(&task.id, Self::now()) {
+    ///
+    /// 返回 false 表示红线准入已关闭：缺项不落库、原效果保留，由调用方释放预约。
+    fn record_missing(&self, task: &Task, missing: Vec<MissingItem>) -> bool {
+        let attempt = match self.begin_attempt_admitted(
+            &task.id,
+            Self::now(),
+            AttemptTrigger::Launch,
+            Vec::new(),
+        ) {
             Ok(attempt) => attempt,
+            Err(TaskError::RedLineAdmissionClosed { .. }) => return false,
             Err(error) => {
                 eprintln!("任务 {} 记缺项 Attempt 失败：{error}", task.id);
-                return;
+                return true;
             }
         };
         self.record_attempt_trace(&task, attempt, &tasks::AttemptTrigger::Launch);
         self.record_attempt_rules(&task.id, attempt);
         self.record_missing_on(task, missing, attempt);
+        true
     }
 
     /// 已经有一个开着的 Attempt 时记缺项：在它上面写 blocked 报告再收尾。
@@ -4390,19 +6241,10 @@ impl TaskRuntime {
         results
     }
 
-    /// T052：接续 Attempt 打开以后，把「上游结果（最新）」随恢复说明送进会话。
-    ///
-    /// 下游以后的 Attempt 不重发 assignment，靠这条消息重新交接；同一个 Attempt 只送一次
-    /// （request id 带 Attempt 编号，重复触发会被会话判重）。
-    async fn send_upstream_note(
-        &self,
-        host: &ServiceHost,
-        task: &Task,
-        attempt_id: AttemptId,
-    ) -> Result<(), String> {
+    fn upstream_note_text(&self, task: &Task) -> Option<String> {
         let results = self.upstream_results_for(task);
         if results.is_empty() {
-            return Ok(());
+            return None;
         }
         let mut lines = vec!["上游结果（最新）：".to_owned()];
         for item in results {
@@ -4413,14 +6255,7 @@ impl TaskRuntime {
                 item["summary"].as_str().unwrap_or_default()
             ));
         }
-        host.send_message(
-            &format!("upstream:{}:{}", task.id, attempt_id.0),
-            UserMessage::text(lines.join("\n")).as_program("steer"),
-            DeliveryMode::Steer,
-        )
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        Some(lines.join("\n"))
     }
 
     /// T056.2：接续说明（RESUME_NOTE）连同当前账本；空账本只发说明。
@@ -5198,6 +7033,16 @@ impl TaskRuntime {
             })
     }
 
+    /// 按任务库重读原 Attempt 的正式记录；核验会话绑定可能在扫描快照之后才写入，
+    /// 不能用进入扫描前的 Task 快照认宿主，也不能把后来 Attempt 的会话算给原工作。
+    fn original_attempt(&self, task_id: &TaskId, attempt_id: AttemptId) -> Option<Attempt> {
+        self.store
+            .task(task_id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.attempt(attempt_id).cloned())
+    }
+
     /// 宿主移出在跑表；叫醒等会话锁的续接。
     fn forget_running(&self, conversation: &str) {
         self.running
@@ -5236,6 +7081,154 @@ impl TaskRuntime {
                 .background_turn()
                 .map(|turn| (entry.host.agent().id().as_str().to_owned(), turn))
         })
+    }
+
+    /// 停下某个 Attempt 的保留后台命令，交回原作业键与 owner 收束结果。
+    ///
+    /// 先持住原宿主 Arc 和实际会话/轮次，并记录停前看到的同轮作业 ID；再等原
+    /// `kill_turn` 的键控结果。普通停止入口和红线共用这条执行路径。
+    ///
+    /// `on_owner_held` 只在原 Attempt 的保留宿主、原轮次和至少一个同轮作业都已实际
+    /// 观察到时、调用原 `kill_turn` 之前调用一次；没取到原宿主或没观察到同轮作业
+    /// （包括早退的 None）都不调用。
+    async fn kill_retained_background(
+        &self,
+        task_id: &TaskId,
+        attempt_id: AttemptId,
+        reason: &str,
+        on_owner_held: impl FnOnce(),
+    ) -> Option<RetainedBackgroundStop> {
+        let running = self.running_for(task_id, attempt_id)?;
+        if !running.retained {
+            return None;
+        }
+        let turn = running.host.agent().background_turn()?;
+        let conversation = running.host.agent().id().as_str().to_owned();
+        let observed_jobs: Vec<String> = running
+            .host
+            .agent()
+            .running_jobs()
+            .into_iter()
+            .filter(|job| job.turn == turn)
+            .map(|job| job.id)
+            .collect();
+        if !observed_jobs.is_empty() {
+            on_owner_held();
+        }
+        let outcomes = running.host.agent().kill_turn(turn, reason).await;
+        Some(RetainedBackgroundStop {
+            task_id: task_id.clone(),
+            attempt_id,
+            conversation,
+            turn,
+            observed_jobs,
+            outcomes,
+            host: Arc::clone(&running.host),
+            host_shutdown: None,
+        })
+    }
+
+    /// 红线对原宿主的本地收尾：等原驱动空闲、显式关原会话写者、读原手动压缩状态。
+    /// 原 Arc 不动已受理输入；超时只返回 None，由汇总保持未确认。
+    async fn settle_host_bounded(host: &ServiceHost) -> Option<HostShutdown> {
+        tokio::time::timeout(
+            ACTIVE_HOST_SETTLE_TIMEOUT,
+            host.finish_after_cancel_requested(),
+        )
+        .await
+        .ok()
+    }
+
+    /// 红线对已登记的 active（非 retained）宿主：先按原 Attempt 写 stop，再取消、
+    /// 停原后台作业并做有界本地收尾。返回原 Arc 和观察，不重查后来的 Attempt。
+    ///
+    /// `on_owner_held` 只在原宿主 Arc 与原 Attempt 的正式会话绑定匹配、即将写停止
+    /// 事实之前调用一次；普通停止传空操作。
+    async fn stop_active_host(
+        &self,
+        task_id: &TaskId,
+        attempt: &Attempt,
+        running: &RunningThin,
+        on_owner_held: impl FnOnce(),
+    ) -> ActiveHostStop {
+        let conversation = running.host.agent().id().as_str().to_owned();
+        if attempt
+            .conversation
+            .as_ref()
+            .is_some_and(|bound| bound.as_str() == conversation)
+        {
+            on_owner_held();
+        }
+        let stop_write_error = match self.store.stop_attempt(task_id, attempt.id, Self::now()) {
+            Ok(_) => None,
+            Err(error) => Some(format!("原 Attempt 停止事实没写进任务库：{error}")),
+        };
+        let active_turn = running.host.agent().current_step().map(|(turn, _)| turn);
+        let observed_jobs = running
+            .host
+            .agent()
+            .running_jobs()
+            .into_iter()
+            .map(|job| (job.id, job.turn))
+            .collect();
+        let agent = running.host.agent();
+        agent.cancel_with(session::AbortCause::User);
+        let outcomes = agent.stop_background_jobs(STOPPED_JOB_REASON).await;
+        self.cancel_background_limit(attempt.id);
+        let host_shutdown = Self::settle_host_bounded(&running.host).await;
+        ActiveHostStop {
+            task_id: task_id.clone(),
+            attempt_id: attempt.id,
+            conversation,
+            active_turn,
+            observed_jobs,
+            outcomes,
+            stop_write_error,
+            host: Arc::clone(&running.host),
+            host_shutdown,
+            orphans_remain: false,
+        }
+    }
+
+    /// 保留后台停止的共用收尾：移出在跑表、发 task-changed、放席位。
+    fn finish_retained_background(&self, stop: &RetainedBackgroundStop) {
+        self.forget_running(&stop.conversation);
+        self.notify_changed(&stop.task_id);
+        self.release_seat(stop.task_id.as_str());
+    }
+
+    /// 红线宿主收尾的共用本地清理：只有原 Arc 仍登记、原宿主已确认空闲并放会话写者时
+    /// 才移出；席位只在原 Attempt 仍是最新时释放。手动压缩是否确认只进暂停结果的
+    /// 分类，不参与这里的可移除条件；普通保留后台立即停仍走 `finish_retained_background`。
+    fn finish_red_line_host(
+        &self,
+        task_id: &TaskId,
+        attempt_id: AttemptId,
+        conversation: &str,
+        host: &Arc<ServiceHost>,
+        shutdown: Option<HostShutdown>,
+    ) {
+        let Some(shutdown) = shutdown else {
+            return;
+        };
+        if !shutdown.idle || !shutdown.writer_closed {
+            return;
+        }
+        if !self.forget_running_if_same(conversation, host) {
+            return;
+        }
+        // 席位是任务级的：只有原 Attempt 仍是最新才释放，避免替后来宿主或 Attempt 签名。
+        let latest_is_original = self
+            .store
+            .task(task_id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_attempt().map(|attempt| attempt.id))
+            == Some(attempt_id);
+        if latest_is_original {
+            self.release_seat(task_id.as_str());
+        }
+        self.notify_changed(task_id);
     }
 
     /// 保留的后台命令还在跑（TaskReadHeader.backgroundRunning）。
@@ -6312,6 +8305,12 @@ impl TaskRuntime {
                     scope.display()
                 )));
             }
+            Err(ResumeBlock::AdmissionClosed(reason)) => {
+                return Err(ToolFailure::plain(format!(
+                    "写入范围已改成 {}（要求第 {version} 版），但{reason}",
+                    scope.display()
+                )));
+            }
             Err(ResumeBlock::PackageMissing) => {
                 return Err(ToolFailure::plain(
                     "写入范围已更新，但任务包缺东西，接不上；看任务里的缺项",
@@ -6341,12 +8340,28 @@ impl TaskRuntime {
         let request_id = format!("task-update:{id}:{}", opened.attempt_id);
         let sent = opened
             .host
-            .send_message(
+            .send_message_guarded(
                 &request_id,
                 UserMessage::text(note).as_program("steer"),
                 DeliveryMode::Steer,
+                || self.task_send_permit(&id, opened.attempt_id, &opened.host),
             )
             .await;
+        if let Err(error) = &sent
+            && matches!(
+                error,
+                ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+            )
+        {
+            // 真同步准入拒绝：新范围已经写下，说明没有提交；只收本次新 Attempt。
+            self.discard_send_rejected_attempt(&id, &opened.host, opened.attempt_id)
+                .await;
+            return Err(ToolFailure::plain(format!(
+                "写入范围已改成 {}（要求第 {version} 版），但新 Attempt 的说明没送进去：{}",
+                scope.display(),
+                self.send_admission_reason(&id, error)
+            )));
+        }
         if let Err(error) = sent {
             // 说明没送出去：别留一个没人做的空 Attempt。
             opened.host.shutdown().await;
@@ -6446,15 +8461,17 @@ Kind 的补充（不算用户要求）：{note_text}"
         let request_id = format!("task-requirement:{id}:{}:{version}", attempt.id.0);
         if let Err(error) = running
             .host
-            .send_message(
+            .send_message_guarded(
                 &request_id,
                 UserMessage::text(note).as_program("steer"),
                 DeliveryMode::Steer,
+                || self.task_send_permit(&id, attempt.id, &running.host),
             )
             .await
         {
             return Err(format!(
-                "要求已改成第 {version} 版，但没送进这一轮：{error}"
+                "要求已改成第 {version} 版，但没送进这一轮：{}",
+                self.send_admission_reason(&id, &error)
             ));
         }
         self.notify_changed(&id);
@@ -6519,6 +8536,9 @@ Kind 的补充（不算用户要求）：{note_text}"
                     "要求已改成第 {version} 版；任务已经接着开了新的 Attempt"
                 ));
             }
+            Err(ResumeBlock::AdmissionClosed(reason)) => {
+                return Err(format!("要求已改成第 {version} 版，但{reason}"));
+            }
             Err(ResumeBlock::PackageMissing) => {
                 return Err("要求已改，但任务包缺东西，接不上；看任务里的缺项".to_owned());
             }
@@ -6530,15 +8550,30 @@ Kind 的补充（不算用户要求）：{note_text}"
         };
         let note = self.requirement_change_note(&updated, &requirement, version);
         let request_id = format!("task-requirement:{id}:{}", opened.attempt_id);
-        if let Err(error) = opened
+        let sent = opened
             .host
-            .send_message(
+            .send_message_guarded(
                 &request_id,
                 UserMessage::text(note).as_program("steer"),
                 DeliveryMode::Steer,
+                || self.task_send_permit(&id, opened.attempt_id, &opened.host),
             )
-            .await
+            .await;
+        if let Err(error) = &sent
+            && matches!(
+                error,
+                ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+            )
         {
+            // 真同步准入拒绝：新要求版本已经写下，说明没有提交；只收本次新 Attempt。
+            self.discard_send_rejected_attempt(&id, &opened.host, opened.attempt_id)
+                .await;
+            return Err(format!(
+                "要求已改成第 {version} 版，但新 Attempt 的说明没送进去：{}",
+                self.send_admission_reason(&id, error)
+            ));
+        }
+        if let Err(error) = sent {
             opened.host.shutdown().await;
             self.forget_running(opened.host.agent().id().as_str());
             best_effort(
@@ -6768,10 +8803,11 @@ Kind 的补充（不算用户要求）：{note_text}"
             if let Some(running) = self.running_for(&task.id, attempt.id) {
                 match running
                     .host
-                    .send_message(
+                    .send_message_guarded(
                         &request_id,
                         UserMessage::text(STATUS_REQUEST).as_program("steer"),
                         DeliveryMode::Steer,
+                        || self.task_send_permit(&task.id, attempt.id, &running.host),
                     )
                     .await
                 {
@@ -6779,7 +8815,10 @@ Kind 的补充（不算用户要求）：{note_text}"
                         lines.push("已经向这个 Attempt 要过一次报告".to_owned());
                     }
                     Ok(_) => lines.push("已向 ThinAgent 要了一次报告".to_owned()),
-                    Err(error) => lines.push(format!("要状态没送进去：{error}")),
+                    Err(error) => lines.push(format!(
+                        "要状态没送进去：{}",
+                        self.send_admission_reason(&task.id, &error)
+                    )),
                 }
             } else {
                 lines.push("任务会话没在跑，没要到报告".to_owned());
@@ -6949,17 +8988,11 @@ Kind 的补充（不算用户要求）：{note_text}"
         }
         if attempt.ended_at.is_some() {
             // 报告后保留的后台命令，立即停/Kind task_stop 都能停。
-            if let Some((conversation, turn)) = self.retained_background(&id)
-                && let Some(running) = self.running_for(&id, attempt.id)
+            if let Some(stop) = self
+                .kill_retained_background(&id, attempt.id, "用户停下保留的后台命令", || {})
+                .await
             {
-                running
-                    .host
-                    .agent()
-                    .kill_turn(turn, "用户停下保留的后台命令")
-                    .await;
-                self.forget_running(&conversation);
-                self.notify_changed(&id);
-                self.release_seat(task_id);
+                self.finish_retained_background(&stop);
                 return Ok(TaskStopResponse {
                     stopped: true,
                     stage: stage_key(stage).to_owned(),

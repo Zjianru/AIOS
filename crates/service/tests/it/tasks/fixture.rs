@@ -79,6 +79,11 @@ impl Router {
         *self.state.graph_kind.lock().unwrap() = Some(0);
     }
 
+    /// 关掉图动态脚本，后续 Kind 轮按静态队列回放（已建图后的独立查询用）。
+    pub(super) fn disable_graph_kind(&self) {
+        *self.state.graph_kind.lock().unwrap() = None;
+    }
+
     /// Kind 用带里程碑门的动态脚本（skill → 提议三子任务图 → 出确认卡 → 收尾）。
     pub(super) fn enable_gate_kind(&self) {
         *self.state.gate_kind.lock().unwrap() = Some(0);
@@ -591,6 +596,57 @@ pub(super) async fn mount(server: &MockServer, router: &Router) {
         .respond_with(router.clone())
         .mount(server)
         .await;
+}
+
+/// 用真实 Kind 会话走 bundled guide → aios_query(work) → 收尾，返回工具结果 JSON。
+/// 调用前测试要保证原 Kind 轮已经空闲；否则这次发送会排在既有轮后面，按轮数等到的
+/// 可能不是这一次查询。
+pub(super) async fn kind_work_snapshot(host: &RootHost, data: &Path, router: &Router) -> Value {
+    let before_kind = crate::common::wait_turns(host, data, 2).await;
+    let turns_before = before_kind
+        .iter()
+        .filter(|event| matches!(event.kind, session::EventKind::TurnEnd { .. }))
+        .count();
+    router.push_kind(crate::common::tool_use_sse(
+        10,
+        "call-work-skill",
+        "skill",
+        &serde_json::json!({"name": "aios-guide"}).to_string(),
+    ));
+    router.push_kind(crate::common::tool_use_sse(
+        11,
+        "call-work-query",
+        "aios_query",
+        &serde_json::json!({"topic": "work"}).to_string(),
+    ));
+    router.push_kind(crate::common::text_sse("看过了"));
+    host.dispatch(Call::Send(send(
+        host,
+        "kind-work-pause",
+        "看一下工作页的暂停",
+    )))
+    .await
+    .expect("发送 Kind 查询");
+    let kind_events = crate::common::wait_turns(host, data, turns_before + 1).await;
+    assert_eq!(
+        last_turn_end(&kind_events),
+        Some(session::TurnEndReason::Completed),
+        "这次 Kind 查询要正常收尾"
+    );
+    let call_name = kind_events.iter().find_map(|event| match &event.kind {
+        session::EventKind::ToolCall { call_id, name, .. } if call_id == "call-work-query" => {
+            Some(name.as_str())
+        }
+        _ => None,
+    });
+    assert_eq!(call_name, Some("aios_query"), "本轮必须真的调用 aios_query");
+    let (content, is_error) = tool_result(&kind_events, "call-work-query");
+    assert_ne!(
+        is_error,
+        Some(true),
+        "aios_query(work) 要真实成功：{content}"
+    );
+    serde_json::from_str(&content).expect("Kind 工作是 JSON")
 }
 
 pub(super) async fn open_host(server: &MockServer, data: &Path, cwd: &Path) -> RootHost {

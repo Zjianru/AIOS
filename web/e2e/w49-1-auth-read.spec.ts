@@ -12,8 +12,8 @@ const REASON = '暂时无法确认这项任务的授权';
 const EXA_KEY = 'w49-1-exa-test-key';
 const WEB_TOOLS = ['web_search_sources', 'web_search', 'web_fetch'];
 const WEB_SKILL = 'Inspect search sources, search the web for current information';
-/** 本票协议版本 72（crates/service/src/protocol.rs 的 PROTOCOL_VERSION；任务 WS 的 ready 帧带同一版本）。 */
-const READY_PROTOCOL_VERSION = 72;
+/** 本票协议版本 73（crates/service/src/protocol.rs 的 PROTOCOL_VERSION；任务 WS 的 ready 帧带同一版本）。 */
+const READY_PROTOCOL_VERSION = 73;
 
 type EventMessage = {
   id?: string;
@@ -589,7 +589,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
       '任务 WS 重连 ready',
       30_000,
     );
-    expect(readyProtocol, '重连后收到与协议 72 一致的 ready 帧').toBe(
+    expect(readyProtocol, '重连后收到与协议 73 一致的 ready 帧').toBe(
       READY_PROTOCOL_VERSION,
     );
     await expect(reloaded.locator('[data-kind="failure"]')).toHaveCount(1, { timeout: 30_000 });

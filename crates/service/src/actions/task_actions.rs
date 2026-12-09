@@ -864,13 +864,13 @@ impl ActionKind for TaskRedLinesAction {
     fn act<'a>(
         &'a self,
         details: &'a Value,
-        _host: &'a RootHost,
+        host: &'a RootHost,
     ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
         Box::pin(async move {
             let store = task_store(&self.data_dir)?;
             let task = task(&store, &task_id(details)?)?;
             let mut next = Self::apply(&task, details)?;
-            // 改线 = 重新武装：清掉到线暂停/提醒去重，让新线从当下算。
+            // 改线 = 重新武装：清掉提醒去重、让新线从当下算；事务里已有的暂停另行保留。
             next.paused = None;
             next.resumed_at = None;
             next.notified.clear();
@@ -882,8 +882,17 @@ impl ActionKind for TaskRedLinesAction {
                 crate::red_line::line_head_text(&line)
             };
             store
-                .update_red_line(&task.id, |line| *line = next.clone())
+                .update_red_line(&task.id, |line| {
+                    // 改线不解除尚在的暂停：以事务里读到的最新值为准，不让过时的 next 快照清掉它。
+                    let paused = line.paused.take();
+                    *line = next.clone();
+                    line.paused = paused;
+                })
                 .map_err(|error| format!("改线没写进任务库：{error}"))?;
+            if let Some(runtime) = host.task_runtime() {
+                // 保存成功后请求原运行时按新线重算；只叫醒效果泵，不在回执的调用栈上等重算。
+                runtime.request_red_line_recompute();
+            }
             Ok(ActionOutcome {
                 data: json!({ "task_id": task.id.as_str(), "line": summary }),
                 summary,

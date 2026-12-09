@@ -50,8 +50,11 @@ tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true
+# 只在测试里用暂停时钟压住宽限期，验证收束中的正式读回。
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

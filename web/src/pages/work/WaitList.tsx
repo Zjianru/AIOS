@@ -5,10 +5,12 @@ import { toast } from 'sonner';
 import { go } from '@/app/navigate';
 import type { TaskAcceptManyResponse } from '@/data/generated/TaskAcceptManyResponse';
 import type { WaitItem } from '@/data/generated/WaitItem';
+import type { WorkControlFact } from '@/data/generated/WorkControlFact';
 import { useKindStore, waitForKindChange, waitForKindLoad } from '@/pages/kind/kindStore';
 import { openAppointment } from '@/pages/calendar/CalendarPane';
 import { cn } from '@/lib/utils';
-import { WAIT_ACTION, WAIT_LABEL, stageLabel } from './workModel';
+import { WAIT_ACTION, WAIT_LABEL, formatAt, stageLabel } from './workModel';
+import type { ControlNoteView } from './workModel';
 import { plainText } from '@/lib/plain';
 import { RichBody } from '@/components/RichBody';
 import { useWorkStore } from './workStore';
@@ -91,6 +93,10 @@ export function WaitRow({ item, className }: { item: WaitItem; className?: strin
   const task = useWorkStore((state) =>
     state.work?.tasks.find((candidate) => candidate.id === item.taskId),
   );
+  // 到线暂停/控制结果按原根 id 挂在同一条等待行上；页面只读摘要，不重算红线。
+  const control = useWorkStore((state) =>
+    state.work?.controls?.find((candidate) => candidate.rootTaskId === item.taskId),
+  );
   const pick = item.pick;
   const selected = useWorkStore((state) => (pick ? Boolean(state.selection[pick.taskId]) : false));
   const accepting = useWorkStore((state) => state.accepting);
@@ -101,6 +107,9 @@ export function WaitRow({ item, className }: { item: WaitItem; className?: strin
       data-kind="wait-item"
       data-wait-kind={item.kind}
       data-task-id={item.taskId ?? undefined}
+      data-control-state={control?.state}
+      data-control-request={control?.requestId ?? undefined}
+      data-control-cause={control?.cause}
       className={cn(
         'rounded-info border border-line bg-pane/50 px-2.5 py-2 transition-colors hover:bg-raised',
         pick && selected && 'border-done/40 bg-done-soft/20',
@@ -227,6 +236,120 @@ function AcceptGroupHeader({ items }: { items: WaitItem[] }) {
           </button>
         </>
       ) : null}
+    </div>
+  );
+}
+
+/**
+ * 读/写反馈分开：最近一次正式 Work 读失败时，有缓存就标「上次已知」，不冒充当前；
+ * 接受写失败只报写回执，不伪装成快照失联。
+ */
+export function WorkFeedback({ className }: { className?: string }) {
+  const work = useWorkStore((state) => state.work);
+  const error = useWorkStore((state) => state.error);
+  const acceptError = useWorkStore((state) => state.acceptError);
+  if (!error && !acceptError) return null;
+  return (
+    <div className={cn('space-y-1 text-1 leading-4', className)} data-kind="work-feedback">
+      {error ? (
+        <p
+          role="status"
+          data-kind="work-read-feedback"
+          className="rounded-info border border-wait/60 bg-wait-soft/30 px-2.5 py-1.5 text-ink-2"
+        >
+          {work
+            ? '最近一次读取没成功：' + error + '；下面是上次已知（' + formatAt(work.generatedAt) + '），不代表当前。'
+            : '读取失败：' + error}
+        </p>
+      ) : null}
+      {acceptError ? (
+        <p
+          role="status"
+          data-kind="work-write-feedback"
+          className="rounded-info border border-fail/50 bg-fail-soft/30 px-2.5 py-1.5 text-ink-2"
+        >
+          <span className="text-fail">接受没记上：</span>
+          {acceptError}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * 一条无等待控制摘要：有原任务身份就写身份，再写结论原因；工作/现在共用这一行。
+ */
+export function ControlNote({
+  control,
+  title,
+  className,
+}: {
+  control: WorkControlFact;
+  /** 原任务身份；进度卡上已经有标题时不重复传。 */
+  title?: string;
+  className?: string;
+}) {
+  return (
+    <p
+      data-kind="work-control-note"
+      data-task-id={control.rootTaskId}
+      data-control-state={control.state}
+      data-control-request={control.requestId ?? undefined}
+      data-control-cause={control.cause}
+      className={cn(
+        'rounded-info border border-line bg-pane/50 px-2.5 py-1.5 text-ink-2',
+        className,
+      )}
+    >
+      {title ? <span className="text-ink-3">{title}：</span> : null}
+      {control.reason}
+    </p>
+  );
+}
+
+/**
+ * 控制摘要里没有「等你」项的状态（收束中、请求写失败、旧记录）：只占状态行，
+ * 不造等待项、不加按钮。有「已暂停/控制结果待确认」等待项的根不在这里重复。
+ */
+export function ControlNotes({
+  notes,
+  className,
+}: {
+  notes: ControlNoteView[];
+  className?: string;
+}) {
+  if (notes.length === 0) return null;
+  return (
+    <div className={cn('space-y-1 text-1 leading-4 text-ink-3', className)} data-kind="work-control-notes">
+      {notes.map(({ control, title }) => (
+        <ControlNote
+          key={control.rootTaskId + ':' + (control.requestId ?? String(control.at))}
+          control={control}
+          title={title}
+        />
+      ))}
+    </div>
+  );
+}
+
+/**
+ * 工作/现在的状态行：读失败（含上次已知）、接受写失败、调用方一次选好的无等待控制摘要。
+ * 摘要不在这个组件里另选一份。
+ */
+export function WorkStatus({
+  notes,
+  className,
+}: {
+  notes: ControlNoteView[];
+  className?: string;
+}) {
+  const error = useWorkStore((state) => state.error);
+  const acceptError = useWorkStore((state) => state.acceptError);
+  if (!error && !acceptError && notes.length === 0) return null;
+  return (
+    <div className={cn('space-y-1.5', className)} data-kind="work-status">
+      <WorkFeedback />
+      <ControlNotes notes={notes} />
     </div>
   );
 }

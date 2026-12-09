@@ -378,6 +378,302 @@ async fn kind_task_stop_now_stops_the_running_attempt_like_the_page() {
     );
 }
 
+/// 正式改硬期限后，原在办 ThinAgent 宿主的同一请求收束：
+/// provider 只 hold 住正常在途响应，原 Attempt、宿主写者和暂停结果都按原身份核对。
+#[tokio::test]
+async fn deadline_change_settles_the_active_host_same_request() {
+    use crate::scripted_sse::{ScriptedSseServer, SseScript};
+
+    let data = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut server = ScriptedSseServer::start(vec![
+        SseScript {
+            frames: crate::common::tool_use_sse(
+                0,
+                "call-accept",
+                "task_accept",
+                &serde_json::json!({
+                    "title": "到线在办宿主",
+                    "quote": "做一下",
+                    "requirement": "做一个任务",
+                    "dod": "能停",
+                    "cwd": cwd.path().to_string_lossy(),
+                    "estimate_minutes": 30
+                })
+                .to_string(),
+            ),
+            hold: false,
+        },
+        SseScript {
+            frames: crate::common::text_sse("已派出"),
+            hold: false,
+        },
+        SseScript {
+            frames: crate::common::text_sse("我还在查"),
+            hold: true,
+        },
+        SseScript {
+            frames: crate::common::text_sse("收到"),
+            hold: false,
+        },
+    ]);
+    let mut options = crate::common::options(data.path());
+    options.model.base_url = server.base_url();
+    options.config = agent::AgentConfig {
+        instruction_roots: vec![data.path().join("agents-home")],
+        skill_roots: vec![data.path().join("skills-home")],
+        ..agent::AgentConfig::default()
+    };
+    options.actions = Arc::new(service::ActionRegistry::settings(
+        data.path().to_path_buf(),
+        Some(data.path().join("identity.txt")),
+    ));
+    let host = crate::common::open(options).await;
+    let runtime = host.task_runtime().expect("任务运行时");
+    // 先挡住 launch，确保 Kind 的第二次请求先消费脚本，第三笔才是 ThinAgent 的在途请求。
+    runtime.set_exec_paused_for_test(true);
+
+    host.dispatch(Call::Send(send(&host, "kind-active-host", "做一下")))
+        .await
+        .expect("发送");
+    wait_until("任务受理", || {
+        tasks_store(data.path())
+            .task_ids()
+            .map(|ids| ids.len() == 1)
+            .unwrap_or(false)
+    })
+    .await;
+    wait_until("Kind 收下派工回执", || {
+        server.request_bodies().len() >= 2
+    })
+    .await;
+    runtime.set_exec_paused_for_test(false);
+
+    // 等 ThinAgent 的普通请求真的开出、响应帧已写出但仍 hold 在 provider 端。
+    tokio::time::timeout(Duration::from_secs(5), server.wait_ready())
+        .await
+        .expect("ThinAgent 的在途响应应到达 hold");
+    let bodies = server.request_bodies();
+    assert_eq!(bodies.len(), 3, "三笔请求：派工、回执、ThinAgent 在途");
+    assert!(
+        String::from_utf8_lossy(&bodies[2]).contains("task_report"),
+        "第三笔必须是 ThinAgent 的在途请求：{}",
+        String::from_utf8_lossy(&bodies[2])
+    );
+    let store = tasks_store(data.path());
+    let task = one_task(&store);
+    let attempt = store
+        .task(&task.id)
+        .unwrap()
+        .unwrap()
+        .latest_attempt()
+        .cloned()
+        .expect("原 Attempt");
+    let conversation = attempt.conversation.clone().expect("原会话");
+    let session_id = session::SessionId::parse(conversation.as_str()).unwrap();
+    let before = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(runtime.used_seats(), 1, "原宿主占一个席位");
+    let read = host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
+            task_id: task.id.as_str().to_owned(),
+            before_seq: None,
+        }))
+        .await
+        .expect("task-read");
+    let Response::TaskRead(read) = read else {
+        panic!("不是 task-read");
+    };
+    assert!(read.task.running, "原 ThinAgent 必须在办：{:?}", read.task);
+    assert!(!read.task.stopped, "触发前还没停：{:?}", read.task);
+
+    // 触发前接上原 task-changed 和原会话 live。
+    let mut changed = host.subscribe_task_changed().expect("任务变化频道");
+    let stream = host
+        .task_stream(task.id.as_str(), 0)
+        .await
+        .expect("打开原任务会话流");
+    assert_eq!(stream.session_id, conversation.as_str());
+    let mut live = stream.live.expect("原任务应可 live 订阅");
+    let mut session_events = stream.follow.events;
+
+    let deadline_secs = chrono::Local::now().timestamp() - 60;
+    let deadline_at = deadline_secs * 1000;
+    let past = {
+        use chrono::TimeZone as _;
+        chrono::Local
+            .timestamp_opt(deadline_secs, 0)
+            .earliest()
+            .expect("已知整秒的本地时刻")
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    };
+    let response = host
+        .dispatch(Call::ActionAct(service::ActionActRequest {
+            action: "task_red_lines".to_owned(),
+            details: serde_json::json!({"task_id": task.id.as_str(), "deadline_local": past}),
+        }))
+        .await
+        .expect("正式改硬期限");
+    assert!(matches!(response, Response::ActionAct(_)));
+
+    // 只等同一 root/request 的持久结果，不用 ActionAct 回执代签。
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = store.task(&task.id).unwrap().unwrap();
+            if let Some(result) = current
+                .red_line
+                .paused
+                .as_ref()
+                .and_then(|pause| pause.result.clone())
+            {
+                break (current, result);
+            }
+            while changed.recv().await.expect("任务变化频道") != task.id.as_str() {}
+        }
+    })
+    .await
+    .expect("同一次暂停结果应保存");
+    let (after, result) = result;
+    assert_eq!(after.red_line.deadline_at, Some(deadline_at));
+    let pause = after.red_line.paused.as_ref().expect("暂停请求");
+    assert!(
+        pause
+            .request_id
+            .as_deref()
+            .is_some_and(|request_id| !request_id.is_empty()),
+        "暂停请求身份非空：{pause:?}"
+    );
+    assert_eq!(
+        result.outcome,
+        tasks::RedLinePauseOutcome::FailedToSettle,
+        "本地宿主已确认，但外部动作覆盖没有正式来源，不能报已暂停：{result:?}"
+    );
+    assert_eq!(result.hosts.len(), 1, "必须保存一个在办宿主观察");
+    let host_fact = &result.hosts[0];
+    assert_eq!(host_fact.task_id, task.id);
+    assert_eq!(host_fact.attempt_id, attempt.id);
+    assert_eq!(host_fact.conversation, conversation.as_str());
+    assert_eq!(host_fact.idle, Some(true), "原宿主必须确认空闲");
+    assert_eq!(
+        host_fact.writer_closed,
+        Some(true),
+        "原会话写者必须确认关闭"
+    );
+    assert_eq!(
+        host_fact.compaction,
+        Some(tasks::RedLinePauseHostCompaction::Idle),
+        "原手动压缩状态应确认空闲"
+    );
+    let reason = &result.reason;
+    assert_eq!(
+        reason,
+        "在办宿主已确认空闲且关闭写者；已发生执行，但外部动作覆盖没有正式来源，不能确认没有活动效果",
+        "已核本地 owner 结果要保留，并列出具体外部未确认：{reason}"
+    );
+    assert!(
+        !reason.contains("覆盖不足"),
+        "不能再用泛化覆盖缺口代签：{reason}"
+    );
+    assert!(
+        !reason.contains(task.id.as_str()),
+        "摘要不能透出任务身份：{reason}"
+    );
+
+    // 原会话实际收尾：live 收到 turn/end，且不是只有 TurnEnd 就结束。
+    let turn_end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = live.events.recv().await.expect("原会话 live 事件");
+            if event.event_type == "turn/end" {
+                break event;
+            }
+            session_events.push(event);
+        }
+    })
+    .await
+    .expect("原轮必须实际结束");
+    assert_eq!(
+        turn_end.data["reason"]["kind"], "aborted",
+        "原轮必须以取消收尾：{turn_end:?}"
+    );
+    let read_after = host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            view: None,
+            task_id: task.id.as_str().to_owned(),
+            before_seq: None,
+        }))
+        .await
+        .expect("task-read");
+    let Response::TaskRead(read_after) = read_after else {
+        panic!("不是 task-read");
+    };
+    assert!(
+        !read_after.task.running,
+        "原宿主要离开 running：{:?}",
+        read_after.task
+    );
+    assert!(
+        read_after.task.stopped,
+        "原 Attempt 要是 stopped：{:?}",
+        read_after.task
+    );
+    let final_task = store.task(&task.id).unwrap().unwrap();
+    let final_attempt = final_task
+        .runs
+        .iter()
+        .flat_map(|run| run.attempts.iter())
+        .find(|candidate| candidate.id == attempt.id)
+        .expect("原 Attempt 还在");
+    assert_eq!(final_attempt.end, Some(AttemptEnd::Stopped));
+    assert_eq!(
+        final_task.latest_attempt().map(|candidate| candidate.id),
+        Some(attempt.id),
+        "不能被后来 Attempt 代替"
+    );
+    let mut expected = before.clone();
+    expected.red_line = final_task.red_line.clone();
+    let expected_attempt = expected
+        .runs
+        .iter_mut()
+        .flat_map(|run| run.attempts.iter_mut())
+        .find(|candidate| candidate.id == attempt.id)
+        .expect("原 Attempt");
+    expected_attempt.ended_at = final_attempt.ended_at;
+    expected_attempt.end = final_attempt.end;
+    assert_eq!(
+        final_task, expected,
+        "除本次暂停和原 Attempt 终态外，输入、报告和其它记录不能变"
+    );
+    assert_eq!(runtime.used_seats(), 0, "原宿主席位必须释放");
+
+    // 原会话写者已释放，能重新打开写句柄；独立 Store 读回同一 root/request。
+    drop(session::SessionStore::open(data.path(), &session_id).expect("原会话写者应已释放"));
+    let independent = Store::open(data.path().join(service::TASKS_DB_FILE)).expect("独立库连接");
+    let independent_task = independent.task(&task.id).unwrap().unwrap();
+    assert!(
+        independent_task.parent.is_none(),
+        "独立连接读回的是同一个根任务"
+    );
+    assert_eq!(
+        independent_task
+            .red_line
+            .paused
+            .as_ref()
+            .unwrap()
+            .request_id,
+        pause.request_id
+    );
+    let independent_result = independent_task
+        .red_line
+        .paused
+        .unwrap()
+        .result
+        .expect("独立连接读回同一结果");
+    assert_eq!(independent_result, result);
+
+    server.release();
+}
+
 #[tokio::test]
 async fn task_stop_for_a_task_that_is_not_running_reports_the_fixed_reason() {
     let fixture = Fixture::new().await;

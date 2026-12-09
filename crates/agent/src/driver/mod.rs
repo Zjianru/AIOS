@@ -668,6 +668,26 @@ impl Inner {
         Ok(crate::SendAdmission::Admitted)
     }
 
+    /// 受管发送：在同一个 `inbox_mutations` 异步锁内、真实同步 append 前取短许可。
+    pub(crate) async fn send_with_request_id_guarded<G>(
+        self: &Arc<Self>,
+        request_id: &str,
+        message: UserMessage,
+        delivery: Delivery,
+        acquire: impl FnOnce() -> Result<G, AgentError> + Send,
+    ) -> Result<crate::SendAdmission, AgentError> {
+        if self.has_request_id(request_id) {
+            return Ok(crate::SendAdmission::Duplicate);
+        }
+        let mut message = message.into_message();
+        message.source = model::MessageSource::User {
+            rpc_id: Some(request_id.to_owned()),
+        };
+        self.send_message_guarded(message, delivery, acquire)
+            .await?;
+        Ok(crate::SendAdmission::Admitted)
+    }
+
     /// inbox 或已落日志的 user/message 里有没有这个 rpcId（DSH hasPromptRequest）。
     fn has_request_id(&self, request_id: &str) -> bool {
         if self
@@ -813,27 +833,45 @@ impl Inner {
         message: model::Message,
         delivery: Delivery,
     ) -> Result<(), AgentError> {
-        // 新的用户消息清零重复调用链（照 DSH repeat-tool-reminder；状态在提醒能力里）。
         self.capabilities.reset_repeat_chain();
-        let target = {
-            let state = self.state.lock().expect("agent 状态锁被毒化");
-            let aborting = match &state.phase {
-                Phase::Running { abort, .. } => abort.load(Ordering::SeqCst),
-                Phase::Idle => false,
-            };
-            // 已经取消的活动收不下会唤醒的输入：改投下一轮（照 DSH 的 send）。
-            if aborting && delivery.wakes() {
-                InboxTarget::NextTurn
-            } else {
-                delivery.target()
-            }
-        };
+        let target = self.send_target(delivery);
         self.inbox_mutation(target, i64::MAX, 0, vec![message], false)
             .await?;
         if delivery.wakes() {
             self.wake_driver();
         }
         Ok(())
+    }
+
+    /// 受管发送的真实写点：`inbox_mutations` 锁内完成同步 append，唤醒在锁释放后。
+    async fn send_message_guarded<G>(
+        self: &Arc<Self>,
+        message: model::Message,
+        delivery: Delivery,
+        acquire: impl FnOnce() -> Result<G, AgentError> + Send,
+    ) -> Result<(), AgentError> {
+        self.capabilities.reset_repeat_chain();
+        let target = self.send_target(delivery);
+        self.inbox_mutation_guarded(target, i64::MAX, 0, vec![message], false, acquire)
+            .await?;
+        if delivery.wakes() {
+            self.wake_driver();
+        }
+        Ok(())
+    }
+
+    fn send_target(&self, delivery: Delivery) -> InboxTarget {
+        let state = self.state.lock().expect("agent 状态锁被毒化");
+        let aborting = match &state.phase {
+            Phase::Running { abort, .. } => abort.load(Ordering::SeqCst),
+            Phase::Idle => false,
+        };
+        // 已经取消的活动收不下会唤醒的输入：改投下一轮（照 DSH 的 send）。
+        if aborting && delivery.wakes() {
+            InboxTarget::NextTurn
+        } else {
+            delivery.target()
+        }
     }
 
     /// 领取一个 step 的输入（从日志恢复的队列上领取，领取也落日志）。
@@ -946,12 +984,48 @@ impl Inner {
         inserted: Vec<Message>,
         discard_removed: bool,
     ) -> Result<Vec<Message>, AgentError> {
+        let Some(splice) =
+            self.prepare_inbox_splice(target, start, delete_count, inserted, discard_removed)?
+        else {
+            return Ok(Vec::new());
+        };
+        let before = self.append_committed(&[splice.event_kind()])?;
+        self.finish_inbox_splice(splice, before).await
+    }
+
+    /// 受管发送的 splice：同步 append 前在同一个 `inbox_mutations` 锁内取得短许可。
+    async fn inbox_splice_guarded<G>(
+        &self,
+        target: InboxTarget,
+        start: i64,
+        delete_count: i64,
+        inserted: Vec<Message>,
+        discard_removed: bool,
+        acquire: impl FnOnce() -> Result<G, AgentError> + Send,
+    ) -> Result<Vec<Message>, AgentError> {
+        let Some(splice) =
+            self.prepare_inbox_splice(target, start, delete_count, inserted, discard_removed)?
+        else {
+            return Ok(Vec::new());
+        };
+        let before = self.append_committed_guarded(&[splice.event_kind()], acquire)?;
+        self.finish_inbox_splice(splice, before).await
+    }
+
+    fn prepare_inbox_splice(
+        &self,
+        target: InboxTarget,
+        start: i64,
+        delete_count: i64,
+        inserted: Vec<Message>,
+        discard_removed: bool,
+    ) -> Result<Option<crate::inbox::Splice>, AgentError> {
         let splice = {
             let inbox = self.inbox.lock().expect("agent 收件箱锁被毒化");
             inbox.splice(target, start, delete_count, inserted, discard_removed)
         };
         if splice.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         // 重复 MessageId 的 splice 不落盘、不改内存（DSH inbox.ts:41-48；live 路径共用
         // resume 的同一查重逻辑，防止损坏的调用方把同一条消息插两遍）。
@@ -959,12 +1033,26 @@ impl Inner {
             .lock()
             .expect("agent 收件箱锁被毒化")
             .validate(&splice)?;
-        // 先落盘再改内存：日志里的 splice 顺序就是队列的应用顺序；写失败时队列不动。
-        self.append(&[splice.event_kind()]).await?;
+        Ok(Some(splice))
+    }
+
+    async fn finish_inbox_splice(
+        &self,
+        splice: crate::inbox::Splice,
+        before: usize,
+    ) -> Result<Vec<Message>, AgentError> {
+        let event = splice.event_kind();
+        self.after_append(before, std::slice::from_ref(&event))
+            .await?;
+        self.apply_inbox_splice(&splice);
+        Ok(splice.removed().to_vec())
+    }
+
+    fn apply_inbox_splice(&self, splice: &crate::inbox::Splice) {
         self.inbox
             .lock()
             .expect("agent 收件箱锁被毒化")
-            .apply(&splice);
+            .apply(splice);
         if splice.discard_removed() {
             for message in splice.removed() {
                 #[expect(
@@ -985,7 +1073,6 @@ impl Inner {
                 message: message.clone(),
             });
         }
-        Ok(splice.removed().to_vec())
     }
 
     /// inbox 变更入口：持 `inbox_mutations` 锁串行化（send / cancel / enqueue_context）。
@@ -1000,6 +1087,28 @@ impl Inner {
         let _gate = self.inbox_mutations.lock().await;
         self.inbox_splice(target, start, delete_count, inserted, discard_removed)
             .await
+    }
+
+    /// 受管发送的 inbox 变更入口：先拿原 `inbox_mutations` 锁，再在同步提交栈上取许可。
+    async fn inbox_mutation_guarded<G>(
+        &self,
+        target: InboxTarget,
+        start: i64,
+        delete_count: i64,
+        inserted: Vec<Message>,
+        discard_removed: bool,
+        acquire: impl FnOnce() -> Result<G, AgentError> + Send,
+    ) -> Result<Vec<Message>, AgentError> {
+        let _gate = self.inbox_mutations.lock().await;
+        self.inbox_splice_guarded(
+            target,
+            start,
+            delete_count,
+            inserted,
+            discard_removed,
+            acquire,
+        )
+        .await
     }
 
     /// 一次 step 的工具批之后推进重复链，命中阈值（3/5/8，照 DSH）返回一条提醒文本。
@@ -1219,12 +1328,39 @@ impl Inner {
     /// 写日志并派发 SessionEvent 挂点（日志先落盘，钩子随后执行；
     /// 钩子返回 Err 时日志已提交，调用方按错误收尾）。
     pub(crate) async fn append(&self, kinds: &[EventKind]) -> Result<(), AgentError> {
+        let before = self.append_committed(kinds)?;
+        self.after_append(before, kinds).await
+    }
+
+    /// 同步提交一段日志，返回提交前的事件数量；不广播、不跑钩子。
+    fn append_committed(&self, kinds: &[EventKind]) -> Result<usize, AgentError> {
+        let mut store = self.store.lock().expect("agent 会话锁被毒化");
+        let before = store.events().len();
+        store.append(kinds)?;
+        Ok(before)
+    }
+
+    /// 受管发送的同步提交：短同步许可只活在这段栈上，`store.append` 返回后才释放。
+    ///
+    /// 不广播、不跑钩子；调用方必须已经在 `inbox_mutations` 异步锁内。
+    fn append_committed_guarded<G>(
+        &self,
+        kinds: &[EventKind],
+        acquire: impl FnOnce() -> Result<G, AgentError>,
+    ) -> Result<usize, AgentError> {
+        let permit = acquire()?;
         let before = {
             let mut store = self.store.lock().expect("agent 会话锁被毒化");
             let before = store.events().len();
             store.append(kinds)?;
             before
         };
+        drop(permit);
+        Ok(before)
+    }
+
+    /// 日志已同步提交后：先发布原广播，再按原顺序跑已有 SessionEvent hooks。
+    async fn after_append(&self, before: usize, kinds: &[EventKind]) -> Result<(), AgentError> {
         self.publish_appended_session_events(before);
         for kind in kinds {
             self.capabilities

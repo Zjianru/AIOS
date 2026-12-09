@@ -1316,6 +1316,9 @@ pub struct WorkResponse {
     pub wait: Vec<crate::work::WaitItem>,
     /// 已确认、没取消的任务图；服务算好每条线的 kind/state/program，页面只排和画。
     pub graphs: Vec<crate::work::WorkGraphFact>,
+    /// 每个总任务当前的到线暂停控制摘要；没有为默认空。旧页忽略这个只增字段。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<crate::work::WorkControlFact>,
 }
 
 /// 项目视图。code（首字）和颜色由页面按列表顺序算，不进协议/库。
@@ -3575,7 +3578,11 @@ pub struct SkillFileReadView {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 72;
+///
+/// 73：WorkResponse 只增 controls——每个总任务一条到线暂停控制摘要（rootTaskId /
+/// requestId（旧行缺省）/ cause / at / state / reason），默认空，旧页忽略；Kind 的
+/// aios_query(work) 序列化同一份列表。只增字段，不改既有字段和等待排序。
+pub const PROTOCOL_VERSION: u64 = 73;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

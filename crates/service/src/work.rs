@@ -10,7 +10,7 @@ use ts_rs::TS;
 
 use crate::protocol::WorkResponse;
 use crate::settings;
-use tasks::{EffectKind, ReportState, Stage, Store, Task};
+use tasks::{EffectKind, RedLinePauseOutcome, ReportState, Stage, Store, Task};
 
 const KIND_CONTROL: &str = "control";
 const KIND_RESUME: &str = "resume";
@@ -320,6 +320,53 @@ pub struct WaitItem {
     /// 循环约定暂停的「等你」项带约定 id；其他项没有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appointment_id: Option<String>,
+}
+
+/// 到线暂停的公共控制摘要：每个总任务一条，Work 页面与 Kind 查询共用同一份。
+///
+/// 只带操作身份和结论原因，不复制资源明细；旧行没有请求 id，字段缺省。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkControlFact {
+    /// 总任务 id。
+    pub root_task_id: String,
+    /// 同次暂停要求 id；旧行没有为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// 触发原因：deadline / budget 等。
+    pub cause: String,
+    /// 触发时刻（毫秒）。
+    pub at: i64,
+    /// 03 篇 5.3 的控制状态词：pauseReceived / settling / paused /
+    /// pausedWithUnresolvedEffects / failedToSettle。
+    pub state: String,
+    /// 使用者可读的结论原因；不携带作业、Attempt 或日志细节。
+    pub reason: String,
+}
+
+/// 运行时到线暂停失败的两类事实：请求本身没写进库，或请求已存但结果没写进库。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedLinePauseFailureKind {
+    RequestWrite,
+    ResultWrite,
+}
+
+/// 运行时到线暂停失败的最小事实：只在本次运行、没有成功持久结果时给 Work 读。
+#[derive(Debug, Clone)]
+pub(crate) struct RedLinePauseFailureFact {
+    pub kind: RedLinePauseFailureKind,
+    pub cause: String,
+    pub at: i64,
+    pub request_id: String,
+}
+
+/// 本次运行里只影响到线暂停控制摘要的两项输入。
+///
+/// 请求/结果写失败事实和正在收束的请求身份都只活在本进程、只按根归属同一个已存
+/// 请求；合成一个借用参数，避免装配入口再各自展开。
+pub(crate) struct RedLineRuntimeControls<'a> {
+    pub pause_failures: &'a HashMap<String, RedLinePauseFailureFact>,
+    pub settling: &'a HashMap<String, String>,
 }
 
 struct FactMeta<'a> {
@@ -782,16 +829,26 @@ pub(crate) fn snapshot(
     )
 }
 
-/// 生产入口：生效线按当前设置默认合，用量从会话日志现算。
-pub(crate) fn snapshot_with_usage(
+/// 生产入口（带运行期到线暂停写失败摘要与正在收束的同一请求身份）：页面与 Kind
+/// 共用同一份装配。
+pub(crate) fn snapshot_with_usage_and_controls(
     store: &Store,
     events: &[session::Event],
     pending_questions: &[agent::Question],
     now: i64,
     settings: &settings::Settings,
     usage: &dyn crate::red_line::UsageSource,
+    controls: &RedLineRuntimeControls<'_>,
 ) -> Result<WorkResponse, tasks::TaskError> {
-    snapshot_with(store, events, pending_questions, now, settings, usage)
+    snapshot_with(
+        store,
+        events,
+        pending_questions,
+        now,
+        settings,
+        usage,
+        controls,
+    )
 }
 
 /// 只测时间线/排队、不读用量的入口（旧测试和内部分析用）。
@@ -802,6 +859,10 @@ pub(crate) fn snapshot_with_settings(
     now: i64,
     settings: &settings::Settings,
 ) -> Result<WorkResponse, tasks::TaskError> {
+    let controls = RedLineRuntimeControls {
+        pause_failures: &HashMap::new(),
+        settling: &HashMap::new(),
+    };
     snapshot_with(
         store,
         events,
@@ -809,6 +870,7 @@ pub(crate) fn snapshot_with_settings(
         now,
         settings,
         &crate::red_line::NoUsage,
+        &controls,
     )
 }
 
@@ -819,6 +881,7 @@ fn snapshot_with(
     now: i64,
     settings: &settings::Settings,
     usage: &dyn crate::red_line::UsageSource,
+    runtime_controls: &RedLineRuntimeControls<'_>,
 ) -> Result<WorkResponse, tasks::TaskError> {
     let all = store.all_tasks()?;
     let by_id: HashMap<String, Task> = all
@@ -1092,30 +1155,131 @@ fn snapshot_with(
             });
     }
 
-    // 到线暂停的总任务（图的总任务不在看板上，单独挂一项；单派的已在板上但这里统一加）。
+    // 到线暂停：每根一条控制摘要；只有持久结果明确成功才进原「已暂停」等待项，
+    // 失败/效果未明走原优先级 1 的 control；请求已存且本进程正实际收束同一请求走
+    // settling 摘要（无等待项）；只受理、旧标记和本次运行写失败只给摘要，不生成伪等待项。
+    let mut controls = Vec::new();
     for root in all.iter().filter(|task| task.parent.is_none()) {
-        let Some(paused) = root.red_line.paused.as_ref() else {
-            continue;
-        };
         if root.cancelled.is_some() {
             continue;
         }
+        let failure = runtime_controls.pause_failures.get(root.id.as_str());
+        let (request_id, cause, at, state, reason, wait_kind) = match root.red_line.paused.as_ref()
+        {
+            Some(paused) => {
+                let result_failure = failure.filter(|failure| {
+                    failure.kind == RedLinePauseFailureKind::ResultWrite
+                        && paused.result.is_none()
+                        && paused.request_id.as_deref() == Some(failure.request_id.as_str())
+                });
+                let (state, reason, wait_kind) = if result_failure.is_some() {
+                    (
+                        "failedToSettle",
+                        "暂停结果没能持久保存；收束结果待确认".to_owned(),
+                        None,
+                    )
+                } else {
+                    match &paused.result {
+                        Some(result) => match result.outcome {
+                            RedLinePauseOutcome::Paused => {
+                                ("paused", result.reason.clone(), Some(KIND_PAUSED))
+                            }
+                            RedLinePauseOutcome::PausedWithUnresolvedEffects => (
+                                "pausedWithUnresolvedEffects",
+                                result.reason.clone(),
+                                Some(KIND_CONTROL),
+                            ),
+                            RedLinePauseOutcome::FailedToSettle => {
+                                ("failedToSettle", result.reason.clone(), Some(KIND_CONTROL))
+                            }
+                        },
+                        // 同一已存请求、还没有结论，且本进程正实际持着原资源进入原
+                        // owner 收尾：只给控制摘要，不生成等待项，也不写已暂停。
+                        None if paused.request_id.as_deref().is_some_and(|request_id| {
+                            runtime_controls
+                                .settling
+                                .get(root.id.as_str())
+                                .is_some_and(|live| live == request_id)
+                        }) =>
+                        {
+                            (
+                                "settling",
+                                "正在收束本次暂停的在办执行；结果还没保存".to_owned(),
+                                None,
+                            )
+                        }
+                        None if paused.request_id.is_some() => (
+                            "pauseReceived",
+                            "暂停要求已保存；收束结果还没保存".to_owned(),
+                            None,
+                        ),
+                        None => (
+                            "failedToSettle",
+                            "旧记录只有原因和时间，不能确认收束".to_owned(),
+                            None,
+                        ),
+                    }
+                };
+                (
+                    paused.request_id.clone(),
+                    paused.cause.clone(),
+                    paused.at,
+                    state,
+                    reason,
+                    wait_kind,
+                )
+            }
+            None => {
+                let Some(failure) =
+                    failure.filter(|failure| failure.kind == RedLinePauseFailureKind::RequestWrite)
+                else {
+                    continue;
+                };
+                (
+                    Some(failure.request_id.clone()),
+                    failure.cause.clone(),
+                    failure.at,
+                    "failedToSettle",
+                    "暂停没能持久保存".to_owned(),
+                    None,
+                )
+            }
+        };
+        controls.push(WorkControlFact {
+            root_task_id: root.id.as_str().to_owned(),
+            request_id,
+            cause: cause.clone(),
+            at,
+            state: state.to_owned(),
+            reason: reason.clone(),
+        });
+        let Some(wait_kind) = wait_kind else {
+            continue;
+        };
         let stage = store.stage(&root.id)?;
-        waits
-            .entry(format!("task:{}", root.id))
-            .or_default()
-            .push(WaitItem {
-                kind: KIND_PAUSED.to_owned(),
-                task_id: Some(root.id.as_str().to_owned()),
-                title: root.title.clone(),
-                stage: Some(stage_key(stage).to_owned()),
-                need: "花费到了上限或到了硬期限，已暂停".to_owned(),
-                body: if paused.cause == "deadline" {
+        let (need, body) = if wait_kind == KIND_PAUSED {
+            (
+                "花费到了上限或到了硬期限，已暂停".to_owned(),
+                if cause == "deadline" {
                     "到了硬期限，程序把它停了；接着做、改线还是取消，你定".to_owned()
                 } else {
                     "花费到了上限，程序把它停了；接着做、改线还是取消，你定".to_owned()
                 },
-                at: paused.at,
+            )
+        } else {
+            ("控制结果待确认".to_owned(), reason)
+        };
+        waits
+            .entry(format!("task:{}", root.id))
+            .or_default()
+            .push(WaitItem {
+                kind: wait_kind.to_owned(),
+                task_id: Some(root.id.as_str().to_owned()),
+                title: root.title.clone(),
+                stage: Some(stage_key(stage).to_owned()),
+                need,
+                body,
+                at,
                 turn: None,
                 also: Vec::new(),
                 pick: None,
@@ -1164,6 +1328,7 @@ fn snapshot_with(
         tasks: facts,
         wait,
         graphs,
+        controls,
     })
 }
 
@@ -1307,30 +1472,9 @@ impl crate::root_lifecycle::RootHost {
                 None => (Vec::new(), Vec::new()),
             }
         };
-        let settings = settings::load(&self.options.data_dir);
-        let now = now_millis();
-        let usage = crate::red_line::DiskUsage::new(&self.options.data_dir);
-        let mut response = snapshot_with_usage(
-            runtime.tasks_store(),
-            &events,
-            &pending,
-            now,
-            &settings,
-            &usage,
-        )
-        .map_err(|error| crate::error::ServiceError::TaskUnavailable(error.to_string()))?;
-        if let Ok(waits) = runtime.calendar_pause_waits() {
-            merge_waits(
-                &mut response,
-                waits,
-                runtime.tasks_store(),
-                &settings,
-                &usage,
-                now,
-            )
-            .map_err(|error| crate::error::ServiceError::TaskUnavailable(error.to_string()))?;
-        }
-        Ok(response)
+        runtime
+            .work_snapshot(&events, &pending)
+            .map_err(|error| crate::error::ServiceError::TaskUnavailable(error.to_string()))
     }
 
     /// T055.2/T056.1：把勾选的一组结果交给任务库一个事务；逐项回执照 store 的原话。

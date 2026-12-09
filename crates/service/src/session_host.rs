@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use agent::{Agent, SendAdmission};
+use agent::{Agent, AgentError, SendAdmission};
 use model::{ContentBlock, Message, UserMessage};
 use tokio::sync::broadcast;
 
@@ -328,6 +328,37 @@ impl ServiceHost {
         message: UserMessage,
         delivery: DeliveryMode,
     ) -> Result<SendResponse, ServiceError> {
+        let no_admission: Option<fn() -> Result<(), AgentError>> = None;
+        self.send_message_with(request_id, message, delivery, no_admission)
+            .await
+    }
+
+    /// 受管发送：`acquire` 在真实同步提交栈上调用；直接回答未提交时允许再取一次，
+    /// 实际 inbox 提交另行取得新鲜许可。许可不跨 await。
+    pub async fn send_message_guarded<F, G>(
+        &self,
+        request_id: &str,
+        message: UserMessage,
+        delivery: DeliveryMode,
+        acquire: F,
+    ) -> Result<SendResponse, ServiceError>
+    where
+        F: Fn() -> Result<G, AgentError> + Send,
+    {
+        self.send_message_with(request_id, message, delivery, Some(acquire))
+            .await
+    }
+
+    async fn send_message_with<F, G>(
+        &self,
+        request_id: &str,
+        message: UserMessage,
+        delivery: DeliveryMode,
+        acquire: Option<F>,
+    ) -> Result<SendResponse, ServiceError>
+    where
+        F: Fn() -> Result<G, AgentError> + Send,
+    {
         // 问题卡等回答时，用户自己说的一句当回答这张卡：不排下一轮，工具结果带回原话
         // （图片/引用/@对象也转述），原消息记成 user/message，本轮继续。
         // 程序注入的 Steer（任务报回/唤醒等）不是回答：按原路投递。
@@ -345,20 +376,39 @@ impl ServiceHost {
             direct.source = model::MessageSource::User {
                 rpc_id: Some(request_id.to_owned()),
             };
-            if !text.trim().is_empty() && self.agent.reply_questions_with_message(text, direct) {
-                return Ok(SendResponse {
-                    request_id: request_id.to_owned(),
-                    accepted: true,
-                    duplicate: false,
-                });
+            if !text.trim().is_empty() {
+                let answered = match &acquire {
+                    Some(acquire) => {
+                        let permit = acquire().map_err(ServiceError::from)?;
+                        let answered = self.agent.reply_questions_with_message(text, direct);
+                        drop(permit);
+                        answered
+                    }
+                    None => self.agent.reply_questions_with_message(text, direct),
+                };
+                if answered {
+                    return Ok(SendResponse {
+                        request_id: request_id.to_owned(),
+                        accepted: true,
+                        duplicate: false,
+                    });
+                }
             }
         }
         // 串行受理：并发同 id 时第一个进，其余在 Agent 的 durable 判重里变成 Duplicate。
         let _serialized = self.send_lock.lock().await;
-        let admission = self
-            .agent
-            .send_with_request_id(request_id, message, delivery)
-            .await?;
+        let admission = match acquire {
+            Some(acquire) => {
+                self.agent
+                    .send_with_request_id_guarded(request_id, message, delivery, move || acquire())
+                    .await?
+            }
+            None => {
+                self.agent
+                    .send_with_request_id(request_id, message, delivery)
+                    .await?
+            }
+        };
         Ok(SendResponse {
             request_id: request_id.to_owned(),
             accepted: true,
@@ -537,9 +587,15 @@ impl ServiceHost {
             reason = "停服务收尾；取消失败也要继续等 idle"
         )]
         let _ = self.agent.cancel().await;
+        self.finish_after_cancel_requested().await
+    }
+
+    /// 已经请求取消后的本地收尾：等原 idle、显式关闭原 writer、取原压缩状态。
+    /// 红线暂停用它做有界等待；`shutdown` 仍先走原 `cancel`，普通行为不变。
+    pub(crate) async fn finish_after_cancel_requested(&self) -> HostShutdown {
         self.agent.idle().await;
         let idle = !self.agent.is_running();
-        // 放锁是 shutdown 的一部分：即使别处还拿着宿主 Arc，返回后会话也能立刻重开。
+        // 放锁是收尾的一部分：即使别处还拿着宿主 Arc，返回后会话也能立刻重开。
         self.agent.close_session_writer();
         let compaction = if self.agent.manual_compaction_in_flight() {
             CompactionShutdown::Active
@@ -651,11 +707,12 @@ impl Drop for ServiceHost {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use agent::{AgentConfig, Delivery, Deps};
     use model::UserMessage;
-    use session::SessionStore;
+    use session::{EventKind, SessionStore};
     use tools::ToolSet;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -674,6 +731,26 @@ data: {"type":"content_block_stop","index":0}
 
 event: message_delta
 data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+"#;
+
+    const ASK_TWO_SSE: &str = r#"event: message_start
+data: {"type":"message_start","message":{"id":"msg_ask","type":"message","role":"assistant","model":"deepseek-flash","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_ask","name":"ask_user_question","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"questions\":[{\"id\":\"q1\",\"question\":\"P1?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]},{\"id\":\"q2\",\"question\":\"P2?\"}]}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -817,5 +894,274 @@ data: {"type":"message_stop"}
         let after = host.shutdown().await;
         assert_eq!(after.compaction, CompactionShutdown::Idle);
         assert!(after.is_confirmed(), "压缩结束后本地收尾应确认");
+    }
+
+    /// 受管发送在原有 send_lock 上等待后改变实际许可：拒绝不落真实 splice、不醒模型；
+    /// 同一夹具随后合法发送必须落 durable 消息并真的到达 provider。
+    #[tokio::test]
+    async fn guarded_send_rejects_after_waiting_for_the_original_send_lock_then_admits() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(SequenceResponder::new(vec![sse(FINAL_TEXT_SSE)]))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (host, data_dir, _cwd) = host_with_mock(&server).await;
+        let host = Arc::new(host);
+        let permit_open = Arc::new(AtomicBool::new(true));
+        let gate = host.send_lock.lock().await;
+
+        let sender = {
+            let host = Arc::clone(&host);
+            let permit_open = Arc::clone(&permit_open);
+            tokio::spawn(async move {
+                host.send_message_guarded(
+                    "service-send-denied",
+                    UserMessage::text("不能进"),
+                    DeliveryMode::FollowUp,
+                    move || {
+                        if permit_open.load(Ordering::SeqCst) {
+                            Ok(())
+                        } else {
+                            Err(AgentError::SendAdmissionClosed {
+                                reason: "服务发送未获准入".to_owned(),
+                            })
+                        }
+                    },
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(!sender.is_finished(), "发送应停在原 send_lock 上");
+        // 发送已进入等待后才改变实际许可；释放锁时按新许可拒绝。
+        permit_open.store(false, Ordering::SeqCst);
+        drop(gate);
+
+        let rejected = tokio::time::timeout(Duration::from_secs(5), sender)
+            .await
+            .expect("受管发送应在原锁释放后结束")
+            .expect("发送任务不应 panic");
+        assert!(
+            matches!(
+                rejected,
+                Err(ServiceError::Agent(AgentError::SendAdmissionClosed { ref reason }))
+                    if reason.contains("服务发送未获准入")
+            ),
+            "必须是专门的发送闭锁错误，不能是 Duplicate 或 Store I/O：{rejected:?}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "拒绝不能触发模型请求"
+        );
+        let rejected_store =
+            SessionStore::open_read_only(data_dir.path(), host.agent().id()).unwrap();
+        assert!(
+            !rejected_store
+                .events()
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::InboxSpliced { .. }))
+                && !rejected_store
+                    .events()
+                    .iter()
+                    .any(|event| match &event.kind {
+                        EventKind::UserMessage { message, .. } => {
+                            message
+                                .content
+                                .iter()
+                                .any(|block| block.as_text() == Some("不能进"))
+                        }
+                        _ => false,
+                    }),
+            "拒绝不能写真实 splice 或输入"
+        );
+
+        // 同一宿主、同一目标，许可恢复后合法发送必须落 durable 消息并由原模型轮消费。
+        let accepted = host
+            .send_message_guarded(
+                "service-send-ok",
+                UserMessage::text("可以进"),
+                DeliveryMode::FollowUp,
+                || Ok(()),
+            )
+            .await
+            .expect("合法发送要受理");
+        assert!(accepted.accepted);
+        tokio::time::timeout(Duration::from_secs(10), host.agent().idle())
+            .await
+            .expect("合法发送后的轮次要收尾");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "合法发送要实际到达 provider");
+        let body = String::from_utf8(requests[0].body.clone()).unwrap();
+        assert!(body.contains("可以进"), "provider 请求缺合法消息：{body}");
+        let admitted_store =
+            SessionStore::open_read_only(data_dir.path(), host.agent().id()).unwrap();
+        let recorded = admitted_store
+            .events()
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::UserMessage { message, .. }
+                    if message
+                        .content
+                        .iter()
+                        .any(|block| block.as_text() == Some("可以进")) =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .expect("合法发送要落成 user/message");
+        assert_eq!(
+            recorded.source,
+            model::MessageSource::User {
+                rpc_id: Some("service-send-ok".to_owned())
+            },
+            "合法发送要保留原 rpcId 来源"
+        );
+    }
+
+    /// 已有真实 ask 事件时：闭锁的直接回答不改问题、不写 direct、不唤醒该轮；
+    /// 同一轮随后合法纯文本仍按原直接回答路径消费并正常收尾。
+    #[tokio::test]
+    async fn guarded_direct_answer_rejects_without_touching_questions_then_legal_answer_continues()
+    {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(SequenceResponder::new(vec![
+                sse(ASK_TWO_SSE),
+                sse(FINAL_TEXT_SSE),
+            ]))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let (host, data_dir, _cwd) = host_with_mock(&server).await;
+        let host = Arc::new(host);
+        let mut agent_events = host.agent().subscribe();
+        host.agent()
+            .send(UserMessage::text("要问两个问题"), Delivery::FollowUp)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = tokio::time::timeout_at(deadline, agent_events.recv())
+                .await
+                .expect("等真实 ask 事件超时")
+                .expect("agent 事件流不应关闭");
+            if matches!(event, agent::AgentEvent::QuestionAsked { .. }) {
+                break;
+            }
+        }
+
+        let denied = host
+            .send_message_guarded(
+                "direct-denied",
+                UserMessage::text("不能答").with_origin(model::MessageOrigin::User),
+                DeliveryMode::FollowUp,
+                || {
+                    Err::<(), _>(AgentError::SendAdmissionClosed {
+                        reason: "直接回答未获准入".to_owned(),
+                    })
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                denied,
+                Err(ServiceError::Agent(AgentError::SendAdmissionClosed { ref reason }))
+                    if reason.contains("直接回答未获准入")
+            ),
+            "必须是专门的发送闭锁错误：{denied:?}"
+        );
+        let status = host.status(StatusRequest {}).await.unwrap();
+        assert_eq!(status.pending_questions, 2, "拒绝不能取消问题");
+        assert!(status.running, "拒绝不能唤醒或结束这一轮");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "拒绝不能发第二次模型请求"
+        );
+        let denied_store =
+            SessionStore::open_read_only(data_dir.path(), host.agent().id()).unwrap();
+        assert!(
+            !denied_store.events().iter().any(|event| match &event.kind {
+                EventKind::UserMessage { message, .. } => message
+                    .content
+                    .iter()
+                    .any(|block| block.as_text() == Some("不能答")),
+                _ => false,
+            }),
+            "拒绝不能写 direct 的原消息"
+        );
+        assert_eq!(
+            denied_store
+                .events()
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::QuestionCancelled { .. }))
+                .count(),
+            0,
+            "拒绝不能取消问题"
+        );
+
+        let accepted = host
+            .send_message_guarded(
+                "direct-ok",
+                UserMessage::text("我直接说一句").with_origin(model::MessageOrigin::User),
+                DeliveryMode::FollowUp,
+                || Ok(()),
+            )
+            .await
+            .expect("合法直接回答要受理");
+        assert!(accepted.accepted);
+        if tokio::time::timeout(Duration::from_secs(10), host.agent().idle())
+            .await
+            .is_err()
+        {
+            let status = host.status(StatusRequest {}).await.unwrap();
+            let requests = server.received_requests().await.unwrap().len();
+            panic!("合法直接回答后同一轮要收尾：status={status:?}，provider 请求数={requests}");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "合法直接回答要续跑第二次请求");
+        let second = String::from_utf8(requests[1].body.clone()).unwrap();
+        assert!(
+            second.contains("用户没有选，直接说了：我直接说一句"),
+            "合法纯文本仍由原轮消费：{second}"
+        );
+        let after = host.status(StatusRequest {}).await.unwrap();
+        assert_eq!(after.pending_questions, 0, "合法回答后没有待答问题");
+        let admitted_store =
+            SessionStore::open_read_only(data_dir.path(), host.agent().id()).unwrap();
+        let recorded = admitted_store
+            .events()
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::UserMessage { message, .. }
+                    if message
+                        .content
+                        .iter()
+                        .any(|block| block.as_text() == Some("我直接说一句")) =>
+                {
+                    Some(message)
+                }
+                _ => None,
+            })
+            .expect("合法直接回答要记成 user/message");
+        assert_eq!(
+            recorded.source,
+            model::MessageSource::User {
+                rpc_id: Some("direct-ok".to_owned())
+            }
+        );
+        assert_eq!(
+            admitted_store
+                .events()
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::QuestionCancelled { .. }))
+                .count(),
+            2,
+            "合法直接回答要取消整批问题"
+        );
     }
 }

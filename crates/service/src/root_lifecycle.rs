@@ -370,6 +370,9 @@ impl RootHost {
             if !busy && let Err(error) = runtime.scan_at_boot(&new_boot_id()) {
                 eprintln!("启动扫描失败：{error}");
             }
+            if !busy {
+                runtime.recheck_red_line_pauses_at_startup();
+            }
             runtime.calendar_recover();
             let pump = runtime.start_pump();
             *host.task_pump.lock().expect("task pump 锁被毒化") = Some(pump);

@@ -21,9 +21,10 @@ use crate::task::{
     AttemptTrigger, Cancellation, CancellationReason, CancellationSource, Confirmation,
     FrozenPolicy, GateCandidate, GateCheckItem, GateCheckVersion, GateChecks, GateConclusion,
     GateVerdict, Handoff, Input, InputAttachment, InputSource, LeftoverProcess, MilestoneGate,
-    MissingItem, Need, NewGraph, NewInput, NewReport, NewSubtask, NewTask, RedLineSettings, Report,
-    ReportOrigin, ReportState, RequirementVersion, Run, SayOutcome, Task, TaskCancellation,
-    TaskPolicy, TaskRole, VerdictSource, VersionSource, Worktree, resolve_write_scope,
+    MissingItem, Need, NewGraph, NewInput, NewReport, NewSubtask, NewTask, RedLinePause,
+    RedLinePauseResult, RedLineSettings, Report, ReportOrigin, ReportState, RequirementVersion,
+    Run, SayOutcome, Task, TaskCancellation, TaskPolicy, TaskRole, VerdictSource, VersionSource,
+    Worktree, resolve_write_scope,
 };
 
 /// 任务库 schema 版本；比这新的库拒绝打开。
@@ -1719,6 +1720,15 @@ impl Store {
         load_task(&conn, id)
     }
 
+    /// 红线准入的同步读口：沿真实 `parent` 链找到无父根；链上任一行已暂停就明确拒绝。
+    ///
+    /// 父链读失败按现有 `TaskError` 原样返回，成环按数据错误拒绝，不兜底成「没有暂停」。
+    pub fn red_line_admission_root(&self, id: &TaskId) -> Result<TaskId, TaskError> {
+        let conn = self.lock()?;
+        let task = load_task_required(&conn, id)?;
+        red_line_admission_root_in(&conn, &task)
+    }
+
     /// 给任务写来源（建触发任务/那一轮派出时调用）；旧任务没有 origin。
     pub fn set_origin(
         &self,
@@ -1866,6 +1876,91 @@ impl Store {
         save_task(Some(self), &transaction, &task)?;
         transaction.commit()?;
         Ok(task)
+    }
+
+    /// 到线暂停请求：条件全部成立才把请求身份一起写进任务这一行。
+    ///
+    /// 条件：目标仍是无父任务（图根或无父单派）、未取消/关闭、有线（两条限额
+    /// 至少一条）；调用方当初观察到的两条限额现在没变；这一行还没有暂停或正向
+    /// 续接记录。变更只在 Immediate 事务里读-改-写，不覆盖已有暂停。返回 Some
+    /// 只表示请求已保存，不表示任何资源已经结束；返回 None 表示没创建（条件
+    /// 不成立或 request id 为空），这一支不写库也不发 task-changed。
+    pub fn request_red_line_pause(
+        &self,
+        id: &TaskId,
+        cause: &str,
+        observed_cost_limit_cents: Option<i64>,
+        observed_deadline_at: Option<i64>,
+        request_id: &str,
+        now: i64,
+    ) -> Result<Option<RedLinePause>, TaskError> {
+        let request_id = request_id.trim();
+        if request_id.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, id)?;
+        // 红线根是没有父任务的那一行：图根与无父单派都要能暂停；有父的图成员
+        // 不单独写请求，沿用图根这一行。
+        if task.parent.is_some()
+            || stage_with_graph(&transaction, &task)? == Stage::Closed
+            || !task.red_line.has_line()
+            || task.red_line.cost_limit_cents != observed_cost_limit_cents
+            || task.red_line.deadline_at != observed_deadline_at
+            || task.red_line.paused.is_some()
+            || task.red_line.resumed_at.is_some()
+        {
+            return Ok(None);
+        }
+        let pause = RedLinePause {
+            cause: cause.to_owned(),
+            at: now,
+            request_id: Some(request_id.to_owned()),
+            result: None,
+        };
+        task.red_line.paused = Some(pause.clone());
+        save_task(None, &transaction, &task)?;
+        transaction.commit()?;
+        drop(conn);
+        self.task_changed(id);
+        Ok(Some(pause))
+    }
+
+    /// 给已保存的到线暂停写同一操作的正式收束结果。
+    ///
+    /// 条件：目标仍是无父红根、暂停仍是同一个非空 request id、这一行还没有结果。
+    /// 变更只在 Immediate 事务里读-改-写；原行其他字段不变；晚到、重复或别的请求
+    /// 不覆盖。返回 Some 只表示这次结果已保存；返回 None 表示条件不成立，这一支
+    /// 不写库也不发 task-changed。旧 {cause,at} 行没有 request id，不补签结果。
+    pub fn record_red_line_pause_result(
+        &self,
+        id: &TaskId,
+        request_id: &str,
+        result: RedLinePauseResult,
+    ) -> Result<Option<RedLinePause>, TaskError> {
+        let request_id = request_id.trim();
+        if request_id.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, id)?;
+        if task.parent.is_some() {
+            return Ok(None);
+        }
+        let Some(pause) = task.red_line.paused.as_mut() else {
+            return Ok(None);
+        };
+        if pause.request_id.as_deref() != Some(request_id) || pause.result.is_some() {
+            return Ok(None);
+        }
+        pause.result = Some(result);
+        save_task(None, &transaction, &task)?;
+        transaction.commit()?;
+        drop(conn);
+        self.task_changed(id);
+        Ok(task.red_line.paused)
     }
 
     /// D182：给一个任务写说明。request id 幂等：同一个 id 重复发返回原说明、不再改写。
@@ -2252,6 +2347,40 @@ impl Store {
         .map_err(TaskError::from)
     }
 
+    /// 其它种类（Launch、UsageResume 和 Delivery 各自按自己的准入与队头看）的最近到期时间。
+    pub fn next_effect_due_excluding_launch_usage_and_delivery(
+        &self,
+    ) -> Result<Option<i64>, TaskError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT MIN(due) FROM effect WHERE kind NOT IN (?1, ?2, ?3)",
+            params![
+                EffectKind::Launch.as_str(),
+                EffectKind::UsageResume.as_str(),
+                EffectKind::Delivery.as_str()
+            ],
+            |row| row.get(0),
+        )
+        .map_err(TaskError::from)
+    }
+
+    /// 所有 Launch 效果的键和 due，按 `effect_due` 索引的 (due, seq) 顺序。
+    ///
+    /// 只读键和 due，不解析业务载荷；启动唤醒逐个按同一准入筛。
+    pub fn launch_effect_due_candidates(&self) -> Result<Vec<(String, i64)>, TaskError> {
+        let conn = self.lock()?;
+        let mut statement =
+            conn.prepare("SELECT key, due FROM effect WHERE kind = ?1 ORDER BY due, seq")?;
+        let rows = statement.query_map(params![EffectKind::Launch.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        Ok(candidates)
+    }
+
     pub fn next_effect_due_of(&self, kind: EffectKind) -> Result<Option<i64>, TaskError> {
         let conn = self.lock()?;
         conn.query_row(
@@ -2417,6 +2546,7 @@ impl Store {
         if task.is_graph_root() {
             return Err(TaskError::GraphRootCannotRun);
         }
+        ensure_red_line_admission_open(&transaction, &task)?;
         if let Some(open) = task
             .runs
             .iter()
@@ -2696,6 +2826,7 @@ impl Store {
             transaction.commit()?;
             return Ok(None);
         }
+        ensure_red_line_admission_open(&transaction, &task)?;
         let Some(attempt_id) =
             begin_followup_attempt(&mut task, trigger, handoffs, now, allow_after_not_opened)
         else {
@@ -4279,6 +4410,40 @@ fn ensure_not_cancelled(task: &Task) -> Result<(), TaskError> {
         return Err(TaskError::Cancelled);
     }
     Ok(())
+}
+
+/// 红线根暂停后，同一棵树的真实 Attempt 写入点统一关闭准入。
+///
+/// 只看自己和 `parent` 链（真正的父子关系，不看兄弟或无关任务）：任一行已有
+/// `red_line.paused`（旧行没有操作 ID 也算）就返回带根 ID 的明确拒绝，供上层
+/// 和普通失败分流。读失败/不存在按现有 TaskError 原样返回；父链成环是数据
+/// 错误，直接报错，不兜底成「没有暂停」。
+fn ensure_red_line_admission_open(connection: &Connection, task: &Task) -> Result<(), TaskError> {
+    red_line_admission_root_in(connection, task).map(|_| ())
+}
+
+/// 同一条真实父链的统一走法：返回无父根；链上已有暂停或成环就拒绝。
+fn red_line_admission_root_in(connection: &Connection, task: &Task) -> Result<TaskId, TaskError> {
+    let mut current = task.clone();
+    let mut seen = vec![current.id.clone()];
+    loop {
+        if current.red_line.paused.is_some() {
+            return Err(TaskError::RedLineAdmissionClosed {
+                root: current.id.to_string(),
+            });
+        }
+        let Some(parent) = current.parent.clone() else {
+            return Ok(current.id.clone());
+        };
+        if seen.contains(&parent) {
+            return Err(TaskError::ParentChainCycle {
+                task: task.id.to_string(),
+            });
+        }
+        let ancestor = load_task_required(connection, &parent)?;
+        seen.push(parent);
+        current = ancestor;
+    }
 }
 
 fn save_task(store: Option<&Store>, connection: &Connection, task: &Task) -> Result<(), TaskError> {

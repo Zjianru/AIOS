@@ -13,8 +13,9 @@ import { subscribeRootFrames } from '@/data/liveRoot';
 import { useProjectStore } from '@/pages/project/projectStore';
 import { deriveGraphs, progressOf } from '@/pages/work/graphModel';
 import type { TaskGraph } from '@/pages/work/graphModel';
-import { WaitRow } from '@/pages/work/WaitList';
-import { advancingOf, boardOf, problemsOf, stageLabel, weekDone } from '@/pages/work/workModel';
+import { WaitRow, WorkStatus, ControlNote } from '@/pages/work/WaitList';
+import { advancingOf, boardOf, controlNotesWithoutWait, problemsOf, stageLabel, weekDone } from '@/pages/work/workModel';
+import type { ControlNoteView } from '@/pages/work/workModel';
 import { useWorkPolling, useWorkStore } from '@/pages/work/workStore';
 import { clockOf, formatCost } from '@/lib/numbers';
 import { monitorSnapshot, skillList, skillRead, skillUpstreamDecide } from '@/data/service';
@@ -338,7 +339,7 @@ function buildAdvancing(
   return cards;
 }
 
-function AdvancingRow({ card }: { card: AdvancingCard }) {
+function AdvancingRow({ card, control }: { card: AdvancingCard; control?: ControlNoteView }) {
   return (
     <article
       data-kind="now-advancing-card"
@@ -393,6 +394,9 @@ function AdvancingRow({ card }: { card: AdvancingCard }) {
       <p className="mt-1.5 line-clamp-2 text-1 leading-4 text-ink-2" data-kind="now-stuck">
         卡在：{card.stuck}
       </p>
+      {control ? (
+        <ControlNote control={control.control} className="mt-1.5" />
+      ) : null}
       {card.line?.zone === 'red' && card.line.drag ? (
         <div className="mt-1 text-1 text-fail" data-kind="now-drag">
           拖线的是「{card.line.drag.title}」· 开了 {card.line.drag.hours} 小时 · 花了{' '}
@@ -481,6 +485,7 @@ function ProblemRow({ task }: { task: TaskFact }) {
 export function NowScene() {
   useWorkPolling();
   const work = useWorkStore((state) => state.work);
+  const error = useWorkStore((state) => state.error);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [notifyOpen, setNotifyOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
@@ -509,16 +514,33 @@ export function NowScene() {
   const advancing = useMemo(() => advancingOf(board), [board]);
   const doneThisWeek = useMemo(() => weekDone(work?.tasks ?? [], now), [work, now]);
   const cards = useMemo(() => (work ? buildAdvancing(work, advancing, monitor, now) : []), [work, advancing, monitor, now]);
+  // 无等待控制摘要：有进展卡的根放卡正文里，没卡的按原任务身份留在页首状态行。
+  const controlNotes = useMemo(() => controlNotesWithoutWait(work), [work]);
+  const controlByRoot = useMemo(
+    () => new Map(controlNotes.map((note) => [note.control.rootTaskId, note])),
+    [controlNotes],
+  );
+  const cardRoots = useMemo(() => new Set(cards.map((card) => card.taskId)), [cards]);
+  const pageNotes = useMemo(
+    () => controlNotes.filter((note) => !cardRoots.has(note.control.rootTaskId)),
+    [controlNotes, cardRoots],
+  );
 
   if (!work) {
-    return <div className="grid h-full place-items-center text-2 text-ink-3">正在取「现在」…</div>;
+    return (
+      <div className="grid h-full place-items-center text-2 text-ink-3">
+        {error ? '读取失败：' + error : '正在取「现在」…'}
+      </div>
+    );
   }
 
   const allEmpty =
+    !error &&
     work.wait.length === 0 &&
     upstreams.skills.length === 0 &&
     problems.length === 0 &&
-    advancing.length === 0;
+    advancing.length === 0 &&
+    pageNotes.length === 0;
   const greeting = greetingOf(new Date().getHours());
   const shown = (key: string, total: number): number => (expanded[key] ? total : Math.min(total, MAX_PER_GROUP));
 
@@ -542,6 +564,7 @@ export function NowScene() {
             <ChevronDown className={cn('size-3 transition-transform', notifyOpen && 'rotate-180')} />
           </button>
         </div>
+        <WorkStatus notes={pageNotes} className="mt-3" />
         {notifyOpen ? (
           <p data-kind="now-notify-body" className="mt-1 rounded-info border border-line bg-pane/50 px-2.5 py-1.5 text-1 leading-4 text-ink-2">
             等你决定和出问题会提醒；在推进的不一条条通知，完成或卡住才说。看过不算处理，事情解决了才离开这一页。
@@ -603,7 +626,7 @@ export function NowScene() {
               {cards.length ? (
                 <div className="space-y-1.5">
                   {cards.slice(0, shown('advancing', cards.length)).map((card) => (
-                    <AdvancingRow key={card.key} card={card} />
+                    <AdvancingRow key={card.key} card={card} control={controlByRoot.get(card.taskId)} />
                   ))}
                 </div>
               ) : (
