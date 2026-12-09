@@ -3070,3 +3070,127 @@ async fn after_report_stop_does_not_kill_running_background_commands() {
     })
     .await;
 }
+
+/// 停下这一轮的回执绑定接纳点的原轮；旧布尔和旧 message 保留原义。
+#[tokio::test]
+async fn interrupting_a_running_turn_returns_a_bound_stopped_receipt() {
+    let fixture = Fixture::new().await;
+    fixture.router.set_thin_delay(Duration::from_millis(2_000));
+    fixture
+        .router
+        .push_thin(crate::common::text_sse("我还在查"));
+    let task = fixture.accept(false).await;
+    let store = tasks_store(fixture.data());
+    wait_until("第一轮开跑", || attempt_in_flight(&store, &task.id)).await;
+    wait_until("ThinAgent 请求在途", || {
+        !fixture.router.bodies(true).is_empty()
+    })
+    .await;
+
+    let interrupt = interrupt_task(&fixture.host, &task).await;
+    assert!(interrupt.interrupted, "{interrupt:?}");
+    assert_eq!(interrupt.message, "已停下这一轮", "旧回执文字不变");
+    let stop = interrupt.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1), "回执绑定接纳点的原轮");
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::Stopped);
+    assert!(stop.jobs.is_empty(), "这一轮没有在跑的命令");
+    assert!(stop.message.contains("已停下这一轮"), "{}", stop.message);
+}
+
+/// 停下这一轮时，同轮的后台命令由原 job owner 收束并出现在回执里。
+#[tokio::test]
+async fn interrupting_a_running_turn_stops_its_background_command() {
+    let fixture = Fixture::new().await;
+    set_bash(&fixture.host, true).await;
+    fixture.router.set_thin_delay(Duration::from_millis(1_000));
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        crate::common::tool_use_sse(
+            1,
+            "call-interrupt-bg",
+            "bash",
+            &serde_json::json!({
+                "description": "等停止信号",
+                "command": "echo $$ > interrupt-pid; trap 'echo stopped > interrupt-done; exit 0' TERM; while :; do :; done",
+                "run_in_background": true
+            })
+            .to_string(),
+        ),
+    );
+    fixture
+        .router
+        .push_thin_for_title("改一下判重", crate::common::text_sse("还在等"));
+    let task = fixture.accept_args(false, write_task_args(), 1).await;
+    let store = tasks_store(fixture.data());
+    wait_until("后台命令登记", || {
+        store
+            .task(&task.id)
+            .ok()
+            .flatten()
+            .and_then(|task| task.latest_attempt().cloned())
+            .is_some_and(|attempt| {
+                let Some(conversation) = attempt.conversation else {
+                    return false;
+                };
+                let Ok(id) = session::SessionId::parse(conversation.as_str()) else {
+                    return false;
+                };
+                session::SessionStore::open_read_only(fixture.data(), &id).is_ok_and(|session| {
+                    session.events().iter().any(|event| {
+                        matches!(&event.kind, session::EventKind::JobRegistered { .. })
+                    })
+                })
+            })
+    })
+    .await;
+    let pid_path = fixture.cwd.path().join("interrupt-pid");
+    let mut pid = 0_i32;
+    for _ in 0..300 {
+        if let Ok(raw) = std::fs::read_to_string(&pid_path)
+            && let Ok(value) = raw.trim().parse::<i32>()
+            && value > 0
+        {
+            pid = value;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pid > 0, "后台命令要写出 pid");
+
+    let interrupt = interrupt_task(&fixture.host, &task).await;
+    assert!(interrupt.interrupted, "{interrupt:?}");
+    let stop = interrupt.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::Stopped);
+    assert_eq!(stop.jobs.len(), 1, "{stop:?}");
+    assert_eq!(
+        stop.jobs[0].outcome,
+        service::TurnStopJobOutcomeView::Terminated
+    );
+    wait_until("后台进程组没了", || {
+        !std::process::Command::new("kill")
+            .args(["-0", &format!("-{pid}")])
+            .status()
+            .expect("kill -0")
+            .success()
+    })
+    .await;
+    assert!(
+        fixture.cwd.path().join("interrupt-done").exists(),
+        "命令收到 TERM 后自己收尾"
+    );
+}
+
+/// 没在跑时停下这一轮：回执说没有可停目标，旧布尔仍是假。
+#[tokio::test]
+async fn interrupting_a_task_that_is_not_running_reports_a_no_target_receipt() {
+    let fixture = Fixture::new().await;
+    let task = fixture.accept(true).await;
+
+    let interrupt = interrupt_task(&fixture.host, &task).await;
+    assert!(!interrupt.interrupted, "{interrupt:?}");
+    assert_eq!(interrupt.message, "这个任务没在跑");
+    let stop = interrupt.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, None);
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::NoTarget);
+}

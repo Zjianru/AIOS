@@ -3,4 +3,8 @@
 /**
  * 取消当前轮：照 DSH clear 清掉还没领的 next-step 和 next-turn（删除落日志，页面据此把字放回输入框），中止正在跑的这一轮。
  */
-export type CancelRequest = Record<symbol, never>;
+export type CancelRequest = {
+/**
+ * 页面看到的那一轮；旧调用不带，按接纳点当前在跑的一轮绑定。
+ */
+turn?: number | null, };

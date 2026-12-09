@@ -250,6 +250,8 @@ async fn stopping_while_waiting_kills_commands_cancels_deadline_and_does_not_rep
         .host
         .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
             task_id: task.id.as_str().to_owned(),
+            turn: None,
+            attempt: None,
         }))
         .await
         .expect("停这一轮");

@@ -105,6 +105,18 @@ pub enum JobStopOutcome {
     Unconfirmed,
 }
 
+/// 一轮停止时原 job owner 的范围观察。
+///
+/// 只有 `NoRunning` 是正面确认「这一轮没有在跑的作业」；调用方不能把空的作业列表
+/// 或空的在跑表当成同一件事。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnJobScope {
+    /// 原 job owner 在同一把登记表锁里正面读到这一轮没有在跑的作业。
+    NoRunning,
+    /// 这一轮还有这些在跑的作业（原 job 键）。
+    Running(Vec<String>),
+}
+
 /// 注册回调（agent 用它写 job/registered 会话事件；照 DSH jobs-local 的 recordSessionEvent）。
 pub type JobRegisteredCallback = Arc<dyn Fn(&JobRegistered) + Send + Sync>;
 /// 结算回调（agent 用它写 job/settled 会话事件；每次结算恰一次，与 await/通知无关）。
@@ -933,6 +945,38 @@ impl TaskRegistry {
             })
             .map(|record| record.turn)
             .max()
+    }
+
+    /// 一轮停止的范围观察：在同一把登记表锁里读这一轮还在跑的作业。
+    ///
+    /// 返回 `NoRunning` 才是原 owner 对「0 个可停作业」的正面确认；只拿空的作业列表
+    /// 或活动表推断不算。
+    pub fn turn_job_scope(&self, turn: u64) -> TurnJobScope {
+        let jobs = self.jobs.lock().expect("jobs 表锁被毒化");
+        let ids: Vec<String> = jobs
+            .values()
+            .filter(|record| record.turn == turn)
+            .filter(|record| {
+                !record
+                    .state
+                    .lock()
+                    .expect("job 状态锁被毒化")
+                    .status
+                    .is_terminal()
+            })
+            .map(|record| record.id.clone())
+            .collect();
+        if ids.is_empty() {
+            TurnJobScope::NoRunning
+        } else {
+            TurnJobScope::Running(ids)
+        }
+    }
+
+    /// 一个已登记作业的正式收束结果；只从原 `JobState` 读，不另存副本。
+    pub fn job_termination(&self, id: &str) -> Result<JobTermination, ToolFailure> {
+        let record = self.record(id)?;
+        Ok(termination_of(&record))
     }
 
     /// 测试钩子：这个 job 收到的信号次数（Drop 兜底可观察）。

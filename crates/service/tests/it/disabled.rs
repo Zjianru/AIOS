@@ -1047,7 +1047,7 @@ async fn 查询规则返回命中的模型和使用者() {
     assert!(not_used.users.is_empty(), "跑的是 B，A 没有使用者");
     // 等 mock 真收到请求这个事件再收尾，保证这一轮确实出站；不靠定时轮询。
     request_seen.notified().await;
-    root.dispatch(Call::Cancel(CancelRequest {}))
+    root.dispatch(Call::Cancel(CancelRequest::default()))
         .await
         .expect("cancel");
     wait_host_idle(&root).await;

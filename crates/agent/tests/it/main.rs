@@ -44,5 +44,6 @@ mod tool_pairing;
 mod tool_policy;
 mod tool_result_meta;
 mod tool_round_trip;
+mod turn_stop;
 mod user_message_blocks;
 mod write_tools;

@@ -3,4 +3,12 @@
 /**
  * 停下任务当前这一轮；任务和 Attempt 都留着。
  */
-export type TaskInterruptRequest = { taskId: string, };
+export type TaskInterruptRequest = { taskId: string,
+/**
+ * 页面看到的那一轮；旧调用不带，按接纳点当前在跑的一轮绑定。
+ */
+turn?: number | null,
+/**
+ * 页面看到的 Attempt 序号（第几次）；旧调用不带，按任务库当前 Attempt 绑定。
+ */
+attempt?: number | null, };

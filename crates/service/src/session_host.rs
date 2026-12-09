@@ -431,7 +431,10 @@ impl ServiceHost {
     /// 取消当前轮（只清用户自己排队的消息；程序消息留在队列，照旧送到；再中止正在跑的轮）。
     pub async fn cancel(&self, _request: CancelRequest) -> Result<CancelResponse, ServiceError> {
         self.agent.cancel().await?;
-        Ok(CancelResponse { cancelled: true })
+        Ok(CancelResponse {
+            cancelled: true,
+            stop: None,
+        })
     }
 
     /// 回答整批：逐题走 Agent::answer；有一题被拒就报错（已应用的保留）。

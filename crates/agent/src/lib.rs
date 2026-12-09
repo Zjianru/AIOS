@@ -49,6 +49,88 @@ pub use tool_gate::loaded_skills;
 pub use tool_policy::{DEFAULT_WAIT, NO_WAIT, STOP_AFTER_REPORT};
 pub use warn::{WarningHook, set_warning_hook};
 
+/// 停止哪一轮：由原停止入口在接纳点绑定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopTarget {
+    /// 页面没带目标：绑定接纳点当前在跑的一轮；没在跑就是最后一轮。
+    AdmissionPoint,
+    /// 页面带了它看到的那一轮。
+    Turn(u64),
+}
+
+/// 停这一轮时怎么处理还没送到的用户排队消息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopQueue {
+    /// 照 DSH clear：清掉用户自己排队的消息，程序消息留着。
+    ClearUserMessages,
+    /// 不动排队消息（任务对话停轮）。
+    Keep,
+}
+
+/// 一次按轮停止的结论类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopConclusion {
+    /// 原轮结束记录已提交，本次取消让它以 aborted 收尾，范围内命令都确认结束。
+    Stopped,
+    /// 原轮在本次停止送达前已自行结束；原结局保留。
+    TurnEnded,
+    /// 结算未确认：结束记录未提交、命令未确认或观察缺失。
+    Unconfirmed,
+    /// 没有可停的目标。
+    NoTarget,
+}
+
+/// 一个受管命令的正式收束分类（原 job owner 给出的结果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopJobOutcome {
+    /// 原 job owner 从成功 wait 确认进程已结束。
+    Terminated,
+    /// 未确认：记录读不出、仍在活动或观察失败。
+    Unconfirmed,
+}
+
+/// 一次停止里一个受管命令的身份与结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnStopJobResult {
+    pub id: String,
+    pub outcome: TurnStopJobOutcome,
+}
+
+/// 一次按轮停止的正式结果；页面、任务对话和 CLI 用同一份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnStopResult {
+    /// 接纳点绑定的原轮；没有可停目标时为空。
+    pub turn: Option<u64>,
+    pub conclusion: TurnStopConclusion,
+    /// 本次停止涉及的受管命令；没有命令时为空，由结论说明是否正面确认。
+    pub jobs: Vec<TurnStopJobResult>,
+    /// 本次是否请求了停止动作（取消原轮或停它名下的命令）；旧布尔只表示这个接纳。
+    pub accepted: bool,
+    /// 给页面/终端的固定说明。
+    pub message: String,
+}
+
+/// 接纳点的绑定结果；只由 `request_turn_stop` 产生，交回 `settle_turn_stop` 结算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnStopAdmission {
+    pub(crate) turn: Option<u64>,
+    pub(crate) accepted: bool,
+    pub(crate) cancelling: bool,
+    pub(crate) running_at_admission: bool,
+}
+
+impl TurnStopAdmission {
+    /// 接纳点绑定的原轮；没有可停目标时为空。
+    pub fn turn(&self) -> Option<u64> {
+        self.turn
+    }
+
+    /// 本次是否请求了停止动作；旧布尔只表示这个接纳。
+    pub fn accepted(&self) -> bool {
+        self.accepted
+    }
+}
+
 /// 按 provider/model 覆盖压缩策略（DSH compaction-basic 的 modelPolicies；只覆盖显式给出的字段）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionModelPolicy {
@@ -878,6 +960,26 @@ impl Agent {
     /// 取消：清空收件箱并中止正在跑的一轮；清空也写进会话日志。
     pub async fn cancel(&self) -> Result<(), AgentError> {
         self.inner.cancel().await
+    }
+
+    /// 接纳点绑定原轮、按需清掉用户排队消息并请求取消；结算交回 `settle_turn_stop`。
+    ///
+    /// 页面带了看到的轮次时，原轮已变就不拿后继轮顶替。
+    pub async fn request_turn_stop(
+        &self,
+        target: TurnStopTarget,
+        queue: TurnStopQueue,
+    ) -> Result<TurnStopAdmission, AgentError> {
+        self.inner.request_turn_stop(target, queue).await
+    }
+
+    /// 有界等原轮结束记录和命令 owner 的正式结果；同一个结论给页面、任务对话和 CLI。
+    pub async fn settle_turn_stop(
+        &self,
+        admission: TurnStopAdmission,
+        jobs_reason: &str,
+    ) -> TurnStopResult {
+        self.inner.settle_turn_stop(admission, jobs_reason).await
     }
 
     /// 取消当前一轮，但保留输入队列：队列里的消息还在，下一轮照常领取。

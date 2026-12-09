@@ -12,6 +12,8 @@ pub(super) async fn interrupt_task(host: &RootHost, task: &Task) -> service::Tas
     let response = host
         .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
             task_id: task.id.as_str().to_owned(),
+            turn: None,
+            attempt: None,
         }))
         .await
         .expect("停下这一轮");

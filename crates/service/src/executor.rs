@@ -8872,6 +8872,7 @@ Kind 的补充（不算用户要求）：{note_text}"
         let not_running = || TaskInterruptResponse {
             interrupted: false,
             message: NOT_RUNNING.to_owned(),
+            stop: None,
         };
         let Some(attempt) = task.latest_attempt() else {
             return Ok(not_running());
@@ -8891,6 +8892,7 @@ Kind 的补充（不算用户要求）：{note_text}"
                 return Ok(TaskInterruptResponse {
                     interrupted: true,
                     message: "已停下保留的后台命令".to_owned(),
+                    stop: None,
                 });
             }
             return Ok(not_running());
@@ -8917,6 +8919,7 @@ Kind 的补充（不算用户要求）：{note_text}"
         Ok(TaskInterruptResponse {
             interrupted: true,
             message: "已停下这一轮".to_owned(),
+            stop: None,
         })
     }
 

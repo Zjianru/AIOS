@@ -293,7 +293,7 @@ async fn cancel_interrupts_active_turn() {
     assert!(started.is_ok(), "send 应成功：{started:?}");
     wait_for(&mut events, "turn/start", 1).await;
 
-    let cancelled = service.cancel(CancelRequest {}).await;
+    let cancelled = service.cancel(CancelRequest::default()).await;
     assert!(cancelled.is_ok(), "cancel 应成功：{cancelled:?}");
     assert!(cancelled.unwrap().cancelled, "cancel 要报告已请求取消");
     agent.idle().await;
@@ -303,6 +303,230 @@ async fn cancel_interrupts_active_turn() {
             reason: session::AbortCause::User
         }],
         "取消后这一轮以 aborted 收尾"
+    );
+}
+
+#[tokio::test]
+async fn cancel_returns_a_bound_stopped_receipt() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10))],
+        1,
+    )
+    .await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+
+    service
+        .send(send_request("req-bound-stop", "跑一轮"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "turn/start", 1).await;
+
+    let response = service
+        .cancel(CancelRequest { turn: Some(1) })
+        .await
+        .expect("停下这一轮");
+    assert!(response.cancelled, "旧布尔仍只表示接纳");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1), "回执绑定接纳点的原轮");
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::Stopped);
+    assert!(stop.jobs.is_empty(), "这一轮没有在跑的命令");
+    assert!(stop.message.contains("已停下这一轮"), "{}", stop.message);
+    agent.idle().await;
+    assert_eq!(
+        turn_ends(data_dir.path(), &id),
+        vec![session::TurnEndReason::Aborted {
+            reason: session::AbortCause::User
+        }]
+    );
+}
+
+#[tokio::test]
+async fn cancel_without_a_turn_reports_no_target() {
+    let server = MockServer::start().await;
+    mount(&server, Vec::new(), 0).await;
+    let (agent, _data_dir, _id) = setup(&server).await;
+    let service = ServiceHost::new(agent);
+
+    let response = service
+        .cancel(CancelRequest::default())
+        .await
+        .expect("空会话也能接纳取消");
+    assert!(response.cancelled, "旧布尔仍只表示接纳");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, None);
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::NoTarget);
+}
+
+#[tokio::test]
+async fn a_late_cancel_for_an_ended_turn_leaves_the_successor_running() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![
+            sse(FINAL_TEXT_SSE),
+            sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(1)),
+        ],
+        2,
+    )
+    .await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+
+    service
+        .send(send_request("req-first", "第一轮"))
+        .await
+        .unwrap();
+    agent.idle().await;
+    service
+        .send(send_request("req-second", "第二轮"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "turn/start", 2).await;
+
+    let response = service
+        .cancel(CancelRequest { turn: Some(1) })
+        .await
+        .expect("迟到取消");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::TurnEnded);
+    assert!(agent.is_running(), "后继轮不能被迟到取消带走");
+    agent.idle().await;
+    assert_eq!(
+        turn_ends(data_dir.path(), &id),
+        vec![
+            session::TurnEndReason::Completed,
+            session::TurnEndReason::Completed
+        ],
+        "原轮和后继轮都按自己的结局收尾"
+    );
+}
+
+#[tokio::test]
+async fn cancel_reports_unconfirmed_when_the_end_record_cannot_commit() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10))],
+        1,
+    )
+    .await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+    service
+        .send(send_request("req-unconfirmed", "跑一轮"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "turn/start", 1).await;
+    // 会话写者被显式放掉（停服务收尾同一接口）：这一轮的结束记录不可能提交。
+    agent.close_session_writer();
+
+    let response = service
+        .cancel(CancelRequest { turn: Some(1) })
+        .await
+        .expect("取消仍要回执");
+    assert!(response.cancelled);
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(
+        stop.settlement,
+        service::TurnStopSettlementView::Unconfirmed
+    );
+    assert_eq!(stop.turn, Some(1));
+    assert!(
+        stop.message.contains("结束记录没有提交"),
+        "{}",
+        stop.message
+    );
+    assert!(
+        turn_ends(data_dir.path(), &id).is_empty(),
+        "没有可核的结束记录"
+    );
+}
+
+#[tokio::test]
+async fn cancel_stops_the_turns_background_command_and_reports_it() {
+    let server = MockServer::start().await;
+    let command = serde_json::json!({
+        "description": "等停止信号",
+        "command": "echo $$ > kind-stop-pid; trap 'echo stopped > kind-stop-done; exit 0' TERM; while :; do :; done",
+        "run_in_background": true
+    })
+    .to_string();
+    mount(
+        &server,
+        vec![
+            sse(&crate::common::tool_use_sse(
+                1,
+                "call-kind-bg",
+                "bash",
+                &command,
+            )),
+            sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10)),
+        ],
+        2,
+    )
+    .await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let cwd = agent.cwd().to_path_buf();
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+    service
+        .send(send_request("req-kind-bg", "起一个后台命令"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "job/registered", 1).await;
+    let pid_path = cwd.join("kind-stop-pid");
+    let mut pid = 0_i32;
+    for _ in 0..300 {
+        if let Ok(raw) = std::fs::read_to_string(&pid_path)
+            && let Ok(value) = raw.trim().parse::<i32>()
+            && value > 0
+        {
+            pid = value;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(pid > 0, "后台命令要写出 pid");
+
+    let started = std::time::Instant::now();
+    let response = service
+        .cancel(CancelRequest { turn: Some(1) })
+        .await
+        .expect("停下这一轮");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::Stopped);
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(stop.jobs.len(), 1, "{stop:?}");
+    assert_eq!(
+        stop.jobs[0].outcome,
+        service::TurnStopJobOutcomeView::Terminated
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "不能等延迟的模型响应：{:?}",
+        started.elapsed()
+    );
+    assert!(
+        !std::process::Command::new("kill")
+            .args(["-0", &format!("-{pid}")])
+            .status()
+            .expect("kill -0")
+            .success(),
+        "这一轮的命令进程组要退出"
+    );
+    agent.idle().await;
+    assert_eq!(
+        turn_ends(data_dir.path(), &id),
+        vec![session::TurnEndReason::Aborted {
+            reason: session::AbortCause::User
+        }]
     );
 }
 
@@ -909,7 +1133,7 @@ async fn status_reports_object_phase_and_pending_questions() {
     let running = service.status(StatusRequest {}).await;
     assert!(running.is_ok(), "运行中 status 也要成功：{running:?}");
     assert!(running.unwrap().running, "运行中 running=true");
-    assert!(service.cancel(CancelRequest {}).await.is_ok());
+    assert!(service.cancel(CancelRequest::default()).await.is_ok());
     agent.idle().await;
 }
 
@@ -1287,7 +1511,7 @@ async fn cancel_keeps_queued_program_messages() {
         .await
         .unwrap();
 
-    service.cancel(CancelRequest {}).await.unwrap();
+    service.cancel(CancelRequest::default()).await.unwrap();
     service
         .send(send_request("req-after", "取消后新话"))
         .await

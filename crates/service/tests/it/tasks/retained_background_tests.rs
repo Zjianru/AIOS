@@ -154,6 +154,8 @@ async fn stop_entries_kill_retained_background_commands() {
         .host
         .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
             task_id: task.id.as_str().to_owned(),
+            turn: None,
+            attempt: None,
         }))
         .await
         .expect("停下来");
@@ -161,6 +163,14 @@ async fn stop_entries_kill_retained_background_commands() {
         panic!("不是 interrupt");
     };
     assert!(response.interrupted, "{response:?}");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::TurnEnded);
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(stop.jobs.len(), 1, "{stop:?}");
+    assert_eq!(
+        stop.jobs[0].outcome,
+        service::TurnStopJobOutcomeView::Terminated
+    );
     wait_until("进程组没了", || !pgid_alive(&pid)).await;
     let header = task_read(&fixture, &task).await;
     assert!(!header.running && !header.background_running);

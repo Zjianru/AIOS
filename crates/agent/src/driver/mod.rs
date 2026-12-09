@@ -133,6 +133,8 @@ pub(crate) struct Inner {
     /// 自引用（迟到回答的 durable 投递需要唤醒驱动）。
     self_ref: std::sync::OnceLock<std::sync::Weak<Inner>>,
     idle_notify: Notify,
+    /// turn/end 追加尝试结束和转向空闲时唤醒按轮停止的等待者；结束事实仍从会话日志读。
+    turn_settled: Notify,
     /// 取消时唤醒正在等模型流的 step（让流读取立刻停下）。
     cancel_notify: Arc<Notify>,
     /// 仅测试可见：settle_idle 预检之后、最终临界区之前的同步缝（边界单测）。
@@ -586,6 +588,7 @@ impl Inner {
             session_events,
             self_ref: std::sync::OnceLock::new(),
             idle_notify: Notify::new(),
+            turn_settled: Notify::new(),
             cancel_notify: Arc::new(Notify::new()),
             capabilities: CapabilityRegistry::production(crate::capabilities::CapabilityStates {
                 ask: Arc::clone(&ask_state),
@@ -1163,6 +1166,35 @@ impl Inner {
         match &state.phase {
             Phase::Running { turn, .. } => *turn,
             Phase::Idle => state.last_turn,
+        }
+    }
+
+    /// 接纳点绑定原轮、按需清用户排队消息并请求取消；结算交回 `settle_turn_stop`。
+    pub(crate) async fn request_turn_stop(
+        &self,
+        _target: crate::TurnStopTarget,
+        _queue: crate::TurnStopQueue,
+    ) -> Result<crate::TurnStopAdmission, AgentError> {
+        Ok(crate::TurnStopAdmission {
+            turn: None,
+            accepted: false,
+            cancelling: false,
+            running_at_admission: false,
+        })
+    }
+
+    /// 有界等原轮结束记录和命令 owner 的正式结果。
+    pub(crate) async fn settle_turn_stop(
+        &self,
+        admission: crate::TurnStopAdmission,
+        _jobs_reason: &str,
+    ) -> crate::TurnStopResult {
+        crate::TurnStopResult {
+            turn: admission.turn,
+            conclusion: crate::TurnStopConclusion::NoTarget,
+            jobs: Vec::new(),
+            accepted: admission.accepted,
+            message: "没有可停的一轮。".to_owned(),
         }
     }
 
