@@ -757,7 +757,7 @@ impl TaskRuntime {
         }
     }
 
-    fn session_last_turn(&self, conversation: &SessionId) -> Option<u64> {
+    pub(crate) fn session_last_turn(&self, conversation: &SessionId) -> Option<u64> {
         let store = session::SessionStore::open_read_only(&self.data_dir, conversation).ok()?;
         store
             .events()

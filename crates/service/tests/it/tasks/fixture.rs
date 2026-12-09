@@ -821,3 +821,41 @@ pub(super) async fn crash_while_running(
     host.task_runtime().expect("runtime").crash();
     drop(host);
 }
+
+/// 让外部命令把 pid 写进 FIFO：读到数据是启动完成的信号，不按间隔查文件。
+pub(super) fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("起 mkfifo");
+    assert!(status.success(), "mkfifo 应成功：{status:?}");
+}
+
+pub(super) async fn read_fifo_i32(path: &Path) -> i32 {
+    let path = path.to_path_buf();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut raw = String::new();
+        let opened = std::fs::File::open(&path)
+            .and_then(|mut file| std::io::Read::read_to_string(&mut file, &mut raw));
+        let value = match opened {
+            Ok(_) => raw.trim().parse::<i32>().ok(),
+            Err(_) => None,
+        };
+        tx.send(value).unwrap_or(());
+    });
+    tokio::time::timeout(Duration::from_secs(30), rx)
+        .await
+        .expect("等不到命令 pid：FIFO 没有写入")
+        .expect("FIFO 读取线程消失")
+        .filter(|value| *value > 0)
+        .expect("命令 pid 读不出来")
+}
+
+pub(super) fn kill_group(pid: i32) {
+    drop(
+        std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .status(),
+    );
+}

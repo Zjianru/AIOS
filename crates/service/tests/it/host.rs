@@ -68,17 +68,14 @@ fn sse(body: &str) -> ResponseTemplate {
 
 /// 等模型请求真的到了 provider（外部观察；不拿 turn/start 代签在途请求）。
 async fn wait_for_model_request(server: &MockServer) {
-    for _ in 0..500 {
-        if server
+    // SequenceResponder 收到请求会 poke test_wake；这里等事实变化，不按时间轮询。
+    crate::common::wait_for_async("模型请求没有到", || async {
+        server
             .received_requests()
             .await
             .is_some_and(|requests| !requests.is_empty())
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("模型请求没有到");
+    })
+    .await;
 }
 
 async fn mount(server: &MockServer, responses: Vec<ResponseTemplate>, expected: u64) {
@@ -463,6 +460,42 @@ async fn cancel_reports_unconfirmed_when_the_end_record_cannot_commit() {
     assert!(
         turn_ends(data_dir.path(), &id).is_empty(),
         "没有可核的结束记录"
+    );
+}
+
+#[tokio::test]
+async fn cancel_request_failure_keeps_the_original_error() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10))],
+        1,
+    )
+    .await;
+    let (agent, _data_dir, _id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+    service
+        .send(send_request("req-request-fail", "跑一轮"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "turn/start", 1).await;
+    wait_for_model_request(&server).await;
+    // 排队一条用户消息：清队列必须写 splice，才有可失败的请求写入。
+    let queued = service
+        .send(send_request("req-request-fail-queued", "排队的一句"))
+        .await
+        .unwrap();
+    assert!(queued.accepted, "排队消息要受理：{queued:?}");
+    // 会话写者被显式放掉：停止请求自己的写入失败，原错误要回到调用方。
+    agent.close_session_writer();
+    let error = service
+        .cancel(CancelRequest::default())
+        .await
+        .expect_err("请求写不进会话时要回原错误");
+    assert!(
+        matches!(error, service::ServiceError::Agent(_)),
+        "原错误要可观察：{error:?}"
     );
 }
 

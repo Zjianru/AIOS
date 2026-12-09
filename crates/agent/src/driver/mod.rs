@@ -1511,9 +1511,17 @@ impl Inner {
                     }
                 }
                 // 原 owner 再核一次：还有在跑的同轮作业就不能算确认。
-                if let tools::TurnJobScope::Running(remain) = tasks.turn_job_scope(turn)
-                    && !remain.is_empty()
-                {
+                // 这些作业是 owner 在最终范围里正面看到的，未确认数和 jobs 要对上；
+                // 先前已记结果的同 id 也按 owner 的最终观察改成未确认。
+                if let tools::TurnJobScope::Running(remain) = tasks.turn_job_scope(turn) {
+                    for id in remain {
+                        match results.iter_mut().find(|result| result.id == id) {
+                            Some(result) => {
+                                result.outcome = crate::TurnStopJobOutcome::Unconfirmed;
+                            }
+                            None => results.push(unconfirmed_job(id)),
+                        }
+                    }
                     confirmed = false;
                 }
                 if confirmed {

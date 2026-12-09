@@ -3049,3 +3049,68 @@ async fn priced_cost_below_limit_does_not_pause_and_at_limit_pauses_the_same_job
     assert!(!read_after.running, "原任务宿主应已收尾");
     assert!(!read_after.background_running, "原后台作业应已结算");
 }
+
+/// 保留后台的 owner 报未确认时保留宿主：下一次停止仍能按原 Attempt 读回，而不是无目标。
+#[tokio::test]
+async fn an_unconfirmed_retained_stop_keeps_the_owner_for_the_next_readback() {
+    let fixture = Fixture::new_with_actions().await;
+    // 命令先写后代 pid 再写 shell pid；report_with_background 等 shell.pid，
+    // 拿到报告时 escaped.pid 一定已落盘（同一 shell 的先后写），不用按时间扫。
+    let command = "set -m; (while :; do :; done) & echo $! > escaped.pid; echo $$ > shell.pid; while :; do :; done";
+    let (task, _pid) = report_with_background(&fixture, command).await;
+    assert!(
+        task_read(&fixture, &task).await.background_running,
+        "保留宿主要带后台命令"
+    );
+    let escaped: i32 = std::fs::read_to_string(fixture.cwd.path().join("escaped.pid"))
+        .expect("escaped pid")
+        .trim()
+        .parse()
+        .expect("pid");
+
+    let response = fixture
+        .host
+        .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
+            task_id: task.id.as_str().to_owned(),
+            turn: Some(1),
+            attempt: Some(1),
+        }))
+        .await
+        .expect("停保留后台");
+    let Response::TaskInterrupt(response) = response else {
+        panic!("不是停一轮响应");
+    };
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(
+        stop.settlement,
+        service::TurnStopSettlementView::Unconfirmed
+    );
+    assert_eq!(stop.jobs.len(), 1, "{stop:?}");
+    assert_eq!(
+        stop.jobs[0].outcome,
+        service::TurnStopJobOutcomeView::Unconfirmed
+    );
+
+    // 收掉收不到的后代；宿主仍应在，下一次停止不会回无目标。
+    kill_group(escaped);
+    let again = fixture
+        .host
+        .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
+            task_id: task.id.as_str().to_owned(),
+            turn: None,
+            attempt: None,
+        }))
+        .await
+        .expect("再停一次");
+    let Response::TaskInterrupt(again) = again else {
+        panic!("不是停一轮响应");
+    };
+    let again = again.stop.expect("要带按轮回执");
+    assert_eq!(again.turn, Some(1), "保留的宿主仍可按原 Attempt 读回");
+    assert_ne!(
+        again.settlement,
+        service::TurnStopSettlementView::NoTarget,
+        "未确认不能把宿主移除成无目标：{again:?}"
+    );
+}

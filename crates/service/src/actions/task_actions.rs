@@ -81,6 +81,16 @@ impl TaskInterruptAction {
     }
 }
 
+/// Kind 卡沿用旧回执文字；未确认时显示原正式回执里的原因，旧布尔和旧解码不变。
+fn interrupt_action_summary(response: &crate::protocol::TaskInterruptResponse) -> String {
+    match &response.stop {
+        Some(stop) if stop.settlement == crate::protocol::TurnStopSettlementView::Unconfirmed => {
+            stop.message.clone()
+        }
+        _ => response.message.clone(),
+    }
+}
+
 impl ActionKind for TaskInterruptAction {
     fn name(&self) -> &str {
         "task_interrupt"
@@ -141,7 +151,7 @@ impl ActionKind for TaskInterruptAction {
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(ActionOutcome {
-                summary: response.message,
+                summary: interrupt_action_summary(&response),
                 data: json!({ "interrupted": response.interrupted }),
             })
         })
@@ -995,5 +1005,46 @@ mod red_line_direct_value_tests {
         )
         .unwrap_err();
         assert!(error.contains("只能给一种"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    use crate::protocol::{TaskInterruptResponse, TurnStopReceiptView, TurnStopSettlementView};
+
+    fn response(settlement: TurnStopSettlementView, stop_message: &str) -> TaskInterruptResponse {
+        TaskInterruptResponse {
+            interrupted: false,
+            message: "这个任务没在跑".to_owned(),
+            stop: Some(TurnStopReceiptView {
+                turn: Some(1),
+                settlement,
+                message: stop_message.to_owned(),
+                jobs: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn unconfirmed_uses_the_formal_receipt_message() {
+        let unconfirmed = response(
+            TurnStopSettlementView::Unconfirmed,
+            "停下未确认（第 1 轮）：1 个命令没有确认结束。",
+        );
+        assert_eq!(
+            interrupt_action_summary(&unconfirmed),
+            "停下未确认（第 1 轮）：1 个命令没有确认结束。"
+        );
+
+        let stopped = response(
+            TurnStopSettlementView::Stopped,
+            "已停下这一轮（第 1 轮）：原轮结束记录已提交，没有在跑的命令。",
+        );
+        assert_eq!(
+            interrupt_action_summary(&stopped),
+            "这个任务没在跑",
+            "正常/旧回执文字保持原义"
+        );
     }
 }

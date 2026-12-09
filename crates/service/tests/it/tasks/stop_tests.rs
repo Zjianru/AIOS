@@ -3103,6 +3103,12 @@ async fn interrupting_a_running_turn_stops_its_background_command() {
     let fixture = Fixture::new().await;
     set_bash(&fixture.host, true).await;
     fixture.router.set_thin_delay(Duration::from_millis(1_000));
+    let fifo = fixture.cwd.path().join("interrupt-pid.fifo");
+    make_fifo(&fifo);
+    let command = format!(
+        "echo $$ > '{}'; trap 'echo stopped > interrupt-done; exit 0' TERM; while :; do :; done",
+        fifo.display()
+    );
     fixture.router.push_thin_for_title(
         "改一下判重",
         crate::common::tool_use_sse(
@@ -3111,7 +3117,7 @@ async fn interrupting_a_running_turn_stops_its_background_command() {
             "bash",
             &serde_json::json!({
                 "description": "等停止信号",
-                "command": "echo $$ > interrupt-pid; trap 'echo stopped > interrupt-done; exit 0' TERM; while :; do :; done",
+                "command": command,
                 "run_in_background": true
             })
             .to_string(),
@@ -3143,19 +3149,7 @@ async fn interrupting_a_running_turn_stops_its_background_command() {
             })
     })
     .await;
-    let pid_path = fixture.cwd.path().join("interrupt-pid");
-    let mut pid = 0_i32;
-    for _ in 0..300 {
-        if let Ok(raw) = std::fs::read_to_string(&pid_path)
-            && let Ok(value) = raw.trim().parse::<i32>()
-            && value > 0
-        {
-            pid = value;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(pid > 0, "后台命令要写出 pid");
+    let pid = read_fifo_i32(&fifo).await;
 
     let interrupt = interrupt_task(&fixture.host, &task).await;
     assert!(interrupt.interrupted, "{interrupt:?}");
@@ -3193,4 +3187,89 @@ async fn interrupting_a_task_that_is_not_running_reports_a_no_target_receipt() {
     let stop = interrupt.stop.expect("要带按轮回执");
     assert_eq!(stop.turn, None);
     assert_eq!(stop.settlement, service::TurnStopSettlementView::NoTarget);
+}
+
+/// Attempt 还开着但没有在跑宿主：页面带了目标时回未确认，旧无目标调用仍是无可停目标。
+#[tokio::test]
+async fn interrupting_with_a_seen_target_but_no_live_owner_reports_unconfirmed() {
+    let fixture = Fixture::new().await;
+    let store = tasks_store(fixture.data());
+    let at = 1_700_000_000_000_i64;
+    let task = store
+        .create_task(
+            NewTask {
+                quote: None,
+                quote_source: None,
+                kind_note: None,
+                authorized: None,
+                project_id: None,
+                cwd_source: None,
+                title: "宿主不在".to_owned(),
+                requirement: "把重复判断改成按 url".to_owned(),
+                dod: "同一个 url 只留一条".to_owned(),
+                cwd: fixture.cwd.path().to_path_buf(),
+                conversation: ConversationId::new("kind-work"),
+                model: ModelChoice {
+                    connection: "deepseek".to_owned(),
+                    model: "deepseek-flash".to_owned(),
+                    effort_wanted: "high".to_owned(),
+                },
+                tools: vec!["read".to_owned()],
+                flow: None,
+            },
+            at,
+        )
+        .expect("建任务");
+    let attempt = store.begin_attempt(&task.id, at + 1).expect("开 Attempt");
+    store
+        .attach_session(
+            &task.id,
+            attempt,
+            ConversationId::new("session-missing-owner"),
+        )
+        .expect("绑会话");
+
+    // 旧调用没有目标：保持「这个任务没在跑」。
+    let old = fixture
+        .host
+        .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
+            task_id: task.id.as_str().to_owned(),
+            turn: None,
+            attempt: None,
+        }))
+        .await
+        .expect("停这一轮");
+    let Response::TaskInterrupt(old) = old else {
+        panic!("不是停一轮响应");
+    };
+    let old = old.stop.expect("要带按轮回执");
+    assert_eq!(old.turn, None);
+    assert_eq!(old.settlement, service::TurnStopSettlementView::NoTarget);
+
+    // 页面带了看到的那一轮/Attempt：宿主缺失不能判无目标，要回未确认。
+    let response = fixture
+        .host
+        .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
+            task_id: task.id.as_str().to_owned(),
+            turn: Some(1),
+            attempt: Some(1),
+        }))
+        .await
+        .expect("停这一轮");
+    let Response::TaskInterrupt(response) = response else {
+        panic!("不是停一轮响应");
+    };
+    assert!(!response.interrupted, "{response:?}");
+    assert_eq!(response.message, "这个任务没在跑");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(
+        stop.settlement,
+        service::TurnStopSettlementView::Unconfirmed
+    );
+    assert!(
+        stop.message.contains("原会话宿主不在了"),
+        "{}",
+        stop.message
+    );
 }

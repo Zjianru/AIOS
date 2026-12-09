@@ -8969,9 +8969,20 @@ Kind 的补充（不算用户要求）：{note_text}"
                 .await;
         }
         let Some(running) = self.running_for(&id, attempt.id) else {
-            return Ok(no_target_task_stop());
+            // 页面带了看到的目标、但原会话宿主不在了：不能判无目标，回未确认。
+            return Ok(match (request.turn, request.attempt) {
+                (None, None) => no_target_task_stop(),
+                _ => unconfirmed_task_stop(request.turn, "原会话宿主不在了，命令结果无法确认"),
+            });
         };
         let agent = running.host.agent();
+        // 停之前先记下「空闲且同一轮的受管命令还在」：结算后 background_turn 已经清掉，
+        // 不能再拿它判断席位/到点是否归这次停止。
+        let idle_background = if agent.is_running() {
+            None
+        } else {
+            agent.background_turn()
+        };
         let target = match request.turn {
             Some(turn) => TurnStopTarget::Turn(turn),
             None => match Self::interrupt_action(agent.is_running(), agent.background_turn()) {
@@ -8988,16 +8999,58 @@ Kind 的补充（不算用户要求）：{note_text}"
             })?;
         let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
         let interrupted = admission.accepted() || result.accepted;
-        if admission.accepted()
-            || (request.turn.is_none()
-                && !agent.is_running()
-                && agent.background_turn().is_some()
-                && result.accepted)
+        // 只有这次停止真正请求了动作、且席位/到点仍归原 Attempt/原轮时才清：
+        // 结算期间同 Attempt 可能已开了后继轮并换了占用。
+        if (admission.accepted() || idle_background.is_some())
+            && self.stop_still_owns_occupancy(&id, &attempt, &running, result.turn, request.turn)
         {
             self.cancel_background_limit(attempt.id);
             self.release_seat(task_id);
         }
         Ok(task_interrupt_response(interrupted, "已停下这一轮", result))
+    }
+
+    /// 本次停止清掉的席位/到点是否仍归原 Attempt、原轮：同 Attempt 的后继轮、
+    /// 后继宿主或新 Attempt 的占用一律不动。
+    fn stop_still_owns_occupancy(
+        &self,
+        id: &TaskId,
+        attempt: &Attempt,
+        running: &RunningThin,
+        turn: Option<u64>,
+        seen_turn: Option<u64>,
+    ) -> bool {
+        let Some(turn) = turn else {
+            return false;
+        };
+        if seen_turn.is_some_and(|seen| seen != turn) {
+            return false;
+        }
+        let still_latest = self.store.task(id).ok().flatten().is_some_and(|task| {
+            task.latest_attempt()
+                .is_some_and(|latest| latest.id == attempt.id && latest.ended_at.is_none())
+        });
+        if !still_latest {
+            return false;
+        }
+        let same_host = self
+            .running_for(id, attempt.id)
+            .is_some_and(|now| Arc::ptr_eq(&now.host, &running.host));
+        if !same_host {
+            return false;
+        }
+        let agent = running.host.agent();
+        if agent.is_running() {
+            return false;
+        }
+        let Some(conversation) = attempt.conversation.as_ref() else {
+            return false;
+        };
+        let Ok(conversation) = session::SessionId::parse(conversation.as_str()) else {
+            return false;
+        };
+        // 同 report.rs 的到点判断：原轮之后已经开过新轮，旧到点/席位不属于这次停止。
+        self.session_last_turn(&conversation) <= Some(turn)
     }
 
     /// 报告后保留的宿主还在：按原宿主、原轮结算，只停那一轮名下的命令。
@@ -9013,33 +9066,8 @@ Kind 的补充（不算用户要求）：{note_text}"
         else {
             return Ok(ended_task_stop_without_owner(seen_turn));
         };
-        let agent = running.host.agent();
-        let retained_turn = agent.background_turn();
-        let target = match seen_turn {
-            Some(turn) => TurnStopTarget::Turn(turn),
-            None => retained_turn.map_or(TurnStopTarget::AdmissionPoint, TurnStopTarget::Turn),
-        };
-        let conversation = agent.id().as_str().to_owned();
-        let admission = agent
-            .request_turn_stop(target, TurnStopQueue::Keep, TurnStopMode::JobsOnly)
+        self.settle_retained_task_stop(id, seen_turn, &running)
             .await
-            .map_err(|error| {
-                ServiceError::TaskUnavailable(format!("停下这一轮没写进会话：{error}"))
-            })?;
-        let result = agent
-            .settle_turn_stop(admission, "用户停下保留的后台命令")
-            .await;
-        // 只有目标就是保留后台那一轮（或旧调用按接纳点）才移除宿主；别的轮不动。
-        if seen_turn.is_none() || seen_turn == retained_turn {
-            self.forget_running(&conversation);
-            self.notify_changed(id);
-        }
-        let interrupted = seen_turn.is_none() || result.accepted;
-        Ok(task_interrupt_response(
-            interrupted,
-            "已停下保留的后台命令",
-            result,
-        ))
     }
 
     /// 页面看到的 Attempt 已经不是任务库当前 Attempt：只按原 Attempt 的可证事实读回。
@@ -9070,6 +9098,17 @@ Kind 的补充（不算用户要求）：{note_text}"
                 None => no_target_task_stop(),
             });
         };
+        self.settle_retained_task_stop(id, seen_turn, &running)
+            .await
+    }
+
+    /// 保留宿主按原宿主、原轮结算；只有确认收束且目标仍是那一轮时才移除宿主。
+    async fn settle_retained_task_stop(
+        &self,
+        id: &TaskId,
+        seen_turn: Option<u64>,
+        running: &RunningThin,
+    ) -> Result<TaskInterruptResponse, ServiceError> {
         let agent = running.host.agent();
         let retained_turn = agent.background_turn();
         let target = match seen_turn {
@@ -9086,8 +9125,14 @@ Kind 的补充（不算用户要求）：{note_text}"
         let result = agent
             .settle_turn_stop(admission, "用户停下保留的后台命令")
             .await;
-        if seen_turn.is_none() || seen_turn == retained_turn {
-            self.forget_running(&conversation);
+        // 未确认时命令可能还在，保留实际 owner 供下一次按原 Attempt 读回；
+        // 只移除本次确认收束、且目标就是保留后台那一轮（或旧调用按接纳点）的宿主。
+        let confirmed = matches!(
+            result.conclusion,
+            agent::TurnStopConclusion::Stopped | agent::TurnStopConclusion::TurnEnded
+        );
+        if confirmed && (seen_turn.is_none() || seen_turn == retained_turn) {
+            self.forget_running_if_same(&conversation, &running.host);
             self.notify_changed(id);
         }
         let interrupted = seen_turn.is_none() || result.accepted;

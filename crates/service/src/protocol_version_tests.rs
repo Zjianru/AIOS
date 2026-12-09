@@ -428,3 +428,44 @@ fn share_calls_use_the_specified_wire_methods() {
     assert_eq!(response["method"], "share-import");
     assert_eq!(response["batchId"], "b1");
 }
+
+/// 旧响应没有 stop：照样解码，旧字段原义保留，缺字段不补签已停。
+#[test]
+fn stop_receipts_read_old_responses_without_the_new_fields() {
+    let old: Response =
+        serde_json::from_str(r#"{"method":"cancel","cancelled":true}"#).expect("旧 cancel 回执");
+    let Response::Cancel(old) = old else {
+        panic!("cancel 没解成 Cancel");
+    };
+    assert!(old.cancelled, "旧布尔仍表接纳");
+    assert!(old.stop.is_none(), "旧响应没有按轮回执");
+
+    let old: Response = serde_json::from_str(
+        r#"{"method":"task-interrupt","interrupted":true,"message":"已停下这一轮"}"#,
+    )
+    .expect("旧 task-interrupt 回执");
+    let Response::TaskInterrupt(old) = old else {
+        panic!("task-interrupt 没解成 TaskInterrupt");
+    };
+    assert!(old.interrupted, "旧布尔仍表接纳");
+    assert_eq!(old.message, "已停下这一轮", "旧 message 原样读");
+    assert!(old.stop.is_none(), "缺 stop 不能补出已停");
+
+    // 新回执带 stop 时往返一致；空 jobs 按协议省略。
+    let new = Response::TaskInterrupt(TaskInterruptResponse {
+        interrupted: true,
+        message: "已停下这一轮".to_owned(),
+        stop: Some(TurnStopReceiptView {
+            turn: Some(1),
+            settlement: TurnStopSettlementView::Stopped,
+            message: "已停下这一轮（第 1 轮）：原轮结束记录已提交，没有在跑的命令。".to_owned(),
+            jobs: Vec::new(),
+        }),
+    });
+    let wire = serde_json::to_value(&new).unwrap();
+    assert_eq!(wire["stop"]["turn"], 1);
+    assert_eq!(wire["stop"]["settlement"], "stopped");
+    assert!(wire["stop"].get("jobs").is_none(), "空命令表不写");
+    let back: Response = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, new);
+}

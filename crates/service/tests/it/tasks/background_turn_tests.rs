@@ -21,6 +21,21 @@ fn background_limit_pending(fixture: &Fixture, attempt_id: tasks::AttemptId) -> 
         .unwrap()
 }
 
+/// 还没到点的到点效果绑定在哪一轮；后继轮会覆盖同一 Attempt 的行。
+fn background_limit_turn(fixture: &Fixture, attempt_id: tasks::AttemptId) -> Option<u64> {
+    match tasks_store(fixture.data())
+        .pending_effect(
+            tasks::EffectKind::BackgroundLimit,
+            &format!("bg-limit:{attempt_id}"),
+        )
+        .ok()
+        .flatten()?
+    {
+        tasks::EffectPayload::BackgroundLimit { turn, .. } => Some(turn),
+        _ => None,
+    }
+}
+
 #[tokio::test]
 async fn thin_agent_rejects_sleeping_commands_before_dispatch() {
     let fixture = Fixture::new().await;
@@ -245,6 +260,11 @@ async fn stopping_while_waiting_kills_commands_cancels_deadline_and_does_not_rep
         background_limit_pending(&fixture, attempt.id)
     })
     .await;
+    assert_eq!(
+        fixture.host.task_runtime().unwrap().used_seats(),
+        1,
+        "轮已结束、后台还在跑：席位仍归这个 Attempt"
+    );
 
     let response = fixture
         .host
@@ -293,6 +313,241 @@ async fn stopping_while_waiting_kills_commands_cancels_deadline_and_does_not_rep
             }))
             .await,
     );
+}
+
+#[tokio::test]
+async fn a_page_target_stop_of_an_idle_background_turn_releases_its_occupancy() {
+    let fixture = Fixture::new().await;
+    set_bash(&fixture.host, true).await;
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_background_limit_ms(60_000);
+    let fifo = fixture.cwd.path().join("page-stop-pid.fifo");
+    make_fifo(&fifo);
+    let command = format!(
+        "echo $$ > '{}'; trap 'echo stopped > page-stop-done; exit 0' TERM; while :; do :; done",
+        fifo.display()
+    );
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        crate::common::tool_use_sse(
+            1,
+            "call-page-bg",
+            "bash",
+            &serde_json::json!({
+                "description": "等停止信号",
+                "command": command,
+                "run_in_background": true
+            })
+            .to_string(),
+        ),
+    );
+    fixture
+        .router
+        .push_thin_for_title("改一下判重", crate::common::text_sse("转后台了"));
+    let task = fixture.accept_args(false, write_task_args(), 1).await;
+    let attempt = attempt_of(&fixture, &task);
+    wait_until("到点已排", || {
+        background_limit_pending(&fixture, attempt.id)
+    })
+    .await;
+    let pid = read_fifo_i32(&fifo).await;
+    assert_eq!(
+        fixture.host.task_runtime().unwrap().used_seats(),
+        1,
+        "轮已结束、后台还在跑：席位仍归这个 Attempt"
+    );
+
+    let response = fixture
+        .host
+        .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
+            task_id: task.id.as_str().to_owned(),
+            turn: Some(1),
+            attempt: Some(1),
+        }))
+        .await
+        .expect("停这一轮");
+    let Response::TaskInterrupt(response) = response else {
+        panic!("不是停一轮响应");
+    };
+    assert!(response.interrupted, "{response:?}");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::TurnEnded);
+    assert_eq!(stop.jobs.len(), 1, "{stop:?}");
+    assert_eq!(
+        stop.jobs[0].outcome,
+        service::TurnStopJobOutcomeView::Terminated
+    );
+    assert_eq!(
+        fixture.host.task_runtime().unwrap().used_seats(),
+        0,
+        "原轮已停：原 Attempt 的席位要放掉"
+    );
+    assert!(
+        !background_limit_pending(&fixture, attempt.id),
+        "原轮的 30 分钟到点要撤掉"
+    );
+    assert!(fixture.cwd.path().join("page-stop-done").exists());
+    kill_group(pid);
+}
+
+#[tokio::test]
+async fn a_successor_turn_during_an_idle_stop_keeps_its_own_occupancy() {
+    let fixture = Fixture::new().await;
+    set_bash(&fixture.host, true).await;
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_background_limit_ms(60_000);
+    let first_fifo = fixture.cwd.path().join("first-stop-pid.fifo");
+    let second_fifo = fixture.cwd.path().join("second-stop-pid.fifo");
+    let first_term = fixture.cwd.path().join("first-stop-term.fifo");
+    let first_release = fixture.cwd.path().join("first-stop-release.fifo");
+    make_fifo(&first_fifo);
+    make_fifo(&second_fifo);
+    make_fifo(&first_term);
+    make_fifo(&first_release);
+    // 原轮的命令收到 TERM 后先报「已进收尾」，再等测试放行才退出：
+    // 后继轮在这个结算窗口里起自己的后台命令，不靠固定睡眠撑开竞态。
+    let first = format!(
+        "echo $$ > '{}'; trap 'echo $$ > \"{}\"; read -r _ < \"{}\"; exit 0' TERM; while :; do :; done",
+        first_fifo.display(),
+        first_term.display(),
+        first_release.display()
+    );
+    let second = format!(
+        "echo $$ > '{}'; trap 'exit 0' TERM; while :; do :; done",
+        second_fifo.display()
+    );
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        crate::common::tool_use_sse(
+            1,
+            "call-first-bg",
+            "bash",
+            &serde_json::json!({
+                "description": "原轮后台",
+                "command": first,
+                "run_in_background": true
+            })
+            .to_string(),
+        ),
+    );
+    fixture
+        .router
+        .push_thin_for_title("改一下判重", crate::common::text_sse("转后台了"));
+    fixture.router.push_thin_for_title(
+        "改一下判重",
+        crate::common::tool_use_sse(
+            1,
+            "call-second-bg",
+            "bash",
+            &serde_json::json!({
+                "description": "后继轮后台",
+                "command": second,
+                "run_in_background": true
+            })
+            .to_string(),
+        ),
+    );
+    fixture
+        .router
+        .push_thin_for_title("改一下判重", crate::common::text_sse("第二轮也转后台"));
+    let task = fixture.accept_args(false, write_task_args(), 1).await;
+    let attempt = attempt_of(&fixture, &task);
+    wait_until("到点已排", || {
+        background_limit_pending(&fixture, attempt.id)
+    })
+    .await;
+    let first_pid = read_fifo_i32(&first_fifo).await;
+    assert_eq!(
+        fixture.host.task_runtime().unwrap().used_seats(),
+        1,
+        "原轮后台占着席位"
+    );
+
+    let stop = fixture
+        .host
+        .dispatch(Call::TaskInterrupt(TaskInterruptRequest {
+            task_id: task.id.as_str().to_owned(),
+            turn: Some(1),
+            attempt: Some(1),
+        }));
+    let release = first_release.clone();
+    let successor = async {
+        // 原停止的 TERM 已进陷阱：结算在等命令收尾，后继轮在这个窗口开跑。
+        let _ = read_fifo_i32(&first_term).await;
+        let say = fixture
+            .host
+            .dispatch(Call::TaskSay(TaskSayRequest {
+                task_id: task.id.as_str().to_owned(),
+                text: "接着做".to_owned(),
+                pastes: Vec::new(),
+                attachments: Vec::new(),
+                object_refs: Vec::new(),
+                quotes: Vec::new(),
+            }))
+            .await;
+        wait_until("后继轮的到点已排", || {
+            background_limit_turn(&fixture, attempt.id) == Some(2)
+        })
+        .await;
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&release)
+                .and_then(|mut file| file.write_all(b"release\n"))
+        })
+        .await
+        .expect("释放线程")
+        .expect("放行原命令收尾");
+        say
+    };
+    let (stop, say) = tokio::join!(stop, successor);
+    let say = say.expect("新的一句要受理");
+    assert!(matches!(say, Response::TaskSay(_)), "{say:?}");
+    let stop = stop.expect("停这一轮");
+    let Response::TaskInterrupt(response) = stop else {
+        panic!("不是停一轮响应");
+    };
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::TurnEnded);
+    assert_eq!(stop.jobs.len(), 1, "{stop:?}");
+    assert_eq!(
+        stop.jobs[0].outcome,
+        service::TurnStopJobOutcomeView::Terminated
+    );
+
+    // 后继轮在原停止结算期间用同一 Attempt 起了自己的后台命令并结束：
+    // 它的到点与席位不能被原轮的停止顺手清掉。
+    assert_eq!(
+        background_limit_turn(&fixture, attempt.id),
+        Some(2),
+        "后继轮的到点还在"
+    );
+    assert_eq!(
+        fixture.host.task_runtime().unwrap().used_seats(),
+        1,
+        "后继轮的席位不能被原轮停止清掉"
+    );
+    let second_pid = read_fifo_i32(&second_fifo).await;
+    drop(
+        fixture
+            .host
+            .dispatch(Call::TaskStop(TaskStopRequest {
+                task_id: task.id.as_str().to_owned(),
+                mode: StopMode::Now,
+            }))
+            .await,
+    );
+    kill_group(first_pid);
+    kill_group(second_pid);
 }
 
 #[tokio::test]

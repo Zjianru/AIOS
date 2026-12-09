@@ -1,6 +1,5 @@
 //! 按轮停止：接纳点绑定、已提交的结束记录、原 job owner 的命令结果。
 
-use std::fs;
 use std::time::Duration;
 
 use agent::{
@@ -26,18 +25,34 @@ fn pgid_alive(pid: i32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// 真进程启动要等文件出现；这是外部进程的观察，不是产品状态轮询。
-async fn wait_pid(path: &std::path::Path) -> i32 {
-    for _ in 0..300 {
-        if let Ok(raw) = fs::read_to_string(path)
-            && let Ok(pid) = raw.trim().parse::<i32>()
-            && pid > 0
-        {
-            return pid;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("后台命令没写出 pid：{}", path.display());
+fn make_fifo(path: &std::path::Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("起 mkfifo");
+    assert!(status.success(), "mkfifo 应成功：{status:?}");
+}
+
+/// 命令把 pid 写进 FIFO：读到数据就是外部进程已启动的完成信号，不按间隔查文件。
+async fn read_fifo_pid(path: &std::path::Path) -> i32 {
+    let path = path.to_path_buf();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut raw = String::new();
+        let opened = std::fs::File::open(&path)
+            .and_then(|mut file| std::io::Read::read_to_string(&mut file, &mut raw));
+        let pid = match opened {
+            Ok(_) => raw.trim().parse::<i32>().ok(),
+            Err(_) => None,
+        };
+        tx.send(pid).unwrap_or(());
+    });
+    tokio::time::timeout(Duration::from_secs(20), rx)
+        .await
+        .expect("等不到命令 pid：FIFO 没有写入")
+        .expect("FIFO 读取线程消失")
+        .filter(|pid| *pid > 0)
+        .expect("命令 pid 读不出来")
 }
 
 fn turn_end(events: &[session::Event], turn: u64) -> Option<session::TurnEndReason> {
@@ -68,6 +83,13 @@ async fn wait_turn_start(agent: &agent::Agent, turn: u64) {
 
 #[tokio::test]
 async fn stopping_a_running_turn_settles_the_committed_end_and_its_background_command() {
+    let fifo_dir = tempfile::tempdir().expect("fifo 目录");
+    let fifo = fifo_dir.path().join("job-pid.fifo");
+    make_fifo(&fifo);
+    let command = format!(
+        "echo $$ > '{}'; trap 'echo stopped > job-stopped; exit 0' TERM; while :; do :; done",
+        fifo.display()
+    );
     let mut server = ScriptedSseServer::start(vec![
         SseScript {
             frames: tool_calls_with_inputs_sse(&[(
@@ -75,7 +97,7 @@ async fn stopping_a_running_turn_settles_the_committed_end_and_its_background_co
                 "bash",
                 json!({
                     "description": "等停止信号",
-                    "command": "echo $$ > job-pid; trap 'echo stopped > job-stopped; exit 0' TERM; while :; do :; done",
+                    "command": command,
                     "run_in_background": true
                 }),
             )]),
@@ -93,7 +115,7 @@ async fn stopping_a_running_turn_settles_the_committed_end_and_its_background_co
         .unwrap();
     // 第二个模型请求已经写出帧并停住：这一轮确实在途。
     server.wait_ready().await;
-    let pid = wait_pid(&cwd.path().join("job-pid")).await;
+    let pid = read_fifo_pid(&fifo).await;
 
     let admission = agent
         .request_turn_stop(
@@ -286,6 +308,113 @@ async fn an_ended_turn_with_no_jobs_is_confirmed_by_the_job_owner() {
         "{}",
         result.message
     );
+}
+
+#[tokio::test]
+async fn a_job_owner_that_cannot_confirm_is_unconfirmed_with_the_committed_end() {
+    let fifo_dir = tempfile::tempdir().expect("fifo 目录");
+    let fifo = fifo_dir.path().join("escaped.fifo");
+    make_fifo(&fifo);
+    // 后代在自己的进程组里并继续持有输出管道：组信号收不到它，owner 无法确认结束。
+    let command = format!(
+        "set -m; (while :; do :; done) & echo $! > '{}'; while :; do :; done",
+        fifo.display()
+    );
+    let mut server = ScriptedSseServer::start(vec![
+        SseScript {
+            frames: tool_calls_with_inputs_sse(&[(
+                "call_escaped",
+                "bash",
+                json!({
+                    "description": "留下收不到的后代",
+                    "command": command,
+                    "run_in_background": true
+                }),
+            )]),
+            hold: false,
+        },
+        SseScript {
+            frames: PARTIAL_TEXT_SSE.to_owned(),
+            hold: true,
+        },
+    ]);
+    let (agent, data_dir, _cwd, id) = setup_agent(&server.base_url(), ToolSet::builtin()).await;
+    agent
+        .send(
+            UserMessage::text("起一个收不干净的命令"),
+            Delivery::FollowUp,
+        )
+        .await
+        .unwrap();
+    server.wait_ready().await;
+    let escaped = read_fifo_pid(&fifo).await;
+
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::Turn(1),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(result.turn, Some(1));
+    assert_eq!(
+        result.conclusion,
+        TurnStopConclusion::Unconfirmed,
+        "{result:?}"
+    );
+    assert_eq!(result.jobs.len(), 1, "{result:?}");
+    assert_eq!(result.jobs[0].outcome, TurnStopJobOutcome::Unconfirmed);
+    assert!(
+        result.message.contains("1 个命令没有确认结束"),
+        "{}",
+        result.message
+    );
+
+    // 结束记录已提交、命令 owner 未确认：两者都在结果里如实分开。
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 1),
+        Some(session::TurnEndReason::Aborted {
+            reason: session::AbortCause::User
+        })
+    );
+    drop(
+        std::process::Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{escaped}")])
+            .status(),
+    );
+    server.release();
+}
+
+#[tokio::test]
+async fn a_stop_request_that_cannot_clear_the_inbox_reports_the_original_error() {
+    let mut server = ScriptedSseServer::start(vec![SseScript {
+        frames: PARTIAL_TEXT_SSE.to_owned(),
+        hold: true,
+    }]);
+    let (agent, _data_dir, _cwd, _id) = setup_agent(&server.base_url(), ToolSet::builtin()).await;
+    agent
+        .send(UserMessage::text("开始流"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    server.wait_ready().await;
+    agent
+        .send(UserMessage::text("排队的一句"), Delivery::FollowUp)
+        .await
+        .expect("排队消息要受理");
+    // 显式关掉会话写者：清 user 队列要写 splice，请求本身失败。
+    agent.close_session_writer();
+    agent
+        .request_turn_stop(
+            TurnStopTarget::AdmissionPoint,
+            TurnStopQueue::ClearUserMessages,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect_err("写不进会话时停止请求要报原错误");
+    server.release();
 }
 
 #[tokio::test]
