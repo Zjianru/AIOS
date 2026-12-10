@@ -90,17 +90,18 @@ function pausedRow(page: Page, rootId: string) {
   ).first();
 }
 
-function workReadOf(response: {
-  request(): { method(): string; postDataJSON(): unknown };
-  url(): string;
-}): boolean {
-  if (response.request().method() !== 'POST') return false;
-  if (new URL(response.url()).pathname !== '/api') return false;
+function workRequestOf(request: Request): boolean {
+  if (request.method() !== 'POST') return false;
+  if (new URL(request.url()).pathname !== '/api') return false;
   try {
-    return (response.request().postDataJSON() as { method?: string })?.method === 'work';
+    return (request.postDataJSON() as { method?: string })?.method === 'work';
   } catch {
     return false;
   }
+}
+
+function workReadOf(response: { request(): Request }): boolean {
+  return workRequestOf(response.request());
 }
 
 /** 旁听页面自己发出的正式 Work 读回包（不是页面 DOM、不是另发读）。 */
@@ -581,17 +582,10 @@ test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到�
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ proxy: true });
   // Kind 的 FocusPane 会同步挂 useWorkPolling，不能证明冷启动；用设置场景做真正的冷入口。
-  // 这个请求监听是同步的：只认正式 POST /api + method=work，不靠异步 body 数组的即时零值。
+  // 同步观察所有正式 POST /api + method=work；mount/ready/task-changed 的合法多读不禁止。
   const workRequests: Request[] = [];
   page.on('request', (request) => {
-    if (request.method() !== 'POST') return;
-    try {
-      if (new URL(request.url()).pathname !== '/api') return;
-      if ((request.postDataJSON() as { method?: string }).method !== 'work') return;
-    } catch {
-      return;
-    }
-    workRequests.push(request);
+    if (workRequestOf(request)) workRequests.push(request);
   });
   const brokenId = 'w1-work-read-broken';
   try {
@@ -607,19 +601,17 @@ test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到�
     );
     expect(Number(inserted.changes), '坏行已写进隔离任务库').toBe(1);
 
-    const failedRead = page.waitForResponse(
-      (response) => workReadOf(response) && !response.ok(),
-      { timeout: 20_000 },
-    );
+    // 点击前把本阶段的第一条真实 Work Request 绑住；不假设整阶段只有一条。
+    const firstWork = page.waitForRequest(workRequestOf, { timeout: 20_000 });
     await page.locator('[data-nav="work"]').click();
     await expect(page).toHaveURL(/#work$/, { timeout: 20_000 });
     await expect(page.locator('[data-pane="waiting"]')).toBeVisible({ timeout: 20_000 });
-    const failed = await failedRead;
-    expect(failed.status(), '页面自己的正式 Work 读被真实服务错误拒绝').toBe(502);
-    const failedBody = (await failed.json()) as { code?: string };
+    const firstRequest = await firstWork;
+    const failed = await firstRequest.response();
+    expect(failed, '首个 Work 请求收到真实响应').not.toBeNull();
+    expect(failed!.status(), '首个 Work 请求被真实服务错误拒绝').toBe(502);
+    const failedBody = (await failed!.json()) as { code?: string };
     expect(failedBody.code, '真实服务错误码').toBe('task/unavailable');
-    expect(workRequests, '首次点击 Work 只发一条正式 Work 请求').toHaveLength(1);
-    expect(failed.request(), '502 对应首次实际 Work 请求').toBe(workRequests[0]);
 
     // 同一「等你」栏：首次读失败只出现一处；不出现健康空，也没有「上次已知」。
     const waiting = page.locator('[data-pane="waiting"]');
@@ -639,26 +631,26 @@ test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到�
       '首次读失败在等你栏只显示一处',
     ).toBe(1);
 
-    // 先切回设置页，确认这次场景切换没有发出 Work 请求，再恢复真实存储。
+    // 先切回已实际渲染的设置 pane（Work 已卸下），记录阶段 cursor。
     await page.locator('[data-nav="settings"]').click();
     await expect(page).toHaveURL(/#settings:model$/, { timeout: 20_000 });
     await expect(page.locator('[data-scene-page="settings"]')).toBeVisible({ timeout: 20_000 });
-    expect(workRequests, '回到设置后没有新的 Work 请求').toHaveLength(1);
+    const recoveryStart = workRequests.length;
 
-    // 恢复真实存储后，同一用户入口重新进入 Work：页面自己的正式读成功。
+    // 恢复真实存储后，同一用户入口重新进入 Work：绑定恢复阶段的第一条真实 Work Request。
     const removed = withTaskDb(fixture.dataDir, (db) =>
       db.prepare('DELETE FROM task WHERE id = ?').run(brokenId),
     );
     expect(Number(removed.changes), '坏行已删除').toBe(1);
-    const okRead = page.waitForResponse(
-      (response) => workReadOf(response) && response.ok(),
-      { timeout: 20_000 },
-    );
+    const firstRecovery = page.waitForRequest(workRequestOf, { timeout: 20_000 });
     await page.locator('[data-nav="work"]').click();
-    const ok = await okRead;
-    expect(ok.status(), '恢复后页面自己的正式 Work 读成功').toBe(200);
-    expect(workRequests, '恢复只发一条新的正式 Work 请求').toHaveLength(2);
-    expect(ok.request(), '200 对应恢复导航实际 Work 请求').toBe(workRequests[1]);
+    const recoveryRequest = await firstRecovery;
+    const ok = await recoveryRequest.response();
+    expect(ok, '恢复阶段首个 Work 请求收到真实响应').not.toBeNull();
+    expect(ok!.status(), '恢复阶段首个 Work 请求成功').toBe(200);
+    const okBody = (await ok!.json()) as WorkResponse;
+    expect(okBody.wait, '恢复成功的正式 Work 响应没有等待项').toHaveLength(0);
+    expect(workRequests.length, '恢复阶段观察到新的正式 Work 请求').toBeGreaterThan(recoveryStart);
     const waitingAfter = page.locator('[data-pane="waiting"]');
     await expect(waitingAfter).toContainText('没有要你的事。', { timeout: 20_000 });
     await expect(waitingAfter).not.toContainText('读取失败');
