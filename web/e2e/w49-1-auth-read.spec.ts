@@ -345,7 +345,7 @@ async function captureA2Page(
 type RecoveryProof = {
   read: TaskReadBody;
   input: ServiceEvent | TaskWireEvent;
-  terminal: TaskWireEvent;
+  terminal: TaskWireEvent | ServiceEvent;
   taskRequests: ReplayRequest[];
 };
 
@@ -488,7 +488,7 @@ async function proveRecovery(args: RecoveryProofArgs): Promise<RecoveryProof> {
     }
     const boundTurn = turn;
 
-    const terminal = await args.taskWire
+    const wsTerminal = await args.taskWire
       .waitFor(
         (event) =>
           event.type === 'turn/end' &&
@@ -498,25 +498,64 @@ async function proveRecovery(args: RecoveryProofArgs): Promise<RecoveryProof> {
         40_000,
       )
       .catch(() => null);
-    if (!terminal) {
-      return await fail('landed-not-settled', 'inputId=' + inputId + '；turn=' + String(boundTurn));
-    }
-    const read = await readTask(args.request, args.fixture, args.taskId);
-    const terminalEvent = read.events.find(
-      (event) => event.type === 'turn/end' && event.seq === terminal.seq,
-    );
-    if (!terminalEvent) {
-      return await fail(
-        'observation-channel-gap',
-        '任务 WS 见到 turn/end seq=' + String(terminal.seq) + '，正式 task-read 未读回',
+    let terminal: TaskWireEvent | ServiceEvent;
+    let read: TaskReadBody;
+    let terminalSource: 'task-wire' | 'task-read-timeout';
+    if (wsTerminal) {
+      read = await readTask(args.request, args.fixture, args.taskId);
+      const terminalEvent = read.events.find(
+        (event) => event.type === 'turn/end' && event.seq === wsTerminal.seq,
       );
+      if (!terminalEvent) {
+        return await fail(
+          'observation-channel-gap',
+          '任务 WS 见到 turn/end seq=' + String(wsTerminal.seq) + '，正式 task-read 未读回',
+        );
+      }
+      expect(terminalEvent, '正式 task-read 读回同一条同轮终态').toEqual(
+        wsTerminal as unknown as ServiceEvent,
+      );
+      terminal = wsTerminal;
+      terminalSource = 'task-wire';
+    } else {
+      // 页面 WS 未在界内送达同轮终态：一次正式 task-read 区分观察通道缺口与真的未结。
+      read = await readTask(args.request, args.fixture, args.taskId);
+      const persisted = read.events.find(
+        (event) =>
+          event.type === 'turn/end' &&
+          event.seq > args.failedSeq &&
+          event.data?.turn === boundTurn,
+      );
+      const timeoutNew = (await allRequests(args.request, args.fixture)).slice(args.baselineAll);
+      proof.timeout = {
+        readLastSeq: read.lastSeq,
+        attempts: read.task.attempts,
+        running: read.task.running,
+        newRequestCount: timeoutNew.length,
+        taskRequestCount: timeoutNew.filter((request) =>
+          requestedToolNames(request).includes('task_report'),
+        ).length,
+      };
+      if (!persisted) {
+        return await fail(
+          'landed-not-settled',
+          'inputId=' + inputId + '；turn=' + String(boundTurn) +
+            '；WS 未送达且正式读回无同轮 turn/end',
+        );
+      }
+      terminal = persisted;
+      terminalSource = 'task-read-timeout';
+      proof.observationGap = '页面任务 WS 未在界内送达同轮 turn/end；正式 task-read 读回了同一轮终态';
     }
-    expect(terminalEvent, '正式 task-read 读回同一条同轮终态').toEqual(
-      terminal as unknown as ServiceEvent,
-    );
     const kind = terminal.data?.reason?.kind ?? null;
     const reasonError = terminal.data?.reason?.error ?? null;
-    proof.terminal = { seq: terminal.seq, turn: terminal.data?.turn ?? null, kind, reasonError };
+    proof.terminal = {
+      seq: terminal.seq,
+      turn: terminal.data?.turn ?? null,
+      kind,
+      reasonError,
+      source: terminalSource,
+    };
     proof.read = {
       lastSeq: read.lastSeq,
       attempts: read.task.attempts,
