@@ -1,6 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import { apiPost, startKernelFixture } from './service-fixture';
@@ -10,6 +11,55 @@ import { observeRootWire, waitForDispatchedTaskId } from './support/root-wire';
 
 const urlOf = (fixture: { baseUrl: string; token: string }, hash = '#kind') =>
   fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + hash;
+
+/** 从 FIFO 读一个 pid：读端是子进程，deadline 到就 SIGKILL 并等 close 回收。 */
+async function readFifoPid(fifoPath: string, timeoutMs = 5_000): Promise<number> {
+  const child = spawn(
+    'bash',
+    ['-c', 'IFS= read -r line < "$1"; printf %s "$line"', 'aios-fifo-reader', fifoPath],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  let stdout = '';
+  let stderr = '';
+  child.stdout?.on('data', (chunk: Buffer) => {
+    stdout += chunk.toString();
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString();
+  });
+  let timer: NodeJS.Timeout | undefined;
+  let timedOut = false;
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => resolve({ code, signal }));
+      timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGKILL');
+      }, timeoutMs);
+    },
+  );
+  try {
+    const exit = await closed;
+    if (timedOut) {
+      throw new Error(
+        `等不到 FIFO 写入（${fifoPath}，${timeoutMs}ms）：读端 pid=${String(child.pid)} 已杀并回收 code=${String(exit.code)} signal=${String(exit.signal)}`,
+      );
+    }
+    if (exit.code !== 0) {
+      throw new Error(
+        `FIFO 读端退出失败（code=${String(exit.code)} signal=${String(exit.signal)}）：${stderr.trim()}`,
+      );
+    }
+    const pid = Number(stdout.trim());
+    if (!Number.isInteger(pid) || pid <= 0) {
+      throw new Error(`FIFO 读到的不是 pid：${JSON.stringify(stdout)}`);
+    }
+    return pid;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function pgidAlive(pid: number): boolean {
   try {
@@ -44,7 +94,23 @@ test('任务对话停止在途轮与命令：回执绑定原轮，命令退出�
     await expect(stop).toBeVisible({ timeout: 30_000 });
     await expect(stop).toHaveAttribute('aria-label', '停下这一轮');
 
-    const pid = Number((await readFile(pidFile, 'utf8')).trim());
+    let pid = 0;
+    try {
+      pid = await readFifoPid(pidFile, 5_000);
+    } catch (error) {
+      // 读端已按 deadline 杀并回收；对应这一轮命令走页面正式停入口收掉，再抛原错误。
+      const cleanup = page
+        .waitForResponse(
+          (response) =>
+            response.url().endsWith('/api') &&
+            (response.request().postData() ?? '').includes('"method":"task-interrupt"'),
+          { timeout: 10_000 },
+        )
+        .catch(() => null);
+      await stop.click().catch(() => undefined);
+      await cleanup;
+      throw error;
+    }
     expect(pid, '命令 pid 读得出来').toBeGreaterThan(0);
     expect(pgidAlive(pid), '后台命令要先起来').toBe(true);
 
@@ -83,5 +149,49 @@ test('任务对话停止在途轮与命令：回执绑定原轮，命令退出�
     });
   } finally {
     await fixture.close();
+  }
+});
+
+test('FIFO 读端：写端不写/不闭时按 deadline 报错并回收读端与命令', async () => {
+  test.setTimeout(20_000);
+  const dir = await mkdtemp(path.join(tmpdir(), 'aios-fifo-deadline-'));
+  try {
+    const fifoPath = path.join(dir, 'pid.fifo');
+    execFileSync('mkfifo', [fifoPath]);
+
+    // 写端从未打开：读端子进程到 deadline 被杀死并回收（close 已到）。
+    const started = Date.now();
+    await expect(readFifoPid(fifoPath, 250)).rejects.toThrow(
+      /等不到 FIFO 写入.*已杀并回收/,
+    );
+    expect(Date.now() - started, '无写端时自身 deadline 内失败').toBeLessThan(2_000);
+
+    // 写端打开但不写、不关：同上；对应命令也 SIGKILL 并等 close 回收。
+    const writer = spawn(
+      'bash',
+      ['-c', 'exec 3>"$1"; while :; do :; done', 'aios-fifo-writer', fifoPath],
+      { stdio: 'ignore' },
+    );
+    const writerClosed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve, reject) => {
+        writer.once('error', reject);
+        writer.once('close', (code, signal) => resolve({ code, signal }));
+      },
+    );
+    try {
+      const openStarted = Date.now();
+      await expect(readFifoPid(fifoPath, 250)).rejects.toThrow(
+        /等不到 FIFO 写入.*已杀并回收/,
+      );
+      expect(Date.now() - openStarted, '写端不写不闭时自身 deadline 内失败').toBeLessThan(
+        2_000,
+      );
+    } finally {
+      writer.kill('SIGKILL');
+      const exit = await writerClosed;
+      expect(exit.signal, '写端命令已被杀并回收').toBe('SIGKILL');
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 });
