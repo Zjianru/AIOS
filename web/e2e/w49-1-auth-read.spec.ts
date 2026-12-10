@@ -712,7 +712,9 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
       },
       baselineRequests,
     };
+    let recoveryWire: Awaited<ReturnType<typeof watchTaskWire>> | null = null;
     try {
+      recoveryWire = await watchTaskWire(page, taskId);
       const sayPromise = page
         .waitForResponse(
           (response) => {
@@ -750,7 +752,22 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
 
       await expect(completed, '恢复轮出现新的完成行').toHaveCount(2);
 
-      const read = await readTask(request, fixture, taskId);
+      // 页面完成行可能先于正式终态；用测试自持的任务 WS（lastSeq=0，不随页面 socket 重开丢帧）
+      // 等同轮 turn/end，再由 waitTurn 做唯一一次正式 task-read 并校同一 seq。
+      const recovered = await waitTurn(
+        recoveryWire!,
+        request,
+        fixture,
+        taskId,
+        (event) =>
+          event.seq > failed.event.seq &&
+          (event.data?.turn ?? 0) > (failed.event.data?.turn ?? 0) &&
+          event.data?.reason?.kind === 'completed',
+        '恢复输入后的同轮完成',
+        30_000,
+      );
+      const read = recovered.read;
+      const terminal = recovered.event;
       diagnostic.read = {
         lastSeq: read.lastSeq,
         attempts: read.task.attempts,
@@ -761,12 +778,11 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
       const input = acceptedUserMessage(read, inputId, taskId, recoveryText);
       const turn = input.data?.turn;
       expect(turn, '恢复输入是新轮').toBeGreaterThan(failed.event.data?.turn ?? 0);
+      expect(turn, '恢复输入与终态同轮').toBe(terminal.data?.turn);
       expect(input.seq, '恢复输入在失败轮之后').toBeGreaterThan(failed.event.seq);
       const terminals = read.events.filter((event) => event.type === 'turn/end');
-      const terminal = terminals.find((event) => event.data?.turn === turn);
-      expect(terminal, '一次正式读回同一新轮的完成终态').toBeTruthy();
-      expect(terminal?.data?.reason?.kind, '新轮终态是 completed').toBe('completed');
-      expect(terminal?.seq, '完成终态已提交在输入之后').toBeGreaterThan(input.seq);
+      expect(terminal.data?.reason?.kind, '新轮终态是 completed').toBe('completed');
+      expect(terminal.seq, '完成终态已提交在输入之后').toBeGreaterThan(input.seq);
       expect(terminal, '读回的是该任务最后一次终态').toEqual(terminals.at(-1));
       expect(read.task.report?.state, '恢复后报告就绪').toBe('ready');
       expect(read.task.report?.summary ?? '', '恢复后新报告').toContain(
@@ -808,6 +824,19 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
       ).toHaveCount(2, { timeout: 20_000 });
     } catch (error) {
       diagnostic.error = String(error);
+      if (recoveryWire) {
+        diagnostic.recoveryWsTail = recoveryWire.events
+          .filter((event) => event.seq > failed.event.seq)
+          .slice(-10)
+          .map((event) => ({
+            type: event.type,
+            seq: event.seq,
+            turn: event.data?.turn ?? null,
+            cause: event.cause ?? null,
+            reason: event.data?.reason ?? null,
+            rpcId: event.data?.message?.source?.rpcId ?? null,
+          }));
+      }
       await captureRecoveryFailure({
         request,
         fixture,
@@ -818,6 +847,8 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
         diagnostic,
       });
       throw error;
+    } finally {
+      await recoveryWire?.close();
     }
   } finally {
     if (restricted) restore();
