@@ -346,7 +346,7 @@ type RecoveryProof = {
   read: TaskReadBody;
   input: ServiceEvent | TaskWireEvent;
   terminal: TaskWireEvent;
-  newRequests: ReplayRequest[];
+  taskRequests: ReplayRequest[];
 };
 
 type RecoveryProofArgs = {
@@ -534,33 +534,53 @@ async function proveRecovery(args: RecoveryProofArgs): Promise<RecoveryProof> {
       return await fail('terminal-unclassified', '同轮终态原因不是 completed/error');
     }
 
-    const newRequests = (await allRequests(args.request, args.fixture)).slice(args.baselineAll);
+    const allNew = (await allRequests(args.request, args.fixture)).slice(args.baselineAll);
+    // 任务轮的身份沿用原测试的公开筛选：请求带 task_report 工具。Kind/root 角色另列，
+    // 不拿它们的工具表或正文冒充任务恢复请求；角色已按已保存的回放工具表/路由核过。
+    const taskRequests = allNew.filter((request) =>
+      requestedToolNames(request).includes('task_report'),
+    );
+    const otherRequests = allNew.filter(
+      (request) => !requestedToolNames(request).includes('task_report'),
+    );
     proof.newRequests = {
-      count: newRequests.length,
-      tools: newRequests.map((request) => requestedToolNames(request)),
+      total: allNew.length,
+      note: 'task = task_report 角色（与原 thinRequests 同一公开身份）；other = Kind/root 角色，不冒充任务轮',
+      task: taskRequests.map((request) => ({
+        tools: requestedToolNames(request),
+        containsInput: JSON.stringify(request).includes(args.recoveryText),
+      })),
+      other: otherRequests.map((request) => {
+        const tools = requestedToolNames(request);
+        return {
+          toolCount: tools.length,
+          containsInput: JSON.stringify(request).includes(args.recoveryText),
+          hasRejectedTool: tools.some((tool) => WEB_TOOLS.includes(tool)),
+        };
+      }),
     };
-    if (newRequests.length === 0) {
-      return await fail('no-new-request', '恢复轮 completed 后没有新增 replay 请求');
+    if (taskRequests.length === 0) {
+      return await fail('no-task-request', '恢复轮 completed 后没有新增 task_report 角色请求');
     }
-    for (const [index, request] of newRequests.entries()) {
+    for (const [index, request] of taskRequests.entries()) {
       if (!JSON.stringify(request).includes(args.recoveryText)) {
         return await fail(
           'request-without-new-input',
-          '新增 replay 请求 #' + String(index) + ' 不含完整恢复输入',
+          '任务 replay 请求 #' + String(index) + ' 不含完整恢复输入',
         );
       }
       const rejected = requestedToolNames(request).filter((tool) => WEB_TOOLS.includes(tool));
       if (rejected.length > 0) {
         return await fail(
           'request-with-rejected-tool',
-          '新增 replay 请求 #' + String(index) + ' 带被拒工具 ' + rejected.join(','),
+          '任务 replay 请求 #' + String(index) + ' 带被拒工具 ' + rejected.join(','),
         );
       }
     }
     proof.classification = 'completed';
     proof.page = await captureA2Page(args.pane, args.recoveryText);
     await writeA2Proof(proof);
-    return { read, input, terminal, newRequests };
+    return { read, input, terminal, taskRequests };
   } catch (error) {
     if (!proof.error) {
       proof.classification = proof.classification === 'send' ? 'exception' : proof.classification;
@@ -919,7 +939,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     expect(proof.input.data?.turn, '恢复输入是失败轮之后的新轮').toBeGreaterThan(
       failed.event.data?.turn ?? 0,
     );
-    expect(proof.newRequests.length, '恢复轮有实际新增 replay 请求').toBeGreaterThan(0);
+    expect(proof.taskRequests.length, '恢复轮有实际新增任务 replay 请求').toBeGreaterThan(0);
 
     // 原有结果断言：工具表、报告、Attempt、请求计数和任务页气泡，绑同一终态读回。
     expect(recovered.read.task.tools).not.toEqual(expect.arrayContaining(WEB_TOOLS));
