@@ -1,5 +1,6 @@
 //! 流程读/检查/写：真实流程库、能做成的事、十三条检查的一键补、flows/changed 和过期拒绝。
 
+use std::path::Path;
 use std::time::Duration;
 
 use serde_json::json;
@@ -491,4 +492,182 @@ async fn registered_flow_save_action_writes_the_same_new_version() {
     };
     assert_eq!(acted.data["version"], 2);
     assert_eq!(acted.data["receipt"]["requestId"], "req-action-save");
+}
+
+fn create_test_flow(data: &Path, name: &str) -> String {
+    let store = flows::FlowStore::open(data.join(flows::FLOWS_DB_FILE)).unwrap();
+    let request_id = format!("req-flow-read-{name}");
+    store
+        .create(
+            &request_id,
+            flows::NewFlow {
+                name: name.to_owned(),
+                source_kind: flows::FlowSourceKind::User,
+                source: "测试".to_owned(),
+                graph: flows::starter_graph(),
+            },
+            1_000,
+        )
+        .unwrap()
+        .flow_id
+}
+
+fn make_bad_task_row(data: &Path) {
+    let path = data.join(service::TASKS_DB_FILE);
+    let store = tasks::Store::open(&path).unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO task (id, value) VALUES (?1, ?2)",
+        rusqlite::params!["broken-task", "{not-json"],
+    )
+    .unwrap();
+}
+
+fn make_task_schema_too_new(data: &Path) {
+    let path = data.join(service::TASKS_DB_FILE);
+    let store = tasks::Store::open(&path).unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let current = serde_json::to_string(&tasks::SCHEMA_VERSION).unwrap();
+    conn.execute(
+        "UPDATE kv SET value = '99' WHERE value = ?1",
+        rusqlite::params![current],
+    )
+    .unwrap();
+}
+
+fn make_empty_task_store(data: &Path) {
+    let _store = tasks::Store::open(data.join(service::TASKS_DB_FILE)).unwrap();
+}
+
+async fn open_flow_host(data: &Path) -> RootHost {
+    RootHost::open(crate::common::options(data), 1_000).await
+}
+
+async fn dispatch_flow_read(
+    host: &RootHost,
+    flow_id: Option<String>,
+) -> Result<Response, service::ServiceError> {
+    host.dispatch(Call::FlowRead(FlowReadRequest { flow_id }))
+        .await
+}
+
+#[tokio::test]
+async fn flow_read_keeps_missing_task_store_empty() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let flow_id = create_test_flow(&data, "缺库流程");
+    let host = open_flow_host(&data).await;
+    let response = dispatch_flow_read(&host, Some(flow_id))
+        .await
+        .expect("没建任务库时流程仍要可读");
+    let Response::FlowRead(read) = response else {
+        panic!("flow-read 没回 FlowRead");
+    };
+    assert_eq!(read.flows.len(), 1);
+    assert_eq!(read.flows[0].running, 0);
+    assert_eq!(read.flows[0].used, 0);
+    assert!(read.flow.expect("详情").instances.is_empty());
+}
+
+#[tokio::test]
+async fn flow_read_keeps_healthy_empty_task_store_empty() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let flow_id = create_test_flow(&data, "空库流程");
+    make_empty_task_store(&data);
+    let host = open_flow_host(&data).await;
+    let response = dispatch_flow_read(&host, Some(flow_id))
+        .await
+        .expect("健康空任务库时流程仍要可读");
+    let Response::FlowRead(read) = response else {
+        panic!("flow-read 没回 FlowRead");
+    };
+    assert_eq!(read.flows.len(), 1);
+    assert_eq!(read.flows[0].running, 0);
+    assert_eq!(read.flows[0].used, 0);
+    assert!(read.flow.expect("详情").instances.is_empty());
+}
+
+#[tokio::test]
+async fn flow_read_reports_task_row_decode_failure() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let flow_id = create_test_flow(&data, "坏行流程");
+    make_bad_task_row(&data);
+    let host = open_flow_host(&data).await;
+
+    let error = match dispatch_flow_read(&host, None).await {
+        Ok(_) => panic!("已有任务库解码失败时列表回了零实例成功包"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, service::ServiceError::FlowUnavailable(_)),
+        "错误槽不对：{error:?}"
+    );
+    assert!(
+        error.to_string().contains("流程关联任务读不出来"),
+        "{error}"
+    );
+    let detail_error = dispatch_flow_read(&host, Some(flow_id))
+        .await
+        .expect_err("已有任务库解码失败时详情也不能回成功包");
+    assert!(
+        matches!(&detail_error, service::ServiceError::FlowUnavailable(_)),
+        "详情错误槽不对：{detail_error:?}"
+    );
+    assert!(
+        detail_error.to_string().contains("流程关联任务读不出来"),
+        "{detail_error}"
+    );
+
+    let conn = rusqlite::Connection::open(data.join(service::TASKS_DB_FILE)).unwrap();
+    conn.execute(
+        "DELETE FROM task WHERE id = ?1",
+        rusqlite::params!["broken-task"],
+    )
+    .unwrap();
+    drop(conn);
+    let restored = dispatch_flow_read(&host, None)
+        .await
+        .expect("删掉坏行后应恢复可读");
+    assert!(matches!(restored, Response::FlowRead(_)));
+}
+
+#[tokio::test]
+async fn flow_read_reports_task_store_open_failure() {
+    let directory = tempdir().unwrap();
+    let data = directory.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let flow_id = create_test_flow(&data, "旧 schema 流程");
+    make_task_schema_too_new(&data);
+    let host = open_flow_host(&data).await;
+
+    let error = match dispatch_flow_read(&host, None).await {
+        Ok(_) => panic!("已有任务库打不开时列表回了零实例成功包"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, service::ServiceError::FlowUnavailable(_)),
+        "错误槽不对：{error:?}"
+    );
+    assert!(
+        error.to_string().contains("流程关联任务读不出来"),
+        "{error}"
+    );
+    let detail_error = dispatch_flow_read(&host, Some(flow_id))
+        .await
+        .expect_err("已有任务库打不开时详情也不能回成功包");
+    assert!(
+        matches!(&detail_error, service::ServiceError::FlowUnavailable(_)),
+        "详情错误槽不对：{detail_error:?}"
+    );
+    assert!(
+        detail_error.to_string().contains("流程关联任务读不出来"),
+        "{detail_error}"
+    );
 }

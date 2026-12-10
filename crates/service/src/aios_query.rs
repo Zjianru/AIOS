@@ -1565,6 +1565,60 @@ mod tests {
     }
 
     #[test]
+    fn flow_topic_keeps_healthy_empty_task_store_readable() {
+        let data = tempfile::tempdir().unwrap();
+        let store = flows::FlowStore::open(data.path().join(flows::FLOWS_DB_FILE)).unwrap();
+        store
+            .create(
+                "req-flow-empty",
+                flows::NewFlow {
+                    name: "空库流程".to_owned(),
+                    source_kind: flows::FlowSourceKind::User,
+                    source: "你建的".to_owned(),
+                    graph: flows::starter_graph(),
+                },
+                1_000,
+            )
+            .unwrap();
+        let _tasks = tasks::Store::open(data.path().join(crate::TASKS_DB_FILE)).unwrap();
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
+        let list = tool.flow(None).unwrap();
+        assert_eq!(list["flows"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn flow_topic_reports_task_store_decode_failure() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join(crate::TASKS_DB_FILE);
+        let store = tasks::Store::open(&path).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO task (id, value) VALUES (?1, ?2)",
+            rusqlite::params!["broken-task", "{not-json"],
+        )
+        .unwrap();
+        drop(conn);
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
+        let error = tool
+            .flow(None)
+            .expect_err("已有任务库解码失败时不能回空流程");
+        assert!(
+            error.message.contains("流程关联任务读不出来"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
     fn team_topic_reads_the_same_store_as_the_team_page() {
         let data = tempfile::tempdir().unwrap();
         let store = team::RoleStore::open(data.path().join(team::TEAM_DB_FILE)).unwrap();

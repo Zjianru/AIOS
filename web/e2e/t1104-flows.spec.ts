@@ -1,6 +1,8 @@
 //! T110.4 流程页（真内核 + 假模型流）：列表 → 编辑器、13 条检查挡住 → 一键补 → 存新版本 → 归档/恢复；Kind 改图三色。
 import { expect, test } from '@playwright/test';
 import type { Page } from '@playwright/test';
+import { DatabaseSync } from 'node:sqlite';
+import path from 'node:path';
 import { apiPost, startKernelFixture } from './service-fixture';
 import type { KernelFixture } from './service-fixture';
 
@@ -342,6 +344,38 @@ test('过期保存：页面草稿保留，保存被拒绝', async ({ page, reque
     await expect(page.locator('[data-kind="flow-confirm-dialog"]')).toContainText('第 2 版', { timeout: 20_000 });
     await expect(page.locator('[data-kind="flow-confirm-dialog"]')).toContainText('草稿没保存');
     await expect(page.locator('[data-kind="flow-title"]')).toHaveText('我改的名字');
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('任务库读失败：流程列表与详情沿 flow-read 报错，不回零实例', async ({ page }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({ t1104: 'seed' });
+  try {
+    const tasksDb = new DatabaseSync(path.join(fixture.dataDir, 'tasks.sqlite'));
+    tasksDb.exec('PRAGMA busy_timeout = 5000');
+    tasksDb.exec('CREATE TABLE IF NOT EXISTS task (id TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    tasksDb
+      .prepare('INSERT OR REPLACE INTO task (id, value) VALUES (?, ?)')
+      .run('broken-task', '{not-json');
+    tasksDb.close();
+
+    await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#flow');
+    await expect(
+      page.getByText('流程打不开（流程库没开、读写失败或写入被拒）', { exact: true }).first(),
+    ).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator('[data-kind="flow-empty"]')).toHaveCount(0);
+    await expect(page.locator('[data-kind="flow-row"]')).toHaveCount(0);
+
+    await page.goto(
+      fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#flow:flow-t1104-demo',
+    );
+    await expect(page.locator('[data-flow-editor]')).toContainText(
+      '流程没读回来：流程打不开（流程库没开、读写失败或写入被拒）',
+      { timeout: 20_000 },
+    );
+    await expect(page.locator('[data-kind="flow-title"]')).toHaveCount(0);
   } finally {
     await fixture.close();
   }

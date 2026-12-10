@@ -32,7 +32,7 @@ pub(crate) fn read(
     let store = open_store(data_dir)?;
     let all = store.list().map_err(flow_error)?;
     let now = crate::projects::now_ms();
-    let task_facts = FlowTaskFacts::load(data_dir);
+    let task_facts = FlowTaskFacts::load(data_dir)?;
     let project_facts = ProjectFacts::load(data_dir);
     let roles = RoleFacts::load(data_dir);
     let mut flows = Vec::with_capacity(all.len());
@@ -573,6 +573,20 @@ fn check_issue(
 
 /* ───────────────────────── 从任务推实例、在跑、上次运行 ───────────────────────── */
 
+fn task_facts_unavailable(reason: &str) -> ServiceError {
+    ServiceError::FlowUnavailable(format!("流程关联任务读不出来：{reason}"))
+}
+
+fn task_facts_error(error: tasks::TaskError) -> ServiceError {
+    let reason = match error {
+        tasks::TaskError::Json(_) => "任务行读不出来",
+        tasks::TaskError::Sqlite(_) => "任务库打不开",
+        tasks::TaskError::Io(_) => "任务库文件读不出来",
+        _ => "任务库读不出来",
+    };
+    task_facts_unavailable(reason)
+}
+
 /// 流程页看到的任务事实：只读任务库一次，列表/编辑器/Kind 用同一份派生。
 struct FlowTaskFacts {
     all: BTreeMap<String, tasks::Task>,
@@ -584,13 +598,15 @@ struct FlowTaskFacts {
 }
 
 impl FlowTaskFacts {
-    fn load(data_dir: &Path) -> Option<Self> {
+    fn load(data_dir: &Path) -> Result<Option<Self>, ServiceError> {
         let path = data_dir.join(crate::TASKS_DB_FILE);
-        if !path.exists() {
-            return None;
+        match std::fs::metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(task_facts_unavailable("任务库文件状态读不出来")),
         }
-        let store = tasks::Store::open(path).ok()?;
-        let rows = store.all_tasks().ok()?;
+        let store = tasks::Store::open(&path).map_err(task_facts_error)?;
+        let rows = store.all_tasks().map_err(task_facts_error)?;
         let mut all = BTreeMap::new();
         let mut roots = Vec::new();
         let mut children: BTreeMap<String, Vec<tasks::Task>> = BTreeMap::new();
@@ -624,12 +640,12 @@ impl FlowTaskFacts {
                 _ => {}
             }
         }
-        Some(Self {
+        Ok(Some(Self {
             all,
             roots,
             children,
             step_tasks,
-        })
+        }))
     }
 
     /// 照这个流程跑过的每一轮（已确认的图；取消的已确认图也算一轮，照旧计进用过）。
