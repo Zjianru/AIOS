@@ -48,6 +48,10 @@ test('任务对话停止在途轮与命令：回执绑定原轮，命令退出�
     expect(pid, '命令 pid 读得出来').toBeGreaterThan(0);
     expect(pgidAlive(pid), '后台命令要先起来').toBe(true);
 
+    // ThinAgent 的第二步已经流出：回放请求已被领取，停止后“接着做”才会拿到下一行脚本。
+    const pane = page.locator('[data-pane="task-conversation"]');
+    await expect(pane.getByText('还在做。').first()).toBeVisible({ timeout: 30_000 });
+
     const interrupt = page.waitForResponse(
       (response) =>
         response.url().endsWith('/api') &&
@@ -70,7 +74,6 @@ test('任务对话停止在途轮与命令：回执绑定原轮，命令退出�
     await expect(stop).toHaveCount(0, { timeout: 30_000 });
 
     // 原任务还能接着做：同一 Attempt 开下一轮，回放给第三行。
-    const pane = page.locator('[data-pane="task-conversation"]');
     await pane
       .getByPlaceholder('和 ThinAgent 说，它就接着做…')
       .fill('接着做');
