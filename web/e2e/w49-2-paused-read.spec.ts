@@ -559,3 +559,90 @@ test('W49.2.2：收束未确认的「控制结果待确认」与已暂停共用�
     await fixture.close();
   }
 });
+
+/**
+ * W49 W1：真首次无缓存读错时，「等你」栏只显示一处读失败。
+ *
+ * 服务端 Work 读走 `all_tasks()`；在隔离任务库里写一条坏行，会让它按原 owner
+ * 反序列化失败并回真实 `task/unavailable`，不是 page.route 伪回包、也不是全站断线。
+ * 删掉坏行后，用同一个用户入口重新进入 Work，正式读恢复并显示成功空。
+ */
+function withTaskDb<T>(dataDir: string, action: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(path.join(dataDir, 'tasks.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    return action(db);
+  } finally {
+    db.close();
+  }
+}
+
+test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到成功空', async ({ page }) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({ proxy: true });
+  const workReads = watchWorkReads(page);
+  const brokenId = 'w1-work-read-broken';
+  try {
+    // 先在 Kind：Work store 没挂过，保证这是页面的首次无缓存 Work 读。
+    await page.goto(urlOf(fixture, '#kind'));
+    await expect(page.locator('[data-nav="work"]')).toBeVisible({ timeout: 20_000 });
+    expect(workReads.reads, '进 Work 前没有 Work 读').toHaveLength(0);
+    expect(workReads.failures, '进 Work 前没有 Work 读失败').toHaveLength(0);
+
+    // 真实存储故障：服务端 all_tasks() 读到坏行后必然失败。
+    const inserted = withTaskDb(fixture.dataDir, (db) =>
+      db.prepare('INSERT INTO task (id, value) VALUES (?, ?)').run(brokenId, '{not-json'),
+    );
+    expect(Number(inserted.changes), '坏行已写进隔离任务库').toBe(1);
+
+    const failedRead = page.waitForResponse(
+      (response) => workReadOf(response) && !response.ok(),
+      { timeout: 20_000 },
+    );
+    await page.locator('[data-nav="work"]').click();
+    await expect(page).toHaveURL(/#work$/, { timeout: 20_000 });
+    await expect(page.locator('[data-pane="waiting"]')).toBeVisible({ timeout: 20_000 });
+    const failed = await failedRead;
+    expect(failed.status(), '页面自己的正式 Work 读被真实服务错误拒绝').toBe(502);
+    const failedBody = (await failed.json()) as { code?: string };
+    expect(failedBody.code, '真实服务错误码').toBe('task/unavailable');
+
+    // 同一「等你」栏：首次读失败只出现一处；不出现健康空，也没有「上次已知」。
+    const waiting = page.locator('[data-pane="waiting"]');
+    await expect(waiting.locator('[data-kind="work-read-feedback"]')).toHaveCount(1, {
+      timeout: 20_000,
+    });
+    await expect(waiting).toContainText('读取失败：');
+    await expect(waiting).not.toContainText('上次已知');
+    await expect(waiting).not.toContainText('正在取');
+    await expect(waiting).not.toContainText('没有要你的事');
+    await expect(waiting.locator('[data-kind="wait-list"]')).toHaveCount(0);
+    // 真实 502 与 WorkFeedback 都已出现后，对整栏只读一次并断言总次数：
+    // 不重试、不轮询；正文若额外渲染一处，这里会直接得到 2。
+    const failureText = await waiting.innerText();
+    expect(
+      failureText.split('读取失败：').length - 1,
+      '首次读失败在等你栏只显示一处',
+    ).toBe(1);
+
+    // 恢复真实存储后，同一用户入口重新进入 Work：页面自己的正式读成功。
+    const removed = withTaskDb(fixture.dataDir, (db) =>
+      db.prepare('DELETE FROM task WHERE id = ?').run(brokenId),
+    );
+    expect(Number(removed.changes), '坏行已删除').toBe(1);
+    await page.locator('[data-nav="kind"]').click();
+    const okRead = page.waitForResponse(
+      (response) => workReadOf(response) && response.ok(),
+      { timeout: 20_000 },
+    );
+    await page.locator('[data-nav="work"]').click();
+    const ok = await okRead;
+    expect(ok.status(), '恢复后页面自己的正式 Work 读成功').toBe(200);
+    const waitingAfter = page.locator('[data-pane="waiting"]');
+    await expect(waitingAfter).toContainText('没有要你的事。', { timeout: 20_000 });
+    await expect(waitingAfter).not.toContainText('读取失败');
+    await expect(page.locator('[data-kind="work-read-feedback"]')).toHaveCount(0);
+  } finally {
+    await fixture.close();
+  }
+});

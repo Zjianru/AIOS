@@ -390,7 +390,7 @@ function WaitingPane() {
       <WorkStatus notes={controlNotes} className="shrink-0 px-3 pt-2" />
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
         {!work ? (
-          <div className="text-2 text-ink-3">{error ? '读取失败：' + error : '正在取…'}</div>
+          error ? null : <div className="text-2 text-ink-3">正在取…</div>
         ) : (
           <WaitList items={filtered.wait} />
         )}
