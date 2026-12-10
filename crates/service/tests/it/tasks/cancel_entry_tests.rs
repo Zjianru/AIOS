@@ -760,11 +760,10 @@ async fn check_cancel_refusal(
         refused[0]["reason"], expected_message,
         "act 预筛与 task-read/describe 同一事实"
     );
-    assert!(summary.starts_with("没取消"), "拒绝本次操作：{}", summary);
+    assert!(summary.starts_with("没取消"), "拒绝本次操作：{summary}");
     assert!(
         summary.contains(expected_message),
-        "拒绝理由要带已有登记事实：{}",
-        summary
+        "拒绝理由要带已有登记事实：{summary}"
     );
 
     let after = store.task(task_id).unwrap().unwrap();
