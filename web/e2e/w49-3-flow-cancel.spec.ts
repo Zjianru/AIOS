@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, test } from '@playwright/test';
@@ -21,6 +21,51 @@ async function findTask(dataDir: string, title: string): Promise<Record<string, 
     db.close();
   }
   throw new Error('找不到任务：' + title);
+}
+
+/**
+ * 有界等原复核命令在真实 cwd 写出 marker。
+ *
+ * 先装 fs.watch，再补一次存在检查，覆盖「文件已到」与「watcher 安装」的竞态；
+ * 仅因相关文件名事件读 marker，不做定时读取或全目录扫描。成功/失败都关 watcher/timer。
+ */
+async function waitForRealFile(dir: string, name: string, timeoutMs: number): Promise<void> {
+  const target = path.join(dir, name);
+  await new Promise<void>((resolve, reject) => {
+    let watcher: FSWatcher | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      watcher?.close();
+      watcher = null;
+      if (error) reject(error);
+      else resolve();
+    };
+    try {
+      const watching = watch(dir, (_eventType, filename) => {
+        if (filename?.toString() !== name) return;
+        if (existsSync(target)) finish();
+      });
+      watcher = watching;
+      watching.on('error', (error) =>
+        finish(error instanceof Error ? error : new Error(String(error))),
+      );
+      timer = setTimeout(
+        () => finish(new Error('等待原复核命令生成 ' + name + ' 超时：' + target)),
+        timeoutMs,
+      );
+      // watcher 已装上：补一次存在检查，覆盖文件在安装前已到/同一 tick 生成。
+      if (existsSync(target)) finish();
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)));
+    }
+  });
 }
 
 test('取消总任务图：预览同源、原交付保留、在跑真停、Flow 与 Task 读回已取消', async ({
@@ -61,12 +106,10 @@ test('取消总任务图：预览同源、原交付保留、在跑真停、Flow 
     const root = await findTask(fixture.dataDir, '内容运营 · W493');
     const collectedTask = await findTask(fixture.dataDir, '收集');
     const reviewTask = await findTask(fixture.dataDir, '复核');
-    await expect
-      .poll(
-        () => existsSync(path.join(reviewTask.cwd, 'c2-started')) && Boolean(reviewTask.cwd),
-        { timeout: 60_000 },
-      )
-      .toBe(true);
+    const reviewCwd = String(reviewTask.cwd ?? '');
+    if (!reviewCwd) throw new Error('复核任务没有真实 cwd');
+    // 等原复核命令本身写出 c2-started；读真实 cwd，不拿任务行/Attempt 状态代签。
+    await waitForRealFile(reviewCwd, 'c2-started', 60_000);
 
     // 任务页取消：预览只列还没关闭的复核；已交付的收集不连带。
     await page.goto(urlOf(fixture, '#taskchat:' + root.id));

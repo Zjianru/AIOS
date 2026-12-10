@@ -1,6 +1,7 @@
 import { expect, test, type APIRequestContext, type Request } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 import { waitForKindReady } from './support/kind-ready';
+import { observeRootWire } from './support/root-wire';
 
 /** 当前轮停止的按轮回执：页面绑定自己看到的那一轮，响应给出原轮正式结局，停止不吞下一句。 */
 
@@ -21,20 +22,79 @@ function endReason(events: LoggedEvent[], turn: number) {
   return end?.data?.reason;
 }
 
-/** 等这句真的进了 next-turn 队列的 splice，再继续后续动作。 */
-async function waitQueued(request: APIRequestContext, fixture: KernelFixture, text: string) {
-  await expect
-    .poll(
-      async () =>
-        (await rootEvents(request, fixture)).some(
-          (event) =>
-            event.type === 'agent/inbox/spliced' &&
-            event.data?.target === 'next-turn' &&
-            JSON.stringify(event.data?.inserted ?? []).includes(text),
-        ),
-      { timeout: 30_000 },
-    )
-    .toBe(true);
+type RootWire = ReturnType<typeof observeRootWire>;
+
+/** 等这句真的进了 next-turn 队列的 splice；连页面根流，不按间隔读日志。 */
+async function waitNextTurnSpliced(
+  wire: RootWire,
+  sessionId: string,
+  after: number,
+  text: string,
+  timeout = 30_000,
+) {
+  await wire.waitForEvent(
+    sessionId,
+    after,
+    (event) =>
+      event.type === 'agent/inbox/spliced' &&
+      event.data?.target === 'next-turn' &&
+      JSON.stringify(event.data?.inserted ?? []).includes(text),
+    'next-turn splice：' + text,
+    timeout,
+  );
+}
+
+async function waitTurnStart(
+  wire: RootWire,
+  sessionId: string,
+  after: number,
+  turn: number,
+  timeout = 15_000,
+) {
+  await wire.waitForEvent(
+    sessionId,
+    after,
+    (event) => event.type === 'turn/start' && event.data?.turn === turn,
+    `第 ${turn} 轮 turn/start`,
+    timeout,
+  );
+}
+
+async function waitUserMessage(
+  wire: RootWire,
+  sessionId: string,
+  after: number,
+  text: string,
+  turn: number,
+  timeout = 15_000,
+) {
+  await wire.waitForEvent(
+    sessionId,
+    after,
+    (event) =>
+      event.type === 'user/message' &&
+      event.data?.turn === turn &&
+      JSON.stringify(event.data ?? {}).includes(text),
+    `第 ${turn} 轮 user/message：${text}`,
+    timeout,
+  );
+}
+
+/** 等到该轮真实 turn/end；不按期望原因过滤，原因由调用方立即断言。 */
+async function waitTurnEnd(
+  wire: RootWire,
+  sessionId: string,
+  after: number,
+  turn: number,
+  timeout = 20_000,
+) {
+  return wire.waitForEvent(
+    sessionId,
+    after,
+    (event) => event.type === 'turn/end' && event.data?.turn === turn,
+    `第 ${turn} 轮 turn/end`,
+    timeout,
+  );
 }
 
 /** 日志里领取了这句话的轮号（user/message 的 turn）。 */
@@ -57,12 +117,19 @@ test('Kind 停止：回执绑定页面看到的那一轮，原轮以 aborted 落
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ slowMs: 6000 });
   try {
+    const wire = observeRootWire(page);
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
     await waitForKindReady(page);
+    const ready = await wire.waitForReady();
+    const sessionId = ready.sessionId!;
     const input = page.locator('[data-kind="composer-input"]');
-    await input.fill('停一下看回执');
-    await page.locator('[data-kind="send"]').click();
     const stop = page.locator('[data-kind="stop"]');
+    await input.fill('停一下看回执');
+    const firstCursor = wire.cursor();
+    await page.locator('[data-kind="send"]').click();
+    await waitNextTurnSpliced(wire, sessionId, firstCursor, '停一下看回执');
+    await waitTurnStart(wire, sessionId, firstCursor, 1);
+    await waitUserMessage(wire, sessionId, firstCursor, '停一下看回执', 1);
     await expect(stop).toBeVisible({ timeout: 30_000 });
 
     const receipt = page.waitForResponse(
@@ -70,6 +137,7 @@ test('Kind 停止：回执绑定页面看到的那一轮，原轮以 aborted 落
         response.url().endsWith('/api') &&
         (response.request().postData() ?? '').includes('"method":"cancel"'),
     );
+    const stopCursor = wire.cursor();
     await stop.click();
     const response = await receipt;
     const requestBody = JSON.parse(response.request().postData() ?? '{}') as { turn?: number };
@@ -86,27 +154,27 @@ test('Kind 停止：回执绑定页面看到的那一轮，原轮以 aborted 落
     expect(body.stop?.message).toContain('已停下这一轮（第 1 轮）');
     expect(body.stop?.message).toContain('没有在跑的命令');
 
-    await expect
-      .poll(async () => endReason(await rootEvents(request, fixture), 1), { timeout: 15_000 })
-      .toEqual({ kind: 'aborted', reason: { kind: 'user' } });
+    const ended1 = await waitTurnEnd(wire, sessionId, stopCursor, 1);
+    expect(ended1.data?.reason).toEqual({ kind: 'aborted', reason: { kind: 'user' } });
     await expect(stop).toHaveCount(0, { timeout: 15_000 });
     await expect(page.getByText('停下了这一轮', { exact: false })).toHaveCount(1);
 
     // 停止只结束原轮：输入框仍可用，下一轮正常开始并完成。
     await input.fill('接着做完了');
+    const secondCursor = wire.cursor();
     await page.locator('[data-kind="send"]').click();
-    await expect
-      .poll(
-        async () =>
-          (await rootEvents(request, fixture)).some(
-            (event) => event.type === 'turn/start' && event.data?.turn === 2,
-          ),
-        { timeout: 15_000 },
-      )
-      .toBe(true);
-    await expect
-      .poll(async () => endReason(await rootEvents(request, fixture), 2), { timeout: 20_000 })
-      .toEqual({ kind: 'completed' });
+    await waitNextTurnSpliced(wire, sessionId, secondCursor, '接着做完了');
+    await waitTurnStart(wire, sessionId, secondCursor, 2);
+    await waitUserMessage(wire, sessionId, secondCursor, '接着做完了', 2);
+    const ended2 = await waitTurnEnd(wire, sessionId, secondCursor, 2);
+    expect(ended2.data?.reason).toEqual({ kind: 'completed' });
+
+    // 完成信号后单次正式 follow 读回：严格检查整段轮次与结局。
+    const finalEvents = await rootEvents(request, fixture);
+    expect(endReason(finalEvents, 1)).toEqual({ kind: 'aborted', reason: { kind: 'user' } });
+    expect(endReason(finalEvents, 2)).toEqual({ kind: 'completed' });
+    expect(userMessageTurns(finalEvents, '停一下看回执')).toEqual([1]);
+    expect(userMessageTurns(finalEvents, '接着做完了')).toEqual([2]);
   } finally {
     await fixture.close();
   }
@@ -117,13 +185,20 @@ test('Kind 迟到取消：页面带 Turn(1) 的停止不碰后继轮的排队输
   const fixture = await startKernelFixture({ slowMs: 6000 });
   let releaseCancel: () => void = () => {};
   try {
+    const wire = observeRootWire(page);
     await page.goto(fixture.baseUrl + '/?token=' + encodeURIComponent(fixture.token) + '#kind');
     await waitForKindReady(page);
+    const ready = await wire.waitForReady();
+    const sessionId = ready.sessionId!;
     const input = page.locator('[data-kind="composer-input"]');
     const stop = page.locator('[data-kind="stop"]');
 
     await input.fill('第一轮');
+    const firstCursor = wire.cursor();
     await page.keyboard.press('Enter');
+    await waitNextTurnSpliced(wire, sessionId, firstCursor, '第一轮');
+    await waitTurnStart(wire, sessionId, firstCursor, 1);
+    await waitUserMessage(wire, sessionId, firstCursor, '第一轮', 1);
     await expect(stop).toBeVisible({ timeout: 30_000 });
 
     // 截住页面自己的停止请求（页面此刻看到第 1 轮）；排队消息在请求截住后
@@ -153,29 +228,21 @@ test('Kind 迟到取消：页面带 Turn(1) 的停止不碰后继轮的排队输
     // 第一轮还在跑：排队的一句进 next-turn，随后由后继轮领取。
     // 只延迟传输，不改请求体/回包：页面看到的是第 1 轮，服务收到时已是第 2 轮。
     await input.fill('排队的一句');
+    const queuedCursor = wire.cursor();
     await page.keyboard.press('Enter');
-    await waitQueued(request, fixture, '排队的一句');
+    await waitNextTurnSpliced(wire, sessionId, queuedCursor, '排队的一句');
 
     // 第一轮自然结束，后继轮开跑并领取排队的一句。
-    await expect
-      .poll(
-        async () =>
-          (await rootEvents(request, fixture)).some(
-            (event) => event.type === 'turn/start' && event.data?.turn === 2,
-          ),
-        { timeout: 30_000 },
-      )
-      .toBe(true);
-    await expect
-      .poll(async () => userMessageTurns(await rootEvents(request, fixture), '排队的一句'), {
-        timeout: 30_000,
-      })
-      .toEqual([2]);
+    const ended1 = await waitTurnEnd(wire, sessionId, firstCursor, 1);
+    expect(ended1.data?.reason).toEqual({ kind: 'completed' });
+    await waitTurnStart(wire, sessionId, queuedCursor, 2);
+    await waitUserMessage(wire, sessionId, queuedCursor, '排队的一句', 2);
 
     // 后继轮运行中再排一句，随后放行迟到的 Turn(1) 取消。
     await input.fill('第三句');
+    const thirdCursor = wire.cursor();
     await page.keyboard.press('Enter');
-    await waitQueued(request, fixture, '第三句');
+    await waitNextTurnSpliced(wire, sessionId, thirdCursor, '第三句');
     // 回执只认被截住的那一条 Request；页面若在同一窗口再发 cancel 也不会串。
     const receipt = page.waitForResponse((response) => response.request() === heldRequest);
     releaseCancel();
@@ -192,19 +259,23 @@ test('Kind 迟到取消：页面带 Turn(1) 的停止不碰后继轮的排队输
     await expect(page.getByText('这一轮已经结束', { exact: true })).toHaveCount(1);
 
     // 后继轮照常完成，第 3 轮领走第三句；没有任何 canceled splice。
-    await expect
-      .poll(async () => endReason(await rootEvents(request, fixture), 2), { timeout: 30_000 })
-      .toEqual({ kind: 'completed' });
-    await expect
-      .poll(async () => userMessageTurns(await rootEvents(request, fixture), '第三句'), {
-        timeout: 30_000,
-      })
-      .toEqual([3]);
-    await expect
-      .poll(async () => endReason(await rootEvents(request, fixture), 3), { timeout: 30_000 })
-      .toEqual({ kind: 'completed' });
+    const ended2 = await waitTurnEnd(wire, sessionId, queuedCursor, 2);
+    expect(ended2.data?.reason).toEqual({ kind: 'completed' });
+    await waitTurnStart(wire, sessionId, thirdCursor, 3);
+    await waitUserMessage(wire, sessionId, thirdCursor, '第三句', 3);
+    const ended3 = await waitTurnEnd(wire, sessionId, thirdCursor, 3);
+    expect(ended3.data?.reason).toEqual({ kind: 'completed' });
+
+    // 完成信号后单次正式 follow 读回：严格轮次、结局与否定断言。
+    const finalEvents = await rootEvents(request, fixture);
+    expect(endReason(finalEvents, 1)).toEqual({ kind: 'completed' });
+    expect(endReason(finalEvents, 2)).toEqual({ kind: 'completed' });
+    expect(endReason(finalEvents, 3)).toEqual({ kind: 'completed' });
+    expect(userMessageTurns(finalEvents, '第一轮')).toEqual([1]);
+    expect(userMessageTurns(finalEvents, '排队的一句')).toEqual([2]);
+    expect(userMessageTurns(finalEvents, '第三句')).toEqual([3]);
     expect(
-      canceledUserSplices(await rootEvents(request, fixture)),
+      canceledUserSplices(finalEvents),
       '迟到旧目标不能留下 canceled splice',
     ).toBe(0);
   } finally {
