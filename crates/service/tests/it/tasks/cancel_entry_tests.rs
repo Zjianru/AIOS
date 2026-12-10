@@ -98,6 +98,21 @@ fn write_cancel_scope(data_dir: &std::path::Path, task_id: &tasks::TaskId, scope
     .expect("写回范围");
 }
 
+/// 把一行真实任务值写成无效 JSON：不影响其它行，但 all_tasks/load_task 会如实报解码错。
+fn corrupt_task_value(data_dir: &std::path::Path, task_id: &tasks::TaskId) {
+    let conn =
+        rusqlite::Connection::open(data_dir.join(service::TASKS_DB_FILE)).expect("打开隔离任务库");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("设置 busy timeout");
+    let changed = conn
+        .execute(
+            "UPDATE task SET value = ?1 WHERE id = ?2",
+            rusqlite::params!["{not-json", task_id.as_str()],
+        )
+        .expect("写坏任务行");
+    assert_eq!(changed, 1, "坏行确实落在目标 id");
+}
+
 fn subtask(cwd: &std::path::Path, title: &str, after: Vec<usize>, gate: bool) -> tasks::NewSubtask {
     tasks::NewSubtask {
         task: NewTask {
@@ -1724,4 +1739,283 @@ async fn cancel_refusals_use_saved_cancellation_fact() {
             .unwrap()
     })
     .await;
+}
+
+#[tokio::test]
+async fn unrelated_bad_task_row_does_not_block_cancel_refusal() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = super::store_helpers::tasks_store(fixture.data());
+    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+
+    // 有效目标先登记取消；无关坏行后写入，逼出动作读范围问题。
+    let target = store
+        .create_task(draft("有效已登记目标"), 1_700_000_320_000)
+        .unwrap();
+    store
+        .cancel(
+            &target.id,
+            tasks::CancellationSource::User,
+            None,
+            1_700_000_320_001,
+        )
+        .unwrap();
+    let victim = store
+        .create_task(draft("无关坏行"), 1_700_000_320_002)
+        .unwrap();
+    corrupt_task_value(fixture.data(), &victim.id);
+    assert!(store.task(&victim.id).is_err(), "无关行确实是坏 JSON");
+
+    let before = store.task(&target.id).unwrap().unwrap();
+    let described = fixture
+        .host
+        .dispatch(service::Call::ActionDescribe(
+            service::ActionDescribeRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({ "task_ids": [target.id.as_str()] }),
+            },
+        ))
+        .await
+        .expect("无关坏行不该阻断有效目标的 describe");
+    let Response::ActionDescribe(described) = described else {
+        panic!("不是 action-describe 响应");
+    };
+    let fact = described
+        .facts
+        .iter()
+        .find(|fact| fact.name == before.title)
+        .expect("取消事实");
+    assert!(
+        fact.value.starts_with("已确认取消，受影响的工作不再推进。"),
+        "describe 事实：{}",
+        fact.value
+    );
+    assert!(
+        fact.value.contains("不会重复取消"),
+        "拒绝本次操作单独表达：{}",
+        fact.value
+    );
+
+    let (summary, data) = act_cancel(&fixture, &target.id).await;
+    assert_eq!(data["cancelled"], serde_json::json!([]));
+    let refused = data["refused"].as_array().expect("逐项拒绝回执");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["task_id"], target.id.as_str());
+    assert_eq!(refused[0]["reason"], "已确认取消，受影响的工作不再推进。");
+    assert!(summary.starts_with("没取消"), "拒绝本次操作：{summary}");
+
+    let after = store.task(&target.id).unwrap().unwrap();
+    assert_eq!(&after.cancelled, &before.cancelled, "动作不改原取消");
+    assert_eq!(
+        after.latest_attempt().map(|attempt| &attempt.id),
+        before.latest_attempt().map(|attempt| &attempt.id)
+    );
+    assert!(
+        store.task(&victim.id).is_err(),
+        "无关坏行保持原样，动作没有整库读写"
+    );
+}
+
+#[tokio::test]
+async fn target_read_error_reports_error_without_write() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = super::store_helpers::tasks_store(fixture.data());
+    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+
+    let target = store
+        .create_task(draft("目标坏行"), 1_700_000_320_010)
+        .unwrap();
+    store
+        .cancel(
+            &target.id,
+            tasks::CancellationSource::User,
+            None,
+            1_700_000_320_011,
+        )
+        .unwrap();
+    corrupt_task_value(fixture.data(), &target.id);
+
+    for (label, call) in [
+        (
+            "describe",
+            service::Call::ActionDescribe(service::ActionDescribeRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({ "task_ids": [target.id.as_str()] }),
+            }),
+        ),
+        (
+            "act",
+            service::Call::ActionAct(service::ActionActRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({ "task_ids": [target.id.as_str()] }),
+            }),
+        ),
+    ] {
+        let error = match fixture.host.dispatch(call).await {
+            Ok(_) => panic!("{label} 遇到坏目标行必须报读错"),
+            Err(error) => error,
+        };
+        let text = format!("{error}");
+        assert!(text.contains("任务读不出来"), "{label} 实际：{text}");
+        assert!(
+            !text.contains("任务列表读不出来"),
+            "{label} 不能退回全表读错：{text}"
+        );
+    }
+    assert!(
+        store.task(&target.id).is_err(),
+        "坏目标行保持原样，动作没有写入"
+    );
+}
+
+#[tokio::test]
+async fn scope_member_read_error_reports_error_without_write() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = super::store_helpers::tasks_store(fixture.data());
+    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+
+    let target = store
+        .create_task(draft("带范围目标"), 1_700_000_320_020)
+        .unwrap();
+    store
+        .cancel(
+            &target.id,
+            tasks::CancellationSource::User,
+            None,
+            1_700_000_320_021,
+        )
+        .unwrap();
+    let member = store
+        .create_task(draft("坏范围成员"), 1_700_000_320_022)
+        .unwrap();
+    write_cancel_scope(
+        fixture.data(),
+        &target.id,
+        &[target.id.as_str(), member.id.as_str()],
+    );
+    let before = store.task(&target.id).unwrap().unwrap();
+    corrupt_task_value(fixture.data(), &member.id);
+
+    for (label, call) in [
+        (
+            "describe",
+            service::Call::ActionDescribe(service::ActionDescribeRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({ "task_ids": [target.id.as_str()] }),
+            }),
+        ),
+        (
+            "act",
+            service::Call::ActionAct(service::ActionActRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({ "task_ids": [target.id.as_str()] }),
+            }),
+        ),
+    ] {
+        let error = match fixture.host.dispatch(call).await {
+            Ok(_) => panic!("{label} 遇到坏范围成员必须报读错"),
+            Err(error) => error,
+        };
+        let text = format!("{error}");
+        assert!(text.contains("任务读不出来"), "{label} 实际：{text}");
+        assert!(
+            !text.contains("任务列表读不出来"),
+            "{label} 不能退回全表读错：{text}"
+        );
+    }
+
+    let after = store.task(&target.id).unwrap().unwrap();
+    assert_eq!(&after.cancelled, &before.cancelled, "动作不改目标取消");
+    assert_eq!(
+        after.latest_attempt().map(|attempt| &attempt.id),
+        before.latest_attempt().map(|attempt| &attempt.id)
+    );
+    assert!(
+        store.task(&member.id).is_err(),
+        "坏成员行保持原样，动作没有写入"
+    );
+}
+
+#[tokio::test]
+async fn unsettled_scope_member_stays_unconfirmed() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = super::store_helpers::tasks_store(fixture.data());
+    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+
+    let target = store
+        .create_task(draft("范围未结算"), 1_700_000_320_030)
+        .unwrap();
+    store
+        .cancel(
+            &target.id,
+            tasks::CancellationSource::User,
+            None,
+            1_700_000_320_031,
+        )
+        .unwrap();
+    let member = store
+        .create_task(draft("成员无结算"), 1_700_000_320_032)
+        .unwrap();
+    write_cancel_scope(
+        fixture.data(),
+        &target.id,
+        &[target.id.as_str(), member.id.as_str()],
+    );
+    let before = store.task(&target.id).unwrap().unwrap();
+    check_cancel_refusal(
+        &fixture,
+        &store,
+        &target.id,
+        &before,
+        "取消已登记；范围里的成员没有结算事实",
+        Some("unconfirmed"),
+    )
+    .await;
+
+    let member_after = store.task(&member.id).unwrap().unwrap();
+    assert!(member_after.cancelled.is_none(), "范围成员本身没被写取消");
+    assert_eq!(
+        member_after.latest_attempt().map(|attempt| &attempt.id),
+        None,
+        "范围成员本身没有 Attempt"
+    );
+}
+
+#[tokio::test]
+async fn missing_target_stays_not_found() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = super::store_helpers::tasks_store(fixture.data());
+    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+
+    let missing = tasks::TaskId::from("missing-target");
+    let described = fixture
+        .host
+        .dispatch(service::Call::ActionDescribe(
+            service::ActionDescribeRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({ "task_ids": [missing.as_str()] }),
+            },
+        ))
+        .await
+        .expect("action-describe");
+    let Response::ActionDescribe(described) = described else {
+        panic!("不是 action-describe 响应");
+    };
+    let fact = described
+        .facts
+        .iter()
+        .find(|fact| fact.name == missing.as_str())
+        .expect("缺目标事实");
+    assert_eq!(fact.value, "找不到这个任务");
+
+    let (summary, data) = act_cancel(&fixture, &missing).await;
+    assert_eq!(data["cancelled"], serde_json::json!([]));
+    let refused = data["refused"].as_array().expect("逐项拒绝回执");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["task_id"], missing.as_str());
+    assert_eq!(refused[0]["reason"], "找不到");
+    assert!(summary.starts_with("没取消"), "拒绝本次操作：{summary}");
+    assert!(
+        store.task(&missing).unwrap().is_none(),
+        "缺目标没有被动作补写"
+    );
 }
