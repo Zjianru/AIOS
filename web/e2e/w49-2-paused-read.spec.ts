@@ -600,7 +600,8 @@ test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到�
       { timeout: 20_000 },
     );
     await page.locator('[data-nav="work"]').click();
-    await expect(page.locator('[data-scene-page="work"]')).toBeVisible({ timeout: 20_000 });
+    await expect(page).toHaveURL(/#work$/, { timeout: 20_000 });
+    await expect(page.locator('[data-pane="waiting"]')).toBeVisible({ timeout: 20_000 });
     const failed = await failedRead;
     expect(failed.status(), '页面自己的正式 Work 读被真实服务错误拒绝').toBe(502);
     const failedBody = (await failed.json()) as { code?: string };
