@@ -267,23 +267,150 @@ test('发送失败：输入还在（草稿不清）', async ({ page }) => {
   }
 });
 
-/// T013.8：非法草稿当空（格式不对不崩）。
-test('非法草稿当空', async ({ page }) => {
+/// T013.8：非法草稿当空（只读当前会话的精确键；先证有效草稿存读，再换坏值）。
+test('非法草稿当空：同会话有效草稿回读后坏值刷新为空且可输入', async ({ page }) => {
+  test.setTimeout(120_000);
   const fixture = await startKernelFixture();
   try {
+    const wire = observeRootWire(page);
+    const origin = new URL(fixture.baseUrl).origin;
+
+    // 用 Chrome 原生 DOMStorage 写入事件等草稿读写；事件到达即完成，超时是失败出口，不轮询状态。
+    const cdp = await page.context().newCDPSession(page);
+    interface DraftStorageEvent {
+      key: string;
+      oldValue?: string;
+      newValue?: string;
+    }
+    const draftEvents: DraftStorageEvent[] = [];
+    const waiters = new Set<() => void>();
+    const record = (event: {
+      storageId?: { securityOrigin?: string; isLocalStorage?: boolean };
+      key?: string;
+      oldValue?: string;
+      newValue?: string;
+    }) => {
+      if (event.storageId?.isLocalStorage !== true) return;
+      if (event.storageId.securityOrigin !== origin) return;
+      if (typeof event.key !== 'string') return;
+      draftEvents.push({ key: event.key, oldValue: event.oldValue, newValue: event.newValue });
+      for (const notify of waiters) notify();
+    };
+    cdp.on('DOMStorage.domStorageItemAdded', record);
+    cdp.on('DOMStorage.domStorageItemUpdated', record);
+    await cdp.send('DOMStorage.enable');
+
+    /** 等一个精确键的原生写入事件；after 排除已看过的旧事件。 */
+    const waitForDraftEvent = (
+      match: (event: DraftStorageEvent) => boolean,
+      after: number,
+      label: string,
+    ): Promise<DraftStorageEvent> => {
+      const found = draftEvents.find((event, index) => index >= after && match(event));
+      if (found) return Promise.resolve(found);
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          waiters.delete(onEvent);
+          reject(new Error('等待草稿存储事件失败：' + label));
+        }, 15_000);
+        const onEvent = () => {
+          const hit = draftEvents.find((event, index) => index >= after && match(event));
+          if (!hit) return;
+          clearTimeout(timer);
+          waiters.delete(onEvent);
+          resolve(hit);
+        };
+        waiters.add(onEvent);
+      });
+    };
+
+    /** 草稿 JSON 里的 text；坏 JSON 解析不出就是 null。 */
+    const draftText = (raw: string | undefined): string | null => {
+      if (typeof raw !== 'string') return null;
+      try {
+        const draft = JSON.parse(raw) as { text?: unknown };
+        return typeof draft.text === 'string' ? draft.text : null;
+      } catch {
+        return null;
+      }
+    };
+
     await page.goto(urlOf(fixture));
-    await expect(input(page)).toBeVisible({ timeout: 15_000 });
-    const sessionId = await page.evaluate(() => {
-      const key = Object.keys(localStorage).find((item) => item.startsWith('aios.kind.draft.'));
-      return key ?? null;
-    });
-    // 会话 id 还没进草稿键时，用 ready 帧里的 id 手工写一份非法 JSON。
-    await page.evaluate((existing) => {
-      const target = existing ?? 'aios.kind.draft.invalid-test';
-      localStorage.setItem(target, '{not-json');
-    }, sessionId);
+    const first = await wire.waitForReady();
+    expect(first.sessionId, 'ready 带正式会话 id').toBeTruthy();
+    await waitForKindReady(page);
+    const key = 'aios.kind.draft.' + first.sessionId;
+    const box = input(page);
+
+    // 1) 当前会话草稿作用域已装填：产品为这个精确键写出空草稿。
+    const initialEvent = await waitForDraftEvent(
+      (event) => event.key === key && draftText(event.newValue) === '',
+      0,
+      '当前会话初始空草稿写入',
+    );
+    expect(initialEvent.key, '初始草稿事件属于当前会话精确键').toBe(key);
+
+    // 2) 写独特有效草稿：等产品把它写进这个精确键。
+    const beforeValidWrite = draftEvents.length;
+    const unique = 'W49.5.3 同会话草稿：坏值前写读';
+    await box.fill(unique);
+    await waitForDraftEvent(
+      (event) => event.key === key && draftText(event.newValue) === unique,
+      beforeValidWrite,
+      '独特有效草稿写入',
+    );
+
+    // 3) 刷新拿新连接：新 ready 仍是同一会话；等产品写回或输入框读回同一精确键的草稿。
+    const afterValidWrite = draftEvents.length;
+    const beforeValidReload = wire.connection();
     await page.reload();
-    await expect(input(page)).toHaveValue('', { timeout: 15_000 });
+    const second = await wire.waitForReady(beforeValidReload);
+    expect(second.sessionId, '有效草稿刷新后仍是同一会话').toBe(first.sessionId);
+    await waitForKindReady(page);
+    try {
+      await Promise.any([
+        waitForDraftEvent(
+          (event) => event.key === key && draftText(event.newValue) === unique,
+          afterValidWrite,
+          '刷新后有效草稿写回',
+        ),
+        expect(box).toHaveValue(unique, { timeout: 15_000 }),
+      ]);
+    } catch {
+      throw new Error('刷新后没有等到有效草稿写回或输入框读回');
+    }
+    await expect(box).toHaveValue(unique, { timeout: 15_000 });
+
+    // 4) 在已证键写坏值。只改这里的目标键就是错键负对照的一次性变异点。
+    const badTarget = key;
+    await page.evaluate((target) => localStorage.setItem(target, '{not-json'), badTarget);
+    const afterBadWrite = draftEvents.length;
+
+    // 5) 刷新拿新连接：同一会话；坏值必须被产品实际替换（原生事件），
+    //    负对照则等同一会话 DOM 出现原草稿（或精确键写回原草稿），再走同一空值断言。
+    const beforeBadReload = wire.connection();
+    await page.reload();
+    const third = await wire.waitForReady(beforeBadReload);
+    expect(third.sessionId, '坏值刷新后仍是同一会话').toBe(first.sessionId);
+    await waitForKindReady(page);
+    try {
+      await Promise.any([
+        waitForDraftEvent(
+          (event) =>
+            event.key === key &&
+            event.newValue !== '{not-json' &&
+            (event.oldValue === '{not-json' || draftText(event.newValue) === unique),
+          afterBadWrite,
+          '坏值被产品替换或原草稿写回',
+        ),
+        expect(box).toHaveValue(unique, { timeout: 15_000 }),
+      ]);
+    } catch {
+      throw new Error('坏值刷新后没有等到产品替换坏值或同会话原草稿重现');
+    }
+    await expect(box).toHaveValue('', { timeout: 15_000 });
+    await box.fill('坏草稿刷新后还能输入');
+    await expect(box).toHaveValue('坏草稿刷新后还能输入');
   } finally {
     await fixture.close();
   }

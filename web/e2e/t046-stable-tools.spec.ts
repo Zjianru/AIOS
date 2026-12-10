@@ -1,5 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { apiPost, startKernelFixture } from './service-fixture';
+import { readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
  * T046：未声明 addition-only 的路由（工具表全量固定）——这里用 e2e 真实请求体做回归。
@@ -129,6 +131,7 @@ const KIND_FULL_WITH_KEY = [
   'memory_delete_note',
 ];
 
+// W495-CONTROL-SHARED-START
 const THIN_READ_FULL = [
   'read',
   'glob',
@@ -154,6 +157,7 @@ const THIN_READ_FULL = [
   'vision_screenshot',
   'vision_present',
 ];
+// W495-CONTROL-SHARED-END
 
 const THIN_READ_WITH_KEY = [
   'read',
@@ -208,6 +212,112 @@ async function allToolNames(
   );
 }
 
+interface ReplayRequest {
+  messages?: { role?: string; content?: { type?: string; text?: string }[] }[];
+  tools?: { name?: string }[];
+}
+
+interface TaskBrief {
+  task_id?: string;
+  title?: string;
+  requirement?: string;
+  dod?: string;
+  cwd?: string;
+}
+
+/**
+ * 只认 user 文本块里解析出的完整任务书（task_id/title/requirement/dod/cwd 都在）。
+ * 生产 assignment JSON 一定带 title（executor/ledger.rs）；不按被测工具表筛，
+ * 也不认 Kind 报回或别处 JSON 里单独出现的 task id。
+ */
+function fullTaskBrief(request: ReplayRequest): TaskBrief | null {
+  for (const message of request.messages ?? []) {
+    if (message.role !== 'user') continue;
+    for (const block of message.content ?? []) {
+      if (block.type !== 'text' || typeof block.text !== 'string') continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(block.text);
+      } catch {
+        continue;
+      }
+      if (parsed === null || typeof parsed !== 'object') continue;
+      const brief = parsed as TaskBrief;
+      if (
+        typeof brief.task_id === 'string' &&
+        typeof brief.title === 'string' &&
+        typeof brief.requirement === 'string' &&
+        typeof brief.dod === 'string' &&
+        typeof brief.cwd === 'string'
+      ) {
+        return brief;
+      }
+    }
+  }
+  return null;
+}
+
+/** 同一任务书串起来的请求工具表序列；身份只取完整任务书里的 task_id。 */
+function taskRequestToolLists(requests: ReplayRequest[], taskId: string): string[][] {
+  return requests
+    .filter((request) => fullTaskBrief(request)?.task_id === taskId)
+    .map((request) => (request.tools ?? []).map((tool) => String(tool.name ?? '')));
+}
+
+// W495-CONTROL-ASSERT-START
+/**
+ * 先断同一任务的请求至少两条，再逐条独立比对固定只读全量。
+ * expect 由调用方传入，隔离副本负对照用同一段代码跑。
+ * @param {typeof expect} expectFn
+ * @param {string} label
+ * @param {string[][]} series
+ */
+function expectTaskRequestSeries(expectFn, label, series) {
+  expectFn(
+    series.length,
+    `${label}：同一任务的模型请求至少两条，实际 ${series.length} 条`,
+  ).toBeGreaterThanOrEqual(2);
+  series.forEach((tools, index) => {
+    expectFn(tools, `${label}：第 ${index + 1} 条请求的工具表`).toEqual(THIN_READ_FULL);
+  });
+}
+// W495-CONTROL-ASSERT-END
+
+/** 根会话日志里的 task_accept 回执带任务 id：这是正式派出事实，不是回放 JSON 里的偶然值。 */
+async function waitForDispatchedTaskId(fixture: KernelFixture): Promise<string> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    try {
+      const root = JSON.parse(
+        await readFile(path.join(fixture.dataDir, 'kind-root.json'), 'utf8'),
+      ) as { sessionId: string };
+      const text = await readFile(
+        path.join(fixture.dataDir, 'sessions', root.sessionId + '.jsonl'),
+        'utf8',
+      );
+      const match = /已派出任务 ([0-9a-f]+)。/.exec(text);
+      if (match) return match[1];
+    } catch {
+      // 会话文件还没写出来；继续等。
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error('根会话日志里等不到 task_accept 的任务 id');
+}
+
+/** 任务刚开始时会话日志可能还没建好：先用正式 task-read 探到能打开。 */
+async function waitUntilTaskReadable(
+  request: Parameters<typeof apiPost>[0],
+  fixture: KernelFixture,
+  taskId: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const response = await apiPost(request, fixture, { method: 'task-read', taskId });
+    if (response.ok()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('TaskRead 一直打不开：' + taskId);
+}
+
 test('Kind：无 Exa key 时全量 53（不含 web_* / write / edit / bash / job_*）', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ routeModel: 'replay-uncatalogued-model' });
@@ -236,26 +346,38 @@ test('ThinAgent：无 Exa key 时只读全量 23（不含 web_*），跨请求�
     await page.goto(urlOf(fixture));
     await page.getByPlaceholder('和 Kind 说…').fill('查一下新闻归档里重复链接的判重规则和影响范围');
     await page.getByRole('button', { name: '发送', exact: true }).click();
-    const seen: string[][] = [];
-    for (let attempt = 0; attempt < 400; attempt += 1) {
-      const tools = await lastToolNames(request, fixture);
-      if (tools.includes('task_report')) {
-        const key = tools.join(',');
-        if (!seen.some((list) => list.join(',') === key)) seen.push(tools);
-        if (seen.length >= 2) break;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    // 假回放的 ThinAgent 很快跑完，轮询可能只抓到一条请求；跨轮一致性由 Kind 那条 + agent
-    // 集成测试（unsupported_route_declares_all_tools_from_the_first_step）覆盖，这里断言
-    // 抓到过的每条 ThinAgent 请求工具表都等于只读全量 9 件（无 key，不含 web_*）。
-    expect(seen.length).toBeGreaterThanOrEqual(1);
-    for (const tools of seen) {
-      expect(tools).toEqual(THIN_READ_FULL);
-    }
-    const finalTools = await lastToolNames(request, fixture);
-    if (finalTools.includes('task_report')) {
-      expect(finalTools).toEqual(THIN_READ_FULL);
+
+    // 目标任务 id 取正式派出回执；工具表是被测结果，回放 JSON 里出现的 task id 都不算身份。
+    const taskId = await waitForDispatchedTaskId(fixture);
+    await waitUntilTaskReadable(request, fixture, taskId);
+
+    // 任务对话真实完成（t024-task-live.spec.ts:111-123 的同一组信号）；不以计时、请求数或 task_report 出现当完成。
+    const pane = page.locator('[data-pane="task-conversation"]');
+    await page.goto(fixture.baseUrl + '/#taskchat:' + taskId);
+    await expect(pane).toBeVisible({ timeout: 20_000 });
+    await expect(pane.locator('[data-kind="task-full-title"]')).toHaveText(
+      '查一下新闻归档里重复链接的判重规则和影响范围',
+      { timeout: 20_000 },
+    );
+    await expect(pane.getByText('已经上报。', { exact: true })).toHaveCount(1, {
+      timeout: 30_000,
+    });
+    await expect(pane.getByText('工作中')).toHaveCount(0, { timeout: 30_000 });
+    const processView = pane.locator('[data-kind="process"]').first();
+    await expect(processView).toContainText('已完成', { timeout: 20_000 });
+
+    // 完成后从这次运行实际使用的回放 URL 一次读全量；只按 user 文本里的完整任务书挑同一任务。
+    const replayUrl = fixture.fakeEndpoint;
+    const response = await request.get(replayUrl + '/__replay/requests');
+    expect(response.ok(), '读回放请求记录').toBe(true);
+    const recorded = ((await response.json()) as { requests?: ReplayRequest[] }).requests ?? [];
+    const series = taskRequestToolLists(recorded, taskId);
+    expectTaskRequestSeries(expect, '无 key ThinAgent 跨请求', series);
+
+    // 正例观察只留任务 id、实际回放 URL、请求条数与每次的工具表（不含对话原文），供隔离副本负对照复跑同一段断言。
+    const observation = { taskId, replayUrl, requestCount: recorded.length, series };
+    if (process.env.AIOS_W495_OBSERVATION) {
+      await writeFile(process.env.AIOS_W495_OBSERVATION, JSON.stringify(observation) + '\n');
     }
   } finally {
     await fixture.close();
