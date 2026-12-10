@@ -108,33 +108,24 @@ pub(super) fn restart_kick(inner: &Arc<Inner>, turn: u64) {
 }
 
 pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
-    // 新轮的轮号和 abort/cause 归属在 TurnStart 提交前就装进同一份 phase：
-    // 提交窗口里迟到的旧轮目标按 seen < turn 只结算旧轮，不会碰新轮的 Arc；
-    // 页面带来的新轮目标（seen == turn）能正常绑定。归属若留到 append 返回之后，
-    // 窗口里旧目标会命中当前轮的 seen == *turn 并对同一个 Arc 置位，误停后继轮。
-    let (previous_turn, previous_abort, previous_cause, turn, abort, cause) = {
+    // 新轮沿用 phase 里现成的 abort/cause：wake_driver/restart_kick 装好 phase 后、
+    // kick 还没跑到这里之前，正式 owner 送来的取消必须作用到即将开跑的轮；在这里
+    // 另造新 Arc 会把它丢掉。迟到旧目标的隔离由提交前先增量轮号（seen < turn 分支）
+    // 达成，不靠丢弃 Arc。
+    let (previous_turn, abort, cause, turn) = {
         let mut state = inner.state.lock().expect("agent 状态锁被毒化");
         match &state.phase {
             Phase::Running { abort, cause, turn } => {
                 let previous_turn = *turn;
-                let previous_abort = Arc::clone(abort);
-                let previous_cause = Arc::clone(cause);
                 let turn = previous_turn + 1;
-                let abort = Arc::new(AtomicBool::new(false));
-                let cause = Arc::new(Mutex::new(None));
+                let abort = Arc::clone(abort);
+                let cause = Arc::clone(cause);
                 state.phase = Phase::Running {
                     abort: Arc::clone(&abort),
                     cause: Arc::clone(&cause),
                     turn,
                 };
-                (
-                    previous_turn,
-                    previous_abort,
-                    previous_cause,
-                    turn,
-                    abort,
-                    cause,
-                )
+                (previous_turn, abort, cause, turn)
             }
             Phase::Idle => return Ok(false),
         }
@@ -145,12 +136,13 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
     let before = match inner.append_committed(&[EventKind::TurnStart { turn }]) {
         Ok(before) => before,
         Err(error) => {
-            // 只在 phase 仍是本次装上的新轮时回滚；旧归属原样放回，驱动按原轮收尾。
+            // 只在 phase 仍是本次预留轮时回滚轮号；abort/cause 还是同一份 Arc，
+            // 窗口里已经送达的取消/停止事实不会被回滚换掉。
             let mut state = inner.state.lock().expect("agent 状态锁被毒化");
             if matches!(&state.phase, Phase::Running { turn: current, .. } if *current == turn) {
                 state.phase = Phase::Running {
-                    abort: previous_abort,
-                    cause: previous_cause,
+                    abort: Arc::clone(&abort),
+                    cause: Arc::clone(&cause),
                     turn: previous_turn,
                 };
             }

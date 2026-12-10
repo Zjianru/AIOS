@@ -41,6 +41,105 @@ struct RunState {
     last_turn: u64,
 }
 
+/// 一次停止请求的只读判定。
+///
+/// 清用户队列必须和接纳判定同属一个 owner：判定先算出目标轮、是否真的要取消、
+/// 是否有该轮的清队权限；清队是异步的，落控制前按判定时预留的轮号 + Arc 复核，
+/// phase 已经换了就不再置 abort，也不把停止滑到后继轮。
+struct TurnStopPlan {
+    turn: Option<u64>,
+    /// 判定时要取消当前轮（Apply 后仍要复核）。
+    requested_cancel: bool,
+    running_at_admission: bool,
+    clear_user_messages: bool,
+    /// 判定时 phase 里的控制句柄；复核仍指向同一 Arc 才落 abort。
+    abort: Option<Arc<AtomicBool>>,
+    cause: Option<Arc<Mutex<Option<AbortCause>>>>,
+    expected_turn: Option<u64>,
+}
+
+/// 只读判定：目标轮、清队权限、要落控制时的 phase 身份。
+fn plan_turn_stop(
+    state: &RunState,
+    target: crate::TurnStopTarget,
+    mode: crate::TurnStopMode,
+) -> TurnStopPlan {
+    let cancel_turn = matches!(mode, crate::TurnStopMode::CancelTurn);
+    let mut plan = TurnStopPlan {
+        turn: None,
+        requested_cancel: false,
+        running_at_admission: false,
+        clear_user_messages: false,
+        abort: None,
+        cause: None,
+        expected_turn: None,
+    };
+    match (&state.phase, target) {
+        // 活轮的显式当前目标/接纳点：照 DSH clear 清用户队列，留程序消息。
+        (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::AdmissionPoint) => {
+            plan.running_at_admission = true;
+            plan.turn = Some(*turn);
+            plan.clear_user_messages = true;
+            plan.requested_cancel = cancel_turn;
+            plan.abort = Some(Arc::clone(abort));
+            plan.cause = Some(Arc::clone(cause));
+            plan.expected_turn = Some(*turn);
+        }
+        (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::Turn(seen))
+            if seen == *turn =>
+        {
+            plan.running_at_admission = true;
+            plan.turn = Some(*turn);
+            plan.clear_user_messages = true;
+            plan.requested_cancel = cancel_turn;
+            plan.abort = Some(Arc::clone(abort));
+            plan.cause = Some(Arc::clone(cause));
+            plan.expected_turn = Some(*turn);
+        }
+        // 原轮已经变了：只按页面看到的那一轮结算，不碰正在跑的后继轮，也不清队。
+        (Phase::Running { turn, .. }, crate::TurnStopTarget::Turn(seen)) => {
+            plan.turn = (seen > 0 && seen < *turn).then_some(seen);
+        }
+        // 空闲接纳点保留既有 CLI Ctrl-C/旧调用的清用户队列语义；不取消任何轮。
+        (Phase::Idle, crate::TurnStopTarget::AdmissionPoint) => {
+            plan.turn = (state.last_turn > 0).then_some(state.last_turn);
+            plan.clear_user_messages = true;
+        }
+        // 空闲的显式旧目标是迟到请求：只结算看到的那一轮，不动队列。
+        (Phase::Idle, crate::TurnStopTarget::Turn(seen)) => {
+            plan.turn = (seen > 0 && seen <= state.last_turn).then_some(seen);
+        }
+    }
+    plan
+}
+
+/// 在同一把状态锁里落判定：只有判定要取消、且 phase 仍是判定时的同一轮同一 Arc
+/// 才置位并清唤醒 latch。清队若在异步等待中遇到轮号已变，停止不滑到后继轮。
+fn apply_turn_stop(state: &mut RunState, plan: &TurnStopPlan) -> bool {
+    if !plan.requested_cancel {
+        return false;
+    }
+    let matched = match &state.phase {
+        Phase::Running { turn, abort, .. } => {
+            plan.expected_turn == Some(*turn)
+                && plan
+                    .abort
+                    .as_ref()
+                    .is_some_and(|planned| Arc::ptr_eq(planned, abort))
+        }
+        Phase::Idle => false,
+    };
+    if !matched {
+        return false;
+    }
+    if let Phase::Running { abort, cause, .. } = &state.phase {
+        *cause.lock().expect("agent 中断原因锁被毒化") = Some(AbortCause::User);
+        abort.store(true, Ordering::SeqCst);
+    }
+    state.wake_requested = false;
+    true
+}
+
 /// 按轮停止里原 job owner 观察到的范围结果。
 enum TurnObservedJobs {
     /// 原 job owner 正面确认这一轮没有在跑的作业。
@@ -1039,6 +1138,11 @@ impl Inner {
     /// 前面的下标不受影响。
     async fn clear_user_inbox(&self) -> Result<(), AgentError> {
         let _gate = self.inbox_mutations.lock().await;
+        self.clear_user_inbox_locked().await
+    }
+
+    /// 调用方必须持有 `inbox_mutations`：判定和清队期间用户输入不能入队或领取。
+    async fn clear_user_inbox_locked(&self) -> Result<(), AgentError> {
         for target in [InboxTarget::NextTurn, InboxTarget::NextStep] {
             let runs = {
                 let inbox = self.inbox.lock().expect("agent 收件箱锁被毒化");
@@ -1289,16 +1393,43 @@ impl Inner {
     }
 
     /// 接纳点绑定原轮、按需清用户排队消息并请求取消；结算交回 `settle_turn_stop`。
+    ///
+    /// 清用户队列和接纳判定属于同一个 owner：先占住 inbox 变更口，再按 phase 的真实
+    /// 当前轮判定；判定与清队期间新用户输入不能入队或领取，异步等待不会把清队切到
+    /// 后继轮的输入上。控制最后才落（清理失败仍回原错误，且不会先置 abort）。
     pub(crate) async fn request_turn_stop(
         &self,
         target: crate::TurnStopTarget,
         queue: crate::TurnStopQueue,
         mode: crate::TurnStopMode,
     ) -> Result<crate::TurnStopAdmission, AgentError> {
-        if matches!(queue, crate::TurnStopQueue::ClearUserMessages) {
-            self.clear_user_inbox().await?;
+        if !matches!(queue, crate::TurnStopQueue::ClearUserMessages) {
+            return Ok(self.bind_turn_stop(target, mode));
         }
-        Ok(self.bind_turn_stop(target, mode))
+        let gate = self.inbox_mutations.lock().await;
+        let plan = {
+            let state = self.state.lock().expect("agent 状态锁被毒化");
+            plan_turn_stop(&state, target, mode)
+        };
+        if plan.clear_user_messages {
+            self.clear_user_inbox_locked().await?;
+        }
+        let admission = {
+            let mut state = self.state.lock().expect("agent 状态锁被毒化");
+            let cancelling = apply_turn_stop(&mut state, &plan);
+            crate::TurnStopAdmission {
+                turn: plan.turn,
+                accepted: cancelling,
+                cancelling,
+                running_at_admission: plan.running_at_admission,
+            }
+        };
+        drop(gate);
+        if admission.cancelling {
+            self.cancel_notify.notify_waiters();
+            self.capabilities.cancel_questions();
+        }
+        Ok(admission)
     }
 
     /// 在同一把状态锁里绑定目标并请求取消：页面带来的原轮已经变了就不拿后继轮顶替。
@@ -1308,58 +1439,20 @@ impl Inner {
         mode: crate::TurnStopMode,
     ) -> crate::TurnStopAdmission {
         let mut state = self.state.lock().expect("agent 状态锁被毒化");
-        let last_turn = state.last_turn;
-        let mut cancelling = false;
-        let mut running_at_admission = false;
-        let cancel_turn = matches!(mode, crate::TurnStopMode::CancelTurn);
-        let turn = match (&state.phase, target) {
-            (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::AdmissionPoint) => {
-                if cancel_turn {
-                    *cause.lock().expect("agent 中断原因锁被毒化") = Some(AbortCause::User);
-                    abort.store(true, Ordering::SeqCst);
-                    cancelling = true;
-                }
-                running_at_admission = true;
-                Some(*turn)
-            }
-            (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::Turn(seen))
-                if seen == *turn =>
-            {
-                if cancel_turn {
-                    *cause.lock().expect("agent 中断原因锁被毒化") = Some(AbortCause::User);
-                    abort.store(true, Ordering::SeqCst);
-                    cancelling = true;
-                }
-                running_at_admission = true;
-                Some(*turn)
-            }
-            // 原轮已经变了：只按页面看到的那一轮结算，不碰正在跑的后继轮。
-            (Phase::Running { turn, .. }, crate::TurnStopTarget::Turn(seen)) => {
-                (seen > 0 && seen < *turn).then_some(seen)
-            }
-            (Phase::Idle, crate::TurnStopTarget::AdmissionPoint) => {
-                (last_turn > 0).then_some(last_turn)
-            }
-            (Phase::Idle, crate::TurnStopTarget::Turn(seen)) => {
-                (seen > 0 && seen <= last_turn).then_some(seen)
-            }
+        let plan = plan_turn_stop(&state, target, mode);
+        let cancelling = apply_turn_stop(&mut state, &plan);
+        let admission = crate::TurnStopAdmission {
+            turn: plan.turn,
+            accepted: cancelling,
+            cancelling,
+            running_at_admission: plan.running_at_admission,
         };
-        if cancelling {
-            // 只有真的取消当前轮才清自动唤醒：迟到的旧轮/无目标请求不能偷走后继输入
-            // 已经激活的 latch（否则排队输入会留在队列里等不到下一次唤醒）。
-            state.wake_requested = false;
-        }
         drop(state);
         if cancelling {
             self.cancel_notify.notify_waiters();
             self.capabilities.cancel_questions();
         }
-        crate::TurnStopAdmission {
-            turn,
-            accepted: cancelling,
-            cancelling,
-            running_at_admission,
-        }
+        admission
     }
 
     /// 有界等原轮结束记录和命令 owner 的正式结果。
