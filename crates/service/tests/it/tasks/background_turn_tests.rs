@@ -279,6 +279,20 @@ async fn stopping_while_waiting_kills_commands_cancels_deadline_and_does_not_rep
         panic!("不是停一轮响应");
     };
     assert!(response.interrupted, "{response:?}");
+    // 退出以原 job owner 的正式回执为准，不把 trap 文件或旧布尔当收束证明。
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1), "回执绑定原已结束轮：{stop:?}");
+    assert_eq!(
+        stop.settlement,
+        service::TurnStopSettlementView::TurnEnded,
+        "原结局保留：{stop:?}"
+    );
+    assert_eq!(stop.jobs.len(), 1, "本次停掉的原受管命令：{stop:?}");
+    assert_eq!(
+        stop.jobs[0].outcome,
+        service::TurnStopJobOutcomeView::Terminated,
+        "原 job owner 正式确认退出：{stop:?}"
+    );
     wait_until("后台命令被杀", || {
         fixture.cwd.path().join("killed.txt").exists()
     })
@@ -298,10 +312,13 @@ async fn stopping_while_waiting_kills_commands_cancels_deadline_and_does_not_rep
         "等后台时停止不合成在等：{:?}",
         task_now.latest_report()
     );
+    let latest = task_now.latest_attempt().expect("原 Attempt 还在");
+    assert_eq!(
+        latest.id, attempt.id,
+        "停一轮不换 Attempt，任务照常用于接着做"
+    );
     assert!(
-        task_now
-            .latest_attempt()
-            .is_some_and(|attempt| attempt.ended_at.is_none()),
+        latest.ended_at.is_none(),
         "停一轮不结束 Attempt，任务照常用于接着做"
     );
     drop(

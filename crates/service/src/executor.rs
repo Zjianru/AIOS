@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent::{
-    AgentEvent, AgentOpenOptions, ToolPolicy, TurnStopMode, TurnStopQueue, TurnStopResult,
-    TurnStopTarget,
+    AgentEvent, AgentOpenOptions, ToolPolicy, TurnStopConclusion, TurnStopJobOutcome, TurnStopMode,
+    TurnStopQueue, TurnStopResult, TurnStopTarget,
 };
 use model::{ContentBlock, Effort, UserMessage};
 use serde_json::{Value, json};
@@ -9005,9 +9005,21 @@ Kind 的补充（不算用户要求）：{note_text}"
             })?;
         let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
         let interrupted = admission.accepted() || result.accepted;
+        // 旧调用送达时宿主 phase 可能还停在 Running、原轮却已经结束：接纳点不请求
+        // 取消，idle_background 也因 is_running 取 None，两个旧前提都不给清理凭据。
+        // 若这次结算正面确认的正是原已结束轮（TurnEnded），且原 job owner 对非空
+        // 受管命令都给出 Terminated，才把这份实际收束结果作为额外依据；空 jobs、
+        // Unconfirmed、NoTarget 仍不清理，后继轮/宿主/Attempt 变化继续由下面的
+        // occupancy 检查挡住。
+        let settled_ended_turn_cleanup = result.conclusion == TurnStopConclusion::TurnEnded
+            && !result.jobs.is_empty()
+            && result
+                .jobs
+                .iter()
+                .all(|job| job.outcome == TurnStopJobOutcome::Terminated);
         // 只有这次停止真正请求了动作、且席位/到点仍归原 Attempt/原轮时才清：
         // 结算期间同 Attempt 可能已开了后继轮并换了占用。
-        if (admission.accepted() || idle_background.is_some())
+        if (admission.accepted() || idle_background.is_some() || settled_ended_turn_cleanup)
             && self.stop_still_owns_occupancy(&id, &attempt, &running, result.turn, request.turn)
         {
             self.cancel_background_limit(attempt.id);
