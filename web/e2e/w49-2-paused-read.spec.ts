@@ -617,15 +617,13 @@ test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到�
     await expect(waiting).not.toContainText('正在取');
     await expect(waiting).not.toContainText('没有要你的事');
     await expect(waiting.locator('[data-kind="wait-list"]')).toHaveCount(0);
-    await expect
-      .poll(
-        async () => {
-          const text = await waiting.innerText();
-          return text.split('读取失败：').length - 1;
-        },
-        { message: '首次读失败在等你栏只显示一处', timeout: 10_000 },
-      )
-      .toBe(1);
+    // 真实 502 与 WorkFeedback 都已出现后，对整栏只读一次并断言总次数：
+    // 不重试、不轮询；正文若额外渲染一处，这里会直接得到 2。
+    const failureText = await waiting.innerText();
+    expect(
+      failureText.split('读取失败：').length - 1,
+      '首次读失败在等你栏只显示一处',
+    ).toBe(1);
 
     // 恢复真实存储后，同一用户入口重新进入 Work：页面自己的正式读成功。
     const removed = withTaskDb(fixture.dataDir, (db) =>
