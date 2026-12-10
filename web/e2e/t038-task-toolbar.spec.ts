@@ -242,11 +242,20 @@ test('取消确认框预览后任务已被取消：0 项不报登记、保留原
 
     // 绑住点击确认这一次真正发出的 action-act，并核它带的真实目标。
     const [confirmed] = await Promise.all([
-      page.waitForResponse(
-        (response) =>
-          response.request().method() === 'POST' &&
-          response.url().endsWith('/api'),
-      ),
+      page.waitForResponse((response) => {
+        if (response.request().method() !== 'POST' || !response.url().endsWith('/api')) {
+          return false;
+        }
+        try {
+          const body = JSON.parse(response.request().postData() ?? '{}') as {
+            method?: string;
+            action?: string;
+          };
+          return body.method === 'action-act' && body.action === 'cancel_tasks';
+        } catch {
+          return false;
+        }
+      }),
       dialog.locator('[data-kind="cancel-task-confirm"]').click(),
     ]);
     const confirmRequest = JSON.parse(confirmed.request().postData() ?? '{}') as {
