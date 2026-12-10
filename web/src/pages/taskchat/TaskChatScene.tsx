@@ -1014,9 +1014,13 @@ export function TaskChatScene() {
       const cancelledCount = Array.isArray(outcome.data?.cancelled)
         ? outcome.data.cancelled.length
         : 0;
-      toast(cancelledCount === 0 ? '没取消' : '取消已登记', {
-        description: outcome.summary,
-      });
+      if (cancelledCount === 0) {
+        // 本次没有新增取消：整条服务 summary 单字段显示，只出现一次「没取消」，
+        // 并原样带出服务已给的既有状态（如「已确认取消」）。
+        toast(outcome.summary);
+      } else {
+        toast('取消已登记', { description: outcome.summary });
+      }
       await refreshHeader();
     } catch (error) {
       toast('没取消', { description: reasonOf(error) });
