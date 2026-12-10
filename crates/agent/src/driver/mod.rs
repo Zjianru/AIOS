@@ -25,6 +25,11 @@ const SESSION_EVENT_CHANNEL_CAPACITY: usize = 1024;
 const TURN_STOP_END_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 驱动阶段。
+///
+/// `Running.turn` 是驱动已接领的轮号：可能等于 `last_turn`（TurnStart 已提交的
+/// 当前轮，或 TurnEnd 已提交的结束轮），也可能大于 `last_turn`（已接领、尚未
+/// 提交 TurnStart 的后继）。轮次归属由这三个事实（phase.turn、last_turn、
+/// ended_turn）共同确定，不再靠替换或复用 abort/cause Arc 猜。
 enum Phase {
     Idle,
     Running {
@@ -38,7 +43,15 @@ enum Phase {
 struct RunState {
     phase: Phase,
     wake_requested: bool,
+    /// 已成功提交 TurnStart 的最高轮。预留到 phase.turn、但还没开始提交的轮
+    /// 不推进它；结算也不再按 phase 回写。
     last_turn: u64,
+    /// 已离开活轮状态的轮：TurnEnd 已成功提交；续接打开的空闲末轮也按此标记，
+    /// 避免预留失败回滚后把上一轮误认成活轮。是否真的结束仍只从日志读。
+    ended_turn: Option<u64>,
+    /// phase.turn 正在提交 TurnStart。显式目标只在这个窗口或已提交开始后绑定；
+    /// 预留但还没开始提交的轮号仍不可见，不因预测轮号获得控制权。
+    start_committing: bool,
 }
 
 /// 一次停止请求的只读判定。
@@ -75,18 +88,10 @@ fn plan_turn_stop(
         expected_turn: None,
     };
     match (&state.phase, target) {
-        // 活轮的显式当前目标/接纳点：照 DSH clear 清用户队列，留程序消息。
-        (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::AdmissionPoint) => {
-            plan.running_at_admission = true;
-            plan.turn = Some(*turn);
-            plan.clear_user_messages = true;
-            plan.requested_cancel = cancel_turn;
-            plan.abort = Some(Arc::clone(abort));
-            plan.cause = Some(Arc::clone(cause));
-            plan.expected_turn = Some(*turn);
-        }
-        (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::Turn(seen))
-            if seen == *turn =>
+        // 已接领的后继（TurnStart 可能还没提交）或活轮：无目标停止绑定这个执行，
+        // 照原入口清用户队列并请求取消。
+        (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::AdmissionPoint)
+            if *turn > 0 && state.ended_turn != Some(*turn) =>
         {
             plan.running_at_admission = true;
             plan.turn = Some(*turn);
@@ -96,9 +101,38 @@ fn plan_turn_stop(
             plan.cause = Some(Arc::clone(cause));
             plan.expected_turn = Some(*turn);
         }
-        // 原轮已经变了：只按页面看到的那一轮结算，不碰正在跑的后继轮，也不清队。
+        // 显式目标只有在 TurnStart 已提交（last_turn 追平）或正在提交
+        // （start_committing）、且 TurnEnd 未提交时才算活轮；预留但还没开始
+        // 提交的轮号不可见，不因预测轮号获得控制权。TurnStart 提交钩子内
+        // start_committing 已置位，A/B 原合同不变。
+        (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::Turn(seen))
+            if seen == *turn
+                && *turn > 0
+                && state.ended_turn != Some(*turn)
+                && (state.last_turn == *turn || state.start_committing) =>
+        {
+            plan.running_at_admission = true;
+            plan.turn = Some(*turn);
+            plan.clear_user_messages = true;
+            plan.requested_cancel = cancel_turn;
+            plan.abort = Some(Arc::clone(abort));
+            plan.cause = Some(Arc::clone(cause));
+            plan.expected_turn = Some(*turn);
+        }
+        // 当前 phase 的轮已结束（或已不可见/更旧）：显式目标只按日志结算它，
+        // 不清后继队列、不对后继落控制。比 phase.turn 新的未来轮没有目标。
         (Phase::Running { turn, .. }, crate::TurnStopTarget::Turn(seen)) => {
-            plan.turn = (seen > 0 && seen < *turn).then_some(seen);
+            plan.turn = if seen == *turn {
+                (*turn > 0 && state.ended_turn == Some(*turn)).then_some(*turn)
+            } else {
+                (seen > 0 && seen < *turn).then_some(seen)
+            };
+        }
+        // 当前轮已结束、后继还没被驱动接领：旧无目标入口读原轮收据，
+        // 保留 CLI/兼容入口原有的清用户队列操作，但不请求取消。
+        (Phase::Running { turn, .. }, crate::TurnStopTarget::AdmissionPoint) => {
+            plan.turn = (*turn > 0).then_some(*turn);
+            plan.clear_user_messages = true;
         }
         // 空闲接纳点保留既有 CLI Ctrl-C/旧调用的清用户队列语义；不取消任何轮。
         (Phase::Idle, crate::TurnStopTarget::AdmissionPoint) => {
@@ -113,15 +147,18 @@ fn plan_turn_stop(
     plan
 }
 
-/// 在同一把状态锁里落判定：只有判定要取消、且 phase 仍是判定时的同一轮同一 Arc
-/// 才置位并清唤醒 latch。清队若在异步等待中遇到轮号已变，停止不滑到后继轮。
+/// 在同一把状态锁里落判定：只有判定要取消、且 phase 仍是判定时的同一轮同一 Arc、
+/// 这一轮也还没结束才置位并清唤醒 latch。异步清队后轮已自然结束就拒落控制；
+/// 停止不滑到后继轮。
 fn apply_turn_stop(state: &mut RunState, plan: &TurnStopPlan) -> bool {
     if !plan.requested_cancel {
         return false;
     }
     let matched = match &state.phase {
         Phase::Running { turn, abort, .. } => {
-            plan.expected_turn == Some(*turn)
+            *turn > 0
+                && state.ended_turn != Some(*turn)
+                && plan.expected_turn == Some(*turn)
                 && plan
                     .abort
                     .as_ref()
@@ -797,6 +834,10 @@ impl Inner {
                 phase: Phase::Idle,
                 wake_requested: false,
                 last_turn,
+                // 续接前已用 interrupted_turn_closers 收尾；打开时空闲的末轮不是
+                // 活轮控制目标。真结束记录仍由结算从日志读，缺记录只报未确认。
+                ended_turn: (last_turn > 0).then_some(last_turn),
+                start_committing: false,
             }),
             in_flight_request_at: Mutex::new(None),
             events,
@@ -1383,7 +1424,8 @@ impl Inner {
     /// 每个任务先请求取消再等进程退出；请求时打上 killedByModel 标记，结算不再投
     /// 完成通知——已经停下的会话不该因为收后台任务再开一轮。单个任务停不下来留警告，
     /// 不挡住其余任务。
-    /// 当前在跑一轮的轮号；没在跑就是最后一轮。
+    /// 驱动当前接领的轮号（可能是已接领、还没提交 TurnStart 的后继）；
+    /// 空闲时是已提交 TurnStart 的最高轮。
     pub(crate) fn current_or_last_turn(&self) -> u64 {
         let state = self.state.lock().expect("agent 状态锁被毒化");
         match &state.phase {
@@ -1538,19 +1580,17 @@ impl Inner {
             if let Some(reason) = self.committed_turn_end(turn) {
                 return Some(reason);
             }
-            let (current, last_turn) = {
+            let current = {
                 let state = self.state.lock().expect("agent 状态锁被毒化");
-                let current = match &state.phase {
+                match &state.phase {
                     Phase::Running { turn: current, .. } => Some(*current),
                     Phase::Idle => None,
-                };
-                (current, state.last_turn)
+                }
             };
-            // 后继轮已开跑或驱动已空闲，说明原轮的结束追加已经返回；日志里没有就是没提交。
-            let done = match current {
-                Some(current) => current > turn,
-                None => last_turn >= turn,
-            };
+            // 后继轮已接领/开跑，或驱动已空闲：原轮的结束追加已经返回；日志里
+            // 没有就是没提交。空闲时不会再出现原轮的结束记录（预留在 phase.turn
+            // 上的轮要么已开始，要么在 Idle 前撤回了接领）。
+            let done = current.is_none_or(|current| current > turn);
             if done {
                 return None;
             }
@@ -1749,28 +1789,34 @@ impl Inner {
             .and_then(|current| current.clone())
     }
 
+    /// 在已提交的最高轮之后接领下一轮；调用方持有 state 锁。
+    ///
+    /// 只预留轮号和新的 abort/cause，不推进 last_turn：TurnStart 提交成功后
+    /// 才把 last_turn 追平。预留窗口里的无目标取消仍落在这一份 Arc 上。
+    /// 先冻结模型让外面看到 running 时有值；真正的窗口解析在 run_turn 里做一次。
+    fn reserve_next_turn(&self, state: &mut RunState) {
+        let turn = state.last_turn + 1;
+        self.freeze_turn(None);
+        state.phase = Phase::Running {
+            abort: Arc::new(AtomicBool::new(false)),
+            cause: Arc::new(Mutex::new(None)),
+            turn,
+        };
+        state.start_committing = false;
+    }
+
     /// 起驱动或在 Running 时置 latch。
     ///
     /// 审计 known-weakness 3：收尾检查与 settle 快照之间来的 FollowUp/Steer
     /// 过去会被丢掉。Running 时无条件 latch，settle 看到 wake && pending 会重开驱动。
     fn wake_driver(self: &Arc<Self>) {
         let mut state = self.state.lock().expect("agent 状态锁被毒化");
-        match &state.phase {
-            Phase::Idle => {
-                let turn = state.last_turn;
-                // 先冻结模型让外面看到 running 时有值；真正的窗口解析在 run_turn 里做一次。
-                self.freeze_turn(None);
-                state.phase = Phase::Running {
-                    abort: Arc::new(AtomicBool::new(false)),
-                    cause: Arc::new(Mutex::new(None)),
-                    turn,
-                };
-                drop(state);
-                tokio::spawn(kick(Arc::clone(self)));
-            }
-            Phase::Running { .. } => {
-                state.wake_requested = true;
-            }
+        if matches!(&state.phase, Phase::Idle) {
+            self.reserve_next_turn(&mut state);
+            drop(state);
+            tokio::spawn(kick(Arc::clone(self)));
+        } else {
+            state.wake_requested = true;
         }
     }
 
@@ -1944,8 +1990,11 @@ fn effective_cwd(config: &AgentConfig, store_cwd: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::effective_cwd;
+    use super::{Phase, RunState, TurnStopPlan, apply_turn_stop};
     use crate::AgentConfig;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn kind_ignores_legacy_repo_cwd() {
@@ -1968,6 +2017,37 @@ mod tests {
             ..AgentConfig::default()
         };
         assert_eq!(effective_cwd(&config, repo), repo);
+    }
+
+    /// 接纳判定后、异步清队完成前轮自然结束：clear 已按接纳时授权发生，
+    /// apply 不能再把 abort 落到已结束的轮，也不能清掉后继的唤醒 latch。
+    #[test]
+    fn turn_stop_apply_rejects_a_turn_finished_during_async_clear() {
+        let abort = Arc::new(AtomicBool::new(false));
+        let cause = Arc::new(Mutex::new(None));
+        let mut state = RunState {
+            phase: Phase::Running {
+                abort: Arc::clone(&abort),
+                cause: Arc::clone(&cause),
+                turn: 2,
+            },
+            wake_requested: true,
+            last_turn: 2,
+            ended_turn: Some(2),
+            start_committing: false,
+        };
+        let plan = TurnStopPlan {
+            turn: Some(2),
+            requested_cancel: true,
+            running_at_admission: true,
+            clear_user_messages: true,
+            abort: Some(Arc::clone(&abort)),
+            cause: Some(Arc::clone(&cause)),
+            expected_turn: Some(2),
+        };
+        assert!(!apply_turn_stop(&mut state, &plan), "结束后的轮不再落控制");
+        assert!(!abort.load(Ordering::SeqCst), "不置 abort");
+        assert!(state.wake_requested, "不清后继唤醒 latch");
     }
 }
 

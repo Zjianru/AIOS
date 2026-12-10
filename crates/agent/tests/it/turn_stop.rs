@@ -814,6 +814,386 @@ async fn a_targetless_cancel_before_the_new_turn_runs_is_not_lost() {
     assert_eq!(server.request_bodies().len(), 1, "第 2 轮没有发模型请求");
 }
 
+/// 三轮完整回放：第二轮响应延迟，让排队输入在它运行期间进入 next-turn。
+/// 返回时第二轮正在跑、排队消息已受理；随后等它的结束事件即可进入同窗口。
+async fn setup_delayed_second_turn() -> (
+    MockServer,
+    agent::Agent,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    session::SessionId,
+    tokio::sync::broadcast::Receiver<AgentEvent>,
+) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(SequenceResponder::new(vec![
+            sse(FINAL_TEXT_SSE.to_owned()),
+            sse(FINAL_TEXT_SSE.to_owned()).set_delay(Duration::from_millis(3_000)),
+            sse(FINAL_TEXT_SSE.to_owned()),
+        ]))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let (agent, data_dir, cwd, id) = setup_agent(&server.uri(), ToolSet::builtin()).await;
+    agent
+        .send(UserMessage::text("第一轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    agent
+        .send(UserMessage::text("第二轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    wait_turn_start(&agent, 2).await;
+    let events = agent.subscribe();
+    agent
+        .send(UserMessage::text("排队的一句"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    (server, agent, data_dir, cwd, id, events)
+}
+
+/// 等到第二轮的结束事件：结束记录已提交，后继轮尚未启动。
+async fn wait_for_turn_2_end(events: &mut tokio::sync::broadcast::Receiver<AgentEvent>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .expect("等不到 turn/end 2")
+            .expect("事件通道关闭");
+        if matches!(event, AgentEvent::TurnEnded { turn: 2, .. }) {
+            return;
+        }
+    }
+}
+
+/// C-1/D-1 同窗口：TurnEnd(2) 已提交、第 3 轮还没启动时，显式 Turn(2)+Clear
+/// 只结算已经结束的第 2 轮；不清第 3 轮的排队输入，也不把取消落到后继。
+#[tokio::test]
+async fn a_late_old_target_after_the_end_commit_keeps_the_successors_queued_input() {
+    let (server, agent, data_dir, _cwd, id, mut events) = setup_delayed_second_turn().await;
+    wait_for_turn_2_end(&mut events).await;
+
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::Turn(2),
+            TurnStopQueue::ClearUserMessages,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    assert_eq!(admission.turn(), Some(2));
+    assert!(!admission.accepted(), "已经结束的当前轮不请求取消");
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(result.turn, Some(2));
+    assert_eq!(
+        result.conclusion,
+        TurnStopConclusion::TurnEnded,
+        "{result:?}"
+    );
+
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        canceled_user_splices(store.events()),
+        0,
+        "迟到旧目标不能删后继轮的排队输入"
+    );
+    assert_eq!(
+        turn_end(store.events(), 2),
+        Some(session::TurnEndReason::Completed)
+    );
+    assert_eq!(
+        turn_end(store.events(), 3),
+        Some(session::TurnEndReason::Completed),
+        "后继轮照常领走排队输入并完成"
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![
+            (1u64, "第一轮".to_owned()),
+            (2u64, "第二轮".to_owned()),
+            (3u64, "排队的一句".to_owned()),
+        ],
+        "排队输入归第 3 轮"
+    );
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 3, "三轮各一次模型请求");
+}
+
+/// D-1 同窗口：TurnEnd(2) 已提交、第 3 轮还没启动时，显式 Turn(2)+Keep
+/// 只结算第 2 轮；第 3 轮靠保留的唤醒自动领走排队输入。
+#[tokio::test]
+async fn a_late_old_target_after_the_end_commit_keeps_the_successors_wake() {
+    let (server, agent, data_dir, _cwd, id, mut events) = setup_delayed_second_turn().await;
+    wait_for_turn_2_end(&mut events).await;
+
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::Turn(2),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    assert_eq!(admission.turn(), Some(2));
+    assert!(!admission.accepted(), "已经结束的当前轮不请求取消");
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(
+        result.conclusion,
+        TurnStopConclusion::TurnEnded,
+        "{result:?}"
+    );
+
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 2),
+        Some(session::TurnEndReason::Completed)
+    );
+    assert_eq!(
+        turn_end(store.events(), 3),
+        Some(session::TurnEndReason::Completed),
+        "后继轮由保留的唤醒自动领走排队输入"
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![
+            (1u64, "第一轮".to_owned()),
+            (2u64, "第二轮".to_owned()),
+            (3u64, "排队的一句".to_owned()),
+        ],
+        "排队输入归第 3 轮"
+    );
+    let requests = server.received_requests().await.expect("请求记录");
+    assert_eq!(requests.len(), 3, "三轮各一次模型请求");
+}
+
+/// D-1 同窗口的旧无目标入口：TurnEnd(2) 已提交、后继还没接领时，
+/// 只读回第 2 轮收据；不把控制落到复用 Arc 上，后继仍自动领取排队输入。
+#[tokio::test]
+async fn an_admission_point_after_the_end_commit_does_not_cancel_the_successor() {
+    let (_server, agent, data_dir, _cwd, id, mut events) = setup_delayed_second_turn().await;
+    wait_for_turn_2_end(&mut events).await;
+
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::AdmissionPoint,
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    assert_eq!(admission.turn(), Some(2), "无目标读回原轮");
+    assert!(!admission.accepted(), "已经结束的轮没有可取消的执行");
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(
+        result.conclusion,
+        TurnStopConclusion::TurnEnded,
+        "{result:?}"
+    );
+
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 2),
+        Some(session::TurnEndReason::Completed)
+    );
+    assert_eq!(
+        turn_end(store.events(), 3),
+        Some(session::TurnEndReason::Completed),
+        "后继轮不能被旧无目标入口带走"
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![
+            (1u64, "第一轮".to_owned()),
+            (2u64, "第二轮".to_owned()),
+            (3u64, "排队的一句".to_owned()),
+        ],
+        "排队输入归第 3 轮"
+    );
+}
+
+/// D-1 的接领窗口：send 返回时驱动已接领第 2 轮（TurnStart 还没开始提交），
+/// 无目标停止绑定这个真实后继，而不是已经结束的第 1 轮。
+#[tokio::test]
+async fn an_admission_point_before_the_reserved_turn_starts_binds_it() {
+    let server = ScriptedSseServer::start(vec![
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+    ]);
+    let (agent, data_dir, _cwd, id) = setup_agent(&server.base_url(), ToolSet::builtin()).await;
+    agent
+        .send(UserMessage::text("第一轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    agent
+        .send(UserMessage::text("第二轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    // 当前线程：send 返回时 wake_driver 已同步接领第 2 轮，spawn 的 kick 还没被调度。
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::AdmissionPoint,
+            TurnStopQueue::ClearUserMessages,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    assert_eq!(admission.turn(), Some(2), "无目标要绑定已接领的后继");
+    assert!(admission.accepted(), "接领后继的停止要请求动作");
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(result.turn, Some(2), "回执只结算接领的后继：{result:?}");
+
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        user_messages(store.events()),
+        vec![(1u64, "第一轮".to_owned())],
+        "无目标停止保留 CLI 清用户队列语义"
+    );
+    assert!(
+        canceled_user_splices(store.events()) >= 1,
+        "CLI 清用户队列要落 canceled splice"
+    );
+}
+
+/// D-1 的启动前取消：send 返回时驱动已接领第 2 轮；无目标 Keep 停止绑定
+/// 这个后继并在它领输入前取消，排队输入仍归后面的轮。
+#[tokio::test]
+async fn an_admission_point_before_the_reserved_turn_starts_stops_it() {
+    let server = ScriptedSseServer::start(vec![
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+    ]);
+    let (agent, data_dir, _cwd, id) = setup_agent(&server.base_url(), ToolSet::builtin()).await;
+    agent
+        .send(UserMessage::text("第一轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    agent
+        .send(UserMessage::text("第二轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    // 当前线程：send 返回时 wake_driver 已同步接领第 2 轮，spawn 的 kick 还没被调度。
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::AdmissionPoint,
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    assert_eq!(admission.turn(), Some(2), "无目标绑定接领的后继");
+    assert!(admission.accepted(), "接领后继要请求取消");
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(result.turn, Some(2), "{result:?}");
+    assert_eq!(result.conclusion, TurnStopConclusion::Stopped, "{result:?}");
+
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 2),
+        Some(session::TurnEndReason::Aborted {
+            reason: session::AbortCause::User
+        }),
+        "取消在领取输入前生效"
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![(1u64, "第一轮".to_owned())],
+        "第二轮输入没被领走"
+    );
+    drop(store);
+
+    assert!(agent.claim_pending(), "排队的第二轮输入还在");
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 3),
+        Some(session::TurnEndReason::Completed)
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![(1u64, "第一轮".to_owned()), (3u64, "第二轮".to_owned())],
+        "排队输入由第 3 轮领取"
+    );
+    assert_eq!(server.request_bodies().len(), 2, "第 1、3 轮各一次模型请求");
+}
+
+/// C6 第二行：TurnStart 还没提交时，显式未来轮号不因驱动已接领而获得控制权。
+/// 驱动接领后第 2 轮照常开跑并领走排队输入。
+#[tokio::test]
+async fn a_seen_future_turn_before_its_start_gets_no_control() {
+    let server = ScriptedSseServer::start(vec![
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+    ]);
+    let (agent, data_dir, _cwd, id) = setup_agent(&server.base_url(), ToolSet::builtin()).await;
+    agent
+        .send(UserMessage::text("第一轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    agent
+        .send(UserMessage::text("第二轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::Turn(2),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    assert_eq!(admission.turn(), None, "TurnStart 未提交的显式未来轮不可见");
+    assert!(!admission.accepted());
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(
+        result.conclusion,
+        TurnStopConclusion::NoTarget,
+        "{result:?}"
+    );
+
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 2),
+        Some(session::TurnEndReason::Completed),
+        "接领的后继照常完成"
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![(1u64, "第一轮".to_owned()), (2u64, "第二轮".to_owned())],
+        "排队输入归第 2 轮"
+    );
+    assert_eq!(server.request_bodies().len(), 2, "两轮各一次模型请求");
+}
+
 #[tokio::test]
 async fn a_stop_whose_end_record_cannot_commit_stays_unconfirmed() {
     let mut server = ScriptedSseServer::start(vec![SseScript {

@@ -45,15 +45,11 @@ pub(super) async fn kick(inner: Arc<Inner>) {
 
 /// 收敛到 Idle；如果取消之后有人唤过，就立刻再起一个驱动。
 pub(super) fn settle_idle(inner: &Arc<Inner>) {
-    let (turn, wake) = {
+    let wake = {
         let mut state = inner.state.lock().expect("agent 状态锁被毒化");
-        let turn = match &state.phase {
-            Phase::Running { turn, .. } => *turn,
-            Phase::Idle => state.last_turn,
-        };
-        state.last_turn = turn;
-        let wake = std::mem::take(&mut state.wake_requested);
-        (turn, wake)
+        // 结算不推进 last_turn/ended_turn：没提交 TurnStart 的预留轮在空闲时撤回，
+        // 已提交开始的轮在 TurnStart 提交点已经记入 last_turn。
+        std::mem::take(&mut state.wake_requested)
     };
     let has_pending = inner
         .inbox
@@ -61,7 +57,7 @@ pub(super) fn settle_idle(inner: &Arc<Inner>) {
         .expect("agent 收件箱锁被毒化")
         .has_pending();
     if wake && has_pending {
-        restart_kick(inner, turn);
+        restart_kick(inner);
         return;
     }
     // 仅测试可见的同步缝：让边界单测能精确停在「预检完成、最终临界区之前」。
@@ -81,7 +77,7 @@ pub(super) fn settle_idle(inner: &Arc<Inner>) {
     let wake_now = std::mem::take(&mut state.wake_requested);
     if wake_now {
         drop(state);
-        restart_kick(inner, turn);
+        restart_kick(inner);
         return;
     }
     state.phase = Phase::Idle;
@@ -93,58 +89,82 @@ pub(super) fn settle_idle(inner: &Arc<Inner>) {
     inner.turn_settled.notify_waiters();
 }
 
-pub(super) fn restart_kick(inner: &Arc<Inner>, turn: u64) {
+pub(super) fn restart_kick(inner: &Arc<Inner>) {
     let mut state = inner.state.lock().expect("agent 状态锁被毒化");
-    // phase 翻真之前先冻结本轮模型：外面看到 running 时，frozen_model 已经有值。
-    // 窗口解析在 run_turn 里做一次，避免同轮读两遍设置。
-    inner.freeze_turn(None);
-    state.phase = Phase::Running {
-        abort: Arc::new(AtomicBool::new(false)),
-        cause: Arc::new(Mutex::new(None)),
-        turn,
-    };
+    // 已经接领但还没开始提交的后继沿用同一轮号和同一份 abort/cause：唤醒窗口里
+    // 通过正式 owner 送达的取消不能因为重开驱动而换掉。只有真的空闲/上一轮已结束
+    // 才在已提交的最高轮之后接领新轮。
+    let reserved = matches!(&state.phase, Phase::Running { turn, .. } if *turn > state.last_turn);
+    if !reserved {
+        inner.reserve_next_turn(&mut state);
+    }
     drop(state);
     tokio::spawn(kick(Arc::clone(inner)));
 }
 
 pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
-    // 新轮沿用 phase 里现成的 abort/cause：wake_driver/restart_kick 装好 phase 后、
-    // kick 还没跑到这里之前，正式 owner 送来的取消必须作用到即将开跑的轮；在这里
-    // 另造新 Arc 会把它丢掉。迟到旧目标的隔离由提交前先增量轮号（seen < turn 分支）
-    // 达成，不靠丢弃 Arc。
-    let (previous_turn, abort, cause, turn) = {
+    // phase.turn 是驱动已接领的轮：大于 last_turn 表示接领了但 TurnStart 还没提交，
+    // 沿用同一轮号和同一份 abort/cause（唤醒窗口里正式 owner 送来的取消必须作用到
+    // 即将开跑的轮，不能因重开驱动换 Arc 丢掉）。等于 last_turn 且 ended_turn 相同
+    // 表示上一轮已结束，这里接领 last_turn + 1：新 Arc，旧轮的取消不落到未来轮。
+    let (rollback_turn, abort, cause, turn) = {
         let mut state = inner.state.lock().expect("agent 状态锁被毒化");
+        let last = state.last_turn;
         match &state.phase {
-            Phase::Running { abort, cause, turn } => {
-                let previous_turn = *turn;
-                let turn = previous_turn + 1;
+            Phase::Idle => return Ok(false),
+            Phase::Running { turn, abort, cause } if *turn > last => {
+                let turn = *turn;
                 let abort = Arc::clone(abort);
                 let cause = Arc::clone(cause);
+                state.start_committing = true;
+                (last, abort, cause, turn)
+            }
+            Phase::Running { turn, .. } if *turn == last && state.ended_turn == Some(*turn) => {
+                let turn = last + 1;
+                let abort = Arc::new(AtomicBool::new(false));
+                let cause = Arc::new(Mutex::new(None));
                 state.phase = Phase::Running {
                     abort: Arc::clone(&abort),
                     cause: Arc::clone(&cause),
                     turn,
                 };
-                (previous_turn, abort, cause, turn)
+                state.start_committing = true;
+                (last, abort, cause, turn)
             }
-            Phase::Idle => return Ok(false),
+            // 活轮上再进 run_turn（同一驱动不应发生）：不在活轮上叠开第二轮。
+            Phase::Running { .. } => return Ok(false),
         }
     };
     // step 是这一轮内的局部计数：每轮从 1 开始，不跨 turn 携带（T004 审 K1）。
     let mut step = 0u64;
-    // 先只提交日志。提交失败时本次新轮归属还没有任何对外事实，可以回滚。
+    // 先只提交日志。提交失败时本次新轮归属还没有任何对外事实，可以回滚轮号；
+    // 同一份 Arc 留在 phase 上，窗口里已送达的取消只属于这次没开始的接领。
     let before = match inner.append_committed(&[EventKind::TurnStart { turn }]) {
-        Ok(before) => before,
+        Ok(before) => {
+            {
+                // TurnStart 已提交：轮号从这份日志事实起对读者可见；A/B 提交钩子
+                // 在返回前已按 start_committing 绑定，之后按 last_turn 绑定。
+                let mut state = inner.state.lock().expect("agent 状态锁被毒化");
+                if matches!(&state.phase, Phase::Running { turn: current, .. } if *current == turn)
+                {
+                    state.last_turn = turn;
+                    state.start_committing = false;
+                }
+            }
+            before
+        }
         Err(error) => {
-            // 只在 phase 仍是本次预留轮时回滚轮号；abort/cause 还是同一份 Arc，
-            // 窗口里已经送达的取消/停止事实不会被回滚换掉。
-            let mut state = inner.state.lock().expect("agent 状态锁被毒化");
-            if matches!(&state.phase, Phase::Running { turn: current, .. } if *current == turn) {
-                state.phase = Phase::Running {
-                    abort: Arc::clone(&abort),
-                    cause: Arc::clone(&cause),
-                    turn: previous_turn,
-                };
+            {
+                let mut state = inner.state.lock().expect("agent 状态锁被毒化");
+                if matches!(&state.phase, Phase::Running { turn: current, .. } if *current == turn)
+                {
+                    state.phase = Phase::Running {
+                        abort: Arc::clone(&abort),
+                        cause: Arc::clone(&cause),
+                        turn: rollback_turn,
+                    };
+                    state.start_committing = false;
+                }
             }
             return Err(error);
         }
@@ -157,12 +177,9 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
         .await?;
     let resolution = inner.resolve_turn_resolution();
     {
-        // 同一把 state 锁里冻结模型、推进轮号；锁序和退出时一致（state → model）。
-        let mut state = inner.state.lock().expect("agent 状态锁被毒化");
+        // 同一把 state 锁里冻结模型；锁序和退出时一致（state → model）。
+        let _state = inner.state.lock().expect("agent 状态锁被毒化");
         inner.freeze_turn(resolution);
-        if let Phase::Running { turn: current, .. } = &mut state.phase {
-            *current = turn;
-        }
     }
 
     let mut turn_end: Option<TurnEndReason> = None;
@@ -200,14 +217,40 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
             reason: &reason,
         })
         .await?;
-    let appended = inner.append(&[EventKind::TurnEnd { turn, reason }]).await;
-    // 结束追加已经返回（成功或失败）：唤醒按轮停止的等待者；事实仍从日志读。
-    inner.turn_settled.notify_waiters();
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "轮次结束事件只作展示；收尾写入结果仍照常返回"
-    )]
-    let _ = inner.events.send(AgentEvent::TurnEnded { turn, outcome });
+    // TurnEnd 也拆成提交与发布：同步提交成功返回后立即记下这一轮已离开活轮；
+    // 广播/钩子失败不回滚已提交事实。提交失败不置 ended_turn，结算只能报未确认。
+    let end_kind = EventKind::TurnEnd { turn, reason };
+    let appended = match inner.append_committed(std::slice::from_ref(&end_kind)) {
+        Ok(before) => {
+            {
+                let mut state = inner.state.lock().expect("agent 状态锁被毒化");
+                if matches!(&state.phase, Phase::Running { turn: current, .. } if *current == turn)
+                {
+                    state.ended_turn = Some(turn);
+                }
+            }
+            // 结束记录已提交：唤醒按轮停止的等待者；事实仍从日志读。
+            inner.turn_settled.notify_waiters();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "轮次结束事件只作展示；收尾写入结果仍照常返回"
+            )]
+            let _ = inner.events.send(AgentEvent::TurnEnded { turn, outcome });
+            inner
+                .after_append(before, std::slice::from_ref(&end_kind))
+                .await
+        }
+        Err(error) => {
+            // 结束记录没有提交：等待者同样按日志复查，但结论只能到未确认。
+            inner.turn_settled.notify_waiters();
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "轮次结束事件只作展示；收尾写入结果仍照常返回"
+            )]
+            let _ = inner.events.send(AgentEvent::TurnEnded { turn, outcome });
+            Err(error)
+        }
+    };
     appended?;
     let mut result = match steps {
         Ok(()) => Ok(inner
