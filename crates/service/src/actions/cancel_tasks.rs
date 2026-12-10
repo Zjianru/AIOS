@@ -528,7 +528,7 @@ mod tests {
         assert!(mixed.iter().any(|fact| fact.name.contains("要取消的任务")));
         assert!(mixed.iter().any(|fact| fact.name == "连带下游"));
         assert!(mixed.iter().any(|fact| fact.value.contains("已关闭")));
-        assert!(mixed.iter().any(|fact| fact.value.contains("已取消")));
+        assert!(mixed.iter().any(|fact| fact.value.contains("已确认取消")));
     }
 
     #[test]
