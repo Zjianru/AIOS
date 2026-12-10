@@ -28,6 +28,25 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+/// 已保存的取消事实：沿用 Work/Task 的同一范围投影；旧无结算只报登记，不补终态。
+fn cancellation_message(all: &[tasks::Task], task: &tasks::Task) -> String {
+    crate::cancellation::view_with(task, |id| {
+        all.iter().find(|candidate| &candidate.id == id).cloned()
+    })
+    .map(|view| view.message)
+    .unwrap_or_else(|| "取消已登记（旧记录没有收束证据）".to_owned())
+}
+
+/// describe 用同一事实，再单独表达这次操作不会重复。
+fn cancellation_refusal(all: &[tasks::Task], task: &tasks::Task) -> String {
+    let mut message = cancellation_message(all, task);
+    if !message.ends_with('。') {
+        message.push('。');
+    }
+    message.push_str("不会重复取消。");
+    message
+}
+
 pub(crate) struct CancelTasksAction {
     data_dir: PathBuf,
 }
@@ -150,6 +169,9 @@ impl ActionKind for CancelTasksAction {
     fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
         let ids = self.task_ids(details)?;
         let store = self.store()?;
+        let all = store
+            .all_tasks()
+            .map_err(|error| format!("任务列表读不出来：{error}"))?;
         let scope_ids: Vec<String> = details
             .as_object()
             .and_then(|object| object.get("scope"))
@@ -164,7 +186,7 @@ impl ActionKind for CancelTasksAction {
             .unwrap_or_default();
         let mut facts = Vec::new();
         for id in &ids {
-            let Ok(task) = self.task(&store, id) else {
+            let Some(task) = all.iter().find(|task| task.id.as_str() == id.as_str()) else {
                 facts.push(CardFact {
                     name: id.clone(),
                     value: "找不到这个任务".to_owned(),
@@ -174,7 +196,7 @@ impl ActionKind for CancelTasksAction {
             if task.cancelled.is_some() {
                 facts.push(CardFact {
                     name: task.title.clone(),
-                    value: "已取消；不会重复取消".to_owned(),
+                    value: cancellation_refusal(&all, task),
                 });
                 continue;
             }
@@ -254,26 +276,29 @@ impl ActionKind for CancelTasksAction {
                         .collect()
                 })
                 .unwrap_or_default();
+            let store = self.store()?;
+            let all = store
+                .all_tasks()
+                .map_err(|error| format!("任务列表读不出来：{error}"))?;
             let runtime = host
                 .task_runtime()
                 .ok_or_else(|| "任务执行者没起来，取消不了".to_owned())?;
             let mut actionable: Vec<TaskId> = Vec::new();
             let mut refused = Vec::new();
             for id in &ids {
-                let task_id = TaskId::from(id.as_str());
-                let Ok(task) = self.task(&self.store()?, id.as_str()) else {
+                let Some(task) = all.iter().find(|task| task.id.as_str() == id.as_str()) else {
                     refused.push(json!({ "task_id": id, "reason": "找不到" }));
                     continue;
                 };
+                let task_id = task.id.clone();
                 if task.cancelled.is_some() {
-                    refused.push(json!({ "task_id": id, "reason": "已取消" }));
+                    refused.push(json!({
+                        "task_id": id,
+                        "reason": cancellation_message(&all, task)
+                    }));
                     continue;
                 }
-                if self
-                    .store()?
-                    .stage(&task_id)
-                    .map_err(|error| error.to_string())?
-                    == tasks::Stage::Closed
+                if store.stage(&task_id).map_err(|error| error.to_string())? == tasks::Stage::Closed
                 {
                     refused.push(json!({ "task_id": id, "reason": "已关闭" }));
                     continue;
@@ -299,10 +324,26 @@ impl ActionKind for CancelTasksAction {
                                 }));
                             }
                             Err(TaskError::Cancelled) => {
-                                refused.push(json!({
-                                    "task_id": task_id.as_str(),
-                                    "reason": "已取消"
-                                }));
+                                let all_after = store
+                                    .all_tasks()
+                                    .map_err(|error| format!("任务列表读不出来：{error}"))?;
+                                match all_after
+                                    .iter()
+                                    .find(|task| task.id.as_str() == task_id.as_str())
+                                {
+                                    Some(task) if task.cancelled.is_some() => {
+                                        refused.push(json!({
+                                            "task_id": task_id.as_str(),
+                                            "reason": cancellation_message(&all_after, task)
+                                        }));
+                                    }
+                                    _ => {
+                                        refused.push(json!({
+                                            "task_id": task_id.as_str(),
+                                            "reason": "取消已登记；结算事实读不出来，不能确认"
+                                        }));
+                                    }
+                                }
                             }
                             Err(error) => {
                                 refused.push(json!({
