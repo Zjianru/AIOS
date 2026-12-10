@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
-import { readFile, writeFile } from 'node:fs/promises';
-import path from 'node:path';
-import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { writeFile } from 'node:fs/promises';
+import { apiPost, startKernelFixture } from './service-fixture';
+import { observeRootWire, waitForDispatchedTaskId } from './support/root-wire';
 
 /**
  * T046：未声明 addition-only 的路由（工具表全量固定）——这里用 e2e 真实请求体做回归。
@@ -283,41 +283,6 @@ function expectTaskRequestSeries(expectFn, label, series) {
 }
 // W495-CONTROL-ASSERT-END
 
-/** 根会话日志里的 task_accept 回执带任务 id：这是正式派出事实，不是回放 JSON 里的偶然值。 */
-async function waitForDispatchedTaskId(fixture: KernelFixture): Promise<string> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    try {
-      const root = JSON.parse(
-        await readFile(path.join(fixture.dataDir, 'kind-root.json'), 'utf8'),
-      ) as { sessionId: string };
-      const text = await readFile(
-        path.join(fixture.dataDir, 'sessions', root.sessionId + '.jsonl'),
-        'utf8',
-      );
-      const match = /已派出任务 ([0-9a-f]+)。/.exec(text);
-      if (match) return match[1];
-    } catch {
-      // 会话文件还没写出来；继续等。
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  throw new Error('根会话日志里等不到 task_accept 的任务 id');
-}
-
-/** 任务刚开始时会话日志可能还没建好：先用正式 task-read 探到能打开。 */
-async function waitUntilTaskReadable(
-  request: Parameters<typeof apiPost>[0],
-  fixture: KernelFixture,
-  taskId: string,
-): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const response = await apiPost(request, fixture, { method: 'task-read', taskId });
-    if (response.ok()) return;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error('TaskRead 一直打不开：' + taskId);
-}
-
 test('Kind：无 Exa key 时全量 53（不含 web_* / write / edit / bash / job_*）', async ({ page, request }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ routeModel: 'replay-uncatalogued-model' });
@@ -342,14 +307,16 @@ test('Kind：无 Exa key 时全量 53（不含 web_* / write / edit / bash / job
 test('ThinAgent：无 Exa key 时只读全量 23（不含 web_*），跨请求一致', async ({ page, request }) => {
   test.setTimeout(180_000);
   const fixture = await startKernelFixture({ taskResult: 'live', routeModel: 'replay-uncatalogued-model' });
+  const rootWire = observeRootWire(page);
   try {
     await page.goto(urlOf(fixture));
+    const { sessionId } = await rootWire.waitForReady();
+    const cursor = rootWire.cursor();
     await page.getByPlaceholder('和 Kind 说…').fill('查一下新闻归档里重复链接的判重规则和影响范围');
     await page.getByRole('button', { name: '发送', exact: true }).click();
 
-    // 目标任务 id 取正式派出回执；工具表是被测结果，回放 JSON 里出现的 task id 都不算身份。
-    const taskId = await waitForDispatchedTaskId(fixture);
-    await waitUntilTaskReadable(request, fixture, taskId);
+    // 目标任务 id 取 Kind 根流的正式 tool/result 派出回执；工具表是被测结果，回放 JSON 里出现的 task id 都不算身份。
+    const taskId = await waitForDispatchedTaskId(rootWire, sessionId, cursor);
 
     // 任务对话真实完成（t024-task-live.spec.ts:111-123 的同一组信号）；不以计时、请求数或 task_report 出现当完成。
     const pane = page.locator('[data-pane="task-conversation"]');

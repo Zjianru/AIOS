@@ -3,7 +3,7 @@ import { renameSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { apiPost, processStartProtocolVersion, startKernelFixture, type KernelFixture } from './service-fixture';
 import { observeRootWire } from './support/root-wire';
 import { observeTaskWire, watchTaskWire, type TaskWireEvent } from './support/task-wire';
 
@@ -12,8 +12,6 @@ const REASON = '暂时无法确认这项任务的授权';
 const EXA_KEY = 'w49-1-exa-test-key';
 const WEB_TOOLS = ['web_search_sources', 'web_search', 'web_fetch'];
 const WEB_SKILL = 'Inspect search sources, search the web for current information';
-/** 本票协议版本 73（crates/service/src/protocol.rs 的 PROTOCOL_VERSION；任务 WS 的 ready 帧带同一版本）。 */
-const READY_PROTOCOL_VERSION = 73;
 
 type EventMessage = {
   id?: string;
@@ -395,6 +393,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     routeModel: 'replay-uncatalogued-model',
     taskDbSymlink: true,
   });
+  const readyProtocolVersion = await processStartProtocolVersion(fixture);
   const dbFile = path.join(fixture.dataDir, 'tasks.sqlite');
   // T058.5：新隔离真服务测试目录。tasks.sqlite 是指向 store/tasks.sqlite 的 symlink；
   // 受控期只重命名目标目录，root store 已有 fd（WAL 模式）仍可用，每步新 open 才失败。
@@ -589,8 +588,8 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
       '任务 WS 重连 ready',
       30_000,
     );
-    expect(readyProtocol, '重连后收到与协议 73 一致的 ready 帧').toBe(
-      READY_PROTOCOL_VERSION,
+    expect(readyProtocol, '重连后收到与 process-start 正本一致的 ready 帧').toBe(
+      readyProtocolVersion,
     );
     await expect(reloaded.locator('[data-kind="failure"]')).toHaveCount(1, { timeout: 30_000 });
     await expect(reloaded.locator('[data-kind="failure"]')).toContainText(REASON);

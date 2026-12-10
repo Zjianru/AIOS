@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -456,6 +456,30 @@ export interface KernelFixture {
   /// 测试把连接的 endpoint 换到新地址后再重启 serve——重启汇报的卡就能带真实任务 id。
   switchReplay?: (routesFile: string) => Promise<string>;
   close(): Promise<void>;
+}
+
+/**
+ * 正式协议版本的单一来源：serve 启动时 CLI 写进 monitor 的 process-start 记录。
+ * 不读受测 ready 帧，也不在 specs 里另写常量；isolated dataDir 里每个进程一条。
+ */
+export async function processStartProtocolVersion(fixture: { dataDir: string }): Promise<number> {
+  const dir = path.join(fixture.dataDir, 'monitor');
+  const files = (await readdir(dir)).filter((file) => file.endsWith('.jsonl')).sort();
+  for (const file of files) {
+    const text = await readFile(path.join(dir, file), 'utf8');
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      const record = JSON.parse(line) as { attributes?: Record<string, unknown> };
+      const attributes = record.attributes;
+      if (
+        attributes?.['telemetry.op'] === 'process-start' &&
+        typeof attributes.protocolVersion === 'number'
+      ) {
+        return attributes.protocolVersion;
+      }
+    }
+  }
+  throw new Error('monitor 里没有 process-start.protocolVersion：' + fixture.dataDir);
 }
 
 /** 接缝 5：假 DeepSeek 脚本回放 + 真 aios-dev serve（页面也由它同源托管）。 */

@@ -527,6 +527,13 @@ async fn cancel_stops_the_turns_background_command_and_reports_it() {
     let cwd = agent.cwd().to_path_buf();
     // setup 的临时 cwd 在装配返回时已经删掉；命令要在一个真实目录里跑。
     std::fs::create_dir_all(&cwd).expect("重建测试 cwd");
+    let pid_path = cwd.join("kind-stop-pid");
+    // 命令把 shell pid 写进 FIFO：job 登记后读一次，读到即命令已启动，不按间隔查文件。
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(&pid_path)
+        .status()
+        .expect("起 mkfifo");
+    assert!(fifo.success(), "mkfifo 应成功：{fifo:?}");
     let service = ServiceHost::new(agent.clone());
     let mut events = service.subscribe_events();
     service
@@ -534,18 +541,12 @@ async fn cancel_stops_the_turns_background_command_and_reports_it() {
         .await
         .unwrap();
     wait_for(&mut events, "job/registered", 1).await;
-    let pid_path = cwd.join("kind-stop-pid");
-    let mut pid = 0_i32;
-    for _ in 0..300 {
-        if let Ok(raw) = std::fs::read_to_string(&pid_path)
-            && let Ok(value) = raw.trim().parse::<i32>()
-            && value > 0
-        {
-            pid = value;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let pid_path = pid_path.clone();
+    let raw = tokio::task::spawn_blocking(move || std::fs::read_to_string(pid_path))
+        .await
+        .expect("FIFO 读取线程")
+        .expect("后台命令要写出 pid");
+    let pid: i32 = raw.trim().parse().expect("pid 是整数");
     assert!(pid > 0, "后台命令要写出 pid");
 
     let started = std::time::Instant::now();

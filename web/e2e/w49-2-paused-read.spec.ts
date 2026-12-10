@@ -2,14 +2,12 @@ import { test, expect, type APIRequestContext, type Page } from '@playwright/tes
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 
-import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
+import { apiPost, processStartProtocolVersion, startKernelFixture, type KernelFixture } from './service-fixture';
 import type { WorkResponse } from '../src/data/generated/WorkResponse';
 import { plainText } from '../src/lib/plain';
 import { observeRootWire } from './support/root-wire';
 import { observeWorkRootWire } from './support/root-wire';
 
-/** 协议版本 73：W49 起 WorkResponse 只增 controls；共享 Work 根的 ready 帧带同一版本。 */
-const READY_PROTOCOL_VERSION = 73;
 const TITLE = '查一下新闻归档里重复链接的判重规则和影响范围';
 const TASK_SEND = '帮我查一下新闻归档里的判重规则';
 
@@ -220,6 +218,7 @@ test('W49.2.2：页面从同一 Work 根读到已暂停，刷新/断线不冒充
 }) => {
   test.setTimeout(240_000);
   const fixture = await startKernelFixture({ taskResult: 'chat', proxy: true });
+  const readyProtocolVersion = await processStartProtocolVersion(fixture);
   const workWire = observeWorkRootWire(page);
   const workReads = watchWorkReads(page);
   const changingCalls = new Set([
@@ -263,11 +262,11 @@ test('W49.2.2：页面从同一 Work 根读到已暂停，刷新/断线不冒充
     const rootId = await dispatchTask(page, request, fixture);
     expect(storedTask(fixture.dataDir, rootId).runs ?? [], '派出后尚未开始执行').toHaveLength(0);
 
-    // 页面既有导航进 Work；共享 Work 根必须是 lastSeq=MAX_SAFE_INTEGER 的真连接，ready 73。
+    // 页面既有导航进 Work；共享 Work 根必须是 lastSeq=MAX_SAFE_INTEGER 的真连接，ready 版本与 process-start 正本一致。
     await page.locator('[data-nav="work"]').click();
     await expect(page.locator('[data-scene-page="work"]')).toBeVisible({ timeout: 20_000 });
     const protocol = await workWire.waitForReady(0, 'Work 根 ready');
-    expect(protocol, 'Work 根 ready 版本').toBe(READY_PROTOCOL_VERSION);
+    expect(protocol, 'Work 根 ready 版本与 process-start 正本一致').toBe(readyProtocolVersion);
     expect(workWire.urls.length, '观察到了共享 Work 根连接').toBeGreaterThan(0);
     for (const url of workWire.urls) {
       const parsed = new URL(url);
@@ -387,10 +386,10 @@ test('W49.2.2：页面从同一 Work 根读到已暂停，刷新/断线不冒充
       control.requestId!,
     );
 
-    // 恢复：实际 Work 根重新 ready 73，随后页面自己发正式 Work 读，读回同一请求。
+    // 恢复：实际 Work 根重新 ready（版本同上），随后页面自己发正式 Work 读，读回同一请求。
     await fixture.restoreProxy?.();
     const reconnected = await workWire.waitForReady(readiesBefore, 'Work 根重连 ready');
-    expect(reconnected, '重连 ready 版本').toBe(READY_PROTOCOL_VERSION);
+    expect(reconnected, '重连 ready 版本与 process-start 正本一致').toBe(readyProtocolVersion);
     const reconnectedRead = await workReads.waitForRead(
       readsBeforeRestore,
       (read) => Boolean(pausedControl(read.body, rootId)),

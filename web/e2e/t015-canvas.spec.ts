@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { copyFile, readFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { startKernelFixture, type KernelFixture } from './service-fixture';
+import { processStartProtocolVersion, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
  * T015.1（画布外壳）：画布显示、主题变量、420px、刷新回初始、/canvas-frame 的 CSP 和自检、
@@ -714,13 +714,14 @@ async function readReady(page: Page): Promise<Record<string, unknown>> {
   );
 }
 
-/** 验收：ready 帧协议版本（只增；当前 71），旧的 root/context 字段照旧。 */
-test('ready 帧：协议版本 71，旧的 root/context 字段不变', async ({ page }) => {
+/** 验收：ready 帧协议版本取自正式 process-start 正本（只增），旧的 root/context 字段照旧。 */
+test('ready 帧：协议版本与 process-start 正本一致，旧的 root/context 字段不变', async ({ page }) => {
   const fixture = await startKernelFixture({ canvas: 'interactive' });
   try {
+    const readyProtocolVersion = await processStartProtocolVersion(fixture);
     await page.goto(urlOf(fixture));
     const ready = await readReady(page);
-    expect(ready.protocolVersion).toBe(71);
+    expect(ready.protocolVersion).toBe(readyProtocolVersion);
     expect(ready.root).toEqual({ state: 'ok' });
     expect(ready.context).toEqual(
       expect.objectContaining({

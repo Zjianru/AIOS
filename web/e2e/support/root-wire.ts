@@ -69,6 +69,28 @@ export function observeRootWire(page: Page) {
   };
 }
 
+const DISPATCHED_TASK = /已派出任务 ([0-9a-f]+)。/;
+
+/** 从 Kind 根流的正式 tool/result 回执里等任务 id，不读会话文件、不按间隔重试。 */
+export async function waitForDispatchedTaskId(
+  wire: ReturnType<typeof observeRootWire>,
+  sessionId: string,
+  after: number,
+  label = 'task_accept 派出回执',
+  timeout = 60_000,
+): Promise<string> {
+  const receipt = await wire.waitForEvent(
+    sessionId,
+    after,
+    (event) => event.type === 'tool/result' && DISPATCHED_TASK.test(JSON.stringify(event.data ?? {})),
+    label,
+    timeout,
+  );
+  const match = DISPATCHED_TASK.exec(JSON.stringify(receipt.data ?? {}));
+  if (!match) throw new Error(label + '没带任务 id');
+  return match[1];
+}
+
 interface WorkRootSeenFrame {
   connection: number;
   frame: WireFrame;
