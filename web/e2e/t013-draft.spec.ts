@@ -267,23 +267,83 @@ test('发送失败：输入还在（草稿不清）', async ({ page }) => {
   }
 });
 
-/// T013.8：非法草稿当空（格式不对不崩）。
-test('非法草稿当空', async ({ page }) => {
+/// T013.8：非法草稿当空（只读当前会话的精确键；先证有效草稿存读，再换坏值）。
+test('非法草稿当空：同会话有效草稿回读后坏值刷新为空且可输入', async ({ page }) => {
+  test.setTimeout(120_000);
   const fixture = await startKernelFixture();
   try {
+    const wire = observeRootWire(page);
     await page.goto(urlOf(fixture));
-    await expect(input(page)).toBeVisible({ timeout: 15_000 });
-    const sessionId = await page.evaluate(() => {
-      const key = Object.keys(localStorage).find((item) => item.startsWith('aios.kind.draft.'));
-      return key ?? null;
-    });
-    // 会话 id 还没进草稿键时，用 ready 帧里的 id 手工写一份非法 JSON。
-    await page.evaluate((existing) => {
-      const target = existing ?? 'aios.kind.draft.invalid-test';
-      localStorage.setItem(target, '{not-json');
-    }, sessionId);
+    const first = await wire.waitForReady();
+    expect(first.sessionId, 'ready 带正式会话 id').toBeTruthy();
+    await waitForKindReady(page);
+    const key = 'aios.kind.draft.' + first.sessionId;
+    const box = input(page);
+
+    /** 当前精确键里可解析草稿的 text；键不存在或格式不对时返回 null（与产品「读不出当空」一致）。 */
+    const storedText = async (): Promise<string | null> =>
+      page.evaluate((target) => {
+        const raw = localStorage.getItem(target);
+        if (raw === null) return null;
+        try {
+          const draft = JSON.parse(raw) as { text?: unknown };
+          return typeof draft?.text === 'string' ? draft.text : null;
+        } catch {
+          return null;
+        }
+      }, key);
+
+    // 真实 hydration：精确键已是可解析草稿，且输入框读的就是它，并稳定一小段；
+    // 排除首屏本来就空、还没读草稿的瞬间。
+    let stableSince = 0;
+    const waitForHydrated = async (): Promise<void> => {
+      stableSince = 0;
+      await expect
+        .poll(
+          async () => {
+            const stored = await storedText();
+            const value = await box.inputValue();
+            if (stored === null || value !== stored) {
+              stableSince = 0;
+              return false;
+            }
+            if (stableSince === 0) stableSince = Date.now();
+            return Date.now() - stableSince >= 300;
+          },
+          { timeout: 15_000, intervals: [50, 100, 100, 200] },
+        )
+        .toBe(true);
+    };
+
+    // 草稿作用域要等 ready 的会话 id；先等精确键装填完再打字，避免首屏读取把字覆盖。
+    await waitForHydrated();
+    const unique = 'W49.5.3 同会话草稿：坏值前写读';
+    await box.fill(unique);
+    await expect.poll(storedText, { timeout: 10_000 }).toBe(unique);
+
+    // 刷新拿新连接：新 ready 仍是同一会话，输入框读回同一精确键的独特草稿。
+    const beforeValidReload = wire.connection();
     await page.reload();
-    await expect(input(page)).toHaveValue('', { timeout: 15_000 });
+    const second = await wire.waitForReady(beforeValidReload);
+    expect(second.sessionId, '有效草稿刷新后仍是同一会话').toBe(first.sessionId);
+    await waitForKindReady(page);
+    await waitForHydrated();
+    await expect(box).toHaveValue(unique, { timeout: 15_000 });
+
+    // 在已证键写坏值。只改这里的目标键就是错键负对照的一次性变异点。
+    const badTarget = key;
+    await page.evaluate((target) => localStorage.setItem(target, '{not-json'), badTarget);
+
+    // 刷新拿新连接：同一会话；等真实 hydration 后再断言空且还能输入。
+    const beforeBadReload = wire.connection();
+    await page.reload();
+    const third = await wire.waitForReady(beforeBadReload);
+    expect(third.sessionId, '坏值刷新后仍是同一会话').toBe(first.sessionId);
+    await waitForKindReady(page);
+    await waitForHydrated();
+    await expect(box).toHaveValue('', { timeout: 15_000 });
+    await box.fill('坏草稿刷新后还能输入');
+    await expect(box).toHaveValue('坏草稿刷新后还能输入');
   } finally {
     await fixture.close();
   }
