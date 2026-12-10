@@ -1009,3 +1009,140 @@ async fn root_user_turn_end_appends_local_now_message() {
         "要写本机年份，不是零值时间：{text}"
     );
 }
+
+/// 旧记录/旧请求的直接兼容：W49.3 之前落的取消只有 at/source/from；
+/// 旧 action-describe 不带 preview 仍按旧口径描述，不回传确认身份。
+#[tokio::test]
+async fn old_cancel_records_and_describe_without_preview_stay_readable() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = tasks_store(fixture.data());
+    // 旧取消记录：把新记录收窄回旧形状（没有 scope/settlement）。
+    let old = store
+        .create_task(draft("旧取消记录"), 1_700_000_000_000)
+        .unwrap();
+    store
+        .cancel(
+            &old.id,
+            tasks::CancellationSource::User,
+            None,
+            1_700_000_000_010,
+        )
+        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(fixture.data().join(service::TASKS_DB_FILE))
+            .expect("打开隔离任务库");
+        conn.busy_timeout(Duration::from_secs(5))
+            .expect("设置 busy timeout");
+        let value: String = conn
+            .query_row(
+                "SELECT value FROM task WHERE id = ?1",
+                rusqlite::params![old.id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("读任务行");
+        let mut task: Value = serde_json::from_str(&value).expect("任务行是 JSON");
+        let cancelled = task["cancelled"].as_object_mut().expect("有取消对象");
+        cancelled.remove("scope");
+        cancelled.remove("settlement");
+        assert!(
+            !task["cancelled"]
+                .as_object()
+                .unwrap()
+                .contains_key("settlement"),
+            "夹具确实是旧形状"
+        );
+        conn.execute(
+            "UPDATE task SET value = ?1 WHERE id = ?2",
+            rusqlite::params![serde_json::to_string(&task).unwrap(), old.id.as_str()],
+        )
+        .expect("写回旧形状");
+    }
+
+    let read = fixture
+        .host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            task_id: old.id.as_str().to_owned(),
+            before_seq: None,
+            view: None,
+        }))
+        .await
+        .expect("task-read");
+    let Response::TaskRead(read) = read else {
+        panic!("不是 task-read 响应");
+    };
+    assert_eq!(
+        read.task.cancelled_at,
+        Some(1_700_000_000_010),
+        "旧时间仍表示取消已登记"
+    );
+    assert!(
+        read.task.cancellation.is_none(),
+        "旧记录没有结算事实，不补签终态"
+    );
+
+    let work = fixture
+        .host
+        .dispatch(Call::Work(service::WorkRequest {}))
+        .await
+        .expect("work");
+    let Response::Work(work) = work else {
+        panic!("不是 work 响应");
+    };
+    let fact = work
+        .tasks
+        .iter()
+        .find(|fact| fact.id == old.id.as_str())
+        .expect("任务事实");
+    assert_eq!(fact.cancelled_at, Some(1_700_000_000_010));
+    assert!(fact.cancellation.is_none());
+    assert!(
+        !work
+            .root_cancellations
+            .iter()
+            .any(|item| item.task_id == old.id.as_str()),
+        "旧记录不冒充已确认收束"
+    );
+
+    // 旧 describe 不带 preview：仍按旧口径列下游，但不回传确认身份。
+    let cwd = fixture.cwd.path();
+    let graph = store
+        .create_graph(
+            tasks::NewGraph {
+                root: draft("旧请求总任务"),
+                subtasks: vec![
+                    subtask(cwd, "甲", Vec::new(), false),
+                    subtask(cwd, "乙", vec![0], false),
+                ],
+            },
+            1_700_000_000_100,
+        )
+        .unwrap();
+    store.confirm_graph(&graph.id, 1_700_000_000_101).unwrap();
+    let first = store
+        .children(&graph.id)
+        .unwrap()
+        .into_iter()
+        .find(|task| task.title == "甲")
+        .expect("甲成员");
+    let described = fixture
+        .host
+        .dispatch(Call::ActionDescribe(service::ActionDescribeRequest {
+            action: "cancel_tasks".to_owned(),
+            details: serde_json::json!({ "task_ids": [first.id.as_str()] }),
+        }))
+        .await
+        .expect("旧 describe");
+    let Response::ActionDescribe(described) = described else {
+        panic!("不是 action-describe 响应");
+    };
+    assert!(
+        described.details.is_none(),
+        "旧请求不扩范围，也不回传确认身份"
+    );
+    let downstream = described
+        .facts
+        .iter()
+        .find(|fact| fact.name == "连带下游")
+        .expect("旧口径仍列连带下游");
+    assert!(downstream.value.contains("乙"), "{}", downstream.value);
+}

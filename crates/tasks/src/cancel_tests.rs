@@ -399,6 +399,114 @@ fn cancel_with_confirmed_scope_records_binding_scope_and_initial_settlement() {
 }
 
 #[test]
+fn cancel_of_a_reported_attempt_still_starts_settling() {
+    let (_directory, store) = open();
+    let task = task(&store);
+    let attempt = store.begin_attempt(&task.id, T0 + 1).unwrap();
+    store
+        .end_attempt(&task.id, attempt, T0 + 2, AttemptEnd::Reported)
+        .unwrap();
+    let cancelled = store
+        .cancel(&task.id, CancellationSource::User, None, T0 + 10)
+        .unwrap();
+    let settlement = cancelled.settlement.expect("新取消记录要有结算");
+    assert_eq!(
+        settlement.state,
+        CancellationSettlementState::Settling,
+        "报告后仍可能有保留的后台命令；store 不能先按 Attempt 已结束签已取消"
+    );
+    assert_eq!(
+        settlement.attempt_id,
+        Some(attempt),
+        "收束绑定这次原 Attempt"
+    );
+}
+
+#[test]
+fn cancellation_settlement_only_accepts_the_bound_attempt_and_keeps_cancelled_terminal() {
+    let (_directory, store) = open();
+    let task = task(&store);
+    let attempt = store.begin_attempt(&task.id, T0 + 1).unwrap();
+    let cancelled = store
+        .cancel(&task.id, CancellationSource::User, None, T0 + 10)
+        .unwrap();
+    assert_eq!(
+        cancelled
+            .settlement
+            .as_ref()
+            .and_then(|settlement| settlement.attempt_id),
+        Some(attempt)
+    );
+
+    // 后来别的 Attempt 不能借这次取消签收。
+    let later = AttemptId(attempt.0 + 1);
+    assert!(
+        !store
+            .settle_cancellation(
+                &task.id,
+                cancelled.at,
+                later,
+                CancellationSettlementState::Cancelled,
+                Some("别的 Attempt".to_owned()),
+                T0 + 11,
+            )
+            .unwrap(),
+        "不认别的 Attempt 覆写这次取消"
+    );
+    let stored = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        stored
+            .cancelled
+            .unwrap()
+            .settlement
+            .map(|settlement| settlement.state),
+        Some(CancellationSettlementState::Settling),
+        "拒绝后仍是收束中"
+    );
+
+    // 原 Attempt 确认停下才升级为已取消；已取消是终态，后来的未确认/收束中都不能覆写。
+    assert!(
+        store
+            .settle_cancellation(
+                &task.id,
+                cancelled.at,
+                attempt,
+                CancellationSettlementState::Cancelled,
+                None,
+                T0 + 12,
+            )
+            .unwrap()
+    );
+    for state in [
+        CancellationSettlementState::Unconfirmed,
+        CancellationSettlementState::Settling,
+    ] {
+        assert!(
+            !store
+                .settle_cancellation(
+                    &task.id,
+                    cancelled.at,
+                    attempt,
+                    state,
+                    Some("迟到的结算".to_owned()),
+                    T0 + 13,
+                )
+                .unwrap(),
+            "已取消不能再被 {state:?} 覆写"
+        );
+    }
+    let stored = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        stored
+            .cancelled
+            .unwrap()
+            .settlement
+            .map(|settlement| settlement.state),
+        Some(CancellationSettlementState::Cancelled)
+    );
+}
+
+#[test]
 fn cancel_with_confirmed_scope_refuses_a_changed_scope_without_writing() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();

@@ -125,3 +125,88 @@ test('取消总任务图：预览同源、原交付保留、在跑真停、Flow 
     await fixture.close();
   }
 });
+
+test('Kind 取消卡：真确认后内核停掉在跑成员，任务页读回同一保存事实', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(240_000);
+  const fixture = await startKernelFixture({ w493: true });
+  try {
+    const enabled = await apiPost(request, fixture, { method: 'settings-update', bash: true });
+    expect(enabled.ok()).toBeTruthy();
+    await page.goto(urlOf(fixture));
+    await page
+      .getByPlaceholder('和 Kind 说…')
+      .fill(
+        '把内容运营用到这个项目上：先收集三家竞品的公开定价，再对照收集交出的对比表复核，把结果写进 notes.md。',
+      );
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+
+    const confirm = page.locator('[data-kind="confirm-card"]').first();
+    await expect(confirm).toBeVisible({ timeout: 60_000 });
+    await expect(confirm).toContainText('收集', { timeout: 20_000 });
+    await confirm.locator('[data-action="card-option"]').first().click();
+    await confirm.locator('[data-action="card-confirm"]').click();
+    await expect(confirm).toHaveAttribute('data-state', 'done', { timeout: 60_000 });
+
+    const collected = page
+      .locator('[data-kind="task-result"]')
+      .filter({ has: page.locator('[data-kind="task-title"]', { hasText: '收集' }) })
+      .first();
+    await expect(collected).toBeVisible({ timeout: 90_000 });
+    await collected.locator('[data-kind="task-accept"]').click();
+    await expect(collected.locator('[data-kind="task-accepted"]')).toBeVisible({
+      timeout: 20_000,
+    });
+
+    // 第二件真跑起来：Flow 实例读「在途 1」，不靠查库或假造执行。
+    await page.goto(urlOf(fixture, '#flow'));
+    const flowRow = page.locator('[data-kind="flow-row"]').filter({ hasText: '内容运营' }).first();
+    await expect(flowRow).toBeVisible({ timeout: 30_000 });
+    await flowRow.click();
+    await page.locator('[data-kind="flow-tab-instances"]').click();
+    const instance = page.locator('[data-kind="flow-instance"]').first();
+    await expect(instance).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('[data-kind="flow-value"]').first()).toContainText('在途 1', {
+      timeout: 30_000,
+    });
+
+    // 回 Kind，等收集的 relay 轮先结束，再让 Kind 出取消卡。
+    await page.goto(urlOf(fixture));
+    await expect(page.getByText('收到结果了。').first()).toBeVisible({ timeout: 60_000 });
+    await page.getByPlaceholder('和 Kind 说…').fill('把刚才那组任务取消掉');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const cancelCard = page
+      .locator('[data-kind="confirm-card"]')
+      .filter({ hasText: '取消任务图' })
+      .last();
+    await expect(cancelCard).toBeVisible({ timeout: 60_000 });
+    await expect(cancelCard).toContainText('复核');
+    await expect(cancelCard).not.toContainText('收集');
+    await cancelCard.locator('[data-action="card-option"]').first().click();
+    await cancelCard.locator('[data-action="card-confirm"]').click();
+    // Kind 卡确实提交了正式取消动作：回执说登记结果。
+    await expect(cancelCard).toHaveAttribute('data-state', 'done', { timeout: 60_000 });
+    await expect(cancelCard).toContainText('取消已登记');
+
+    // 内核收束后，同一实例在 Flow 与任务页读回同一份已保存结算。
+    await page.goto(urlOf(fixture, '#flow'));
+    await expect(flowRow).toBeVisible({ timeout: 30_000 });
+    await flowRow.click();
+    await page.locator('[data-kind="flow-tab-instances"]').click();
+    await expect(instance).toBeVisible({ timeout: 30_000 });
+    await expect(instance).toHaveAttribute('data-state', 'done', { timeout: 60_000 });
+    await expect(instance).toContainText('已取消');
+    await expect(instance).not.toContainText('收束中');
+    await expect(instance).not.toContainText('未确认');
+    await expect(page.locator('[data-kind="flow-value"]').first()).toContainText('在途 0');
+    await instance.getByRole('button', { name: '任务', exact: true }).click();
+    await expect(page).toHaveURL(/#taskchat:/);
+    const footer = page.locator('[data-kind="task-cancelled-input"]');
+    await expect(footer).toHaveAttribute('data-state', 'cancelled', { timeout: 60_000 });
+    await expect(footer).toContainText('已确认取消，受影响的工作不再推进。');
+  } finally {
+    await fixture.close();
+  }
+});

@@ -66,6 +66,11 @@ test('任务菜单取消任务：产品确认框（无原生 confirm），取消
     const taskId = await taskIdOf(fixture);
     await page.goto(urlOf(fixture, '#taskchat:' + taskId));
     await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
+    // 等这一轮报告落地（页头「待你核」）：这是「已报告、原宿主已放掉」的取消接缝，
+    // 不是仍在跑的宿主被正常停下。状态由内核事实决定，不用固定等待代替。
+    await expect(page.locator('[data-kind="task-state"]')).toContainText('待你核', {
+      timeout: 60_000,
+    });
     let nativeDialog = false;
     page.on('dialog', async (dialog) => {
       nativeDialog = true;
@@ -83,7 +88,10 @@ test('任务菜单取消任务：产品确认框（无原生 confirm），取消
     await page.waitForTimeout(2000);
     const footer = page.locator('[data-kind="task-cancelled-input"]');
     await expect(footer).toBeVisible({ timeout: 30_000 });
-    await expect(footer).toContainText('这个任务已经取消了；要再做，让 Kind 新派一个。');
+    // 已报告、原宿主已放掉的执行没有同一执行的正式收束结果：按实际状态报未确认。
+    await expect(footer).toHaveAttribute('data-state', 'unconfirmed', { timeout: 30_000 });
+    await expect(footer).toContainText('取消已登记');
+    await expect(footer).not.toContainText('已确认取消');
     await expect(page.locator('[data-pane="task-conversation"]')).not.toContainText('和 ThinAgent 说');
   } finally {
     await fixture.close();

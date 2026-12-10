@@ -1,6 +1,11 @@
 {
   "routes": [
     {
+      "contains": "把刚才那组任务取消掉",
+      "file": "w493-kind-cancel.jsonl",
+      "paceMs": 10
+    },
+    {
       "contains": "You are Kind",
       "file": "w493-kind.jsonl",
       "paceMs": 10

@@ -176,7 +176,7 @@ impl TaskRuntime {
             return;
         };
         let Some(attempt_id) = settlement.attempt_id else {
-            // 没有原 Attempt 可收束，但这条取消仍是读面的一份变化。
+            // 从未开过跑的任务没有要停的执行；这条取消已经由原事务直接记成已取消。
             self.notify_cancel_readers(&task_id);
             best_effort(
                 "取消效果完成没写进任务库",
@@ -187,11 +187,9 @@ impl TaskRuntime {
         match settlement.state {
             tasks::CancellationSettlementState::Cancelled => {}
             tasks::CancellationSettlementState::Unconfirmed => {
-                // 后来读到原 Attempt 的正式终态时，把未确认升级为已取消；否则保留未确认。
-                if self
-                    .original_attempt(&task_id, attempt_id)
-                    .is_some_and(|attempt| attempt.ended_at.is_some())
-                {
+                // 崩溃重放或迟到恢复：只有原 owner 再次拿到正面收束证据，才把未确认
+                // 升级为已取消；仍然确认不了就保持未确认，不拿 Attempt 已结束代替。
+                if let Ok(reason) = self.settle_running_cancel(&task_id, attempt_id).await {
                     best_effort(
                         "取消结算升级没写进任务库",
                         self.store.settle_cancellation(
@@ -199,7 +197,7 @@ impl TaskRuntime {
                             cancelled.at,
                             attempt_id,
                             tasks::CancellationSettlementState::Cancelled,
-                            Some("后来读到了原执行的正式终态".to_owned()),
+                            reason,
                             Self::now(),
                         ),
                     );
@@ -244,14 +242,19 @@ impl TaskRuntime {
             current = match self.store.task(&id) {
                 Ok(Some(task)) => task.cancelled.and_then(|cancelled| cancelled.from),
                 Ok(None) => None,
-                // 只影响再往上的页面刷新；成员自己已经通知，结算事实不回滚。
-                Err(_) => None,
+                Err(error) => {
+                    // 只影响再往上的页面刷新；成员自己的变化已经发出，结算事实不回滚。
+                    // 读失败要留可观察信号，不能静默当成链到头。
+                    eprintln!("取消结算往上看来源时任务 {id} 读不出来：{error}");
+                    None
+                }
             };
         }
     }
 
-    /// 找一个任务上原 Attempt 的收束：原 Attempt 已结束就是已收束；否则按原宿主或原门
-    /// job owner 停一次，只有正式终态、宿主空闲并关写者、后台作业全部确认结束才算停稳。
+    /// 找一个任务上原 Attempt 的收束：原宿主（含报告后保留的宿主）或原门 job owner
+    /// 给正式结果；没有宿主时只认原会话里已结算的作业事实。只有 Attempt 正式终态、
+    /// 宿主空闲并关写者、已观察作业全部结束且没有未收束进程，才算停稳。
     async fn settle_running_cancel(
         &self,
         task_id: &TaskId,
@@ -260,10 +263,12 @@ impl TaskRuntime {
         let Some(attempt) = self.original_attempt(task_id, attempt_id) else {
             return Err("原 Attempt 已不在任务库，取消收束没有原身份可核".to_owned());
         };
-        if attempt.ended_at.is_some() {
-            return Ok(Some("原执行已正式结束".to_owned()));
-        }
         if let Some(running) = self.running_for(task_id, attempt_id) {
+            if running.retained {
+                return self
+                    .stop_retained_cancel_host(task_id, &attempt, &running)
+                    .await;
+            }
             let stop = self
                 .stop_active_host(task_id, &attempt, &running, None, || {})
                 .await;
@@ -339,7 +344,117 @@ impl TaskRuntime {
             }
             return Err(gaps.join("；"));
         }
+        if attempt.ended_at.is_some() {
+            // 原宿主/门不在时只认已存在、能绑定同一执行的正式事实：正式认定这次
+            // Attempt 没开成会话，才没有可停的执行。其余（含已报告、后台可能先被
+            // 保留而宿主随后消失）没有同一执行的正式收束结果，保留未确认。会话里
+            // job/registered 与 job/settled 的差集受登记时序和结算写入影响，不是
+            // 原 owner 的实际终止观测，不能拿来补签。
+            if attempt.end == Some(AttemptEnd::NotOpened) {
+                return Ok(Some("原执行没有开成会话".to_owned()));
+            }
+            return Err(
+                "原执行已结束，但原宿主/门已不在，读不到同一执行的正式收束；未确认它已停"
+                    .to_owned(),
+            );
+        }
         Err("原 Attempt 还开着，但找不到原执行；未确认它已停".to_owned())
+    }
+
+    /// 报告后保留的宿主：按原轮的后台 job 停一次，再做有界宿主收尾。原 job owner 的
+    /// 逐项结果与宿主自己的空闲/放锁事实都确认后才算停稳。
+    async fn stop_retained_cancel_host(
+        &self,
+        task_id: &TaskId,
+        attempt: &Attempt,
+        running: &RunningThin,
+    ) -> Result<Option<String>, String> {
+        let mut gaps = Vec::new();
+        // 保留的宿主通常已随报告结束 Attempt；漏写终态的仍按原停止事实补一次。
+        if attempt.ended_at.is_none()
+            && let Err(error) = self.store.stop_attempt(task_id, attempt.id, Self::now())
+        {
+            gaps.push(format!("原 Attempt 停止事实没写进任务库：{error}"));
+        }
+        let stop = self
+            .kill_retained_background(task_id, attempt.id, "任务被取消", || {})
+            .await;
+        let (host, conversation, observed_jobs, outcomes) = match &stop {
+            Some(stop) => (
+                Arc::clone(&stop.host),
+                stop.conversation.clone(),
+                stop.observed_jobs.clone(),
+                stop.outcomes.clone(),
+            ),
+            // 原后台轮在检查与 kill 之间已消失：宿主还在，但没有原 job owner 的逐项
+            // 终止结果。保留宿主收尾事实，终态不能由这里补签。
+            None => (
+                Arc::clone(&running.host),
+                running.host.agent().id().as_str().to_owned(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
+        match &stop {
+            None => gaps
+                .push("原宿主已不再持有保留的后台轮，读不到原 job owner 的正式终止结果".to_owned()),
+            Some(stop) if stop.outcomes.is_empty() => {
+                gaps.push("原 job owner 没有交出可核的终止结果".to_owned());
+            }
+            Some(_) => {}
+        }
+        let shutdown = Self::settle_host_bounded(&host).await;
+        let persisted_terminal = self
+            .original_attempt(task_id, attempt.id)
+            .is_some_and(|attempt| attempt.ended_at.is_some());
+        let host_confirmed =
+            shutdown.is_some_and(|shutdown| shutdown.idle && shutdown.writer_closed);
+        let jobs_confirmed = outcomes
+            .iter()
+            .all(|(_, outcome)| *outcome == tools::JobStopOutcome::Terminated)
+            && observed_jobs
+                .iter()
+                .all(|job_id| outcomes.iter().any(|(stopped, _)| stopped == job_id));
+        let still_running: Vec<String> = host
+            .agent()
+            .running_jobs()
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        if !persisted_terminal {
+            gaps.push("停止后仍读不到原 Attempt 的正式终态".to_owned());
+        }
+        if !host_confirmed {
+            gaps.push("原宿主没有确认空闲并关闭会话写者".to_owned());
+        }
+        if !jobs_confirmed {
+            gaps.push("原后台作业没有确认全部结束".to_owned());
+        }
+        if !still_running.is_empty() {
+            gaps.push(format!(
+                "原宿主仍有在跑的后台作业：{}",
+                still_running.join("、")
+            ));
+        }
+        let leftovers = host
+            .agent()
+            .reap_background_processes(tools::OrphanScope::All)
+            .leftovers;
+        if !leftovers.is_empty() {
+            gaps.push(format!(
+                "原宿主仍有未收束进程：{}",
+                leftovers
+                    .iter()
+                    .map(|process| process.pid.to_string())
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        }
+        if gaps.is_empty() {
+            self.finish_red_line_host(task_id, attempt.id, &conversation, &host, shutdown);
+            return Ok(Some("原执行已停止".to_owned()));
+        }
+        Err(gaps.join("；"))
     }
 
     /// 旧取消记录（没有结算事实）的原行为：立即掐断这个任务还活着的宿主，不等资源收束。

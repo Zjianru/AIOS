@@ -1722,18 +1722,18 @@ impl Store {
         now: i64,
         scope: Option<Vec<TaskId>>,
     ) -> Result<TaskCancellation, TaskError> {
-        let open_attempt = task
-            .latest_attempt()
-            .filter(|attempt| attempt.ended_at.is_none())
-            .map(|attempt| attempt.id);
+        // 只要这个任务有过 Attempt，就可能有报告后保留的受管后台：Attempt 的正式结束
+        // 只能说明那一轮对话结束，不能证明后台命令和宿主已停。先记收束中并绑定原
+        // Attempt，由取消 owner 按原宿主/原 job 的正式结果收束；从未开跑的才没有要停的执行。
+        let attempt = task.latest_attempt().map(|attempt| attempt.id);
         let settlement = CancellationSettlement {
-            state: match open_attempt {
+            state: match attempt {
                 Some(_) => CancellationSettlementState::Settling,
                 None => CancellationSettlementState::Cancelled,
             },
             at: now,
             reason: None,
-            attempt_id: open_attempt,
+            attempt_id: attempt,
         };
         let cancelled = TaskCancellation {
             at: now,
