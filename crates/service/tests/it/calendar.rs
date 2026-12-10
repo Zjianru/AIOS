@@ -773,34 +773,241 @@ async fn resume_from_paused_wakes_a_pump_that_was_sleeping() {
 }
 
 #[tokio::test]
-async fn resume_wakes_the_pump_and_sends_the_due_run() {
+async fn resume_after_pause_delivers_the_rescheduled_run() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path();
     let store = calendar::CalendarStore::open(data.join("calendar.sqlite")).unwrap();
     let now = now_ms();
-    let due = appointment(&store, "恢复就叫醒", now - 5_000, "FREQ=SECONDLY");
-    store.set_next_trigger(&due.id, Some(now - 5_000)).unwrap();
+    let due = appointment(&store, "暂停后恢复", now + 60_000, "FREQ=DAILY");
     let host = crate::common::open(crate::common::options(data)).await;
-    host.dispatch(Call::CalendarAction(CalendarActionRequest {
-        appointment_id: due.id.clone(),
-        action: CalendarActionKind::Pause,
-    }))
-    .await
-    .expect("暂停");
-    host.dispatch(Call::CalendarAction(CalendarActionRequest {
-        appointment_id: due.id.clone(),
-        action: CalendarActionKind::Resume,
-    }))
-    .await
-    .expect("恢复");
-    wait_until("恢复后送到", || {
-        run_result(&store, &due.id).is_some_and(|result| result == "sent" || result == "skipped")
+
+    let response = host
+        .dispatch(Call::CalendarAction(CalendarActionRequest {
+            appointment_id: due.id.clone(),
+            action: CalendarActionKind::Pause,
+        }))
+        .await
+        .expect("暂停");
+    let Response::CalendarAction(paused) = response else {
+        panic!("暂停响应");
+    };
+    assert_eq!(paused.appointment.status, "paused");
+    assert_eq!(
+        paused.appointment.next_trigger_at, None,
+        "暂停后没有下次触发"
+    );
+
+    // 暂停中经既有排着的 wake 路径收掉一条旧 run：只记运行和效果，不直写最终结果。
+    let old_nominal = now - 1_000;
+    let (old_run, _) = store
+        .record_run(calendar::NewRun {
+            appointment_id: due.id.clone(),
+            nominal_at: old_nominal,
+            manual: false,
+            trigger: calendar::TriggerKind::Due,
+            reason: String::new(),
+            merged_count: 0,
+            report_id: None,
+        })
+        .unwrap();
+    {
+        let tasks = tasks::Store::open(data.join("tasks.sqlite")).unwrap();
+        tasks
+            .enqueue_effect(
+                tasks::EffectPayload::AppointmentWake {
+                    appointment_id: due.id.clone(),
+                    run_id: old_run.id,
+                },
+                now_ms(),
+            )
+            .unwrap();
+    }
+    host.nudge_calendar();
+    wait_until("暂停的排着收为 Skipped", || {
+        store
+            .runs(&due.id)
+            .unwrap()
+            .iter()
+            .any(|run| run.id == old_run.id && run.result == calendar::RunResult::Skipped)
     })
     .await;
-    assert_eq!(
-        store.appointment(&due.id).unwrap().unwrap().status,
-        calendar::AppointmentStatus::Active
+
+    // 暂停中把约定改到测试窗口内唯一一次的未来点；期望点只取恢复回执。
+    let version = store.appointment(&due.id).unwrap().unwrap().version;
+    store
+        .update_appointment(
+            &due.id,
+            version,
+            calendar::AppointmentPatch {
+                schedule: Some(calendar::Schedule {
+                    rule: "FREQ=DAILY".to_owned(),
+                    timezone: "Asia/Shanghai".to_owned(),
+                    start_at: now_ms() + 2_000,
+                }),
+                ..calendar::AppointmentPatch::default()
+            },
+            "test",
+        )
+        .unwrap();
+    let t0 = now_ms();
+    let response = host
+        .dispatch(Call::CalendarAction(CalendarActionRequest {
+            appointment_id: due.id.clone(),
+            action: CalendarActionKind::Resume,
+        }))
+        .await
+        .expect("恢复");
+    let Response::CalendarAction(resumed) = response else {
+        panic!("恢复响应");
+    };
+    assert_eq!(resumed.appointment.status, "active");
+    assert!(
+        resumed.appointment.next_trigger_at.is_some(),
+        "恢复回执要带回填的下次触发点"
     );
+    let nominal_at = resumed.appointment.next_trigger_at.unwrap();
+    assert!(
+        nominal_at > t0,
+        "恢复重排点要晚于恢复前 t0：{nominal_at} <= {t0}"
+    );
+
+    wait_until("恢复重排点产生运行", || {
+        store
+            .runs(&due.id)
+            .unwrap()
+            .iter()
+            .any(|run| run.id != old_run.id && run.result != calendar::RunResult::Queued)
+    })
+    .await;
+
+    let runs = store.runs(&due.id).unwrap();
+    let sent_run = runs
+        .iter()
+        .find(|run| run.id != old_run.id && run.result != calendar::RunResult::Queued)
+        .expect("恢复重排点要有运行");
+    assert_eq!(
+        sent_run.result,
+        calendar::RunResult::Sent,
+        "恢复重排点要真实送达"
+    );
+    assert_eq!(
+        sent_run.nominal_at, nominal_at,
+        "Sent 运行的名义时间要等于恢复回执的排定点"
+    );
+
+    let session_id = host.info().session_id.expect("根会话");
+    let session = session::SessionId::parse(&session_id).expect("会话 id");
+    let wake_prefix = format!("appointment-wake:{}:", due.id);
+    // 运行记 sent 和根会话里的 wake 用户消息是两笔写；等消息真出现再读日志。
+    crate::common::wait_for(
+        "根会话要有恢复重排点的 appointment-wake 消息",
+        || {
+            session::SessionStore::open_read_only(data, &session)
+                .ok()
+                .is_some_and(|snapshot| {
+                    snapshot.events().iter().any(|event| {
+                        let session::EventKind::UserMessage { message, .. } = &event.kind else {
+                            return false;
+                        };
+                        let model::MessageSource::User { rpc_id } = &message.source else {
+                            return false;
+                        };
+                        rpc_id
+                            .as_deref()
+                            .is_some_and(|rpc| rpc.starts_with(&wake_prefix))
+                    })
+                })
+        },
+    )
+    .await;
+
+    let snapshot = session::SessionStore::open_read_only(data, &session).expect("会话日志");
+    let wake_messages = snapshot
+        .events()
+        .iter()
+        .filter_map(|event| {
+            let session::EventKind::UserMessage { turn, message, .. } = &event.kind else {
+                return None;
+            };
+            let model::MessageSource::User { rpc_id } = &message.source else {
+                return None;
+            };
+            let rpc_id = rpc_id
+                .as_deref()
+                .filter(|rpc| rpc.starts_with(&wake_prefix))?;
+            let text = message
+                .content
+                .iter()
+                .filter_map(model::ContentBlock::as_text)
+                .collect::<String>();
+            Some((
+                rpc_id.to_owned(),
+                i64::try_from(*turn).unwrap_or(i64::MAX),
+                text,
+            ))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        wake_messages.len(),
+        1,
+        "该约定只应有一条恢复后的 appointment-wake 消息"
+    );
+    let (wake_rpc_id, message_turn, wake_text) = &wake_messages[0];
+    let rpc_id = format!("appointment-wake:{}:{}", due.id, sent_run.id);
+    assert_eq!(wake_rpc_id, &rpc_id, "wake 的 rpc_id 要绑定这次 sent 运行");
+    let wake: serde_json::Value = serde_json::from_str(wake_text).unwrap();
+    assert_eq!(
+        wake["appointment"]["nominal_at"].as_i64(),
+        Some(nominal_at),
+        "wake 正文的名义时间要等于恢复回执的排定点"
+    );
+    assert_eq!(
+        sent_run.sent_turn,
+        Some(*message_turn),
+        "运行记录的 sent_turn 要等于那条唤醒消息的轮次"
+    );
+
+    let old_rpc_id = format!("appointment-wake:{}:{}", due.id, old_run.id);
+    let old_run_after = runs
+        .iter()
+        .find(|run| run.id == old_run.id)
+        .expect("旧 run 还在");
+    assert_eq!(
+        old_run_after.result,
+        calendar::RunResult::Skipped,
+        "旧 run 恢复后仍是 Skipped"
+    );
+    assert!(
+        wake_messages
+            .iter()
+            .all(|(rpc_id, _, _)| rpc_id != &old_rpc_id),
+        "旧 Skipped 运行没有自己的 appointment-wake 消息"
+    );
+
+    let response = host
+        .dispatch(Call::CalendarRead(CalendarReadRequest {
+            appointment_id: Some(due.id.clone()),
+            ..CalendarReadRequest::default()
+        }))
+        .await
+        .expect("日历读");
+    let Response::CalendarRead(read) = response else {
+        panic!("日历读响应");
+    };
+    let row = read
+        .appointments
+        .iter()
+        .find(|row| row.id == due.id)
+        .expect("日历读要有该约定");
+    assert_eq!(row.status, "active", "恢复送达后约定仍可读为 active");
+    let read_run = row
+        .runs
+        .iter()
+        .find(|run| run.id == sent_run.id)
+        .expect("日历读要有送达运行");
+    assert_eq!(read_run.result, "sent");
+    assert_eq!(read_run.nominal_at, nominal_at);
+
     host.shutdown().await;
 }
 
