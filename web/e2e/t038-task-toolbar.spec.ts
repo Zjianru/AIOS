@@ -30,7 +30,16 @@ async function taskIdOf(fixture: KernelFixture): Promise<string> {
   throw new Error('等不到 Kind 派出任务');
 }
 
-async function cancelledAtOf(dataDir: string, taskId: string): Promise<number | null> {
+type SavedCancellation = {
+  at?: number;
+  from?: unknown;
+  source?: unknown;
+  scope?: unknown;
+  settlement?: unknown;
+} | null;
+
+/** 整份已保存取消对象：确认 0 项后 at/scope/settlement 一个字段都不该动。 */
+async function cancelledOf(dataDir: string, taskId: string): Promise<SavedCancellation> {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(path.join(dataDir, 'tasks.sqlite'), { readOnly: true });
   try {
@@ -38,11 +47,15 @@ async function cancelledAtOf(dataDir: string, taskId: string): Promise<number | 
       | { value: string }
       | undefined;
     if (!row) throw new Error('夹具里没有任务：' + taskId);
-    const task = JSON.parse(row.value) as { cancelled?: { at?: number } };
-    return task.cancelled?.at ?? null;
+    const task = JSON.parse(row.value) as { cancelled?: SavedCancellation };
+    return task.cancelled ?? null;
   } finally {
     db.close();
   }
+}
+
+function countOf(text: string, needle: string): number {
+  return text.split(needle).length - 1;
 }
 
 async function stripCancellationShape(dataDir: string, taskId: string): Promise<void> {
@@ -212,15 +225,53 @@ test('取消确认框预览后任务已被取消：0 项不报登记、保留原
       details: { task_ids: [taskId] },
     });
     expect(external.ok()).toBeTruthy();
-    const before = await cancelledAtOf(fixture.dataDir, taskId);
+    const before = await cancelledOf(fixture.dataDir, taskId);
     expect(before).not.toBeNull();
+    expect(before?.at).not.toBeNull();
 
-    await dialog.locator('[data-kind="cancel-task-confirm"]').click();
-    const toast = page.locator('[data-sonner-toast]').filter({ hasText: '没取消' }).first();
+    // 绑住点击确认这一次真正发出的 action-act，而不是另造响应或只对字面断言。
+    const [confirmed] = await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          response.request().method() === 'POST' &&
+          response.url().endsWith('/api') &&
+          (response.request().postData() ?? '').includes('"action-act"'),
+      ),
+      dialog.locator('[data-kind="cancel-task-confirm"]').click(),
+    ]);
+    const outcome = (await confirmed.json()) as {
+      summary: string;
+      data?: { cancelled?: unknown[]; refused?: { reason?: string }[] };
+    };
+    expect(outcome.data?.cancelled, '本次确认没有新增取消').toEqual([]);
+    expect(outcome.summary, '服务 summary 保留已有取消事实').toContain('已确认取消');
+    expect(outcome.summary).toContain('没取消');
+
+    const toast = page
+      .locator('[data-sonner-toast]')
+      .filter({ hasText: outcome.summary })
+      .first();
     await expect(toast).toBeVisible({ timeout: 30_000 });
-    await expect(toast).toContainText('已取消');
+    const text = (await toast.innerText()).trim();
+    expect(text, 'toast 必须与本次 action-act summary 同源').toBe(outcome.summary);
+    expect(countOf(text, '没取消'), '本次没取消只显示一次').toBe(1);
     await expect(toast).not.toContainText('取消已登记');
-    expect(await cancelledAtOf(fixture.dataDir, taskId)).toBe(before);
+
+    // 既有取消状态从正式 task-read 读口确认；原 at/scope/settlement 整体不变。
+    const readResponse = await apiPost(request, fixture, { method: 'task-read', taskId });
+    expect(readResponse.ok()).toBeTruthy();
+    const read = (await readResponse.json()) as {
+      task: {
+        cancelledAt?: number | null;
+        cancellation?: { state?: string; message?: string };
+      };
+    };
+    expect(read.task.cancelledAt, '正式读口仍保留原取消时间').toBe(before?.at);
+    expect(read.task.cancellation?.state, '正式读口是服务已有的确认取消').toBe('cancelled');
+    expect(read.task.cancellation?.message).toContain('已确认取消');
+
+    const after = await cancelledOf(fixture.dataDir, taskId);
+    expect(after, '确认 0 项不新增写入，原取消对象整体不变').toEqual(before);
   } finally {
     await fixture.close();
   }
