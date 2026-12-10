@@ -88,6 +88,10 @@ function acceptanceOf(task: TaskReadHeader): string | null {
   return String(task.report?.attempt ?? task.attempts) + ':' + String(task.reportedAt ?? 0);
 }
 
+/** 旧取消记录没有结算事实：只报登记和原执行未确认，不补签终态。 */
+const LEGACY_CANCELLED_MESSAGE =
+  '取消已登记；原执行未确认，不当作已经停下。要再做，让 Kind 新派一个。';
+
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
   // 金额和别的页面同一份每任务头部事实。首屏这次挂载不另发窄读：下面那次完整
@@ -1139,6 +1143,8 @@ export function TaskChatScene() {
   }
 
   const program = task.gate && task.gate.commands.length > 0 ? task.gate : null;
+  // 菜单和页脚读同一条取消事实：正式结算按结算说，旧记录只报登记。
+  const cancelledMessage = task.cancellation?.message ?? LEGACY_CANCELLED_MESSAGE;
   return (
     <div className="flex h-full min-h-0 flex-col bg-content" data-pane="task-conversation">
       <div className="shrink-0 border-b border-line px-6 py-3">
@@ -1177,6 +1183,7 @@ export function TaskChatScene() {
               winding={winding}
               program={program !== null}
               cancelled={Boolean(task.cancelledAt)}
+              cancelledNote={cancelledMessage}
               onStopNow={() => void stopNow()}
               onStopAfterReport={() => void stopAfterReport()}
               onCancel={() => void cancelTask()}
@@ -1446,9 +1453,7 @@ export function TaskChatScene() {
               data-kind="task-cancelled-input"
               data-state={task.cancellation?.state ?? 'legacy'}
             >
-              {task.cancellation
-                ? task.cancellation.message
-                : '取消已登记；原执行未确认，不当作已经停下。要再做，让 Kind 新派一个。'}
+              {cancelledMessage}
             </p>
             {task.cancellation?.state === 'unconfirmed' ? (
               <p className="mt-1 text-1 text-wait">

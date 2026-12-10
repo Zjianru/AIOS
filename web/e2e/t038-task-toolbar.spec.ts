@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
@@ -61,6 +61,52 @@ async function stripCancellationShape(dataDir: string, taskId: string): Promise<
   } finally {
     db.close();
   }
+}
+
+/**
+ * 把同一次真实取消退回它登记事务里自己写过的「收束中」形状（保留原 at 和原 Attempt）；
+ * 读面仍由内核按存储事实现算。这是已保存事实的投影，不是观测到的状态迁移，
+ * 用来稳定覆盖菜单在 settling 的措辞，不抢异步收束的时间窗。
+ */
+async function rewindSettlementToSettling(dataDir: string, taskId: string): Promise<void> {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(dataDir, 'tasks.sqlite'));
+  try {
+    const row = db.prepare('SELECT value FROM task WHERE id = ?').get(taskId) as
+      | { value: string }
+      | undefined;
+    if (!row) throw new Error('夹具里没有任务：' + taskId);
+    const task = JSON.parse(row.value) as {
+      cancelled?: {
+        at?: number;
+        settlement?: { state?: string; at?: number; attempt_id?: number };
+      };
+    };
+    const cancelled = task.cancelled;
+    if (!cancelled || typeof cancelled.at !== 'number') {
+      throw new Error('夹具里任务没有取消时间：' + taskId);
+    }
+    if (typeof cancelled.settlement?.attempt_id !== 'number') {
+      throw new Error('夹具里这次取消没有原 Attempt：' + taskId);
+    }
+    cancelled.settlement = {
+      state: 'settling',
+      at: cancelled.at,
+      attempt_id: cancelled.settlement.attempt_id,
+    };
+    db.prepare('UPDATE task SET value = ? WHERE id = ?').run(JSON.stringify(task), taskId);
+  } finally {
+    db.close();
+  }
+}
+
+/** 菜单里的取消说明与页脚是同一句：开启菜单前先等上一次菜单退场。 */
+async function openCancelMenu(page: Page) {
+  await expect(page.locator('[role="menu"]')).toHaveCount(0);
+  await page.locator('[data-kind="task-menu"]').click();
+  const item = page.locator('[data-kind="task-cancel"]');
+  await expect(item).toBeVisible();
+  return item;
 }
 
 test('任务对话顶栏显示任务标题、可点回 Kind，不出现 task id', async ({ page }) => {
@@ -125,6 +171,15 @@ test('任务菜单取消任务：产品确认框（无原生 confirm），取消
     await expect(footer).toHaveAttribute('data-state', 'unconfirmed', { timeout: 30_000 });
     await expect(footer).toContainText('取消已登记');
     await expect(footer).not.toContainText('已确认取消');
+    // 菜单读同一条取消事实：登记未确认时只说登记，不再报「已经取消了」。
+    const unconfirmedItem = await openCancelMenu(page);
+    await expect(unconfirmedItem).toHaveAttribute('data-disabled', '');
+    await expect(unconfirmedItem).not.toContainText('已经取消了');
+    await expect(unconfirmedItem).toContainText('取消已登记');
+    await expect(unconfirmedItem.locator('[data-kind="task-cancel-note"]')).toHaveText(
+      (await footer.innerText()).trim(),
+    );
+    await page.keyboard.press('Escape');
     await expect(page.locator('[data-pane="task-conversation"]')).not.toContainText('和 ThinAgent 说');
   } finally {
     await fixture.close();
@@ -196,6 +251,30 @@ test('任务对话旧取消记录：只报登记与原执行未确认，仍不�
     expect(external.ok()).toBeTruthy();
     const footer = page.locator('[data-kind="task-cancelled-input"]');
     await expect(footer).toHaveAttribute('data-state', 'unconfirmed', { timeout: 30_000 });
+    // 未确认时菜单也只报登记，和页脚同义。
+    const unconfirmedItem = await openCancelMenu(page);
+    await expect(unconfirmedItem).toHaveAttribute('data-disabled', '');
+    await expect(unconfirmedItem).not.toContainText('已经取消了');
+    await expect(unconfirmedItem.locator('[data-kind="task-cancel-note"]')).toHaveText(
+      (await footer.innerText()).trim(),
+    );
+    await page.keyboard.press('Escape');
+
+    // 同一次取消登记时先写的是收束中（绑定原 Attempt）；退回这份已保存投影再读，
+    // 菜单与页脚仍须同一句。
+    await rewindSettlementToSettling(fixture.dataDir, taskId);
+    await page.reload();
+    await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
+    await expect(footer).toHaveAttribute('data-state', 'settling', { timeout: 30_000 });
+    await expect(footer).toContainText('取消已登记');
+    await expect(footer).toContainText('收束');
+    const settlingItem = await openCancelMenu(page);
+    await expect(settlingItem).toHaveAttribute('data-disabled', '');
+    await expect(settlingItem).not.toContainText('已经取消了');
+    await expect(settlingItem.locator('[data-kind="task-cancel-note"]')).toHaveText(
+      (await footer.innerText()).trim(),
+    );
+    await page.keyboard.press('Escape');
 
     // 收窄成旧记录后重开同一任务：登记保留，结算未证，不补终态。
     await stripCancellationShape(fixture.dataDir, taskId);
@@ -205,6 +284,13 @@ test('任务对话旧取消记录：只报登记与原执行未确认，仍不�
     await expect(footer).toContainText('取消已登记');
     await expect(footer).toContainText('原执行未确认');
     await expect(footer).not.toContainText('已经取消了');
+    const legacyItem = await openCancelMenu(page);
+    await expect(legacyItem).toHaveAttribute('data-disabled', '');
+    await expect(legacyItem).not.toContainText('已经取消了');
+    await expect(legacyItem.locator('[data-kind="task-cancel-note"]')).toHaveText(
+      (await footer.innerText()).trim(),
+    );
+    await page.keyboard.press('Escape');
     await expect(page.locator('[data-pane="task-conversation"]')).not.toContainText('和 ThinAgent 说');
   } finally {
     await fixture.close();
@@ -252,10 +338,31 @@ test('取消任务确认框列出一起取消的下游，确认后下游也取�
     expect(nativeDialog).toBe(false);
     await dialog.locator('[data-kind="cancel-task-confirm"]').click();
     // 本任务与列出的下游都取消：两页都显示取消后的固定说明。
-    await expect(page.locator('[data-kind="task-cancelled-input"]')).toBeVisible({ timeout: 30_000 });
+    const upstreamFooter = page.locator('[data-kind="task-cancelled-input"]');
+    await expect(upstreamFooter).toBeVisible({ timeout: 30_000 });
+    // 上游已报告、原宿主已不在：只报登记和未确认，菜单同义。
+    await expect(upstreamFooter).toHaveAttribute('data-state', 'unconfirmed', { timeout: 30_000 });
+    const upstreamItem = await openCancelMenu(page);
+    await expect(upstreamItem).toHaveAttribute('data-disabled', '');
+    await expect(upstreamItem).not.toContainText('已经取消了');
+    await expect(upstreamItem.locator('[data-kind="task-cancel-note"]')).toHaveText(
+      (await upstreamFooter.innerText()).trim(),
+    );
+    await page.keyboard.press('Escape');
     await page.goto(urlOf(fixture, '#taskchat:' + downstream));
     await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator('[data-kind="task-cancelled-input"]')).toBeVisible({ timeout: 30_000 });
+    // 下游从未开跑：登记事务直接结算成已取消；只有这时菜单与页脚才报终态。
+    const downstreamFooter = page.locator('[data-kind="task-cancelled-input"]');
+    await expect(downstreamFooter).toBeVisible({ timeout: 30_000 });
+    await expect(downstreamFooter).toHaveAttribute('data-state', 'cancelled', { timeout: 30_000 });
+    await expect(downstreamFooter).toContainText('已确认取消');
+    const confirmedItem = await openCancelMenu(page);
+    await expect(confirmedItem).toHaveAttribute('data-disabled', '');
+    const confirmedNote = confirmedItem.locator('[data-kind="task-cancel-note"]');
+    await expect(confirmedNote).toHaveText((await downstreamFooter.innerText()).trim());
+    await expect(confirmedNote).toContainText('已确认取消');
+    await expect(confirmedNote).not.toContainText('取消已登记');
+    await page.keyboard.press('Escape');
   } finally {
     await fixture.close();
   }
