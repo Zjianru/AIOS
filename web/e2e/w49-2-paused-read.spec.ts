@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Page, type Request } from '@playwright/test';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 
@@ -580,14 +580,26 @@ function withTaskDb<T>(dataDir: string, action: (db: DatabaseSync) => T): T {
 test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到成功空', async ({ page }) => {
   test.setTimeout(120_000);
   const fixture = await startKernelFixture({ proxy: true });
-  const workReads = watchWorkReads(page);
+  // Kind 的 FocusPane 会同步挂 useWorkPolling，不能证明冷启动；用设置场景做真正的冷入口。
+  // 这个请求监听是同步的：只认正式 POST /api + method=work，不靠异步 body 数组的即时零值。
+  const workRequests: Request[] = [];
+  page.on('request', (request) => {
+    if (request.method() !== 'POST') return;
+    try {
+      if (new URL(request.url()).pathname !== '/api') return;
+      if ((request.postDataJSON() as { method?: string }).method !== 'work') return;
+    } catch {
+      return;
+    }
+    workRequests.push(request);
+  });
   const brokenId = 'w1-work-read-broken';
   try {
-    // 先在 Kind：Work store 没挂过，保证这是页面的首次无缓存 Work 读。
-    await page.goto(urlOf(fixture, '#kind'));
+    // 从设置场景进：这里不挂 Work store，Work 导航仍 ready，才是真正的首次无缓存入口。
+    await page.goto(urlOf(fixture, '#settings:model'));
+    await expect(page.locator('[data-scene-page="settings"]')).toBeVisible({ timeout: 20_000 });
     await expect(page.locator('[data-nav="work"]')).toBeVisible({ timeout: 20_000 });
-    expect(workReads.reads, '进 Work 前没有 Work 读').toHaveLength(0);
-    expect(workReads.failures, '进 Work 前没有 Work 读失败').toHaveLength(0);
+    expect(workRequests, '进 Work 前没有正式 Work 请求').toHaveLength(0);
 
     // 真实存储故障：服务端 all_tasks() 读到坏行后必然失败。
     const inserted = withTaskDb(fixture.dataDir, (db) =>
@@ -606,6 +618,8 @@ test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到�
     expect(failed.status(), '页面自己的正式 Work 读被真实服务错误拒绝').toBe(502);
     const failedBody = (await failed.json()) as { code?: string };
     expect(failedBody.code, '真实服务错误码').toBe('task/unavailable');
+    expect(workRequests, '首次点击 Work 只发一条正式 Work 请求').toHaveLength(1);
+    expect(failed.request(), '502 对应首次实际 Work 请求').toBe(workRequests[0]);
 
     // 同一「等你」栏：首次读失败只出现一处；不出现健康空，也没有「上次已知」。
     const waiting = page.locator('[data-pane="waiting"]');
@@ -625,12 +639,17 @@ test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到�
       '首次读失败在等你栏只显示一处',
     ).toBe(1);
 
+    // 先切回设置页，确认这次场景切换没有发出 Work 请求，再恢复真实存储。
+    await page.locator('[data-nav="settings"]').click();
+    await expect(page).toHaveURL(/#settings:model$/, { timeout: 20_000 });
+    await expect(page.locator('[data-scene-page="settings"]')).toBeVisible({ timeout: 20_000 });
+    expect(workRequests, '回到设置后没有新的 Work 请求').toHaveLength(1);
+
     // 恢复真实存储后，同一用户入口重新进入 Work：页面自己的正式读成功。
     const removed = withTaskDb(fixture.dataDir, (db) =>
       db.prepare('DELETE FROM task WHERE id = ?').run(brokenId),
     );
     expect(Number(removed.changes), '坏行已删除').toBe(1);
-    await page.locator('[data-nav="kind"]').click();
     const okRead = page.waitForResponse(
       (response) => workReadOf(response) && response.ok(),
       { timeout: 20_000 },
@@ -638,6 +657,8 @@ test('W49 W1：首次无缓存 Work 读失败只显示一处，恢复后回到�
     await page.locator('[data-nav="work"]').click();
     const ok = await okRead;
     expect(ok.status(), '恢复后页面自己的正式 Work 读成功').toBe(200);
+    expect(workRequests, '恢复只发一条新的正式 Work 请求').toHaveLength(2);
+    expect(ok.request(), '200 对应恢复导航实际 Work 请求').toBe(workRequests[1]);
     const waitingAfter = page.locator('[data-pane="waiting"]');
     await expect(waitingAfter).toContainText('没有要你的事。', { timeout: 20_000 });
     await expect(waitingAfter).not.toContainText('读取失败');
