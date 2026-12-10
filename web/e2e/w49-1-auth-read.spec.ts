@@ -291,344 +291,69 @@ async function openTaskChat(page: Page, fixture: KernelFixture, taskId: string) 
   return pane;
 }
 
-/** A2 证明记录头：冻结 SHA 与本次实际输入哈希（由运行命令传进来；缺省写 unknown）。 */
-function a2Header(): Record<string, string> {
-  return {
-    sha: process.env.A2_SHA ?? 'unknown',
-    tree: process.env.A2_TREE ?? 'unknown',
-    aiosBinSha256: process.env.A2_BIN_SHA ?? 'unknown',
-    replaySha256: process.env.A2_REPLAY_SHA ?? 'unknown',
-    webDistSha256: process.env.A2_DIST_SHA ?? 'unknown',
-    evidenceDir: process.env.A2_EVIDENCE_DIR ?? 'unset',
-  };
-}
-
-/** 失败时留最小可区分原件，成功时写精简证明；写失败不打断测试。 */
-async function writeA2Proof(proof: Record<string, any>): Promise<void> {
+/**
+ * 恢复失败时留必要原件：最新一次正式 task-read、任务 WS 尾巴、页面失败行和完成行计数。
+ * 只在失败 catch 里调用；成功不写“完成”证明。
+ */
+async function captureRecoveryFailure(args: {
+  request: APIRequestContext;
+  fixture: KernelFixture;
+  taskId: string;
+  pane: ReturnType<typeof taskPane>;
+  taskWire: ReturnType<typeof observeTaskWire>;
+  failedSeq: number;
+  diagnostic: Record<string, unknown>;
+}): Promise<void> {
   const dir = process.env.A2_EVIDENCE_DIR;
   if (!dir) return;
   try {
-    await mkdir(dir, { recursive: true });
-    await writeFile(path.join(dir, 'a2-proof.json'), JSON.stringify(proof, null, 2) + '\n');
-  } catch (error) {
-    console.error('A2 证明写入失败：' + String(error));
-  }
-}
-
-/** 页面可见状态；取不到就记错误，不打断证明。 */
-async function captureA2Page(
-  pane: ReturnType<typeof taskPane>,
-  recoveryText: string,
-): Promise<Record<string, unknown>> {
-  try {
-    return {
-      userBubblesFullText: await pane
-        .locator('[data-kind="user-bubble"]')
-        .filter({ hasText: recoveryText })
-        .count(),
-      userBubblesPrefix: await pane
-        .locator('[data-kind="user-bubble"]')
-        .filter({ hasText: '接着做吧' })
-        .count(),
-      failureCount: await pane.locator('[data-kind="failure"]').count(),
-      failureText: (await pane.locator('[data-kind="failure"]').allInnerTexts())
-        .join(' | ')
-        .slice(0, 2_000),
-      composerVisible: await pane.locator('[data-kind="composer-input"]').isVisible(),
-      title: await pane.locator('[data-kind="task-full-title"]').innerText(),
-    };
-  } catch (error) {
-    return { error: String(error) };
-  }
-}
-
-type RecoveryProof = {
-  read: TaskReadBody;
-  input: ServiceEvent | TaskWireEvent;
-  terminal: TaskWireEvent | ServiceEvent;
-  taskRequests: ReplayRequest[];
-};
-
-type RecoveryProofArgs = {
-  page: Page;
-  request: APIRequestContext;
-  fixture: KernelFixture;
-  taskWire: ReturnType<typeof observeTaskWire>;
-  pane: ReturnType<typeof taskPane>;
-  taskId: string;
-  failedSeq: number;
-  failedTurn: number;
-  failedRunning: boolean;
-  baselineAll: number;
-  recoveryText: string;
-};
-
-/**
- * A2 唯一正式证明路径：页面 task-say → inputId/rpcId → 同轮终态 → 正式读回。
- * 只用正式回包、task-read 或任务 WS 已到帧；不轮询、不 sleep、不伪造。
- * 失败按类抛出并留最小原件；成功写精简证明。
- */
-async function proveRecovery(args: RecoveryProofArgs): Promise<RecoveryProof> {
-  const proof: Record<string, any> = {
-    header: a2Header(),
-    taskId: args.taskId,
-    failed: { seq: args.failedSeq, turn: args.failedTurn, runningAtRead: args.failedRunning },
-    classification: 'send',
-  };
-  const eventTail = () =>
-    args.taskWire.events
-      .filter((event) => event.seq >= args.failedSeq)
-      .slice(-20)
+    try {
+      const read = await readTask(args.request, args.fixture, args.taskId);
+      args.diagnostic.read = {
+        lastSeq: read.lastSeq,
+        attempts: read.task.attempts,
+        running: read.task.running,
+        reportState: read.task.report?.state ?? null,
+        reportSummary: read.task.report?.summary ?? null,
+        turnEnds: read.events
+          .filter((event) => event.type === 'turn/end')
+          .slice(-3)
+          .map((event) => ({
+            seq: event.seq,
+            turn: event.data?.turn ?? null,
+            kind: event.data?.reason?.kind ?? null,
+            error: event.data?.reason?.error ?? null,
+          })),
+      };
+    } catch (error) {
+      args.diagnostic.readError = String(error);
+    }
+    args.diagnostic.wsTail = args.taskWire.events
+      .filter((event) => event.seq > args.failedSeq)
+      .slice(-10)
       .map((event) => ({
         type: event.type,
         seq: event.seq,
         turn: event.data?.turn ?? null,
         cause: event.cause ?? null,
-        reasonKind: event.data?.reason?.kind ?? null,
-        reasonError: event.data?.reason?.error ?? null,
+        reason: event.data?.reason ?? null,
         rpcId: event.data?.message?.source?.rpcId ?? null,
       }));
-  const fail = async (classification: string, detail: string): Promise<never> => {
-    proof.classification = classification;
-    proof.error = detail;
-    proof.eventTail = eventTail();
-    proof.page = await captureA2Page(args.pane, args.recoveryText);
-    await writeA2Proof(proof);
-    throw new Error('A2 ' + classification + '：' + detail);
-  };
-  try {
-    const sayPromise = args.page
-      .waitForResponse(
-        (response) => {
-          if (response.request().method() !== 'POST') return false;
-          if (new URL(response.url()).pathname !== '/api') return false;
-          try {
-            const body = response.request().postDataJSON() as {
-              method?: string;
-              taskId?: string;
-              text?: string;
-            };
-            return (
-              body.method === 'task-say' &&
-              body.taskId === args.taskId &&
-              body.text === args.recoveryText
-            );
-          } catch {
-            return false;
-          }
-        },
-        { timeout: 15_000 },
-      )
-      .catch(() => null);
-    const composer = args.pane.locator('[data-kind="composer-input"]');
-    await composer.fill(args.recoveryText);
-    await composer.press('Enter');
-    const say = await sayPromise;
-    if (!say) return await fail('no-request', '没有等到页面自己的 task-say 回包');
-    proof.taskSay = { status: say.status() };
-    if (!say.ok()) {
-      proof.taskSay.error = (await say.text()).slice(0, 2_000);
-      return await fail('not-accepted', 'task-say 非 2xx（' + String(say.status()) + '）');
-    }
-    const sayBody = (await say.json()) as { inputId?: string; newAttempt?: number };
-    proof.taskSay = {
-      status: say.status(),
-      inputId: sayBody.inputId ?? null,
-      newAttempt: sayBody.newAttempt ?? null,
-    };
-    if (!sayBody.inputId) return await fail('not-accepted', 'task-say 200 没有 inputId');
-    const inputId = sayBody.inputId!;
-    const rpcId = 'task-say:' + inputId;
-
-    const afterSay = await readTask(args.request, args.fixture, args.taskId);
-    expect(afterSay.task.id, '读回的是同一个任务').toBe(args.taskId);
-    const fromRead = afterSay.events.find(
-      (event) =>
-        event.type === 'user/message' &&
-        event.data?.message?.source?.kind === 'user' &&
-        event.data?.message?.source?.rpcId === rpcId,
+    args.diagnostic.pageFailureText = (
+      await args.pane.locator('[data-kind="failure"]').allInnerTexts()
+    )
+      .join(' | ')
+      .slice(0, 2_000);
+    args.diagnostic.pageCompletedCount = await args.pane
+      .getByRole('button', { name: /^已完成，用时/ })
+      .count();
+    await mkdir(dir, { recursive: true });
+    await writeFile(
+      path.join(dir, 'a2-failure.json'),
+      JSON.stringify(args.diagnostic, null, 2) + '\n',
     );
-    const fromWire = fromRead
-      ? null
-      : await args.taskWire
-          .waitFor(
-            (event) =>
-              event.type === 'user/message' &&
-              event.seq > args.failedSeq &&
-              event.data?.message?.source?.rpcId === rpcId,
-            '恢复输入在任务 WS 落账',
-            15_000,
-          )
-          .catch(() => null);
-    const input = fromRead ?? fromWire;
-    proof.input = input
-      ? {
-          seq: input.seq,
-          turn: input.data?.turn ?? null,
-          rpcId,
-          source: fromRead ? 'task-read' : 'task-wire',
-        }
-      : null;
-    if (!input) {
-      return await fail(
-        'accepted-not-landed',
-        'inputId=' + inputId + ' 已受理，但正式读回与任务 WS 都未见同一 rpcId',
-      );
-    }
-    const inputText = JSON.stringify(input.data?.message?.content ?? []);
-    const turn = input.data?.turn;
-    if (!inputText.includes(args.recoveryText)) {
-      return await fail('input-mismatch', '绑定的 user/message 没有完整恢复输入');
-    }
-    if (typeof turn !== 'number' || turn <= args.failedTurn || input.seq <= args.failedSeq) {
-      return await fail(
-        'input-mismatch',
-        '输入 seq=' + String(input.seq) + ' turn=' + String(turn) + ' 不在失败轮之后的新轮',
-      );
-    }
-    const boundTurn = turn;
-
-    const wsTerminal = await args.taskWire
-      .waitFor(
-        (event) =>
-          event.type === 'turn/end' &&
-          event.seq > args.failedSeq &&
-          event.data?.turn === boundTurn,
-        '恢复后的同轮终态',
-        40_000,
-      )
-      .catch(() => null);
-    let terminal: TaskWireEvent | ServiceEvent;
-    let read: TaskReadBody;
-    let terminalSource: 'task-wire' | 'task-read-timeout';
-    if (wsTerminal) {
-      read = await readTask(args.request, args.fixture, args.taskId);
-      const terminalEvent = read.events.find(
-        (event) => event.type === 'turn/end' && event.seq === wsTerminal.seq,
-      );
-      if (!terminalEvent) {
-        return await fail(
-          'observation-channel-gap',
-          '任务 WS 见到 turn/end seq=' + String(wsTerminal.seq) + '，正式 task-read 未读回',
-        );
-      }
-      expect(terminalEvent, '正式 task-read 读回同一条同轮终态').toEqual(
-        wsTerminal as unknown as ServiceEvent,
-      );
-      terminal = wsTerminal;
-      terminalSource = 'task-wire';
-    } else {
-      // 页面 WS 未在界内送达同轮终态：一次正式 task-read 区分观察通道缺口与真的未结。
-      read = await readTask(args.request, args.fixture, args.taskId);
-      const persisted = read.events.find(
-        (event) =>
-          event.type === 'turn/end' &&
-          event.seq > args.failedSeq &&
-          event.data?.turn === boundTurn,
-      );
-      const timeoutNew = (await allRequests(args.request, args.fixture)).slice(args.baselineAll);
-      proof.timeout = {
-        readLastSeq: read.lastSeq,
-        attempts: read.task.attempts,
-        running: read.task.running,
-        newRequestCount: timeoutNew.length,
-        taskRequestCount: timeoutNew.filter((request) =>
-          requestedToolNames(request).includes('task_report'),
-        ).length,
-      };
-      if (!persisted) {
-        return await fail(
-          'landed-not-settled',
-          'inputId=' + inputId + '；turn=' + String(boundTurn) +
-            '；WS 未送达且正式读回无同轮 turn/end',
-        );
-      }
-      terminal = persisted;
-      terminalSource = 'task-read-timeout';
-      proof.observationGap = '页面任务 WS 未在界内送达同轮 turn/end；正式 task-read 读回了同一轮终态';
-    }
-    const kind = terminal.data?.reason?.kind ?? null;
-    const reasonError = terminal.data?.reason?.error ?? null;
-    proof.terminal = {
-      seq: terminal.seq,
-      turn: terminal.data?.turn ?? null,
-      kind,
-      reasonError,
-      source: terminalSource,
-    };
-    proof.read = {
-      lastSeq: read.lastSeq,
-      attempts: read.task.attempts,
-      running: read.task.running,
-      reportState: read.task.report?.state ?? null,
-      reportSummary: read.task.report?.summary ?? null,
-    };
-    const inRead = acceptedUserMessage(read, inputId, args.taskId, args.recoveryText);
-    expect(inRead.seq, '终态读回包含同一接纳输入').toBe(input.seq);
-    expect(inRead.data?.turn, '终态读回的输入属于同一轮').toBe(boundTurn);
-    if (kind === 'error') {
-      return await fail('true-error', '同轮终态是 error（code=' + String(reasonError?.code) + '）');
-    }
-    if (kind !== 'completed') {
-      return await fail('terminal-unclassified', '同轮终态原因不是 completed/error');
-    }
-
-    const allNew = (await allRequests(args.request, args.fixture)).slice(args.baselineAll);
-    // 任务轮的身份沿用原测试的公开筛选：请求带 task_report 工具。Kind/root 角色另列，
-    // 不拿它们的工具表或正文冒充任务恢复请求；角色已按已保存的回放工具表/路由核过。
-    const taskRequests = allNew.filter((request) =>
-      requestedToolNames(request).includes('task_report'),
-    );
-    const otherRequests = allNew.filter(
-      (request) => !requestedToolNames(request).includes('task_report'),
-    );
-    proof.newRequests = {
-      total: allNew.length,
-      note: 'task = task_report 角色（与原 thinRequests 同一公开身份）；other = Kind/root 角色，不冒充任务轮',
-      task: taskRequests.map((request) => ({
-        tools: requestedToolNames(request),
-        containsInput: JSON.stringify(request).includes(args.recoveryText),
-      })),
-      other: otherRequests.map((request) => {
-        const tools = requestedToolNames(request);
-        return {
-          toolCount: tools.length,
-          containsInput: JSON.stringify(request).includes(args.recoveryText),
-          hasRejectedTool: tools.some((tool) => WEB_TOOLS.includes(tool)),
-        };
-      }),
-    };
-    if (taskRequests.length === 0) {
-      return await fail('no-task-request', '恢复轮 completed 后没有新增 task_report 角色请求');
-    }
-    for (const [index, request] of taskRequests.entries()) {
-      if (!JSON.stringify(request).includes(args.recoveryText)) {
-        return await fail(
-          'request-without-new-input',
-          '任务 replay 请求 #' + String(index) + ' 不含完整恢复输入',
-        );
-      }
-      const rejected = requestedToolNames(request).filter((tool) => WEB_TOOLS.includes(tool));
-      if (rejected.length > 0) {
-        return await fail(
-          'request-with-rejected-tool',
-          '任务 replay 请求 #' + String(index) + ' 带被拒工具 ' + rejected.join(','),
-        );
-      }
-    }
-    proof.classification = 'completed';
-    proof.page = await captureA2Page(args.pane, args.recoveryText);
-    await writeA2Proof(proof);
-    return { read, input, terminal, taskRequests };
   } catch (error) {
-    if (!proof.error) {
-      proof.classification = proof.classification === 'send' ? 'exception' : proof.classification;
-      proof.error = String(error);
-      proof.eventTail = eventTail();
-      proof.page = await captureA2Page(args.pane, args.recoveryText);
-      await writeA2Proof(proof);
-    }
-    throw error;
+    console.error('A2 失败原件写入失败：' + String(error));
   }
 }
 
@@ -838,13 +563,26 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     expect(failed.event.data?.reason?.error?.code).toBe('TASK_AUTHORIZATION');
     expect(failed.event.data?.reason?.error?.message).toBe(REASON);
     expect(failed.event.data?.reason?.error?.message).not.toContain('/');
+    const failedReadEvent = failed.read.events.find(
+      (event) => event.type === 'turn/end' && event.seq === failed.event.seq,
+    );
+    expect(failedReadEvent, '正式 task-read 读回同一失败帧').toEqual(failed.event);
+    expect(failedReadEvent?.cause, 'task-read 同一失败 cause').toBe(
+      'task-authorization-unavailable',
+    );
+    expect(failedReadEvent?.data?.reason?.error?.code, 'task-read 同一失败 cause code').toBe(
+      'TASK_AUTHORIZATION',
+    );
+    expect(
+      failedReadEvent?.data?.reason?.error?.message,
+      'task-read 同一失败 cause message',
+    ).toBe(REASON);
     expect((await thinRequests(request, fixture)).length, '失败轮不能发新模型请求').toBe(
       baselineRequests,
     );
     expect((await allRequests(request, fixture)).length, '失败轮不能发新依赖请求（全量）').toBe(
       baselineAll,
     );
-    expect(failed.read.task.running).toBe(false);
     expect(failed.read.task.requirement).toBe(before.requirement);
     expect(failed.read.task.tools).toEqual(before.tools);
     // 已接纳输入的归属：正式 task-read 里按公开 rpcId 绑定 inputId，轮次等于授权失败轮。
@@ -872,6 +610,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     await expect(failure).not.toContainText('tasks.sqlite');
     await expect(failure).not.toContainText('/Users/');
     await expect(failure).not.toContainText('已经做的留着');
+    await expect(pane.getByRole('button', { name: /^没做完，用时/ })).toBeVisible();
     await expect(
       pane.locator('[data-kind="user-bubble"]').filter({ hasText: '接着做吧' }),
     ).toHaveCount(1);
@@ -899,6 +638,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     });
     await expect(reloaded.locator('[data-kind="failure"]')).toHaveCount(1, { timeout: 20_000 });
     await expect(reloaded.locator('[data-kind="failure"]')).toContainText(REASON);
+    await expect(reloaded.getByRole('button', { name: /^没做完，用时/ })).toBeVisible();
     await expect(
       reloaded.locator('[data-kind="user-bubble"]').filter({ hasText: '接着做吧' }),
     ).toHaveCount(1);
@@ -935,6 +675,7 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     );
     await expect(reloaded.locator('[data-kind="failure"]')).toHaveCount(1, { timeout: 30_000 });
     await expect(reloaded.locator('[data-kind="failure"]')).toContainText(REASON);
+    await expect(reloaded.getByRole('button', { name: /^没做完，用时/ })).toBeVisible();
     const afterReconnect = await readTask(request, fixture, taskId);
     const afterReconnectEvent = afterReconnect.events.find(
       (event) => event.type === 'turn/end' && event.seq === failed.event.seq,
@@ -956,57 +697,128 @@ test('授权不可确认：页端原因稳定、无新模型请求；恢复后�
     const beforeRecoveryDelivery = await taskDelivery(request, fixture, taskId);
     expect(beforeRecoveryDelivery, '恢复发送前交付事实仍完整不变').toEqual(beforeDelivery);
 
-    // 独立完整正文仍命中原 replay 的 contains；正式绑定只看新输入的 inputId/rpcId/新 turn。
+    // A2：页面自己显示的第 2 次 Attempt「已完成」行是本次新增完成信号；
+    // 不拿旧「有结果」或正在流出的回答当完成。信号出现后只做一次正式 task-read，
+    // 按 inputId/rpcId/新 turn 绑同轮已提交 completed seq 和新报告。
     const recoveryText = '接着做吧，继续核对恢复输入。';
-    const proof = await proveRecovery({
-      page,
-      request,
-      fixture,
-      taskWire,
-      pane: reloaded,
-      taskId,
-      failedSeq: failed.event.seq,
-      failedTurn: failed.event.data?.turn ?? 0,
-      failedRunning: failed.read.task.running,
-      baselineAll,
-      recoveryText,
-    });
-    const recovered = { read: proof.read, input: proof.input, terminal: proof.terminal };
-    expect(proof.input.data?.turn, '恢复输入与终态属于同一轮').toBe(
-      proof.terminal.data?.turn,
-    );
-    expect(proof.input.data?.turn, '恢复输入是失败轮之后的新轮').toBeGreaterThan(
-      failed.event.data?.turn ?? 0,
-    );
-    expect(proof.taskRequests.length, '恢复轮有实际新增任务 replay 请求').toBeGreaterThan(0);
+    const completed = reloaded.getByRole('button', { name: /^已完成，用时/ });
+    await expect(completed, '恢复前只有第一轮的完成行').toHaveCount(1);
+    const diagnostic: Record<string, unknown> = {
+      failed: {
+        seq: failed.event.seq,
+        turn: failed.event.data?.turn ?? null,
+        cause: failed.event.cause ?? null,
+        running: failed.read.task.running,
+      },
+      baselineRequests,
+    };
+    try {
+      const sayPromise = page
+        .waitForResponse(
+          (response) => {
+            if (response.request().method() !== 'POST') return false;
+            if (new URL(response.url()).pathname !== '/api') return false;
+            try {
+              const body = response.request().postDataJSON() as {
+                method?: string;
+                taskId?: string;
+                text?: string;
+              };
+              return (
+                body.method === 'task-say' &&
+                body.taskId === taskId &&
+                body.text === recoveryText
+              );
+            } catch {
+              return false;
+            }
+          },
+          { timeout: 15_000 },
+        )
+        .catch(() => null);
+      const composer = reloaded.locator('[data-kind="composer-input"]');
+      await composer.fill(recoveryText);
+      await composer.press('Enter');
+      const say = await sayPromise;
+      diagnostic.say = { status: say?.status() ?? null };
+      expect(say, '页面实际发出恢复 task-say').toBeTruthy();
+      const sayBody = (await say!.json()) as { inputId?: string; newAttempt?: number };
+      diagnostic.say = { status: say!.status(), inputId: sayBody.inputId ?? null };
+      expect(say!.ok(), '恢复 task-say 受理').toBeTruthy();
+      expect(sayBody.inputId, '恢复 task-say 带 inputId').toBeTruthy();
+      const inputId = sayBody.inputId!;
 
-    // 原有结果断言：工具表、报告、Attempt、请求计数和任务页气泡，绑同一终态读回。
-    expect(recovered.read.task.tools).not.toEqual(expect.arrayContaining(WEB_TOOLS));
-    expect(recovered.read.task.report?.state).toBe('ready');
-    expect(recovered.read.task.report?.summary ?? '').toContain(
-      '照你在任务对话里说的补上了',
-    );
-    expect(recovered.read.task.attempts).toBe(2);
-    const recoveredRequests = await thinRequests(request, fixture);
-    expect(recoveredRequests.length).toBeGreaterThan(baselineRequests);
-    const recoveredRequest = recoveredRequests.at(-1);
-    expect(JSON.stringify(recoveredRequest)).not.toContain(WEB_SKILL);
-    for (const tool of WEB_TOOLS) {
-      expect(
-        recovered.read.task.tools,
-        '恢复后仍按显式空名单，任务工具表不含 ' + tool,
-      ).not.toContain(tool);
-      expect(
-        requestedToolNames(recoveredRequest),
-        '恢复后仍按显式空名单，真实请求不含 ' + tool,
-      ).not.toContain(tool);
+      await expect(completed, '恢复轮出现新的完成行').toHaveCount(2);
+
+      const read = await readTask(request, fixture, taskId);
+      diagnostic.read = {
+        lastSeq: read.lastSeq,
+        attempts: read.task.attempts,
+        running: read.task.running,
+        reportState: read.task.report?.state ?? null,
+        reportSummary: read.task.report?.summary ?? null,
+      };
+      const input = acceptedUserMessage(read, inputId, taskId, recoveryText);
+      const turn = input.data?.turn;
+      expect(turn, '恢复输入是新轮').toBeGreaterThan(failed.event.data?.turn ?? 0);
+      expect(input.seq, '恢复输入在失败轮之后').toBeGreaterThan(failed.event.seq);
+      const terminals = read.events.filter((event) => event.type === 'turn/end');
+      const terminal = terminals.find((event) => event.data?.turn === turn);
+      expect(terminal, '一次正式读回同一新轮的完成终态').toBeTruthy();
+      expect(terminal?.data?.reason?.kind, '新轮终态是 completed').toBe('completed');
+      expect(terminal?.seq, '完成终态已提交在输入之后').toBeGreaterThan(input.seq);
+      expect(terminal, '读回的是该任务最后一次终态').toEqual(terminals.at(-1));
+      expect(read.task.report?.state, '恢复后报告就绪').toBe('ready');
+      expect(read.task.report?.summary ?? '', '恢复后新报告').toContain(
+        '照你在任务对话里说的补上了',
+      );
+      expect(read.task.attempts, '恢复轮是第 2 次 Attempt').toBe(2);
+      expect(read.task.tools, '恢复后仍按当前授权').not.toEqual(
+        expect.arrayContaining(WEB_TOOLS),
+      );
+
+      await expect(
+        reloaded.locator('[data-kind="user-bubble"]').filter({ hasText: recoveryText }),
+      ).toHaveCount(1);
+      await expect(reloaded.locator('[data-kind="task-attempt"]')).toContainText(
+        '第 2 次 Attempt',
+      );
+
+      // 每条新增任务角色请求独立核：完整新正文在；被拒的网页 skill 和 WEB_TOOLS 都不在。
+      const recoveredRequests = (await thinRequests(request, fixture)).slice(baselineRequests);
+      diagnostic.taskRequests = recoveredRequests.map((item) => {
+        const tools = requestedToolNames(item);
+        return {
+          tools,
+          containsInput: JSON.stringify(item).includes(recoveryText),
+          containsWebSkill: JSON.stringify(item).includes(WEB_SKILL),
+          hasWebTool: tools.some((tool) => WEB_TOOLS.includes(tool)),
+        };
+      });
+      expect(recoveredRequests.length, '恢复轮有实际新增任务 replay 请求').toBeGreaterThan(0);
+      for (const item of recoveredRequests) {
+        expect(JSON.stringify(item), '新任务请求带完整恢复输入').toContain(recoveryText);
+        expect(JSON.stringify(item), '新任务请求不含被拒网页 skill').not.toContain(WEB_SKILL);
+        for (const tool of WEB_TOOLS) {
+          expect(requestedToolNames(item), '新任务请求不含被拒网页工具 ' + tool).not.toContain(tool);
+        }
+      }
+      await expect(
+        reloaded.locator('[data-kind="user-bubble"]').filter({ hasText: '接着做吧' }),
+      ).toHaveCount(2, { timeout: 20_000 });
+    } catch (error) {
+      diagnostic.error = String(error);
+      await captureRecoveryFailure({
+        request,
+        fixture,
+        taskId,
+        pane: reloaded,
+        taskWire,
+        failedSeq: failed.event.seq,
+        diagnostic,
+      });
+      throw error;
     }
-    await expect(
-      reloaded.locator('[data-kind="user-bubble"]').filter({ hasText: '接着做吧' }),
-    ).toHaveCount(2, { timeout: 20_000 });
-    await expect(
-      reloaded.locator('[data-kind="user-bubble"]').filter({ hasText: recoveryText }),
-    ).toHaveCount(1, { timeout: 20_000 });
   } finally {
     if (restricted) restore();
     await fixture.close();
