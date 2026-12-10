@@ -1308,7 +1308,6 @@ impl Inner {
         mode: crate::TurnStopMode,
     ) -> crate::TurnStopAdmission {
         let mut state = self.state.lock().expect("agent 状态锁被毒化");
-        state.wake_requested = false;
         let last_turn = state.last_turn;
         let mut cancelling = false;
         let mut running_at_admission = false;
@@ -1345,6 +1344,11 @@ impl Inner {
                 (seen > 0 && seen <= last_turn).then_some(seen)
             }
         };
+        if cancelling {
+            // 只有真的取消当前轮才清自动唤醒：迟到的旧轮/无目标请求不能偷走后继输入
+            // 已经激活的 latch（否则排队输入会留在队列里等不到下一次唤醒）。
+            state.wake_requested = false;
+        }
         drop(state);
         if cancelling {
             self.cancel_notify.notify_waiters();

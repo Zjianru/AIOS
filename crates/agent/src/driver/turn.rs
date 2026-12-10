@@ -108,17 +108,61 @@ pub(super) fn restart_kick(inner: &Arc<Inner>, turn: u64) {
 }
 
 pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
-    let (current_turn, abort, cause) = {
-        let state = inner.state.lock().expect("agent 状态锁被毒化");
+    // 新轮的轮号和 abort/cause 归属在 TurnStart 提交前就装进同一份 phase：
+    // 提交窗口里迟到的旧轮目标按 seen < turn 只结算旧轮，不会碰新轮的 Arc；
+    // 页面带来的新轮目标（seen == turn）能正常绑定。归属若留到 append 返回之后，
+    // 窗口里旧目标会命中当前轮的 seen == *turn 并对同一个 Arc 置位，误停后继轮。
+    let (previous_turn, previous_abort, previous_cause, turn, abort, cause) = {
+        let mut state = inner.state.lock().expect("agent 状态锁被毒化");
         match &state.phase {
-            Phase::Running { abort, cause, turn } => (*turn, Arc::clone(abort), Arc::clone(cause)),
+            Phase::Running { abort, cause, turn } => {
+                let previous_turn = *turn;
+                let previous_abort = Arc::clone(abort);
+                let previous_cause = Arc::clone(cause);
+                let turn = previous_turn + 1;
+                let abort = Arc::new(AtomicBool::new(false));
+                let cause = Arc::new(Mutex::new(None));
+                state.phase = Phase::Running {
+                    abort: Arc::clone(&abort),
+                    cause: Arc::clone(&cause),
+                    turn,
+                };
+                (
+                    previous_turn,
+                    previous_abort,
+                    previous_cause,
+                    turn,
+                    abort,
+                    cause,
+                )
+            }
             Phase::Idle => return Ok(false),
         }
     };
     // step 是这一轮内的局部计数：每轮从 1 开始，不跨 turn 携带（T004 审 K1）。
     let mut step = 0u64;
-    let turn = current_turn + 1;
-    inner.append(&[EventKind::TurnStart { turn }]).await?;
+    // 先只提交日志。提交失败时本次新轮归属还没有任何对外事实，可以回滚。
+    let before = match inner.append_committed(&[EventKind::TurnStart { turn }]) {
+        Ok(before) => before,
+        Err(error) => {
+            // 只在 phase 仍是本次装上的新轮时回滚；旧归属原样放回，驱动按原轮收尾。
+            let mut state = inner.state.lock().expect("agent 状态锁被毒化");
+            if matches!(&state.phase, Phase::Running { turn: current, .. } if *current == turn) {
+                state.phase = Phase::Running {
+                    abort: previous_abort,
+                    cause: previous_cause,
+                    turn: previous_turn,
+                };
+            }
+            return Err(error);
+        }
+    };
+    // 日志已提交：TurnStart 从广播开始就是公开事实。广播/钩子失败也不能盲回滚轮号；
+    // 这种分支会留下已提交、没有 steps 和 TurnEnd 的一轮，停轮结算最多只能到未确认，
+    // 已置位的取消请求不能当成已停下。
+    inner
+        .after_append(before, &[EventKind::TurnStart { turn }])
+        .await?;
     let resolution = inner.resolve_turn_resolution();
     {
         // 同一把 state 锁里冻结模型、推进轮号；锁序和退出时一致（state → model）。

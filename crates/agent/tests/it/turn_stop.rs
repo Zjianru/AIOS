@@ -1,5 +1,7 @@
 //! 按轮停止：接纳点绑定、已提交的结束记录、原 job owner 的命令结果。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use agent::{
@@ -14,9 +16,139 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
 
 use crate::common::{
-    FINAL_TEXT_SSE, PARTIAL_TEXT_SSE, ScriptedSseServer, SequenceResponder, SseScript, setup_agent,
-    sse, tool_calls_with_inputs_sse,
+    FINAL_TEXT_SSE, PARTIAL_TEXT_SSE, ScriptedSseServer, SequenceResponder, SseScript,
+    isolated_config, model_config, setup_agent, sse, test_credential, tool_calls_with_inputs_sse,
 };
+
+/// 停在指定新轮 TurnStart 提交点的追加钩子。
+///
+/// session 的 append hook 在日志 fsync 之后、append 返回之前、持有 store 锁时同步调用；
+/// 这里只做两件同步事：通知测试已到达提交点，然后在 Condvar 上等放行。钩子内不调用
+/// 任何需要该 store 的路径（清队列、结算读日志），否则持锁自锁。测试必须在调
+/// `settle_turn_stop`（它会读日志）之前放行；失败时由 `ReleaseGate` 的 Drop 保证界内放行。
+struct AppendGate {
+    turn: u64,
+    armed: AtomicBool,
+    entered: tokio::sync::Notify,
+    released: Mutex<bool>,
+    release_cv: Condvar,
+}
+
+impl AppendGate {
+    fn new(turn: u64) -> Arc<Self> {
+        Arc::new(Self {
+            turn,
+            armed: AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            released: Mutex::new(false),
+            release_cv: Condvar::new(),
+        })
+    }
+
+    fn hook(self: &Arc<Self>) -> session::AppendHook {
+        let gate = Arc::clone(self);
+        Arc::new(move |events: &[session::Event]| {
+            let hit = events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    session::EventKind::TurnStart { turn } if *turn == gate.turn
+                )
+            });
+            if !hit || !gate.armed.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            gate.entered.notify_one();
+            let mut released = gate.released.lock().expect("append gate 释放锁被毒化");
+            while !*released {
+                released = gate
+                    .release_cv
+                    .wait(released)
+                    .expect("append gate 释放锁被毒化");
+            }
+        })
+    }
+
+    async fn wait_entered(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.entered.notified())
+            .await
+            .expect("TurnStart 没有停在提交点");
+    }
+
+    fn release(&self) {
+        *self.released.lock().expect("append gate 释放锁被毒化") = true;
+        self.release_cv.notify_all();
+    }
+}
+
+/// 测试失败/早退时也放行提交点，避免把钩子连同 store 锁永久卡住。
+struct ReleaseGate(Arc<AppendGate>);
+
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+async fn setup_agent_with_append_hook(
+    base_url: &str,
+    hook: session::AppendHook,
+) -> (
+    agent::Agent,
+    tempfile::TempDir,
+    tempfile::TempDir,
+    session::SessionId,
+) {
+    let data_dir = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut store = session::SessionStore::create(data_dir.path(), cwd.path()).unwrap();
+    let id = store.id().clone();
+    store.set_append_hook(Some(hook));
+    let agent = agent::Agent::create(
+        isolated_config(data_dir.path()),
+        agent::Deps {
+            model: model::DeepSeek::with_catalog_resolution(
+                model_config(base_url),
+                test_credential(),
+            )
+            .unwrap(),
+            tools: ToolSet::builtin(),
+            store,
+        },
+    )
+    .await
+    .unwrap();
+    (agent, data_dir, cwd, id)
+}
+
+fn has_turn_start(events: &[session::Event], turn: u64) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            session::EventKind::TurnStart { turn: started } if *started == turn
+        )
+    })
+}
+
+fn message_text(message: &model::Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(model::ContentBlock::as_text)
+        .collect()
+}
+
+/// 日志里的用户消息身份：轮号 + 正文。
+fn user_messages(events: &[session::Event]) -> Vec<(u64, String)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            session::EventKind::UserMessage { turn, message, .. } => {
+                Some((*turn, message_text(message)))
+            }
+            _ => None,
+        })
+        .collect()
+}
 
 fn pgid_alive(pid: i32) -> bool {
     std::process::Command::new("kill")
@@ -206,6 +338,181 @@ async fn a_late_stop_for_an_ended_turn_leaves_the_successor_running() {
         turn_end(store.events(), 2),
         Some(session::TurnEndReason::Completed),
         "后继轮照常完成"
+    );
+}
+
+/// TurnStart 提交点：迟到的旧轮目标只结算旧轮，不能对后继轮的 abort 置位。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_stop_at_the_turn_start_window_does_not_cancel_the_successor() {
+    let server = ScriptedSseServer::start(vec![
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+    ]);
+    let gate = AppendGate::new(2);
+    let (agent, data_dir, _cwd, id) =
+        setup_agent_with_append_hook(&server.base_url(), gate.hook()).await;
+    let guard = ReleaseGate(Arc::clone(&gate));
+
+    agent
+        .send(UserMessage::text("第一轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    agent
+        .send(UserMessage::text("第二轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    gate.wait_entered().await;
+
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::Turn(1),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    assert_eq!(admission.turn(), Some(1));
+    assert!(
+        !admission.accepted(),
+        "原轮已经结束，迟到停止不能取消后继轮"
+    );
+
+    gate.release();
+    drop(guard);
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(result.turn, Some(1));
+    assert_eq!(
+        result.conclusion,
+        TurnStopConclusion::TurnEnded,
+        "{result:?}"
+    );
+    assert!(result.jobs.is_empty(), "{result:?}");
+    assert!(result.message.contains("已经结束"), "{}", result.message);
+
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 1),
+        Some(session::TurnEndReason::Completed)
+    );
+    assert!(
+        has_turn_start(store.events(), 2),
+        "后继轮的 TurnStart 已提交"
+    );
+    assert_eq!(
+        turn_end(store.events(), 2),
+        Some(session::TurnEndReason::Completed),
+        "迟到旧目标不能把后继轮带走"
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![(1u64, "第一轮".to_owned()), (2u64, "第二轮".to_owned()),],
+        "后继输入留在它自己的轮"
+    );
+    assert_eq!(server.request_bodies().len(), 2, "两轮各发一次模型请求");
+}
+
+/// 新轮目标在 TurnStart 提交点必须能绑定新轮；abort 在领取输入前生效，
+/// 排队输入不被吃掉，之后仍能开出下一轮。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_for_the_new_turn_at_the_turn_start_window_binds_it() {
+    let server = ScriptedSseServer::start(vec![
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+        SseScript {
+            frames: FINAL_TEXT_SSE.to_owned(),
+            hold: false,
+        },
+    ]);
+    let gate = AppendGate::new(2);
+    let (agent, data_dir, _cwd, id) =
+        setup_agent_with_append_hook(&server.base_url(), gate.hook()).await;
+    let guard = ReleaseGate(Arc::clone(&gate));
+
+    agent
+        .send(UserMessage::text("第一轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    agent.idle().await;
+    agent
+        .send(UserMessage::text("第二轮"), Delivery::FollowUp)
+        .await
+        .unwrap();
+    gate.wait_entered().await;
+
+    let admission = agent
+        .request_turn_stop(
+            TurnStopTarget::Turn(2),
+            TurnStopQueue::Keep,
+            TurnStopMode::CancelTurn,
+        )
+        .await
+        .expect("接纳停止");
+    assert_eq!(admission.turn(), Some(2), "TurnStart 已提交的新轮要能绑定");
+    assert!(admission.accepted(), "新轮目标要请求取消");
+
+    gate.release();
+    drop(guard);
+    let result = agent.settle_turn_stop(admission, "用户停下这一轮").await;
+    assert_eq!(result.turn, Some(2));
+    assert_eq!(result.conclusion, TurnStopConclusion::Stopped, "{result:?}");
+    assert!(result.jobs.is_empty(), "{result:?}");
+    assert!(
+        result.message.contains("已停下这一轮"),
+        "{}",
+        result.message
+    );
+
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 1),
+        Some(session::TurnEndReason::Completed)
+    );
+    assert!(has_turn_start(store.events(), 2));
+    assert_eq!(
+        turn_end(store.events(), 2),
+        Some(session::TurnEndReason::Aborted {
+            reason: session::AbortCause::User
+        }),
+        "新轮目标停在原轮"
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![(1u64, "第一轮".to_owned())],
+        "第 2 轮在领输入前收轮，第二轮输入仍排队"
+    );
+    assert_eq!(
+        server.request_bodies().len(),
+        1,
+        "第 2 轮没有领取输入，不发模型请求"
+    );
+
+    assert!(agent.claim_pending(), "排队的第二轮输入还在");
+    agent.idle().await;
+    let store = SessionStore::open_read_only(data_dir.path(), &id).expect("读回会话");
+    assert_eq!(
+        turn_end(store.events(), 3),
+        Some(session::TurnEndReason::Completed)
+    );
+    assert_eq!(
+        user_messages(store.events()),
+        vec![(1u64, "第一轮".to_owned()), (3u64, "第二轮".to_owned()),],
+        "排队输入由第 3 轮领取"
+    );
+    assert_eq!(
+        server.request_bodies().len(),
+        2,
+        "第 1、3 轮各发一次模型请求"
     );
 }
 
