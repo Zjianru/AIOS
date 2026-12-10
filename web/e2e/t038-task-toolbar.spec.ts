@@ -271,7 +271,11 @@ test('取消确认框预览后任务已被取消：0 项不报登记、保留原
     expect(read.task.cancellation?.message).toContain('已确认取消');
 
     const after = await cancelledOf(fixture.dataDir, taskId);
-    expect(after, '确认 0 项不新增写入，原取消对象整体不变').toEqual(before);
+    // 0 项确认本身不写；原执行 owner 的既有异步收束只推进 settlement，
+    // 登记时间/范围/来源（本次验收口径）都不应变。
+    expect(after?.at, '确认 0 项不改原取消时间').toBe(before?.at);
+    expect(after?.scope, '确认 0 项不改原取消范围').toEqual(before?.scope);
+    expect(after?.source, '确认 0 项不改原取消来源').toBe(before?.source);
   } finally {
     await fixture.close();
   }
