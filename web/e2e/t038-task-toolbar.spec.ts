@@ -38,7 +38,7 @@ type SavedCancellation = {
   settlement?: unknown;
 } | null;
 
-/** 整份已保存取消对象：确认 0 项后 at/scope/settlement 一个字段都不该动。 */
+/** 整份已保存取消对象：登记事实是 at/scope/source；settlement 由既有异步 owner 合法推进。 */
 async function cancelledOf(dataDir: string, taskId: string): Promise<SavedCancellation> {
   const { DatabaseSync } = await import('node:sqlite');
   const db = new DatabaseSync(path.join(dataDir, 'tasks.sqlite'), { readOnly: true });
@@ -214,9 +214,19 @@ test('取消确认框预览后任务已被取消：0 项不报登记、保留原
     await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
 
     await page.locator('[data-kind="task-menu"]').click();
+    const describedResponse = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'POST' &&
+        response.url().endsWith('/api') &&
+        (response.request().postData() ?? '').includes('"action-describe"'),
+    );
     await page.locator('[data-kind="task-cancel"]').click();
     const dialog = page.locator('[data-kind="cancel-task-dialog"]');
     await expect(dialog).toBeVisible({ timeout: 30_000 });
+    const described = (await (await describedResponse).json()) as {
+      details?: { task_ids?: string[]; scope?: string[] };
+    };
+    const effectiveDetails = described.details ?? { task_ids: [taskId] };
 
     // 预览后由另一入口取消同一任务，确认时真实返回 0 项。
     const external = await apiPost(request, fixture, {
@@ -227,18 +237,27 @@ test('取消确认框预览后任务已被取消：0 项不报登记、保留原
     expect(external.ok()).toBeTruthy();
     const before = await cancelledOf(fixture.dataDir, taskId);
     expect(before).not.toBeNull();
-    expect(before?.at).not.toBeNull();
+    expect(typeof before?.at, '登记 at 是真实数值').toBe('number');
+    expect(before?.at).toBeGreaterThan(0);
 
-    // 绑住点击确认这一次真正发出的 action-act，而不是另造响应或只对字面断言。
+    // 绑住点击确认这一次真正发出的 action-act，并核它带的真实目标。
     const [confirmed] = await Promise.all([
       page.waitForResponse(
         (response) =>
           response.request().method() === 'POST' &&
-          response.url().endsWith('/api') &&
-          (response.request().postData() ?? '').includes('"action-act"'),
+          response.url().endsWith('/api'),
       ),
       dialog.locator('[data-kind="cancel-task-confirm"]').click(),
     ]);
+    const confirmRequest = JSON.parse(confirmed.request().postData() ?? '{}') as {
+      method?: string;
+      action?: string;
+      details?: { task_ids?: string[]; scope?: string[] };
+    };
+    expect(confirmRequest.method, '确认请求是 action-act').toBe('action-act');
+    expect(confirmRequest.action, '确认请求动作是 cancel_tasks').toBe('cancel_tasks');
+    expect(confirmRequest.details?.task_ids, '确认请求含真实目标 taskId').toContain(taskId);
+    expect(confirmRequest.details, '确认请求沿用 describe 的完整目标范围').toEqual(effectiveDetails);
     const outcome = (await confirmed.json()) as {
       summary: string;
       data?: { cancelled?: unknown[]; refused?: { reason?: string }[] };
@@ -247,17 +266,18 @@ test('取消确认框预览后任务已被取消：0 项不报登记、保留原
     expect(outcome.summary, '服务 summary 保留已有取消事实').toContain('已确认取消');
     expect(outcome.summary).toContain('没取消');
 
-    const toast = page
+    const cancelToasts = page
       .locator('[data-sonner-toast]')
-      .filter({ hasText: outcome.summary })
-      .first();
-    await expect(toast).toBeVisible({ timeout: 30_000 });
-    const text = (await toast.innerText()).trim();
+      .filter({ hasText: /没取消|取消已登记/ });
+    await expect(cancelToasts, '本次动作只产生一条取消结果').toHaveCount(1, {
+      timeout: 30_000,
+    });
+    const text = (await cancelToasts.innerText()).trim();
     expect(text, 'toast 必须与本次 action-act summary 同源').toBe(outcome.summary);
     expect(countOf(text, '没取消'), '本次没取消只显示一次').toBe(1);
-    await expect(toast).not.toContainText('取消已登记');
+    await expect(cancelToasts).not.toContainText('取消已登记');
 
-    // 既有取消状态从正式 task-read 读口确认；原 at/scope/settlement 整体不变。
+    // 既有取消状态从正式 task-read 读口确认；登记 at/scope/source 不变，settlement 可合法推进。
     const readResponse = await apiPost(request, fixture, { method: 'task-read', taskId });
     expect(readResponse.ok()).toBeTruthy();
     const read = (await readResponse.json()) as {
