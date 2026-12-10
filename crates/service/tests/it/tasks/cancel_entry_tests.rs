@@ -45,6 +45,37 @@ fn close(store: &Store, task: &Task) {
     store.accept(&task.id, &report, 1_700_000_000_003).unwrap();
 }
 
+/// 把新写下的取消记录收窄回 W49.3 之前的形状：只有 at/source/from。
+fn write_old_cancel_shape(data_dir: &std::path::Path, task_id: &tasks::TaskId) {
+    let conn =
+        rusqlite::Connection::open(data_dir.join(service::TASKS_DB_FILE)).expect("打开隔离任务库");
+    conn.busy_timeout(Duration::from_secs(5))
+        .expect("设置 busy timeout");
+    let value: String = conn
+        .query_row(
+            "SELECT value FROM task WHERE id = ?1",
+            rusqlite::params![task_id.as_str()],
+            |row| row.get(0),
+        )
+        .expect("读任务行");
+    let mut task: Value = serde_json::from_str(&value).expect("任务行是 JSON");
+    let cancelled = task["cancelled"].as_object_mut().expect("有取消对象");
+    cancelled.remove("scope");
+    cancelled.remove("settlement");
+    assert!(
+        !task["cancelled"]
+            .as_object()
+            .unwrap()
+            .contains_key("settlement"),
+        "夹具确实是旧形状"
+    );
+    conn.execute(
+        "UPDATE task SET value = ?1 WHERE id = ?2",
+        rusqlite::params![serde_json::to_string(&task).unwrap(), task_id.as_str()],
+    )
+    .expect("写回旧形状");
+}
+
 fn subtask(cwd: &std::path::Path, title: &str, after: Vec<usize>, gate: bool) -> tasks::NewSubtask {
     tasks::NewSubtask {
         task: NewTask {
@@ -1145,4 +1176,251 @@ async fn old_cancel_records_and_describe_without_preview_stay_readable() {
         .find(|fact| fact.name == "连带下游")
         .expect("旧口径仍列连带下游");
     assert!(downstream.value.contains("乙"), "{}", downstream.value);
+}
+
+/// F1：旧 Flow 根记录没有 settlement，读回只保留登记文案与原阶段/时间，
+/// 不把缺证的旧历史补成「已取消」或「已完成」。
+#[tokio::test]
+async fn old_flow_cancel_without_settlement_keeps_registered_text() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = tasks_store(fixture.data());
+    let cwd = fixture.cwd.path().to_path_buf();
+    let (flow_id, version) = save_cancel_read_flow(&fixture.host).await;
+    let graph = store
+        .create_graph(
+            tasks::NewGraph {
+                root: flow_root("旧流程根", &cwd, &flow_id, version),
+                subtasks: vec![
+                    flow_subtask(&cwd, "收集", "collect", vec![], &flow_id, version),
+                    flow_subtask(&cwd, "复核", "review", vec![0], &flow_id, version),
+                ],
+            },
+            1_700_000_200_000,
+        )
+        .unwrap();
+    store.confirm_graph(&graph.id, 1_700_000_200_001).unwrap();
+    store
+        .cancel(
+            &graph.id,
+            tasks::CancellationSource::User,
+            None,
+            1_700_000_200_010,
+        )
+        .unwrap();
+    write_old_cancel_shape(fixture.data(), &graph.id);
+
+    let read = fixture
+        .host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            task_id: graph.id.as_str().to_owned(),
+            before_seq: None,
+            view: None,
+        }))
+        .await
+        .expect("task-read");
+    let Response::TaskRead(read) = read else {
+        panic!("不是 task-read 响应");
+    };
+    assert_eq!(read.task.cancelled_at, Some(1_700_000_200_010));
+    assert!(
+        read.task.cancellation.is_none(),
+        "旧记录没有结算事实，不补签终态"
+    );
+
+    let flow_read = fixture
+        .host
+        .dispatch(Call::FlowRead(service::FlowReadRequest {
+            flow_id: Some(flow_id.clone()),
+        }))
+        .await
+        .expect("flow-read");
+    let Response::FlowRead(flow_read) = flow_read else {
+        panic!("不是 flow-read 响应");
+    };
+    let flow = flow_read.flow.expect("流程还在");
+    let instance = flow
+        .instances
+        .iter()
+        .find(|instance| instance.id == graph.id.as_str())
+        .unwrap_or_else(|| panic!("流程实例缺根：{}", graph.id));
+    assert_eq!(instance.state_text, "取消已登记");
+    assert_ne!(instance.state_text, "已取消");
+    assert_ne!(instance.state_text, "已完成");
+    assert_eq!(instance.state, "done", "旧阶段与统计保留，只改文案");
+}
+
+/// F2：旧输入（无 scope）真实返回 settling 时，不能把收束中说成已取消；
+/// 实际已收束的旧输入仍走原「已取消」文案。
+#[tokio::test]
+async fn old_cancel_request_with_settling_keeps_registered_summary() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = tasks_store(fixture.data());
+    let runtime = fixture.host.task_runtime().expect("runtime");
+    runtime.set_pump_paused(true);
+
+    let running = store
+        .create_task(draft("旧请求收束中"), 1_700_000_210_000)
+        .unwrap();
+    store
+        .begin_attempt(&running.id, 1_700_000_210_001)
+        .expect("原 Attempt");
+    let response = fixture
+        .host
+        .dispatch(service::Call::ActionAct(service::ActionActRequest {
+            action: "cancel_tasks".to_owned(),
+            details: serde_json::json!({ "task_ids": [running.id.as_str()] }),
+        }))
+        .await
+        .expect("action-act");
+    let service::Response::ActionAct(outcome) = response else {
+        panic!("不是 action-act 响应");
+    };
+    assert_eq!(
+        outcome.data["cancelled"],
+        serde_json::json!([running.id.as_str()])
+    );
+    assert_eq!(
+        outcome.data["settling"],
+        serde_json::json!([running.id.as_str()])
+    );
+    assert_eq!(outcome.data["settlement"][running.id.as_str()], "settling");
+    assert!(
+        outcome.summary.contains("取消已登记"),
+        "收束中要说登记：{}",
+        outcome.summary
+    );
+    assert!(
+        !outcome.summary.contains("已取消"),
+        "收束中不能报已取消：{}",
+        outcome.summary
+    );
+    let stored = store.task(&running.id).unwrap().unwrap();
+    assert!(
+        stored.cancelled.as_ref().unwrap().scope.is_none(),
+        "旧输入不扩写 scope"
+    );
+
+    let settled = store
+        .create_task(draft("旧请求已收束"), 1_700_000_210_100)
+        .unwrap();
+    let response = fixture
+        .host
+        .dispatch(service::Call::ActionAct(service::ActionActRequest {
+            action: "cancel_tasks".to_owned(),
+            details: serde_json::json!({ "task_ids": [settled.id.as_str()] }),
+        }))
+        .await
+        .expect("action-act");
+    let service::Response::ActionAct(settled_outcome) = response else {
+        panic!("不是 action-act 响应");
+    };
+    assert_eq!(settled_outcome.summary, "已取消 1 项。");
+    assert_eq!(
+        settled_outcome.data["settlement"][settled.id.as_str()],
+        "cancelled"
+    );
+
+    runtime.set_pump_paused(false);
+    runtime.wake_for_test();
+    wait_until("旧请求取消效果跑完", || {
+        !store
+            .effect_pending(EffectKind::Cancel, running.id.as_str())
+            .unwrap()
+            && !store
+                .effect_pending(EffectKind::Cancel, settled.id.as_str())
+                .unwrap()
+    })
+    .await;
+}
+
+/// F3：预览后对象已关闭/已取消，确认时 0 项不得报本次登记成功；
+/// 拒绝原因照原结构化回执，且不产生新的取消时间。
+#[tokio::test]
+async fn preview_then_closed_or_cancelled_returns_zero_without_success_title() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = tasks_store(fixture.data());
+    let closed = store
+        .create_task(draft("预览后关闭"), 1_700_000_220_000)
+        .unwrap();
+    let already = store
+        .create_task(draft("预览后已取消"), 1_700_000_220_001)
+        .unwrap();
+    let described = fixture
+        .host
+        .dispatch(service::Call::ActionDescribe(
+            service::ActionDescribeRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({
+                    "task_ids": [closed.id.as_str(), already.id.as_str()],
+                    "preview": true
+                }),
+            },
+        ))
+        .await
+        .expect("action-describe");
+    let service::Response::ActionDescribe(described) = described else {
+        panic!("不是 action-describe 响应");
+    };
+    let details = described.details.expect("预览要带回确认身份");
+
+    close(&store, &closed);
+    store
+        .cancel(
+            &already.id,
+            tasks::CancellationSource::User,
+            None,
+            1_700_000_220_010,
+        )
+        .unwrap();
+
+    let response = fixture
+        .host
+        .dispatch(service::Call::ActionAct(service::ActionActRequest {
+            action: "cancel_tasks".to_owned(),
+            details,
+        }))
+        .await
+        .expect("action-act");
+    let service::Response::ActionAct(outcome) = response else {
+        panic!("不是 action-act 响应");
+    };
+    assert_eq!(outcome.data["cancelled"], serde_json::json!([]));
+    let refused = outcome.data["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 2);
+    assert_eq!(refused[0]["task_id"], closed.id.as_str());
+    assert_eq!(refused[0]["reason"], "已关闭");
+    assert_eq!(refused[1]["task_id"], already.id.as_str());
+    assert_eq!(refused[1]["reason"], "已取消");
+    assert!(
+        outcome.summary.starts_with("没取消"),
+        "0 项不能成功：{}",
+        outcome.summary
+    );
+    assert!(outcome.summary.contains("已关闭"));
+    assert!(outcome.summary.contains("已取消"));
+    assert!(
+        !outcome.summary.contains("取消已登记"),
+        "0 项不能报本次登记：{}",
+        outcome.summary
+    );
+    assert!(
+        !outcome.summary.contains("取消了"),
+        "0 项不能报实际取消：{}",
+        outcome.summary
+    );
+    assert!(
+        store.task(&closed.id).unwrap().unwrap().cancelled.is_none(),
+        "关闭任务不被本次确认新写取消"
+    );
+    assert_eq!(
+        store
+            .task(&already.id)
+            .unwrap()
+            .unwrap()
+            .cancelled
+            .unwrap()
+            .at,
+        1_700_000_220_010,
+        "已取消任务的原登记时间不变"
+    );
 }

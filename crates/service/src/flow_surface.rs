@@ -717,7 +717,7 @@ impl FlowTaskFacts {
         };
         let state_text = match &root_cancel {
             Some(view) => crate::cancellation::state_text(view.state).to_owned(),
-            None if root.cancelled.is_some() => "已取消".to_owned(),
+            None if root.cancelled.is_some() => "取消已登记".to_owned(),
             None => match state {
                 "done" => "已完成".to_owned(),
                 "wait" => "等你".to_owned(),

@@ -1005,8 +1005,14 @@ export function TaskChatScene() {
         cancelPrompt.details ?? { task_ids: [taskId] },
       )) as unknown as {
         summary: string;
+        data?: { cancelled?: unknown[] };
       };
-      toast('取消已登记', { description: outcome.summary });
+      const cancelledCount = Array.isArray(outcome.data?.cancelled)
+        ? outcome.data.cancelled.length
+        : 0;
+      toast(cancelledCount === 0 ? '没取消' : '取消已登记', {
+        description: outcome.summary,
+      });
       await refreshHeader();
     } catch (error) {
       toast('没取消', { description: reasonOf(error) });
@@ -1442,7 +1448,7 @@ export function TaskChatScene() {
             >
               {task.cancellation
                 ? task.cancellation.message
-                : '这个任务已经取消了；要再做，让 Kind 新派一个。'}
+                : '取消已登记；原执行未确认，不当作已经停下。要再做，让 Kind 新派一个。'}
             </p>
             {task.cancellation?.state === 'unconfirmed' ? (
               <p className="mt-1 text-1 text-wait">

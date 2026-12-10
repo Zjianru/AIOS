@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { test, expect } from '@playwright/test';
-import { startKernelFixture, type KernelFixture } from './service-fixture';
+import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 
 /**
  * T038.2：任务对话页顶栏是「任务对话 › 任务标题」，不出现原始 task id；点顶栏回 Kind。
@@ -28,6 +28,39 @@ async function taskIdOf(fixture: KernelFixture): Promise<string> {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   throw new Error('等不到 Kind 派出任务');
+}
+
+async function cancelledAtOf(dataDir: string, taskId: string): Promise<number | null> {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(dataDir, 'tasks.sqlite'), { readOnly: true });
+  try {
+    const row = db.prepare('SELECT value FROM task WHERE id = ?').get(taskId) as
+      | { value: string }
+      | undefined;
+    if (!row) throw new Error('夹具里没有任务：' + taskId);
+    const task = JSON.parse(row.value) as { cancelled?: { at?: number } };
+    return task.cancelled?.at ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+async function stripCancellationShape(dataDir: string, taskId: string): Promise<void> {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path.join(dataDir, 'tasks.sqlite'));
+  try {
+    const row = db.prepare('SELECT value FROM task WHERE id = ?').get(taskId) as
+      | { value: string }
+      | undefined;
+    if (!row) throw new Error('夹具里没有任务：' + taskId);
+    const task = JSON.parse(row.value) as { cancelled?: Record<string, unknown> };
+    if (!task.cancelled) throw new Error('夹具里任务没有取消记录：' + taskId);
+    delete task.cancelled.scope;
+    delete task.cancelled.settlement;
+    db.prepare('UPDATE task SET value = ? WHERE id = ?').run(JSON.stringify(task), taskId);
+  } finally {
+    db.close();
+  }
 }
 
 test('任务对话顶栏显示任务标题、可点回 Kind，不出现 task id', async ({ page }) => {
@@ -92,6 +125,86 @@ test('任务菜单取消任务：产品确认框（无原生 confirm），取消
     await expect(footer).toHaveAttribute('data-state', 'unconfirmed', { timeout: 30_000 });
     await expect(footer).toContainText('取消已登记');
     await expect(footer).not.toContainText('已确认取消');
+    await expect(page.locator('[data-pane="task-conversation"]')).not.toContainText('和 ThinAgent 说');
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('取消确认框预览后任务已被取消：0 项不报登记、保留原因且不新增写入', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({ t030: 'write' });
+  try {
+    await page.goto(urlOf(fixture));
+    await page.getByPlaceholder('和 Kind 说…').fill('把 hello.txt 的判重改成按 url');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const taskId = await taskIdOf(fixture);
+    await page.goto(urlOf(fixture, '#taskchat:' + taskId));
+    await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
+
+    await page.locator('[data-kind="task-menu"]').click();
+    await page.locator('[data-kind="task-cancel"]').click();
+    const dialog = page.locator('[data-kind="cancel-task-dialog"]');
+    await expect(dialog).toBeVisible({ timeout: 30_000 });
+
+    // 预览后由另一入口取消同一任务，确认时真实返回 0 项。
+    const external = await apiPost(request, fixture, {
+      method: 'action-act',
+      action: 'cancel_tasks',
+      details: { task_ids: [taskId] },
+    });
+    expect(external.ok()).toBeTruthy();
+    const before = await cancelledAtOf(fixture.dataDir, taskId);
+    expect(before).not.toBeNull();
+
+    await dialog.locator('[data-kind="cancel-task-confirm"]').click();
+    const toast = page.locator('[data-sonner-toast]').filter({ hasText: '没取消' }).first();
+    await expect(toast).toBeVisible({ timeout: 30_000 });
+    await expect(toast).toContainText('已取消');
+    await expect(toast).not.toContainText('取消已登记');
+    expect(await cancelledAtOf(fixture.dataDir, taskId)).toBe(before);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('任务对话旧取消记录：只报登记与原执行未确认，仍不可再推进', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  const fixture = await startKernelFixture({ t030: 'write' });
+  try {
+    await page.goto(urlOf(fixture));
+    await page.getByPlaceholder('和 Kind 说…').fill('把 hello.txt 的判重改成按 url');
+    await page.getByRole('button', { name: '发送', exact: true }).click();
+    const taskId = await taskIdOf(fixture);
+    await page.goto(urlOf(fixture, '#taskchat:' + taskId));
+    await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('[data-kind="task-state"]')).toContainText('待你核', {
+      timeout: 60_000,
+    });
+
+    const external = await apiPost(request, fixture, {
+      method: 'action-act',
+      action: 'cancel_tasks',
+      details: { task_ids: [taskId] },
+    });
+    expect(external.ok()).toBeTruthy();
+    const footer = page.locator('[data-kind="task-cancelled-input"]');
+    await expect(footer).toHaveAttribute('data-state', 'unconfirmed', { timeout: 30_000 });
+
+    // 收窄成旧记录后重开同一任务：登记保留，结算未证，不补终态。
+    await stripCancellationShape(fixture.dataDir, taskId);
+    await page.reload();
+    await expect(page.locator('[data-pane="task-conversation"]')).toBeVisible({ timeout: 30_000 });
+    await expect(footer).toHaveAttribute('data-state', 'legacy', { timeout: 30_000 });
+    await expect(footer).toContainText('取消已登记');
+    await expect(footer).toContainText('原执行未确认');
+    await expect(footer).not.toContainText('已经取消了');
     await expect(page.locator('[data-pane="task-conversation"]')).not.toContainText('和 ThinAgent 说');
   } finally {
     await fixture.close();

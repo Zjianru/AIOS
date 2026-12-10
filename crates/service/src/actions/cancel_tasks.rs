@@ -363,37 +363,52 @@ impl ActionKind for CancelTasksAction {
                     },
                 );
             }
-            let summary = if refused.is_empty() {
-                if legacy || settling.is_empty() {
+            let settled_count = cancelled
+                .iter()
+                .filter(|(_, cancellation)| {
+                    cancellation.settlement.as_ref().is_some_and(|settlement| {
+                        settlement.state == tasks::CancellationSettlementState::Cancelled
+                    })
+                })
+                .count();
+            let settled = settled_count == cancelled.len();
+            let pending = cancelled.len().saturating_sub(settled_count);
+            let refused_reasons = || {
+                refused
+                    .iter()
+                    .filter_map(|item| item.get("reason").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("；")
+            };
+            let summary = if cancelled.is_empty() {
+                if refused.is_empty() {
+                    "没取消：没有可取消的任务。".to_owned()
+                } else {
+                    format!("没取消：{}", refused_reasons())
+                }
+            } else if refused.is_empty() {
+                if settled {
                     format!("已取消 {} 项。", cancelled.len())
                 } else {
                     format!(
                         "取消已登记 {} 项；{} 项还在收束，停下后读回真实结果。",
                         cancelled.len(),
-                        settling.len()
+                        pending
                     )
                 }
-            } else if legacy {
+            } else if legacy && settled {
                 format!(
                     "取消了 {} 项，没取消 {} 项：{}",
                     cancelled.len(),
                     refused.len(),
-                    refused
-                        .iter()
-                        .filter_map(|item| item.get("reason").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("；")
+                    refused_reasons()
                 )
             } else {
                 format!(
                     "取消已登记 {} 项，没取消 {} 项：{}",
                     cancelled.len(),
                     refused.len(),
-                    refused
-                        .iter()
-                        .filter_map(|item| item.get("reason").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("；")
+                    refused_reasons()
                 )
             };
             Ok(ActionOutcome {
