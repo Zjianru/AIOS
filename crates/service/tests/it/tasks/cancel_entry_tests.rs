@@ -1745,7 +1745,11 @@ async fn cancel_refusals_use_saved_cancellation_fact() {
 async fn unrelated_bad_task_row_does_not_block_cancel_refusal() {
     let fixture = Fixture::new_with_actions().await;
     let store = super::store_helpers::tasks_store(fixture.data());
-    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
 
     // 有效目标先登记取消；无关坏行后写入，逼出动作读范围问题。
     let target = store
@@ -1819,7 +1823,11 @@ async fn unrelated_bad_task_row_does_not_block_cancel_refusal() {
 async fn target_read_error_reports_error_without_write() {
     let fixture = Fixture::new_with_actions().await;
     let store = super::store_helpers::tasks_store(fixture.data());
-    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
 
     let target = store
         .create_task(draft("目标坏行"), 1_700_000_320_010)
@@ -1871,7 +1879,11 @@ async fn target_read_error_reports_error_without_write() {
 async fn scope_member_read_error_reports_error_without_write() {
     let fixture = Fixture::new_with_actions().await;
     let store = super::store_helpers::tasks_store(fixture.data());
-    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
 
     let target = store
         .create_task(draft("带范围目标"), 1_700_000_320_020)
@@ -1939,7 +1951,11 @@ async fn scope_member_read_error_reports_error_without_write() {
 async fn unsettled_scope_member_stays_unconfirmed() {
     let fixture = Fixture::new_with_actions().await;
     let store = super::store_helpers::tasks_store(fixture.data());
-    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
 
     let target = store
         .create_task(draft("范围未结算"), 1_700_000_320_030)
@@ -1984,7 +2000,11 @@ async fn unsettled_scope_member_stays_unconfirmed() {
 async fn missing_target_stays_not_found() {
     let fixture = Fixture::new_with_actions().await;
     let store = super::store_helpers::tasks_store(fixture.data());
-    fixture.host.task_runtime().expect("runtime").set_pump_paused(true);
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
 
     let missing = tasks::TaskId::from("missing-target");
     let described = fixture

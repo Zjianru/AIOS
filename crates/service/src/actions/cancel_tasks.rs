@@ -325,8 +325,7 @@ impl ActionKind for CancelTasksAction {
                     }));
                     continue;
                 }
-                if store.stage(&task.id).map_err(|error| error.to_string())?
-                    == tasks::Stage::Closed
+                if store.stage(&task.id).map_err(|error| error.to_string())? == tasks::Stage::Closed
                 {
                     refused.push(json!({ "task_id": id, "reason": "已关闭" }));
                     continue;
@@ -356,9 +355,7 @@ impl ActionKind for CancelTasksAction {
                                     Ok(Some(task)) if task.cancelled.is_some() => {
                                         cancellation_message(&store, &task)?
                                     }
-                                    Ok(_) => {
-                                        "取消已登记；结算事实读不出来，不能确认".to_owned()
-                                    }
+                                    Ok(_) => "取消已登记；结算事实读不出来，不能确认".to_owned(),
                                     Err(error) => {
                                         return Err(format!("任务读不出来：{error}"));
                                     }
