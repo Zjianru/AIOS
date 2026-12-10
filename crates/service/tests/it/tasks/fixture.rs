@@ -51,6 +51,8 @@ pub(super) struct RouterState {
     pub(super) two_graph_kind: Mutex<Option<u8>>,
     /// 按请求内容驱动的改要求 Kind 脚本。
     pub(super) update_kind: Mutex<Option<UpdateKind>>,
+    /// 取消总任务的 Kind 脚本：先加载技能，再出 cancel_tasks 卡。
+    pub(super) cancel_kind: Mutex<Option<(String, u8)>>,
 }
 
 impl Router {
@@ -70,6 +72,7 @@ impl Router {
                 nocard_kind: Mutex::new(None),
                 two_graph_kind: Mutex::new(None),
                 update_kind: Mutex::new(None),
+                cancel_kind: Mutex::new(None),
             }),
         }
     }
@@ -171,6 +174,41 @@ impl Router {
             }
         }
         Some(crate::common::text_sse("收到。"))
+    }
+
+    /// 取消总任务的动态脚本：第一轮加载 aios-tasks，第二轮出 cancel_tasks 卡。
+    pub(super) fn enable_cancel_kind(&self, task_id: &str) {
+        *self.state.cancel_kind.lock().unwrap() = Some((task_id.to_owned(), 0));
+    }
+
+    pub(super) fn take_cancel_kind_script(&self) -> Option<String> {
+        let mut guard = self.state.cancel_kind.lock().unwrap();
+        let (task_id, phase) = guard.as_mut()?;
+        let sse = match *phase {
+            0 => crate::common::tool_use_sse(
+                20,
+                "call-cancel-skill",
+                "skill",
+                &serde_json::json!({"name": "aios-tasks"}).to_string(),
+            ),
+            1 => {
+                let args = serde_json::json!({
+                    "title": "取消任务图",
+                    "brief": "确认后受影响的工作停下，交过的结果留着。",
+                    "options": [{
+                        "id": "confirm",
+                        "action": "cancel_tasks",
+                        "label": "取消",
+                        "details": {"task_ids": [task_id]}
+                    }]
+                })
+                .to_string();
+                crate::common::tool_use_sse(21, "call-cancel-card", "propose_action", &args)
+            }
+            _ => crate::common::text_sse("取消卡已经放好了。"),
+        };
+        *phase += 1;
+        Some(sse)
     }
 
     pub(super) fn set_thin_delay(&self, delay: Duration) {
@@ -277,6 +315,11 @@ impl Respond for Router {
             None
         };
         if !thin && let Some(sse) = self.take_update_kind_script(&body) {
+            return ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse);
+        }
+        if !thin && let Some(sse) = self.take_cancel_kind_script() {
             return ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
                 .set_body_string(sse);
@@ -605,6 +648,15 @@ pub(super) async fn kind_work_tool_result(
     data: &Path,
     router: &Router,
 ) -> (String, Option<bool>) {
+    kind_work_tool_result_with_request(host, data, router, "kind-work-pause").await
+}
+
+pub(super) async fn kind_work_tool_result_with_request(
+    host: &RootHost,
+    data: &Path,
+    router: &Router,
+    request_id: &str,
+) -> (String, Option<bool>) {
     let before_kind = crate::common::wait_turns(host, data, 2).await;
     let turns_before = before_kind
         .iter()
@@ -623,13 +675,9 @@ pub(super) async fn kind_work_tool_result(
         &serde_json::json!({"topic": "work"}).to_string(),
     ));
     router.push_kind(crate::common::text_sse("看过了"));
-    host.dispatch(Call::Send(send(
-        host,
-        "kind-work-pause",
-        "看一下工作页的暂停",
-    )))
-    .await
-    .expect("发送 Kind 查询");
+    host.dispatch(Call::Send(send(host, request_id, "看一下工作页的暂停")))
+        .await
+        .expect("发送 Kind 查询");
     let kind_events = crate::common::wait_turns(host, data, turns_before + 1).await;
     assert_eq!(
         last_turn_end(&kind_events),
@@ -648,7 +696,17 @@ pub(super) async fn kind_work_tool_result(
 
 /// 成功路径：真实 Kind 的 aios_query(work) 必须返回 JSON 工作快照。
 pub(super) async fn kind_work_snapshot(host: &RootHost, data: &Path, router: &Router) -> Value {
-    let (content, is_error) = kind_work_tool_result(host, data, router).await;
+    kind_work_snapshot_with_request(host, data, router, "kind-work-pause").await
+}
+
+pub(super) async fn kind_work_snapshot_with_request(
+    host: &RootHost,
+    data: &Path,
+    router: &Router,
+    request_id: &str,
+) -> Value {
+    let (content, is_error) =
+        kind_work_tool_result_with_request(host, data, router, request_id).await;
     assert_ne!(
         is_error,
         Some(true),

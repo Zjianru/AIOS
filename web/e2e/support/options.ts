@@ -115,6 +115,9 @@ export interface FixtureOptions {
   t1105?: 'recents';
   /// T110.6：用流程。use-flow = 预置项目+一张检查全过的流程，Kind 照图建图、ThinAgent 各报 ready。
   t1106?: 'use-flow';
+  /// W49.3：预置一张流程，Kind 照图建两件（收集先报 ready，复核停在 bash 信号上），
+  /// 用真实任务页取消顶层图并读回 Flow/Task。
+  w493?: boolean;
   /// 单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
   t123SettingsCard?: boolean;
   /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。

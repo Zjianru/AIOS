@@ -1637,6 +1637,44 @@ impl TaskRuntime {
         attempt_id: AttemptId,
         on_owner_held: impl FnOnce(),
     ) -> RedLineGateStop {
+        self.stop_gate_with_completion(gate_id, attempt_id, GateStopReason::RedLine, on_owner_held)
+            .await
+    }
+
+    /// 任务取消时停一个登记着的门/检查：和红线同一段原 job owner 收束，
+    /// 但停因写「任务已取消」，不把核验宿主留给红线处理。
+    pub(crate) async fn stop_gate_for_cancel(
+        &self,
+        gate_id: &TaskId,
+        attempt_id: AttemptId,
+    ) -> Option<RedLineGateStop> {
+        let registered = self
+            .gate_jobs
+            .lock()
+            .expect("程序门表锁被毒化")
+            .get(gate_id.as_str())
+            .is_some_and(|running| running.attempt_id == attempt_id);
+        if !registered {
+            return None;
+        }
+        Some(
+            self.stop_gate_with_completion(
+                gate_id,
+                attempt_id,
+                GateStopReason::Other("任务已取消".to_owned()),
+                || {},
+            )
+            .await,
+        )
+    }
+
+    async fn stop_gate_with_completion(
+        &self,
+        gate_id: &TaskId,
+        attempt_id: AttemptId,
+        reason: GateStopReason,
+        on_owner_held: impl FnOnce(),
+    ) -> RedLineGateStop {
         let running = self
             .gate_jobs
             .lock()
@@ -1656,9 +1694,7 @@ impl TaskRuntime {
         // 先订阅原 runner 的一次性完成，再停命令；watch 保存最后值，不会漏掉停前已交回。
         let mut receiver = running.completion_receiver();
         on_owner_held();
-        let stopped = self
-            .stop_gate_commands_for(&running, GateStopReason::RedLine)
-            .await;
+        let stopped = self.stop_gate_commands_for(&running, reason).await;
         let completion = self
             .wait_gate_completion(&mut receiver, attempt_id)
             .await

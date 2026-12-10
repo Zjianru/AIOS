@@ -135,6 +135,12 @@ export function t1106RouteFile(options: FixtureOptions): string | null {
   return null;
 }
 
+/** W49.3：用流程建图、取消顶层图。 */
+export function w493RouteFile(options: FixtureOptions): string | null {
+  if (options.w493) return 'w493-routes.json';
+  return null;
+}
+
 export function t1103RouteFile(options: FixtureOptions): string | null {
   if (options.t1103 === 'revise') return 't1103-routes-revise.json';
   if (options.t1103 === 'profile') return 't1103-routes.json';

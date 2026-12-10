@@ -45,6 +45,39 @@ fn close(store: &Store, task: &Task) {
     store.accept(&task.id, &report, 1_700_000_000_003).unwrap();
 }
 
+fn subtask(cwd: &std::path::Path, title: &str, after: Vec<usize>, gate: bool) -> tasks::NewSubtask {
+    tasks::NewSubtask {
+        task: NewTask {
+            quote: None,
+            quote_source: None,
+            kind_note: None,
+            authorized: None,
+            project_id: None,
+            cwd_source: None,
+            title: title.to_owned(),
+            requirement: "做".to_owned(),
+            dod: "做完".to_owned(),
+            cwd: cwd.to_path_buf(),
+            conversation: ConversationId::new("kind-cancel-downstream"),
+            model: ModelChoice {
+                connection: "deepseek".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                effort_wanted: "high".to_owned(),
+            },
+            tools: vec!["read".to_owned()],
+            flow: None,
+        },
+        policy: tasks::TaskPolicy {
+            write_scope: (!gate).then(|| "out.txt".to_owned()),
+            worktree: false,
+            bash: false,
+        },
+        after,
+        milestone: gate,
+        program_gate: Vec::new(),
+    }
+}
+
 #[tokio::test]
 async fn cancel_tasks_act_mixes_active_closed_and_already_cancelled() {
     let fixture = Fixture::new_with_actions().await;
@@ -177,6 +210,754 @@ async fn cancel_tasks_act_reports_actual_downstream_ids() {
     assert!(cancelled.contains(&first.id.as_str()));
     assert!(cancelled.contains(&second.id.as_str()));
     assert!(outcome.summary.contains("取消 2 项"));
+}
+
+#[tokio::test]
+async fn root_cancel_preview_and_confirmation_read_back_on_task_and_kind() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = super::store_helpers::tasks_store(fixture.data());
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
+    let cwd = fixture.cwd.path().to_path_buf();
+    let graph = store
+        .create_graph(
+            tasks::NewGraph {
+                root: draft("总任务"),
+                subtasks: vec![
+                    subtask(&cwd, "已交付", vec![], false),
+                    subtask(&cwd, "在跑", vec![0], false),
+                    {
+                        let mut queued = subtask(&cwd, "排队", vec![], false);
+                        queued.policy.write_scope = None;
+                        queued
+                    },
+                ],
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+    store.confirm_graph(&graph.id, 1_700_000_000_001).unwrap();
+    let children = store.children(&graph.id).unwrap();
+    let delivered = children
+        .iter()
+        .find(|task| task.title == "已交付")
+        .unwrap()
+        .clone();
+    let running = children
+        .iter()
+        .find(|task| task.title == "在跑")
+        .unwrap()
+        .clone();
+    let queued = children
+        .iter()
+        .find(|task| task.title == "排队")
+        .unwrap()
+        .clone();
+    close(&store, &delivered);
+    let running_attempt = store.begin_attempt(&running.id, 1_700_000_000_010).unwrap();
+
+    let described = fixture
+        .host
+        .dispatch(service::Call::ActionDescribe(
+            service::ActionDescribeRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({
+                    "task_ids": [graph.id.as_str()],
+                    "preview": true
+                }),
+            },
+        ))
+        .await
+        .expect("action-describe");
+    let service::Response::ActionDescribe(described) = described else {
+        panic!("不是 action-describe 响应");
+    };
+    let details = described.details.expect("预览要带回可执行的确认身份");
+    let scope: Vec<String> = details["scope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert!(scope.iter().any(|id| id == graph.id.as_str()));
+    assert!(scope.iter().any(|id| id == running.id.as_str()));
+    assert!(scope.iter().any(|id| id == queued.id.as_str()));
+    assert!(
+        !scope.iter().any(|id| id == delivered.id.as_str()),
+        "已交付成员不进新范围：{scope:?}"
+    );
+    let downstream = described
+        .facts
+        .iter()
+        .find(|fact| fact.name == "连带下游")
+        .expect("卡上要列同一份范围");
+    assert!(downstream.value.contains("在跑"));
+    assert!(downstream.value.contains("排队"));
+    assert!(!downstream.value.contains("已交付"));
+
+    let acted = fixture
+        .host
+        .dispatch(service::Call::ActionAct(service::ActionActRequest {
+            action: "cancel_tasks".to_owned(),
+            details,
+        }))
+        .await
+        .expect("action-act");
+    let service::Response::ActionAct(outcome) = acted else {
+        panic!("不是 action-act 响应");
+    };
+    let cancelled: Vec<String> = outcome.data["cancelled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(cancelled, scope, "执行范围与确认范围同一身份集合");
+    assert_eq!(outcome.data["settlement"][running.id.as_str()], "settling");
+    assert_eq!(outcome.data["settlement"][queued.id.as_str()], "cancelled");
+    assert!(outcome.summary.contains("还在收束"));
+
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(false);
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .wake_for_test();
+    wait_until("取消效果都跑完", || {
+        !store
+            .effect_pending(EffectKind::Cancel, running.id.as_str())
+            .unwrap()
+            && !store
+                .effect_pending(EffectKind::Cancel, queued.id.as_str())
+                .unwrap()
+    })
+    .await;
+
+    // Task 读面：这一轮取消未确认（原 Attempt 还在，没有可核的宿主）。
+    let read = fixture
+        .host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            task_id: graph.id.as_str().to_owned(),
+            before_seq: None,
+            view: None,
+        }))
+        .await
+        .expect("task-read");
+    let Response::TaskRead(read) = read else {
+        panic!("不是 task-read 响应");
+    };
+    let cancellation = read.task.cancellation.expect("Task 头要带取消结算");
+    assert_eq!(cancellation.state, "unconfirmed");
+    assert!(cancellation.message.contains("找不到原执行"));
+    let running_now = store.task(&running.id).unwrap().unwrap();
+    assert_eq!(
+        running_now.latest_attempt().map(|attempt| attempt.id),
+        Some(running_attempt),
+        "未确认时不替原 Attempt 补终态"
+    );
+    let queued_now = store.task(&queued.id).unwrap().unwrap();
+    assert_eq!(
+        queued_now
+            .cancelled
+            .as_ref()
+            .and_then(|cancelled| cancelled.settlement.as_ref())
+            .map(|settlement| settlement.state),
+        Some(tasks::CancellationSettlementState::Cancelled)
+    );
+
+    // Kind 工作读面用同一份 TaskFact 投影。
+    let work = fixture
+        .host
+        .dispatch(Call::Work(service::WorkRequest {}))
+        .await
+        .expect("work");
+    let Response::Work(work) = work else {
+        panic!("不是 work 响应");
+    };
+    let fact = |id: &tasks::TaskId| {
+        work.tasks
+            .iter()
+            .find(|fact| fact.id == id.as_str())
+            .unwrap_or_else(|| panic!("工作快照里要有 {id}"))
+    };
+    assert_eq!(
+        fact(&running.id)
+            .cancellation
+            .as_ref()
+            .map(|cancellation| cancellation.state.as_str()),
+        Some("unconfirmed")
+    );
+    assert_eq!(
+        fact(&queued.id)
+            .cancellation
+            .as_ref()
+            .map(|cancellation| cancellation.state.as_str()),
+        Some("cancelled")
+    );
+    assert!(fact(&delivered.id).cancellation.is_none());
+    drop(store);
+
+    // 重启后同一份保存事实仍能读回。
+    let Fixture {
+        _server: server,
+        data,
+        cwd,
+        host,
+        ..
+    } = fixture;
+    drop(host);
+    let host = reopen_actions_host(&server, data.path(), cwd.path()).await;
+    let read = host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            task_id: graph.id.as_str().to_owned(),
+            before_seq: None,
+            view: None,
+        }))
+        .await
+        .expect("重启后 task-read");
+    let Response::TaskRead(read) = read else {
+        panic!("不是 task-read 响应");
+    };
+    assert_eq!(
+        read.task
+            .cancellation
+            .map(|cancellation| cancellation.state),
+        Some("unconfirmed".to_owned())
+    );
+}
+
+fn cancel_read_flow_graph() -> serde_json::Value {
+    serde_json::json!({
+        "lines": [{"id": "s1", "index": 1, "name": "一件事", "what": "", "color": "#1AA3BA"}],
+        "nodes": [
+            {"id": "start", "kind": "start", "name": "起点", "lines": ["s1"], "start": "manual", "goal": "核对定价"},
+            {"id": "collect", "kind": "station", "name": "收集", "lines": ["s1"], "who": ["Kind"], "give": "对比表"},
+            {"id": "review", "kind": "station", "name": "复核", "lines": ["s1"], "who": ["Kind"], "give": "结论"},
+            {"id": "end", "kind": "end", "name": "终点", "lines": ["s1"], "result": [{"name": "对比表"}]}
+        ],
+        "edges": [
+            {"id": "e1", "source": "start", "target": "collect", "lineId": "s1"},
+            {"id": "e2", "source": "collect", "target": "review", "lineId": "s1"},
+            {"id": "e3", "source": "review", "target": "end", "lineId": "s1"}
+        ]
+    })
+}
+
+async fn save_cancel_read_flow(host: &RootHost) -> (String, u32) {
+    let created = host
+        .dispatch(service::Call::FlowAction(service::FlowActionRequest {
+            action: "create".to_owned(),
+            request_id: "kind-cancel-read-flow-create".to_owned(),
+            flow_id: None,
+            expected_version: None,
+            name: Some("取消读回流程".to_owned()),
+            source_kind: None,
+            source: None,
+            graph: None,
+            note: None,
+            decided_by: None,
+            archived: None,
+            from_role: None,
+            to_role: None,
+        }))
+        .await
+        .expect("创建流程");
+    let service::Response::FlowAction(created) = created else {
+        panic!("不是流程创建响应");
+    };
+    let graph: service::FlowGraphView =
+        serde_json::from_value(cancel_read_flow_graph()).expect("流程图形状");
+    let saved = host
+        .dispatch(service::Call::FlowAction(service::FlowActionRequest {
+            action: "save".to_owned(),
+            request_id: "kind-cancel-read-flow-save".to_owned(),
+            flow_id: Some(created.flow_id.clone()),
+            expected_version: Some(created.version),
+            name: None,
+            source_kind: None,
+            source: None,
+            graph: Some(graph),
+            note: Some("取消读回".to_owned()),
+            decided_by: None,
+            archived: None,
+            from_role: None,
+            to_role: None,
+        }))
+        .await
+        .expect("保存流程");
+    let service::Response::FlowAction(saved) = saved else {
+        panic!("不是流程保存响应");
+    };
+    (created.flow_id, saved.version)
+}
+
+fn flow_root(title: &str, cwd: &std::path::Path, flow_id: &str, version: u32) -> NewTask {
+    let mut task = draft(title);
+    task.cwd = cwd.to_path_buf();
+    task.flow = Some(tasks::FlowSource {
+        flow_id: flow_id.to_owned(),
+        version,
+        step_id: None,
+    });
+    task
+}
+
+fn flow_subtask(
+    cwd: &std::path::Path,
+    title: &str,
+    step: &str,
+    after: Vec<usize>,
+    flow_id: &str,
+    version: u32,
+) -> tasks::NewSubtask {
+    let mut subtask = subtask(cwd, title, after, false);
+    subtask.task.flow = Some(tasks::FlowSource {
+        flow_id: flow_id.to_owned(),
+        version,
+        step_id: Some(step.to_owned()),
+    });
+    subtask.policy.write_scope = None;
+    subtask
+}
+
+async fn cancel_root_scope(fixture: &Fixture, root: &Task) -> Vec<String> {
+    let described = fixture
+        .host
+        .dispatch(service::Call::ActionDescribe(
+            service::ActionDescribeRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({
+                    "task_ids": [root.id.as_str()],
+                    "preview": true
+                }),
+            },
+        ))
+        .await
+        .expect("action-describe");
+    let service::Response::ActionDescribe(described) = described else {
+        panic!("不是 action-describe 响应");
+    };
+    let details = described.details.expect("预览要带回可执行的确认身份");
+    let scope: Vec<String> = details["scope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let acted = fixture
+        .host
+        .dispatch(service::Call::ActionAct(service::ActionActRequest {
+            action: "cancel_tasks".to_owned(),
+            details,
+        }))
+        .await
+        .expect("action-act");
+    let service::Response::ActionAct(outcome) = acted else {
+        panic!("不是 action-act 响应");
+    };
+    let cancelled: Vec<String> = outcome.data["cancelled"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(cancelled, scope, "执行范围与确认范围同一身份集合");
+    scope
+}
+
+async fn read_task_cancel(host: &RootHost, task_id: &tasks::TaskId) -> (String, String) {
+    let read = host
+        .dispatch(Call::TaskRead(TaskReadRequest {
+            task_id: task_id.as_str().to_owned(),
+            before_seq: None,
+            view: None,
+        }))
+        .await
+        .expect("task-read");
+    let Response::TaskRead(read) = read else {
+        panic!("不是 task-read 响应");
+    };
+    let cancellation = read.task.cancellation.expect("Task 头要带取消结算");
+    (cancellation.state, cancellation.message)
+}
+
+#[tokio::test]
+async fn kind_work_reads_root_cancellation_settlement_as_task_and_flow() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = super::store_helpers::tasks_store(fixture.data());
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
+    let cwd = fixture.cwd.path().to_path_buf();
+    let (flow_id, version) = save_cancel_read_flow(&fixture.host).await;
+
+    let unconfirmed = store
+        .create_graph(
+            tasks::NewGraph {
+                root: flow_root("未确认根", &cwd, &flow_id, version),
+                subtasks: vec![
+                    flow_subtask(&cwd, "收集", "collect", vec![], &flow_id, version),
+                    flow_subtask(&cwd, "复核", "review", vec![0], &flow_id, version),
+                ],
+            },
+            1_700_000_100_000,
+        )
+        .unwrap();
+    store
+        .confirm_graph(&unconfirmed.id, 1_700_000_100_001)
+        .unwrap();
+    let unconfirmed_children = store.children(&unconfirmed.id).unwrap();
+    let collect = unconfirmed_children
+        .iter()
+        .find(|task| task.title == "收集")
+        .unwrap()
+        .clone();
+    store
+        .begin_attempt(&collect.id, 1_700_000_100_010)
+        .expect("在跑的成员有原 Attempt");
+    let unconfirmed_scope = cancel_root_scope(&fixture, &unconfirmed).await;
+
+    let cancelled = store
+        .create_graph(
+            tasks::NewGraph {
+                root: flow_root("已取消根", &cwd, &flow_id, version),
+                subtasks: vec![
+                    flow_subtask(&cwd, "收集", "collect", vec![], &flow_id, version),
+                    flow_subtask(&cwd, "复核", "review", vec![0], &flow_id, version),
+                ],
+            },
+            1_700_000_100_100,
+        )
+        .unwrap();
+    store
+        .confirm_graph(&cancelled.id, 1_700_000_100_101)
+        .unwrap();
+    let cancelled_scope = cancel_root_scope(&fixture, &cancelled).await;
+
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(false);
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .wake_for_test();
+    let scope: Vec<String> = unconfirmed_scope
+        .iter()
+        .chain(cancelled_scope.iter())
+        .cloned()
+        .collect();
+    wait_until("取消效果都跑完", || {
+        scope
+            .iter()
+            .all(|id| !store.effect_pending(EffectKind::Cancel, id).unwrap())
+    })
+    .await;
+    crate::common::wait_for_async("未确认根读回", || {
+        let host = &fixture.host;
+        let root = unconfirmed.id.clone();
+        async move { read_task_cancel(host, &root).await.0 == "unconfirmed" }
+    })
+    .await;
+    crate::common::wait_for_async("已取消根读回", || {
+        let host = &fixture.host;
+        let root = cancelled.id.clone();
+        async move { read_task_cancel(host, &root).await.0 == "cancelled" }
+    })
+    .await;
+
+    let unconfirmed_task = read_task_cancel(&fixture.host, &unconfirmed.id).await;
+    let cancelled_task = read_task_cancel(&fixture.host, &cancelled.id).await;
+    assert_eq!(unconfirmed_task.0, "unconfirmed");
+    assert!(
+        unconfirmed_task.1.contains("找不到原执行"),
+        "未确认原因要来自原 owner 的缺口：{}",
+        unconfirmed_task.1
+    );
+    assert_eq!(cancelled_task.0, "cancelled");
+
+    let flow_read = fixture
+        .host
+        .dispatch(Call::FlowRead(service::FlowReadRequest {
+            flow_id: Some(flow_id.clone()),
+        }))
+        .await
+        .expect("flow-read");
+    let Response::FlowRead(flow_read) = flow_read else {
+        panic!("不是 flow-read 响应");
+    };
+    let flow = flow_read.flow.expect("流程还在");
+    let instance = |root: &Task| {
+        flow.instances
+            .iter()
+            .find(|instance| instance.id == root.id.as_str())
+            .unwrap_or_else(|| panic!("流程实例缺根：{}", root.id))
+    };
+    assert_eq!(instance(&unconfirmed).state_text, "未确认");
+    assert_eq!(instance(&cancelled).state_text, "已取消");
+    assert_eq!(instance(&cancelled).state, "done");
+
+    // 根会话先有两轮，再用随包 guide → aios_query(work) 的真实 Kind 工具链读同一份快照。
+    kind_turn(
+        &fixture.host,
+        &fixture.router,
+        fixture.data(),
+        "kind-cancel-read-warm-1",
+        "你好",
+        1,
+        vec![crate::common::text_sse("好")],
+    )
+    .await;
+    kind_turn(
+        &fixture.host,
+        &fixture.router,
+        fixture.data(),
+        "kind-cancel-read-warm-2",
+        "再说一句",
+        2,
+        vec![crate::common::text_sse("好")],
+    )
+    .await;
+    let kind_json = kind_work_snapshot_with_request(
+        &fixture.host,
+        fixture.data(),
+        &fixture.router,
+        "kind-cancel-read-query-1",
+    )
+    .await;
+    assert!(
+        kind_json.get("rootCancellations").is_some(),
+        "Kind 的 aios_query(work) 要带根取消结算摘要：{kind_json}"
+    );
+    let root_facts = kind_json["rootCancellations"].as_array().unwrap();
+    let kind_root = |root: &Task| {
+        root_facts
+            .iter()
+            .find(|fact| fact["taskId"] == root.id.as_str())
+            .unwrap_or_else(|| panic!("Kind 缺根取消摘要：{}；{kind_json}", root.id))
+    };
+    let kind_unconfirmed = kind_root(&unconfirmed);
+    assert_eq!(kind_unconfirmed["title"], unconfirmed.title);
+    assert_eq!(kind_unconfirmed["cancellation"]["state"], "unconfirmed");
+    assert_eq!(
+        kind_unconfirmed["cancellation"]["message"], unconfirmed_task.1,
+        "Kind 与 Task 读同一份未确认原因"
+    );
+    let kind_cancelled = kind_root(&cancelled);
+    assert_eq!(kind_cancelled["title"], cancelled.title);
+    assert_eq!(kind_cancelled["cancellation"]["state"], "cancelled");
+    assert_eq!(
+        kind_cancelled["cancellation"]["message"], cancelled_task.1,
+        "Kind 与 Task 读同一份已取消结果"
+    );
+    for root in [&unconfirmed, &cancelled] {
+        assert!(
+            !kind_json["columns"]
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|column| column
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|id| id == root.id.as_str())),
+            "取消根不进看板列：{}",
+            root.id
+        );
+    }
+
+    drop(store);
+    let Fixture {
+        _server: server,
+        data,
+        cwd,
+        host,
+        router,
+    } = fixture;
+    drop(host);
+    let host = reopen_actions_host(&server, data.path(), cwd.path()).await;
+    let reopened_kind =
+        kind_work_snapshot_with_request(&host, data.path(), &router, "kind-cancel-read-query-2")
+            .await;
+    let reopened_roots = reopened_kind["rootCancellations"]
+        .as_array()
+        .unwrap_or_else(|| panic!("重开后 Kind 仍要带根取消摘要：{reopened_kind}"));
+    let reopened_root = |root: &Task| {
+        reopened_roots
+            .iter()
+            .find(|fact| fact["taskId"] == root.id.as_str())
+            .unwrap_or_else(|| panic!("重开后 Kind 缺根取消摘要：{}；{reopened_kind}", root.id))
+    };
+    assert_eq!(
+        reopened_root(&unconfirmed)["cancellation"]["state"],
+        "unconfirmed"
+    );
+    assert_eq!(
+        reopened_root(&unconfirmed)["cancellation"]["message"],
+        unconfirmed_task.1
+    );
+    assert_eq!(
+        reopened_root(&cancelled)["cancellation"]["state"],
+        "cancelled"
+    );
+    assert_eq!(
+        reopened_root(&cancelled)["cancellation"]["message"],
+        cancelled_task.1
+    );
+    assert_eq!(
+        read_task_cancel(&host, &unconfirmed.id).await,
+        unconfirmed_task,
+        "重开后 Task 与 Kind 仍是同一份未确认结果"
+    );
+    assert_eq!(
+        read_task_cancel(&host, &cancelled.id).await,
+        cancelled_task,
+        "重开后 Task 与 Kind 仍是同一份已取消结果"
+    );
+}
+
+#[tokio::test]
+async fn kind_cancel_card_previews_the_same_scope_and_executes_it() {
+    let fixture = Fixture::new_with_actions().await;
+    let store = super::store_helpers::tasks_store(fixture.data());
+    fixture
+        .host
+        .task_runtime()
+        .expect("runtime")
+        .set_pump_paused(true);
+    let cwd = fixture.cwd.path().to_path_buf();
+    let graph = store
+        .create_graph(
+            tasks::NewGraph {
+                root: draft("总任务"),
+                subtasks: vec![
+                    {
+                        let mut first = subtask(&cwd, "甲", vec![], false);
+                        first.policy.write_scope = None;
+                        first
+                    },
+                    subtask(&cwd, "乙", vec![0], false),
+                ],
+            },
+            1_700_000_000_000,
+        )
+        .unwrap();
+    store.confirm_graph(&graph.id, 1_700_000_000_001).unwrap();
+    fixture.router.enable_cancel_kind(graph.id.as_str());
+    fixture
+        .host
+        .dispatch(Call::Send(send(
+            &fixture.host,
+            "kind-cancel-card",
+            "取消这张任务图",
+        )))
+        .await
+        .expect("发送 Kind 取消请求");
+    crate::common::wait_turns(&fixture.host, fixture.data(), 1).await;
+    let card = {
+        let events = crate::common::read_root_events(fixture.data());
+        events
+            .iter()
+            .find_map(|event| match &event.kind {
+                session::EventKind::ToolResult {
+                    message,
+                    meta: Some(meta),
+                    error: None,
+                    ..
+                } if message.tool_call_id.as_deref() == Some("call-cancel-card") => {
+                    meta.get("card").cloned()
+                }
+                _ => None,
+            })
+            .expect("Kind 卡要真的上了 propose_action")
+    };
+    let option = &card["options"][0];
+    let card_scope: Vec<String> = option["details"]["scope"]
+        .as_array()
+        .expect("Kind 卡的 details 要带确认范围")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let card_downstream = option["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|fact| fact["name"] == "连带下游")
+        .and_then(|fact| fact["value"].as_str())
+        .expect("Kind 卡要列连带下游")
+        .to_owned();
+
+    // 任务菜单的同一动作：预览身份集合和下游事实必须一致。
+    let described = fixture
+        .host
+        .dispatch(service::Call::ActionDescribe(
+            service::ActionDescribeRequest {
+                action: "cancel_tasks".to_owned(),
+                details: serde_json::json!({
+                    "task_ids": [graph.id.as_str()],
+                    "preview": true
+                }),
+            },
+        ))
+        .await
+        .expect("action-describe");
+    let service::Response::ActionDescribe(described) = described else {
+        panic!("不是 action-describe 响应");
+    };
+    let details = described.details.expect("任务菜单也要拿到确认身份");
+    let menu_scope: Vec<String> = details["scope"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(card_scope, menu_scope, "两处真确认显示同一预览范围");
+    let menu_downstream = described
+        .facts
+        .iter()
+        .find(|fact| fact.name == "连带下游")
+        .expect("任务菜单要列连带下游");
+    assert_eq!(card_downstream, menu_downstream.value);
+    assert!(card_downstream.contains("甲") && card_downstream.contains("乙"));
+
+    let decision = fixture
+        .host
+        .dispatch(Call::CardAct(CardActRequest {
+            call_id: "call-cancel-card".to_owned(),
+            verb: CardVerb::Confirm,
+            option: Some("confirm".to_owned()),
+            note: None,
+            report_id: None,
+        }))
+        .await
+        .expect("点 Kind 卡");
+    let Response::CardAct(_) = decision else {
+        panic!("不是 CardAct 响应");
+    };
+    for id in &menu_scope {
+        let task = store
+            .task(&tasks::TaskId::from(id.as_str()))
+            .unwrap()
+            .unwrap();
+        assert!(task.cancelled.is_some(), "{id} 应被这张卡取消");
+    }
 }
 
 #[tokio::test]

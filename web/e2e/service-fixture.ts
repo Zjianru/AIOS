@@ -18,7 +18,7 @@ import type { FixtureOptions } from './support/options';
 import { startReplay } from './support/replay';
 import { seedT064Calendar } from './fixtures/t064-seed.mjs';
 import { seedT111ProjectCarries } from './fixtures/t111-seed.mjs';
-import { seedT1106 } from './fixtures/t1106-seed.mjs';
+import { seedT1106, seedT1106Flow } from './fixtures/t1106-seed.mjs';
 import { seedT135Dream } from './fixtures/t135-dream-seed.mjs';
 
 // FIFO 放行：测试先建隔离 FIFO，可取消写端成功写入且退出 0 才算握手。
@@ -477,6 +477,10 @@ export async function startKernelFixture(
   }
   if (options.t1106) {
     await seedT1106(dataDir);
+  }
+  if (options.w493) {
+    await seedT1106Flow(dataDir);
+    await writeFile(path.join(dataDir, 'notes.md'), '# 项目笔记\n');
   }
   if (options.t135DreamSeed) {
     seedT135Dream(dataDir, { latestFailed: options.t135DreamSeed === 'latest-failed' });

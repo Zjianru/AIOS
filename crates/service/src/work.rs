@@ -250,6 +250,9 @@ pub struct TaskFact {
     /// 任务被取消的时间；页面完成列写「取消于」，本周完成排除。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelled_at: Option<i64>,
+    /// 这次取消的收束结果（收束中 / 未确认 / 已取消）；旧取消记录为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation: Option<crate::protocol::TaskCancellationView>,
 }
 
 /// 任务来自哪个流程的哪一步；总任务只到流程 id@版本。
@@ -342,6 +345,18 @@ pub struct WorkControlFact {
     pub state: String,
     /// 使用者可读的结论原因；不携带作业、Attempt 或日志细节。
     pub reason: String,
+}
+
+/// 已保存的总任务取消结算摘要：根不上看板，Kind 的 work 读口用这个读回同一份根结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkCancellationFact {
+    /// 原总任务 id。
+    pub task_id: String,
+    /// 原总任务标题。
+    pub title: String,
+    /// 复用取消读投影的状态和原因；旧取消记录没有结算事实时不会出现在这里。
+    pub cancellation: crate::protocol::TaskCancellationView,
 }
 
 /// 运行时到线暂停失败的两类事实：请求本身没写进库，或请求已存但结果没写进库。
@@ -1039,6 +1054,12 @@ fn snapshot_with(
             accepted_at,
             closed_at,
             cancelled_at: task.cancelled.as_ref().map(|cancelled| cancelled.at),
+            cancellation: crate::cancellation::view(task, &all).map(|view| {
+                crate::protocol::TaskCancellationView {
+                    state: crate::cancellation::state_key(view.state).to_owned(),
+                    message: view.message,
+                }
+            }),
         });
     }
 
@@ -1323,12 +1344,27 @@ fn snapshot_with(
     };
     sort_waits(&mut wait, &line_key_of);
     let graphs = project_graphs(&all, &by_id, &members_of, settings, usage, now);
+    let root_cancellations = all
+        .iter()
+        .filter(|task| task.parent.is_none())
+        .filter_map(|task| {
+            crate::cancellation::view(task, &all).map(|view| WorkCancellationFact {
+                task_id: task.id.as_str().to_owned(),
+                title: task.title.clone(),
+                cancellation: crate::protocol::TaskCancellationView {
+                    state: crate::cancellation::state_key(view.state).to_owned(),
+                    message: view.message,
+                },
+            })
+        })
+        .collect();
     Ok(WorkResponse {
         generated_at: now,
         tasks: facts,
         wait,
         graphs,
         controls,
+        root_cancellations,
     })
 }
 

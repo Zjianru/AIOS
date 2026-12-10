@@ -114,6 +114,9 @@ pub enum TaskError {
     ParentChainCycle { task: String },
     #[error("这个任务已经关闭了，不能再取消")]
     AlreadyClosed,
+    /// 用户确认后要取消的范围变了：整笔拒绝，不写取消，请重新确认。
+    #[error("要取消的范围已经变了；请重新确认。")]
+    CancelScopeChanged,
     #[error("任务还没有可以接受的结果报告")]
     NoReportToAccept,
     #[error("要求改过了：这份是第 {report} 版要求的结果，没有记接受")]

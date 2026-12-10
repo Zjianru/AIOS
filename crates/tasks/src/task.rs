@@ -465,6 +465,37 @@ pub struct TaskCancellation {
     /// 连带自哪个任务（.3 单项还没用；.4 下游连带填）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<TaskId>,
+    /// 这次确认的范围身份集合（目标 + 未关闭后代 + 依赖下游 + 适用门）；
+    /// 只有用户确认过的取消动作写。旧记录按 None 读，不事后补签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Vec<TaskId>>,
+    /// 本任务这次取消的收束结果；旧记录按 None 读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<CancellationSettlement>,
+}
+
+/// 一次取消的收束结果：只由取消 owner 按原 Attempt/会话/资源的事实写一次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancellationSettlement {
+    pub state: CancellationSettlementState,
+    pub at: i64,
+    /// 未确认/收束中时的原因；已取消且顺利时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 取消时还在跑的原 Attempt；没有在跑为空。收束只认这一次 Attempt。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<AttemptId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancellationSettlementState {
+    /// 已发停止，原执行还没给正式收束。
+    Settling,
+    /// 受影响的工作已确认不再推进（未启动，或原执行已正式结束）。
+    Cancelled,
+    /// 原执行或资源收束不能确认；不能报已取消。
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

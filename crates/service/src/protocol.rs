@@ -997,6 +997,15 @@ pub struct TaskModelChoiceView {
     pub effort_source: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCancellationView {
+    /// settling / cancelled / unconfirmed。
+    pub state: String,
+    /// 给用户看的一句当前事实；未确认时带原因。
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReadHeader {
@@ -1060,6 +1069,9 @@ pub struct TaskReadHeader {
         skip_serializing_if = "Option::is_none"
     )]
     pub cancelled_at: Option<i64>,
+    /// 这次取消的收束结果（收束中 / 未确认 / 已取消）；旧取消记录没有，页面照旧。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation: Option<TaskCancellationView>,
     /// 所属项目；None = 个人。
     #[serde(default, rename = "projectId", skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -1327,6 +1339,10 @@ pub struct WorkResponse {
     /// 每个总任务当前的到线暂停控制摘要；没有为默认空。旧页忽略这个只增字段。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controls: Vec<crate::work::WorkControlFact>,
+    /// 已保存的总任务取消结算摘要；根不在上板 tasks 里，Kind 的 work 读口用这个。
+    /// 旧取消记录没有结算事实时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_cancellations: Vec<crate::work::WorkCancellationFact>,
 }
 
 /// 项目视图。code（首字）和颜色由页面按列表顺序算，不进协议/库。
@@ -2972,6 +2988,11 @@ pub struct ActionFact {
 pub struct ActionDescribeResponse {
     pub action: String,
     pub facts: Vec<ActionFact>,
+    /// 确认身份：预览时由动作算好、原样交回 action-act 的 details（不展示给用户）。
+    /// 旧响应没有这个字段，旧页照读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "Record<string, unknown> | undefined")]
+    pub details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -3649,12 +3670,21 @@ pub struct SkillFileReadView {
 /// requestId（旧行缺省）/ cause / at / state / reason），默认空，旧页忽略；Kind 的
 /// aios_query(work) 序列化同一份列表。只增字段，不改既有字段和等待排序。
 ///
+/// 75：取消总任务图只增可选确认身份与结算——cancel_tasks 的 details 可带 scope
+/// （预览生成的受影响任务身份集合）；action-describe 请求可带 preview，响应加可选
+/// details（原样交给 action-act 回传）；TaskReadHeader 和 Kind 的 TaskFact 加可选
+/// cancellation（state / message：settling、cancelled、unconfirmed）；FlowInstanceView
+/// 用既有 stateText 显示收束中/未确认/已取消。WorkResponse 只增 rootCancellations
+/// （原根 taskId/title + 同一 cancellation state/message：根不在上板 tasks 里，Kind 的
+/// aios_query(work) 序列化同一份；旧取消记录为空，不把根放进看板）。旧输入不带 scope
+/// 仍只走原授权范围，旧取消记录不带结算照读，旧页忽略新字段。
+///
 /// 74：停这一轮只增按轮回执——cancel 请求加可选 turn、task-interrupt 请求加可选 turn/attempt
 /// （页面带上看到的目标，旧调用仍按接纳点绑定），两个响应加可选 stop（TurnStopReceiptView：
 /// turn / settlement（stopped、turn-ended、unconfirmed、no-target）/ message / jobs（id +
 /// terminated 或 unconfirmed））。旧布尔 cancelled / interrupted 仍只表示接纳，旧响应缺 stop
 /// 照读，旧页忽略新字段；其余停止入口和字段含义不变。
-pub const PROTOCOL_VERSION: u64 = 74;
+pub const PROTOCOL_VERSION: u64 = 75;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -84,12 +84,84 @@ impl ActionKind for CancelTasksAction {
     }
 
     fn details(&self, raw: &Value) -> Result<Value, String> {
-        Ok(json!({ "task_ids": self.task_ids(raw)? }))
+        let task_ids = self.task_ids(raw)?;
+        let mut details = json!({ "task_ids": task_ids });
+        if let Some(scope) = raw.as_object().and_then(|object| object.get("scope")) {
+            let Some(items) = scope.as_array() else {
+                return Err("details.scope 必须是数组".to_owned());
+            };
+            let mut ids = Vec::new();
+            for item in items {
+                let Some(id) = item.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+                    return Err("details.scope 里每项都必须是非空任务 id".to_owned());
+                };
+                if !ids.iter().any(|existing: &String| existing == id) {
+                    ids.push(id.to_owned());
+                }
+            }
+            details["scope"] = json!(ids);
+        }
+        if raw
+            .as_object()
+            .and_then(|object| object.get("preview"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            details["preview"] = json!(true);
+        }
+        Ok(details)
+    }
+
+    /// 预览和执行取同一份范围快照：这里算出的身份集合随 details 交给确认方，
+    /// 点确认时再由 Store 在事务里按实际身份集合重核。
+    fn prepare(&self, raw: &Value, _env: &ActionEnv<'_>) -> Result<Value, String> {
+        let mut details = self.details(raw)?;
+        let ids = self.task_ids(&details)?;
+        let store = self.store()?;
+        let mut scope: Vec<TaskId> = Vec::new();
+        for id in &ids {
+            let Ok(task) = self.task(&store, id) else {
+                continue;
+            };
+            if task.cancelled.is_some() {
+                continue;
+            }
+            if store.stage(&task.id).map_err(|error| error.to_string())? == tasks::Stage::Closed {
+                continue;
+            }
+            for item in store
+                .cancel_scope_preview(std::slice::from_ref(&task.id))
+                .map_err(|error| error.to_string())?
+            {
+                if !scope.contains(&item.id) {
+                    scope.push(item.id);
+                }
+            }
+        }
+        details["scope"] = json!(
+            scope
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect::<Vec<_>>()
+        );
+        Ok(details)
     }
 
     fn describe(&self, details: &Value, _env: &ActionEnv<'_>) -> Result<Vec<CardFact>, String> {
         let ids = self.task_ids(details)?;
         let store = self.store()?;
+        let scope_ids: Vec<String> = details
+            .as_object()
+            .and_then(|object| object.get("scope"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut facts = Vec::new();
         for id in &ids {
             let Ok(task) = self.task(&store, id) else {
@@ -114,19 +186,43 @@ impl ActionKind for CancelTasksAction {
                 });
                 continue;
             }
-            let scope = store
-                .cancel_scope(&task.id)
-                .map_err(|error| error.to_string())?;
-            let cascaded: Vec<&str> = scope
-                .iter()
-                .skip(1)
-                .map(|task| task.title.as_str())
-                .collect();
-            // 阶段与下游分成两行：确认框要单独列下游，Kind 卡上也更好读。
             facts.push(CardFact {
                 name: task.title.clone(),
                 value: format!("阶段：{}", stage_zh(stage)),
             });
+            if scope_ids.is_empty() {
+                let scope = store
+                    .cancel_scope(&task.id)
+                    .map_err(|error| error.to_string())?;
+                let cascaded: Vec<&str> = scope
+                    .iter()
+                    .skip(1)
+                    .map(|task| task.title.as_str())
+                    .collect();
+                // 阶段与下游分成两行：确认框要单独列下游，Kind 卡上也更好读。
+                facts.push(CardFact {
+                    name: "连带下游".to_owned(),
+                    value: if cascaded.is_empty() {
+                        "无".to_owned()
+                    } else {
+                        cascaded.join("、")
+                    },
+                });
+            }
+        }
+        if !scope_ids.is_empty() {
+            let cascaded: Vec<String> = scope_ids
+                .iter()
+                .filter(|id| !ids.contains(id))
+                .map(|id| {
+                    store
+                        .task(&TaskId::from(id.as_str()))
+                        .ok()
+                        .flatten()
+                        .map(|task| task.title)
+                        .unwrap_or_else(|| "找不到的任务".to_owned())
+                })
+                .collect();
             facts.push(CardFact {
                 name: "连带下游".to_owned(),
                 value: if cascaded.is_empty() {
@@ -146,12 +242,24 @@ impl ActionKind for CancelTasksAction {
     ) -> ActionFuture<'a, Result<ActionOutcome, String>> {
         Box::pin(async move {
             let ids = self.task_ids(details)?;
+            let scope_ids: Vec<String> = details
+                .as_object()
+                .and_then(|object| object.get("scope"))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             let runtime = host
                 .task_runtime()
                 .ok_or_else(|| "任务执行者没起来，取消不了".to_owned())?;
-            let mut cancelled = Vec::new();
+            let mut actionable: Vec<TaskId> = Vec::new();
             let mut refused = Vec::new();
-            for id in ids {
+            for id in &ids {
                 let task_id = TaskId::from(id.as_str());
                 let Ok(task) = self.task(&self.store()?, id.as_str()) else {
                     refused.push(json!({ "task_id": id, "reason": "找不到" }));
@@ -170,33 +278,115 @@ impl ActionKind for CancelTasksAction {
                     refused.push(json!({ "task_id": id, "reason": "已关闭" }));
                     continue;
                 }
-                match runtime.cancel_with_downstream(
-                    &task_id,
-                    tasks::CancellationSource::Kind,
-                    None,
-                    now_ms(),
-                ) {
-                    Ok(items) => {
-                        for (cancelled_id, _) in items {
-                            cancelled.push(cancelled_id.as_str().to_owned());
+                actionable.push(task_id);
+            }
+            let legacy = scope_ids.is_empty();
+            let mut cancelled: Vec<(TaskId, tasks::TaskCancellation)> = Vec::new();
+            if !actionable.is_empty() {
+                if legacy {
+                    for task_id in &actionable {
+                        match runtime.cancel_with_downstream(
+                            task_id,
+                            tasks::CancellationSource::Kind,
+                            None,
+                            now_ms(),
+                        ) {
+                            Ok(items) => cancelled.extend(items),
+                            Err(TaskError::AlreadyClosed) => {
+                                refused.push(json!({
+                                    "task_id": task_id.as_str(),
+                                    "reason": "已关闭"
+                                }));
+                            }
+                            Err(TaskError::Cancelled) => {
+                                refused.push(json!({
+                                    "task_id": task_id.as_str(),
+                                    "reason": "已取消"
+                                }));
+                            }
+                            Err(error) => {
+                                refused.push(json!({
+                                    "task_id": task_id.as_str(),
+                                    "reason": error.to_string()
+                                }));
+                            }
                         }
                     }
-                    Err(TaskError::AlreadyClosed) => {
-                        refused.push(json!({ "task_id": id, "reason": "已关闭" }))
-                    }
-                    Err(TaskError::Cancelled) => {
-                        refused.push(json!({ "task_id": id, "reason": "已取消" }))
-                    }
-                    Err(error) => {
-                        refused.push(json!({ "task_id": id, "reason": error.to_string() }))
+                } else {
+                    let scope: Vec<TaskId> = scope_ids
+                        .iter()
+                        .map(|id| TaskId::from(id.as_str()))
+                        .collect();
+                    match runtime.cancel_with_scope(
+                        &actionable,
+                        &scope,
+                        tasks::CancellationSource::Kind,
+                        None,
+                        now_ms(),
+                    ) {
+                        Ok(items) => cancelled = items,
+                        Err(TaskError::CancelScopeChanged) => {
+                            return Err("要取消的范围已经变了；请重新确认。".to_owned());
+                        }
+                        Err(error) => return Err(error.to_string()),
                     }
                 }
             }
+            let cancelled_ids: Vec<String> = cancelled
+                .iter()
+                .map(|(id, _)| id.as_str().to_owned())
+                .collect();
+            let settling: Vec<String> = cancelled
+                .iter()
+                .filter(|(_, cancellation)| {
+                    cancellation.settlement.as_ref().is_some_and(|settlement| {
+                        settlement.state == tasks::CancellationSettlementState::Settling
+                    })
+                })
+                .map(|(id, _)| id.as_str().to_owned())
+                .collect();
+            let mut settlement = serde_json::Map::new();
+            for (id, cancellation) in &cancelled {
+                settlement.insert(
+                    id.as_str().to_owned(),
+                    match cancellation.settlement.as_ref().map(|item| item.state) {
+                        Some(tasks::CancellationSettlementState::Settling) => {
+                            json!("settling")
+                        }
+                        Some(tasks::CancellationSettlementState::Cancelled) => {
+                            json!("cancelled")
+                        }
+                        Some(tasks::CancellationSettlementState::Unconfirmed) => {
+                            json!("unconfirmed")
+                        }
+                        None => Value::Null,
+                    },
+                );
+            }
             let summary = if refused.is_empty() {
-                format!("已取消 {} 项。", cancelled.len())
-            } else {
+                if legacy || settling.is_empty() {
+                    format!("已取消 {} 项。", cancelled.len())
+                } else {
+                    format!(
+                        "取消已登记 {} 项；{} 项还在收束，停下后读回真实结果。",
+                        cancelled.len(),
+                        settling.len()
+                    )
+                }
+            } else if legacy {
                 format!(
                     "取消了 {} 项，没取消 {} 项：{}",
+                    cancelled.len(),
+                    refused.len(),
+                    refused
+                        .iter()
+                        .filter_map(|item| item.get("reason").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("；")
+                )
+            } else {
+                format!(
+                    "取消已登记 {} 项，没取消 {} 项：{}",
                     cancelled.len(),
                     refused.len(),
                     refused
@@ -208,7 +398,12 @@ impl ActionKind for CancelTasksAction {
             };
             Ok(ActionOutcome {
                 summary,
-                data: json!({ "cancelled": cancelled, "refused": refused }),
+                data: json!({
+                    "cancelled": cancelled_ids,
+                    "refused": refused,
+                    "settling": settling,
+                    "settlement": settlement,
+                }),
             })
         })
     }

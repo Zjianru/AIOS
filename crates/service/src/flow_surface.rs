@@ -667,15 +667,31 @@ impl FlowTaskFacts {
     ) -> FlowInstanceView {
         let empty = Vec::new();
         let children = self.children.get(root.id.as_str()).unwrap_or(&empty);
-        let done = root.cancelled.is_some()
-            || (!children.is_empty()
-                && children
-                    .iter()
-                    .all(|child| step_state(child) == StepState::Done));
+        let child_cancels: BTreeMap<&str, crate::cancellation::CancellationView> = children
+            .iter()
+            .filter_map(|child| {
+                crate::cancellation::view_with(child, |id| self.all.get(id.as_str()).cloned())
+                    .map(|view| (child.id.as_str(), view))
+            })
+            .collect();
+        let root_cancel =
+            crate::cancellation::view_with(root, |id| self.all.get(id.as_str()).cloned());
+        let child_state =
+            |child: &tasks::Task| step_state(child, child_cancels.get(child.id.as_str()));
+        let done = match &root_cancel {
+            Some(view) => view.state == tasks::CancellationSettlementState::Cancelled,
+            None => {
+                root.cancelled.is_some()
+                    || (!children.is_empty()
+                        && children
+                            .iter()
+                            .all(|child| child_state(child) == StepState::Done))
+            }
+        };
         let waiting = !done
             && children
                 .iter()
-                .any(|child| step_state(child) == StepState::Wait);
+                .any(|child| child_state(child) == StepState::Wait);
         let state = if done {
             "done"
         } else if waiting {
@@ -683,10 +699,14 @@ impl FlowTaskFacts {
         } else {
             "run"
         };
-        let state_text = match state {
-            "done" => "已完成".to_owned(),
-            "wait" => "等你".to_owned(),
-            _ => "进行中".to_owned(),
+        let state_text = match &root_cancel {
+            Some(view) => crate::cancellation::state_text(view.state).to_owned(),
+            None if root.cancelled.is_some() => "已取消".to_owned(),
+            None => match state {
+                "done" => "已完成".to_owned(),
+                "wait" => "等你".to_owned(),
+                _ => "进行中".to_owned(),
+            },
         };
         let project = root.project_id.as_deref().and_then(|id| projects.get(id));
         let mut node_states = BTreeMap::new();
@@ -700,7 +720,7 @@ impl FlowTaskFacts {
             };
             node_states.insert(
                 step.clone(),
-                match step_state(child) {
+                match child_state(child) {
                     StepState::Done => "done",
                     StepState::Wait => "wait",
                     StepState::Run => "run",
@@ -724,7 +744,7 @@ impl FlowTaskFacts {
                 if !value.steps.contains(step) {
                     continue;
                 }
-                match step_state(child) {
+                match child_state(child) {
                     StepState::Done => {
                         if completed_at(child, now).is_some_and(|at| at >= now - WEEK_MS) {
                             handed += 1;
@@ -833,9 +853,27 @@ enum StepState {
 }
 
 /// 从任务聚合推这一步的状态（不查库；和图根的全关口径一致）。
-fn step_state(task: &tasks::Task) -> StepState {
+fn step_state(
+    task: &tasks::Task,
+    cancellation: Option<&crate::cancellation::CancellationView>,
+) -> StepState {
     if task.cancelled.is_some() {
-        return StepState::Done;
+        return match cancellation.map(|view| view.state) {
+            None | Some(tasks::CancellationSettlementState::Cancelled) => StepState::Done,
+            Some(
+                tasks::CancellationSettlementState::Settling
+                | tasks::CancellationSettlementState::Unconfirmed,
+            ) => {
+                if task
+                    .latest_attempt()
+                    .is_some_and(|attempt| attempt.ended_at.is_none())
+                {
+                    StepState::Run
+                } else {
+                    StepState::Wait
+                }
+            }
+        };
     }
     if !task.missing.is_empty() {
         return StepState::Wait;

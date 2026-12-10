@@ -1965,6 +1965,12 @@ impl TaskRuntime {
                     .and_then(|attempt| attempt.meta.as_ref())
                     .map(|meta| meta.rules_version),
                 cancelled_at: task.cancelled.as_ref().map(|cancelled| cancelled.at),
+                cancellation: crate::cancellation::view(&task, &all).map(|view| {
+                    crate::protocol::TaskCancellationView {
+                        state: crate::cancellation::state_key(view.state).to_owned(),
+                        message: view.message,
+                    }
+                }),
                 project_id: task.project_id.clone(),
                 cwd_source: task.cwd_source.clone(),
                 graph_root: task.is_graph_root(),
@@ -9172,6 +9178,27 @@ Kind 的补充（不算用户要求）：{note_text}"
             .cancel_with_downstream(task_id, source, from, now);
         if result.is_ok() {
             self.notify_changed(task_id);
+            self.wake();
+        }
+        result
+    }
+
+    /// 用户确认过范围后执行取消：同一事务重核，范围变了整笔拒绝；成功后通知受影响任务。
+    pub(crate) fn cancel_with_scope(
+        &self,
+        targets: &[TaskId],
+        scope: &[TaskId],
+        source: tasks::CancellationSource,
+        from: Option<TaskId>,
+        now: i64,
+    ) -> Result<Vec<(TaskId, tasks::TaskCancellation)>, tasks::TaskError> {
+        let result = self
+            .store
+            .cancel_with_scope(targets, scope, source, from, now);
+        if let Ok(cancelled) = &result {
+            for (id, _) in cancelled {
+                self.notify_changed(id);
+            }
             self.wake();
         }
         result

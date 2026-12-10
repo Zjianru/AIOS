@@ -420,8 +420,16 @@ fn a_cancelled_round_stops_running_and_counts_as_used() {
     store.confirm_graph(&root.id, now()).unwrap();
     let read = crate::flow_surface::read(dir, FlowReadRequest::default()).unwrap();
     assert_eq!(read.flows[0].running, 1);
+    let preview = store.cancel_scope_preview(&[root.id.clone()]).unwrap();
+    let confirmed: Vec<tasks::TaskId> = preview.iter().map(|task| task.id.clone()).collect();
     store
-        .cancel(&root.id, tasks::CancellationSource::User, None, now() + 5)
+        .cancel_with_scope(
+            &[root.id.clone()],
+            &confirmed,
+            tasks::CancellationSource::User,
+            None,
+            now() + 5,
+        )
         .unwrap();
     let read = crate::flow_surface::read(
         dir,
@@ -434,7 +442,155 @@ fn a_cancelled_round_stops_running_and_counts_as_used() {
     assert_eq!(read.flows[0].used, 1, "取消的已确认图算用过一次");
     let detail = read.flow.expect("详情");
     assert_eq!(detail.instances[0].state, "done");
-    assert_eq!(detail.instances[0].state_text, "已完成");
+    assert_eq!(
+        detail.instances[0].state_text, "已取消",
+        "取消的轮次读回真实结果，不写成已完成"
+    );
+}
+
+#[test]
+fn cancelled_round_reads_settling_unconfirmed_and_cancelled_states() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let (flow_id, version) = saved_flow(dir, "内容运营", graph_with(&["Kind"], false));
+    let store = tasks::Store::open(dir.join(crate::TASKS_DB_FILE)).unwrap();
+    let (root, _) = store
+        .create_graph_once_with_roles(
+            build_graph(&flow_id, version, None),
+            Vec::new(),
+            &[],
+            "graph-cancel-states",
+            now(),
+        )
+        .unwrap();
+    store.confirm_graph(&root.id, now()).unwrap();
+    let children = store.children(&root.id).unwrap();
+    let collect = children
+        .iter()
+        .find(|task| task.title == "收集")
+        .unwrap()
+        .clone();
+    let review = children
+        .iter()
+        .find(|task| task.title == "复核")
+        .unwrap()
+        .clone();
+    // 已交付的成员保留。
+    let attempt = store.begin_attempt(&collect.id, now() + 1).unwrap();
+    let report = store
+        .record_report(
+            &collect.id,
+            attempt,
+            tasks::NewReport {
+                state: tasks::ReportState::Ready,
+                origin: tasks::ReportOrigin::Agent,
+                summary: "收集好了".to_owned(),
+                question: None,
+                outside: Vec::new(),
+            },
+            now() + 2,
+        )
+        .unwrap();
+    store.accept(&collect.id, &report, now() + 3).unwrap();
+    store
+        .end_attempt(&collect.id, attempt, now() + 4, tasks::AttemptEnd::Reported)
+        .unwrap();
+    // 在跑的成员先记收束中。
+    let review_attempt = store.begin_attempt(&review.id, now() + 5).unwrap();
+    let preview = store.cancel_scope_preview(&[root.id.clone()]).unwrap();
+    let confirmed: Vec<tasks::TaskId> = preview.iter().map(|task| task.id.clone()).collect();
+    let cancelled_at = now() + 6;
+    store
+        .cancel_with_scope(
+            &[root.id.clone()],
+            &confirmed,
+            tasks::CancellationSource::User,
+            None,
+            cancelled_at,
+        )
+        .unwrap();
+
+    let read = crate::flow_surface::read(
+        dir,
+        FlowReadRequest {
+            flow_id: Some(flow_id.clone()),
+        },
+    )
+    .unwrap();
+    let instance = &read.flow.expect("详情").instances[0];
+    assert_eq!(instance.state_text, "收束中");
+    assert_eq!(instance.node_states["collect"], "done");
+    assert_eq!(
+        instance.node_states["review"], "run",
+        "在跑的成员不能藏成 done"
+    );
+    assert_eq!(
+        instance.values["start"].inflight, 1,
+        "收束中的工作仍算在途：{:?}",
+        instance.values
+    );
+
+    // 原执行找不到、不能确认停下：读回未确认，仍不报已取消。
+    store
+        .settle_cancellation(
+            &review.id,
+            cancelled_at,
+            review_attempt,
+            tasks::CancellationSettlementState::Unconfirmed,
+            Some("找不到原执行".to_owned()),
+            now() + 7,
+        )
+        .unwrap();
+    let read = crate::flow_surface::read(
+        dir,
+        FlowReadRequest {
+            flow_id: Some(flow_id.clone()),
+        },
+    )
+    .unwrap();
+    let instance = &read.flow.expect("详情").instances[0];
+    assert_eq!(instance.state_text, "未确认");
+    assert_eq!(instance.node_states["review"], "run");
+    assert_eq!(instance.values["start"].inflight, 1);
+
+    // 后来确认停下：同一保存事实升级为已取消。
+    store
+        .settle_cancellation(
+            &review.id,
+            cancelled_at,
+            review_attempt,
+            tasks::CancellationSettlementState::Cancelled,
+            Some("原执行已停止".to_owned()),
+            now() + 8,
+        )
+        .unwrap();
+    let read = crate::flow_surface::read(
+        dir,
+        FlowReadRequest {
+            flow_id: Some(flow_id.clone()),
+        },
+    )
+    .unwrap();
+    let instance = &read.flow.expect("详情").instances[0];
+    assert_eq!(instance.state_text, "已取消");
+    assert_eq!(
+        instance.node_states["collect"], "done",
+        "已交付成果仍可回看"
+    );
+    assert_eq!(instance.node_states["review"], "done");
+    assert_eq!(instance.values["start"].inflight, 0);
+    assert_eq!(instance.values["start"].done, 1, "已交付仍算交出");
+    drop(store);
+
+    // 换一个读进程重开：同一份保存事实。
+    let read = crate::flow_surface::read(
+        dir,
+        FlowReadRequest {
+            flow_id: Some(flow_id),
+        },
+    )
+    .unwrap();
+    assert_eq!(read.flow.expect("详情").instances[0].state_text, "已取消");
 }
 
 #[test]

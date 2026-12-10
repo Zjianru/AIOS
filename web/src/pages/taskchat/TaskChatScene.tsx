@@ -127,7 +127,16 @@ export function TaskChatScene() {
     running: boolean;
     downstream: string[];
     reason: string | null;
-  }>({ open: false, title: '', running: false, downstream: [], reason: null });
+    /** 预览时服务端算好的确认身份；点取消时原样交回，范围和预览同源。 */
+    details: Record<string, unknown> | null;
+  }>({
+    open: false,
+    title: '',
+    running: false,
+    downstream: [],
+    reason: null,
+    details: null,
+  });
   const [cancelling, setCancelling] = useState(false);
   const [events, setEvents] = useState<ServiceEvent[]>([]);
   /** 双 Esc 的菜单：任务对话里恢复连文件一起退。 */
@@ -246,6 +255,7 @@ export function TaskChatScene() {
         accepted: sharedHeader.accepted,
         usageWait: sharedHeader.usageWait,
         cancelledAt: sharedHeader.cancelledAt,
+        cancellation: sharedHeader.cancellation,
         line: sharedHeader.line,
         progress: sharedHeader.progress,
       };
@@ -866,6 +876,7 @@ export function TaskChatScene() {
               accepted: header.accepted,
               usageWait: header.usageWait,
               cancelledAt: header.cancelledAt,
+              cancellation: header.cancellation,
               // D175：改执行默认后两条线/做到几成也以任务库为准重拉，不只在打开时取一次。
               line: header.line,
               progress: header.progress,
@@ -960,9 +971,10 @@ export function TaskChatScene() {
   /** 打开产品确认框（D114/原型 CancelTaskDialog）：下游由服务端 describe 按任务图事实给。 */
   async function cancelTask() {
     try {
-      const details = { task_ids: [taskId] };
-      const described = (await actionDescribe('cancel_tasks', details)) as unknown as {
+      const requested = { task_ids: [taskId], preview: true };
+      const described = (await actionDescribe('cancel_tasks', requested)) as unknown as {
         facts: { name: string; value: string }[];
+        details?: Record<string, unknown>;
       };
       const downstreamFact = described.facts.find((fact) => fact.name === '连带下游');
       const blocked = described.facts.find((fact) => /已取消|已关闭|找不到/.test(fact.value));
@@ -977,6 +989,7 @@ export function TaskChatScene() {
             ? downstreamFact.value.split('、').filter(Boolean)
             : [],
         reason: blocked ? blocked.value : null,
+        details: described.details ?? { task_ids: [taskId] },
       });
     } catch (error) {
       toast('没取消', { description: reasonOf(error) });
@@ -987,10 +1000,13 @@ export function TaskChatScene() {
     if (cancelling) return;
     setCancelling(true);
     try {
-      const outcome = (await actionAct('cancel_tasks', { task_ids: [taskId] })) as unknown as {
+      const outcome = (await actionAct(
+        'cancel_tasks',
+        cancelPrompt.details ?? { task_ids: [taskId] },
+      )) as unknown as {
         summary: string;
       };
-      toast('取消完成', { description: outcome.summary });
+      toast('取消已登记', { description: outcome.summary });
       await refreshHeader();
     } catch (error) {
       toast('没取消', { description: reasonOf(error) });
@@ -1419,9 +1435,20 @@ export function TaskChatScene() {
       {task.cancelledAt ? (
         <div className="shrink-0 border-t border-line px-6 py-3">
           <div className="mx-auto w-full max-w-[680px]">
-            <p className="text-2 text-ink-3" data-kind="task-cancelled-input">
-              这个任务已经取消了；要再做，让 Kind 新派一个。
+            <p
+              className="text-2 text-ink-3"
+              data-kind="task-cancelled-input"
+              data-state={task.cancellation?.state ?? 'legacy'}
+            >
+              {task.cancellation
+                ? task.cancellation.message
+                : '这个任务已经取消了；要再做，让 Kind 新派一个。'}
             </p>
+            {task.cancellation?.state === 'unconfirmed' ? (
+              <p className="mt-1 text-1 text-wait">
+                原执行可能还在跑；没确认前不当作已经停下。刷新或重开服务后再看一次。
+              </p>
+            ) : null}
           </div>
         </div>
       ) : program ? (

@@ -2,6 +2,7 @@
 import type { LineFact } from "./LineFact";
 import type { ObjectNoteView } from "./ObjectNoteView";
 import type { RequirementVersionView } from "./RequirementVersionView";
+import type { TaskCancellationView } from "./TaskCancellationView";
 import type { TaskFlowResultView } from "./TaskFlowResultView";
 import type { TaskFlowView } from "./TaskFlowView";
 import type { TaskModelChoiceView } from "./TaskModelChoiceView";
@@ -58,6 +59,10 @@ rulesVersion?: number | null,
  * 任务取消时间；None = 没取消。
  */
 cancelledAt?: number | null,
+/**
+ * 这次取消的收束结果（收束中 / 未确认 / 已取消）；旧取消记录没有，页面照旧。
+ */
+cancellation?: TaskCancellationView | null,
 /**
  * 所属项目；None = 个人。
  */

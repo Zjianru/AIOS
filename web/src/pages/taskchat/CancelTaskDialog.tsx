@@ -50,7 +50,7 @@ export function CancelTaskDialog({
         ) : null}
         {downstream.length ? (
           <div className="text-2 leading-5" data-kind="cancel-downstream">
-            <div className="text-ink-3">等它结果的 {downstream.length} 项一起取消：</div>
+            <div className="text-ink-3">一起取消的还有 {downstream.length} 项：</div>
             <ul className="mt-1 space-y-0.5">
               {downstream.map((item) => (
                 <li key={item} className="truncate text-ink-2">

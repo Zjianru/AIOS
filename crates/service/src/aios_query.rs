@@ -883,6 +883,7 @@ fn project_work(response: &WorkResponse, now_ms: i64) -> Value {
         },
         "wait": response.wait.iter().map(project_wait).collect::<Vec<_>>(),
         "controls": &response.controls,
+        "rootCancellations": &response.root_cancellations,
         "problems": problems,
         "advancing": advancing,
         "queue": queue,
@@ -1236,6 +1237,7 @@ mod tests {
             wait: waits,
             graphs: Vec::new(),
             controls: Vec::new(),
+            root_cancellations: Vec::new(),
         };
         let projected = project_work(&response, response.generated_at);
         let problems: Vec<&str> = projected["problems"]
@@ -1350,6 +1352,7 @@ mod tests {
             ],
             graphs: Vec::new(),
             controls: Vec::new(),
+            root_cancellations: Vec::new(),
         };
         let projected = project_work(&response, response.generated_at);
         assert_eq!(projected["counts"]["wait"], 2);
@@ -1390,6 +1393,7 @@ mod tests {
             wait: Vec::new(),
             graphs: Vec::new(),
             controls: Vec::new(),
+            root_cancellations: Vec::new(),
         };
         let projected = project_work(&response, response.generated_at);
         let ids = |key: &str| -> Vec<String> {
