@@ -351,7 +351,7 @@ impl ActionKind for CancelTasksAction {
                                 }));
                             }
                             Err(TaskError::Cancelled) => {
-                                let reason = match store.task(&task_id) {
+                                let reason = match store.task(task_id) {
                                     Ok(Some(task)) if task.cancelled.is_some() => {
                                         cancellation_message(&store, &task)?
                                     }
