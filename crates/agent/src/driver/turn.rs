@@ -103,10 +103,11 @@ pub(super) fn restart_kick(inner: &Arc<Inner>) {
 }
 
 pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
-    // phase.turn 是驱动已接领的轮：大于 last_turn 表示接领了但 TurnStart 还没提交，
-    // 沿用同一轮号和同一份 abort/cause（唤醒窗口里正式 owner 送来的取消必须作用到
-    // 即将开跑的轮，不能因重开驱动换 Arc 丢掉）。等于 last_turn 且 ended_turn 相同
-    // 表示上一轮已结束，这里接领 last_turn + 1：新 Arc，旧轮的取消不落到未来轮。
+    // phase.turn 是驱动已接领的轮：大于 last_turn 表示接领了但 TurnStart 还没
+    // 从同步提交返回，沿用同一轮号和同一份 abort/cause（唤醒窗口里正式 owner 送来
+    // 的取消必须作用到即将开跑的轮，不能因重开驱动换 Arc 丢掉）。等于 last_turn
+    // 且 ended_turn 相同表示上一轮已结束，这里接领 last_turn + 1：新 Arc，旧轮的
+    // 取消不落到未来轮。last_turn 只在提交返回 Ok 后追平，显式目标也只在那之后可见。
     let (rollback_turn, abort, cause, turn) = {
         let mut state = inner.state.lock().expect("agent 状态锁被毒化");
         let last = state.last_turn;
@@ -116,7 +117,6 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
                 let turn = *turn;
                 let abort = Arc::clone(abort);
                 let cause = Arc::clone(cause);
-                state.start_committing = true;
                 (last, abort, cause, turn)
             }
             Phase::Running { turn, .. } if *turn == last && state.ended_turn == Some(*turn) => {
@@ -128,7 +128,6 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
                     cause: Arc::clone(&cause),
                     turn,
                 };
-                state.start_committing = true;
                 (last, abort, cause, turn)
             }
             // 活轮上再进 run_turn（同一驱动不应发生）：不在活轮上叠开第二轮。
@@ -139,16 +138,22 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
     let mut step = 0u64;
     // 先只提交日志。提交失败时本次新轮归属还没有任何对外事实，可以回滚轮号；
     // 同一份 Arc 留在 phase 上，窗口里已送达的取消只属于这次没开始的接领。
-    let before = match inner.append_committed(&[EventKind::TurnStart { turn }]) {
+    // 真实提交成功的信号由原 owner 在 store 的同步成功点发布：写入/同步失败与
+    // 空追加都不会走到这里；发布只写原子，不重入、不取 state/store 锁。
+    let before = match inner.append_committed_with_notice(
+        &[EventKind::TurnStart { turn }],
+        &|_events| {
+            inner.committed_turn.store(turn, Ordering::SeqCst);
+        },
+    ) {
         Ok(before) => {
             {
-                // TurnStart 已提交：轮号从这份日志事实起对读者可见；A/B 提交钩子
-                // 在返回前已按 start_committing 绑定，之后按 last_turn 绑定。
+                // TurnStart 同步提交返回 Ok（写入、fsync、追加钩子都已返回）后
+                // last_turn 追平；提交尝试、失败和超时都不提前给显式目标控制权。
                 let mut state = inner.state.lock().expect("agent 状态锁被毒化");
                 if matches!(&state.phase, Phase::Running { turn: current, .. } if *current == turn)
                 {
                     state.last_turn = turn;
-                    state.start_committing = false;
                 }
             }
             before
@@ -163,7 +168,6 @@ pub(super) async fn run_turn(inner: &Arc<Inner>) -> Result<bool, AgentError> {
                         cause: Arc::clone(&cause),
                         turn: rollback_turn,
                     };
-                    state.start_committing = false;
                 }
             }
             return Err(error);

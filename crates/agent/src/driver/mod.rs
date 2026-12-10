@@ -1,7 +1,7 @@
 //! agent 的驱动循环与共享状态。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use model::{DeepSeek, Message, UserMessage};
@@ -49,9 +49,6 @@ struct RunState {
     /// 已离开活轮状态的轮：TurnEnd 已成功提交；续接打开的空闲末轮也按此标记，
     /// 避免预留失败回滚后把上一轮误认成活轮。是否真的结束仍只从日志读。
     ended_turn: Option<u64>,
-    /// phase.turn 正在提交 TurnStart。显式目标只在这个窗口或已提交开始后绑定；
-    /// 预留但还没开始提交的轮号仍不可见，不因预测轮号获得控制权。
-    start_committing: bool,
 }
 
 /// 一次停止请求的只读判定。
@@ -74,6 +71,7 @@ struct TurnStopPlan {
 /// 只读判定：目标轮、清队权限、要落控制时的 phase 身份。
 fn plan_turn_stop(
     state: &RunState,
+    committed_turn: u64,
     target: crate::TurnStopTarget,
     mode: crate::TurnStopMode,
 ) -> TurnStopPlan {
@@ -101,15 +99,15 @@ fn plan_turn_stop(
             plan.cause = Some(Arc::clone(cause));
             plan.expected_turn = Some(*turn);
         }
-        // 显式目标只有在 TurnStart 已提交（last_turn 追平）或正在提交
-        // （start_committing）、且 TurnEnd 未提交时才算活轮；预留但还没开始
-        // 提交的轮号不可见，不因预测轮号获得控制权。TurnStart 提交钩子内
-        // start_committing 已置位，A/B 原合同不变。
+        // 显式目标只有在 TurnStart 真实提交成功且 TurnEnd 未提交时才算活轮：
+        // store 内同步成功点由原 owner 用原子发布（监控钩子之前的已提交身份），
+        // 或同步提交返回后 last_turn 已追平。预留、开始尝试、写入/同步尚未
+        // 成功的轮号都不可见，不因预测轮号获得控制权；提交失败只回滚，不落控制。
         (Phase::Running { turn, abort, cause }, crate::TurnStopTarget::Turn(seen))
             if seen == *turn
                 && *turn > 0
                 && state.ended_turn != Some(*turn)
-                && (state.last_turn == *turn || state.start_committing) =>
+                && (state.last_turn == *turn || committed_turn == *turn) =>
         {
             plan.running_at_admission = true;
             plan.turn = Some(*turn);
@@ -335,6 +333,9 @@ pub(crate) struct Inner {
     stop_after_report: AtomicBool,
     /// 报告后保留宿主；命令结束只落事件，不投 inbox、不唤醒。
     background_only: AtomicBool,
+    /// TurnStart 的同步提交成功点（append 内、监控钩子之前）由原 owner 用原子发布；
+    /// 停止接纳只读它判断显式未来轮是否已真实提交，不取 state/store 锁、不重播。
+    committed_turn: AtomicU64,
     compaction_profile: crate::CompactionProfile,
     compaction_fixed_blocks: Vec<crate::CompactionFixedBlockSource>,
     identity_prompt: Option<String>,
@@ -811,6 +812,7 @@ impl Inner {
             before_write_snapshot: config.before_write_snapshot.clone(),
             tool_result_hook: config.tool_result_hook.clone(),
             stop_after_report: AtomicBool::new(false),
+            committed_turn: AtomicU64::new(0),
             model,
             model_resolver: config.model_resolver.clone(),
             model_connection: config.model_connection.clone(),
@@ -837,7 +839,6 @@ impl Inner {
                 // 续接前已用 interrupted_turn_closers 收尾；打开时空闲的末轮不是
                 // 活轮控制目标。真结束记录仍由结算从日志读，缺记录只报未确认。
                 ended_turn: (last_turn > 0).then_some(last_turn),
-                start_committing: false,
             }),
             in_flight_request_at: Mutex::new(None),
             events,
@@ -1451,7 +1452,9 @@ impl Inner {
         let gate = self.inbox_mutations.lock().await;
         let plan = {
             let state = self.state.lock().expect("agent 状态锁被毒化");
-            plan_turn_stop(&state, target, mode)
+            // 判定与状态快照同取：通知只做无锁原子发布，不在这里取 state 锁。
+            let committed_turn = self.committed_turn.load(Ordering::SeqCst);
+            plan_turn_stop(&state, committed_turn, target, mode)
         };
         if plan.clear_user_messages {
             self.clear_user_inbox_locked().await?;
@@ -1481,7 +1484,8 @@ impl Inner {
         mode: crate::TurnStopMode,
     ) -> crate::TurnStopAdmission {
         let mut state = self.state.lock().expect("agent 状态锁被毒化");
-        let plan = plan_turn_stop(&state, target, mode);
+        let committed_turn = self.committed_turn.load(Ordering::SeqCst);
+        let plan = plan_turn_stop(&state, committed_turn, target, mode);
         let cancelling = apply_turn_stop(&mut state, &plan);
         let admission = crate::TurnStopAdmission {
             turn: plan.turn,
@@ -1802,7 +1806,6 @@ impl Inner {
             cause: Arc::new(Mutex::new(None)),
             turn,
         };
-        state.start_committing = false;
     }
 
     /// 起驱动或在 Running 时置 latch。
@@ -1847,6 +1850,22 @@ impl Inner {
         let mut store = self.store.lock().expect("agent 会话锁被毒化");
         let before = store.events().len();
         store.append(kinds)?;
+        Ok(before)
+    }
+
+    /// 同步提交一段日志，写入并 `sync_data` 成功之后、既有监控钩子之前，
+    /// 调用本次调用显式传入的一次性通知；空追加和写/同步失败都不通知。
+    ///
+    /// 通知在 store 锁内执行，只能做无锁发布：不重入 store/state，不取其它锁，
+    /// 不发广播。提交前的事件数量照旧返回给调用方的广播路径。
+    fn append_committed_with_notice(
+        &self,
+        kinds: &[EventKind],
+        notice: &dyn Fn(&[session::Event]),
+    ) -> Result<usize, AgentError> {
+        let mut store = self.store.lock().expect("agent 会话锁被毒化");
+        let before = store.events().len();
+        store.append_with_commit_notice(kinds, notice)?;
         Ok(before)
     }
 
@@ -2034,7 +2053,6 @@ mod tests {
             wake_requested: true,
             last_turn: 2,
             ended_turn: Some(2),
-            start_committing: false,
         };
         let plan = TurnStopPlan {
             turn: Some(2),

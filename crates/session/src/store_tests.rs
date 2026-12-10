@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::sync::{Arc, Mutex};
 
 use model::Message;
 use serde_json::Value;
@@ -525,6 +526,38 @@ fn silence_injected_panic() {
             previous(info);
         }
     }));
+}
+
+/// 单次提交通知：真实写入+sync 成功后、监控钩子之前调用一次；旧 append 不带通知；
+/// 空追加不通知。
+#[test]
+fn commit_notice_runs_before_monitor_hook_and_is_per_call() {
+    let (_data_dir, _cwd, mut store) = create_store();
+    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let hook_order = Arc::clone(&order);
+    store.set_append_hook(Some(Arc::new(move |_events: &[Event]| {
+        hook_order.lock().expect("顺序锁").push("monitor");
+    })));
+    let notice_order = Arc::clone(&order);
+    store
+        .append_with_commit_notice(&[EventKind::TurnStart { turn: 1 }], &|_events| {
+            notice_order.lock().expect("顺序锁").push("notice");
+        })
+        .unwrap();
+    store
+        .append(&[EventKind::StepStart { turn: 1, step: 1 }])
+        .unwrap();
+    store
+        .append_with_commit_notice(&[], &|_events| {
+            notice_order.lock().expect("顺序锁").push("notice-empty");
+        })
+        .unwrap();
+    let order = order.lock().expect("顺序锁");
+    assert_eq!(
+        order.as_slice(),
+        ["notice", "monitor", "monitor"],
+        "通知先于监控；旧入口无通知；空追加无通知"
+    );
 }
 
 /// 追加之后的钩子 panic：业务照常（事件已经落盘），但要留一条带原因的警告。

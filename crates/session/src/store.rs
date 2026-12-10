@@ -48,6 +48,9 @@ pub type WarningSink = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 /// T011.4/T011.2：按会话 id 造一个「追加之后」钩子（agent 在打开会话时装上）。
 pub type AppendHookFactory = std::sync::Arc<dyn Fn(&crate::SessionId) -> AppendHook + Send + Sync>;
 
+/// 本次 append 调用显式传入的一次性提交成功通知（私有别名，不对外导出）。
+type CommitNotice<'a> = &'a dyn Fn(&[Event]);
+
 /// 一个会话的只追加 JSONL 事件日志。
 pub struct SessionStore {
     header: SessionHeader,
@@ -262,11 +265,31 @@ impl SessionStore {
         kinds: &[EventKind],
         time: u64,
     ) -> Result<Vec<u64>, SessionError> {
+        self.append_with_time_notice(kinds, time, None)
+    }
+
+    /// 追加一批事件，并在实际写入、`sync_data` 成功之后、监控钩子之前，
+    /// 调用本次调用显式传入的一次性通知。空追加与写入/同步失败不通知；
+    /// 通知在 store 锁内执行，只能做无锁发布，不能重入 store 或取其它锁。
+    pub fn append_with_commit_notice(
+        &mut self,
+        kinds: &[EventKind],
+        notice: &dyn Fn(&[Event]),
+    ) -> Result<Vec<u64>, SessionError> {
+        self.append_with_time_notice(kinds, now_ms(), Some(notice))
+    }
+
+    fn append_with_time_notice(
+        &mut self,
+        kinds: &[EventKind],
+        time: u64,
+        notice: Option<CommitNotice<'_>>,
+    ) -> Result<Vec<u64>, SessionError> {
         let entries: Vec<(EventKind, Option<SurfaceOp>, Option<Vec<u64>>)> = kinds
             .iter()
             .map(|kind| (kind.clone(), None, None))
             .collect();
-        self.append_entries(entries, time)
+        self.append_entries(entries, time, notice)
     }
 
     /// 追加一条 message-producing 事件并带上 surface 放置信息（T006.3 压缩 checkpoint 的
@@ -280,6 +303,7 @@ impl SessionStore {
         self.append_entries(
             vec![(kind, Some(surface_op), Some(source_event_seqs))],
             now_ms(),
+            None,
         )
     }
 
@@ -287,6 +311,7 @@ impl SessionStore {
         &mut self,
         entries: Vec<(EventKind, Option<SurfaceOp>, Option<Vec<u64>>)>,
         time: u64,
+        notice: Option<CommitNotice<'_>>,
     ) -> Result<Vec<u64>, SessionError> {
         if entries.is_empty() {
             return Ok(Vec::new());
@@ -334,6 +359,11 @@ impl SessionStore {
         }
         self.bytes = prior + buffer.len() as u64;
         let seqs = batch.iter().map(|event| event.seq).collect();
+        // 真实写入并同步成功之后、监控钩子之前：本次调用明确传入的一次性通知。
+        // 空追加已在前面返回，写/同步失败也在前面返回，二者都不会通知。
+        if let Some(notice) = notice {
+            notice(&batch);
+        }
         // T011.2：写成功之后交给钩子（监控）。钩子 panic 不能挡住业务，但不能连信号一起吞：
         // 事件已经落盘，这里降级成一条带原因的警告。
         if let Some(hook) = &self.append_hook
@@ -453,7 +483,7 @@ fn parse_log(bytes: &[u8]) -> Result<(SessionHeader, Vec<Event>, u64), SessionEr
 mod tests {
     use model::Role;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
 
@@ -523,6 +553,45 @@ mod tests {
         let reopened = SessionStore::open(data_dir.path(), &id).unwrap();
         assert_eq!(reopened.events().len(), 2);
         assert_eq!(reopened.events()[1].seq, 2);
+    }
+
+    /// 单次提交通知只在真实写入+sync 成功后调用；sync 失败不通知。
+    #[test]
+    fn commit_notice_not_called_when_sync_fails() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut store = SessionStore::create(data_dir.path(), cwd.path()).unwrap();
+        store.append(&[EventKind::TurnStart { turn: 1 }]).unwrap();
+        let path = store.path().to_path_buf();
+        let fail_sync = Arc::new(AtomicBool::new(true));
+        let file = OpenOptions::new().append(true).open(&path).unwrap();
+        store.writer = Box::new(FailingWriter {
+            file,
+            fail_sync: Arc::clone(&fail_sync),
+        });
+
+        let notices = AtomicUsize::new(0);
+        let error = store
+            .append_with_commit_notice(&[EventKind::StepStart { turn: 1, step: 1 }], &|_events| {
+                notices.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap_err();
+        assert!(
+            matches!(error, SessionError::Write { .. }),
+            "期望写入错误，实际 {error}"
+        );
+        assert_eq!(notices.load(Ordering::SeqCst), 0, "sync 失败不能通知");
+        assert_eq!(store.events().len(), 1, "失败的事件不能进内存");
+
+        fail_sync.store(false, Ordering::SeqCst);
+        let seqs = store
+            .append_with_commit_notice(&[EventKind::StepStart { turn: 1, step: 1 }], &|_events| {
+                notices.fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        assert_eq!(seqs, vec![2]);
+        assert_eq!(notices.load(Ordering::SeqCst), 1, "sync 成功通知一次");
+        assert_eq!(store.events().len(), 2);
     }
 
     #[test]

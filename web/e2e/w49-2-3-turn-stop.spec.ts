@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Request } from '@playwright/test';
 import { apiPost, startKernelFixture, type KernelFixture } from './service-fixture';
 import { waitForKindReady } from './support/kind-ready';
 
@@ -129,6 +129,7 @@ test('Kind 迟到取消：页面带 Turn(1) 的停止不碰后继轮的排队输
     // 截住页面自己的停止请求（页面此刻看到第 1 轮）；排队消息在请求截住后
     // 用 Enter 进入 next-turn，仍由后继轮领取。
     let heldCancel: () => void = () => {};
+    let heldRequest: Request | null = null;
     const cancelHeld = new Promise<void>((resolve) => {
       heldCancel = resolve;
     });
@@ -141,15 +142,11 @@ test('Kind 迟到取消：页面带 Turn(1) 的停止不碰后继轮的排队输
         await route.continue();
         return;
       }
+      heldRequest = route.request();
       heldCancel();
       await cancelReleased;
       await route.continue();
     });
-    const receipt = page.waitForResponse(
-      (response) =>
-        response.url().endsWith('/api') &&
-        (response.request().postData() ?? '').includes('"method":"cancel"'),
-    );
     await stop.click();
     await cancelHeld;
 
@@ -179,8 +176,9 @@ test('Kind 迟到取消：页面带 Turn(1) 的停止不碰后继轮的排队输
     await input.fill('第三句');
     await page.keyboard.press('Enter');
     await waitQueued(request, fixture, '第三句');
+    // 回执只认被截住的那一条 Request；页面若在同一窗口再发 cancel 也不会串。
+    const receipt = page.waitForResponse((response) => response.request() === heldRequest);
     releaseCancel();
-
     const response = await receipt;
     const requestBody = JSON.parse(response.request().postData() ?? '{}') as { turn?: number };
     expect(requestBody.turn, '页面停止时看到的是第 1 轮').toBe(1);
