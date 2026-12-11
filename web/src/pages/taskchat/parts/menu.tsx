@@ -8,6 +8,7 @@ export function TaskMenu({
   winding,
   program,
   cancelled,
+  cancelledNote,
   onStopNow,
   onStopAfterReport,
   onCancel,
@@ -15,7 +16,10 @@ export function TaskMenu({
   running: boolean;
   winding: boolean;
   program: boolean;
+  /** 取消已登记（cancelledAt 非空）；只决定能不能再取消，不决定终态措辞。 */
   cancelled: boolean;
+  /** 和页脚同一条取消事实：正式结算的话，或旧记录只报登记未确认。 */
+  cancelledNote: string;
   onStopNow: () => void;
   onStopAfterReport: () => void;
   onCancel: () => void;
@@ -59,8 +63,8 @@ export function TaskMenu({
           data-kind="task-cancel"
         >
           <span>取消任务</span>
-          <span className="text-1 text-ink-3">
-            {cancelled ? '这个任务已经取消了' : '关闭这项和还没关闭的下游；已关闭的不会连带'}
+          <span className="text-1 text-ink-3" data-kind="task-cancel-note">
+            {cancelled ? cancelledNote : '关闭这项和还没关闭的下游；已关闭的不会连带'}
           </span>
         </DropdownMenuItem>
       </DropdownMenuContent>

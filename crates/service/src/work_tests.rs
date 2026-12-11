@@ -1480,30 +1480,463 @@ fn eight_wait_kinds_have_one_fixed_order() {
 }
 
 #[test]
-fn paused_root_gets_reason_four_wait_item() {
+fn legacy_pause_marker_does_not_become_stopped() {
     let (_directory, store) = open_store();
-    let cwd = Path::new("/tmp/work-line-paused");
-    let (root, _children) = confirmed_line_graph(&store, cwd, "到线暂停的图", T0);
+    let cwd = Path::new("/tmp/work-line-paused-legacy");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "旧暂停标记的图", T0);
     store
         .update_red_line(&root.id, |line| {
             line.deadline_at = Some(T0 + 1_000);
             line.paused = Some(tasks::RedLinePause {
                 cause: "deadline".to_owned(),
                 at: T0 + 2_000,
+                request_id: None,
+                result: None,
             });
         })
         .unwrap();
     let response =
         snapshot_with_settings(&store, &[], &[], T0 + 2_100, &settings::Settings::default())
             .unwrap();
+    assert!(
+        response
+            .wait
+            .iter()
+            .all(|item| item.kind != "paused" && item.kind != "control"),
+        "旧标记不代签已停，也不生成控制等待项：{:?}",
+        response.wait
+    );
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .expect("旧标记也要有控制摘要");
+    assert_eq!(control.request_id, None, "旧行没有请求身份");
+    assert_eq!(control.cause, "deadline");
+    assert_eq!(control.at, T0 + 2_000);
+    assert_eq!(control.state, "failedToSettle", "旧标记明确非成功");
+    assert_eq!(control.reason, "旧记录只有原因和时间，不能确认收束");
+}
+
+#[test]
+fn pending_pause_request_is_summary_only_not_a_wait() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-paused-pending");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "已收请求的图", T0);
+    store
+        .update_red_line(&root.id, |line| {
+            line.deadline_at = Some(T0 + 1_000);
+            line.paused = Some(tasks::RedLinePause {
+                cause: "deadline".to_owned(),
+                at: T0 + 2_000,
+                request_id: Some("req-pending".to_owned()),
+                result: None,
+            });
+        })
+        .unwrap();
+    let response =
+        snapshot_with_settings(&store, &[], &[], T0 + 2_100, &settings::Settings::default())
+            .unwrap();
+    assert!(
+        response
+            .wait
+            .iter()
+            .all(|item| item.kind != "paused" && item.kind != "control"),
+        "收到要求、还没存结果时不生成持久等待项：{:?}",
+        response.wait
+    );
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .expect("已收请求要有控制摘要");
+    assert_eq!(control.request_id.as_deref(), Some("req-pending"));
+    assert_eq!(control.state, "pauseReceived");
+    assert_eq!(control.reason, "暂停要求已保存；收束结果还没保存");
+}
+
+#[test]
+fn settling_pause_request_is_summary_only_not_a_wait() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-paused-settling");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "正在收束的图", T0);
+    store
+        .update_red_line(&root.id, |line| {
+            line.deadline_at = Some(T0 + 1_000);
+            line.paused = Some(tasks::RedLinePause {
+                cause: "deadline".to_owned(),
+                at: T0 + 2_000,
+                request_id: Some("req-settling".to_owned()),
+                result: None,
+            });
+        })
+        .unwrap();
+    let snapshot = |settling: &HashMap<String, String>| {
+        snapshot_with_usage_and_controls(
+            &store,
+            &[],
+            &[],
+            T0 + 2_100,
+            &settings::Settings::default(),
+            &crate::red_line::NoUsage,
+            &RedLineRuntimeControls {
+                pause_failures: &HashMap::new(),
+                settling,
+            },
+        )
+        .unwrap()
+    };
+    let mut settling = HashMap::new();
+    settling.insert(root.id.as_str().to_owned(), "req-settling".to_owned());
+    let response = snapshot(&settling);
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .expect("正在收束也要有控制摘要");
+    assert_eq!(control.request_id.as_deref(), Some("req-settling"));
+    assert_eq!(control.cause, "deadline");
+    assert_eq!(control.at, T0 + 2_000);
+    assert_eq!(control.state, "settling");
+    assert_eq!(control.reason, "正在收束本次暂停的在办执行；结果还没保存");
+    assert!(
+        response
+            .wait
+            .iter()
+            .all(|item| item.kind != "paused" && item.kind != "control"),
+        "收束中只给摘要，不生成等待用户决定项：{:?}",
+        response.wait
+    );
+
+    // 不同 requestId 的运行期事实不能把已存请求读成 settling。
+    settling.insert(root.id.as_str().to_owned(), "req-other".to_owned());
+    let response = snapshot(&settling);
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .unwrap();
+    assert_eq!(control.state, "pauseReceived");
+
+    // 持久结果优先于运行期收束事实。
+    store
+        .update_red_line(&root.id, |line| {
+            line.paused.as_mut().unwrap().result = Some(tasks::RedLinePauseResult {
+                outcome: tasks::RedLinePauseOutcome::Paused,
+                reason: "已有结论".to_owned(),
+                resources: Vec::new(),
+                hosts: Vec::new(),
+                gates: Vec::new(),
+                milestones: Vec::new(),
+            });
+        })
+        .unwrap();
+    settling.insert(root.id.as_str().to_owned(), "req-settling".to_owned());
+    let response = snapshot(&settling);
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .unwrap();
+    assert_eq!(control.state, "paused");
+    assert_eq!(control.reason, "已有结论");
+}
+
+#[test]
+fn settled_pause_result_drives_the_original_paused_or_control_wait() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-paused-settled");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "已收束的图", T0);
+    let pause = tasks::RedLinePause {
+        cause: "deadline".to_owned(),
+        at: T0 + 2_000,
+        request_id: Some("req-settled".to_owned()),
+        result: Some(tasks::RedLinePauseResult {
+            outcome: tasks::RedLinePauseOutcome::Paused,
+            reason: "原后台作业已结束".to_owned(),
+            resources: Vec::new(),
+            hosts: Vec::new(),
+            gates: Vec::new(),
+            milestones: Vec::new(),
+        }),
+    };
+    store
+        .update_red_line(&root.id, |line| {
+            line.deadline_at = Some(T0 + 1_000);
+            line.paused = Some(pause.clone());
+        })
+        .unwrap();
+    let response =
+        snapshot_with_settings(&store, &[], &[], T0 + 2_100, &settings::Settings::default())
+            .unwrap();
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .expect("已收束也要有控制摘要");
+    assert_eq!(control.state, "paused");
+    assert_eq!(control.reason, "原后台作业已结束");
     let item = response
         .wait
         .iter()
         .find(|item| item.kind == "paused")
-        .expect("到线暂停要进「等你」原因第 4 条");
+        .expect("确认已暂停要走原原因第 4 条");
     assert_eq!(item.task_id.as_deref(), Some(root.id.as_str()));
     assert_eq!(item.need, "花费到了上限或到了硬期限，已暂停");
     assert_eq!(item.at, T0 + 2_000);
+    assert_eq!(item.body, "到了硬期限，程序把它停了");
+    assert!(
+        !item.body.contains("接着做") && !item.body.contains("改线") && !item.body.contains("取消"),
+        "已暂停正文只说实际触发原因，不承诺本切片未实现的接续/改线：{}",
+        item.body
+    );
+
+    // cost 触发走同一族文案，同样只说实际原因。
+    store
+        .update_red_line(&root.id, |line| {
+            line.paused.as_mut().unwrap().cause = "cost".to_owned();
+        })
+        .unwrap();
+    let response =
+        snapshot_with_settings(&store, &[], &[], T0 + 2_100, &settings::Settings::default())
+            .unwrap();
+    let cost_item = response
+        .wait
+        .iter()
+        .find(|item| item.kind == "paused")
+        .expect("cost 已暂停等待项");
+    assert_eq!(cost_item.body, "花费到了上限，程序把它停了");
+    assert!(
+        !cost_item.body.contains("接着做")
+            && !cost_item.body.contains("改线")
+            && !cost_item.body.contains("取消"),
+        "cost 已暂停正文只说实际触发原因：{}",
+        cost_item.body
+    );
+
+    // 同一行换成失败结果：不进 paused，改走原优先级 1 的 control，原因用公共摘要。
+    store
+        .update_red_line(&root.id, |line| {
+            line.paused = Some(tasks::RedLinePause {
+                result: Some(tasks::RedLinePauseResult {
+                    outcome: tasks::RedLinePauseOutcome::FailedToSettle,
+                    reason: "原后台作业已结束；其余执行的收束结果还不能确认".to_owned(),
+                    resources: Vec::new(),
+                    hosts: Vec::new(),
+                    gates: Vec::new(),
+                    milestones: Vec::new(),
+                }),
+                ..pause.clone()
+            });
+        })
+        .unwrap();
+    let response =
+        snapshot_with_settings(&store, &[], &[], T0 + 2_100, &settings::Settings::default())
+            .unwrap();
+    assert!(
+        response.wait.iter().all(|item| item.kind != "paused"),
+        "失败结果不能显示已暂停：{:?}",
+        response.wait
+    );
+    let item = response
+        .wait
+        .iter()
+        .find(|item| item.kind == "control")
+        .expect("失败结果要派生控制等待项");
+    assert_eq!(item.need, "控制结果待确认");
+    assert_eq!(item.body, "原后台作业已结束；其余执行的收束结果还不能确认");
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .unwrap();
+    assert_eq!(control.state, "failedToSettle");
+    assert_eq!(control.reason, item.body);
+
+    // 效果未明同样走 control：自动准入关了，但不能写「程序把它停了」。
+    store
+        .update_red_line(&root.id, |line| {
+            line.paused = Some(tasks::RedLinePause {
+                result: Some(tasks::RedLinePauseResult {
+                    outcome: tasks::RedLinePauseOutcome::PausedWithUnresolvedEffects,
+                    reason: "原后台作业已结束；外部动作的终态还没确认".to_owned(),
+                    resources: Vec::new(),
+                    hosts: Vec::new(),
+                    gates: Vec::new(),
+                    milestones: Vec::new(),
+                }),
+                ..pause.clone()
+            });
+        })
+        .unwrap();
+    let response =
+        snapshot_with_settings(&store, &[], &[], T0 + 2_100, &settings::Settings::default())
+            .unwrap();
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .expect("效果未明也要有控制摘要");
+    assert_eq!(control.state, "pausedWithUnresolvedEffects");
+    let item = response
+        .wait
+        .iter()
+        .find(|item| item.kind == "control")
+        .expect("效果未明要派生控制等待项");
+    assert_eq!(item.need, "控制结果待确认");
+    assert_eq!(item.body, "原后台作业已结束；外部动作的终态还没确认");
+    assert!(
+        response.wait.iter().all(|item| item.kind != "paused"),
+        "效果未明不能显示已暂停：{:?}",
+        response.wait
+    );
+}
+
+#[test]
+fn runtime_pause_write_failure_is_explicit_and_not_a_persistent_wait() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-paused-write-failed");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "写失败暂停的图", T0);
+    let mut failures = HashMap::new();
+    failures.insert(
+        root.id.as_str().to_owned(),
+        crate::work::RedLinePauseFailureFact {
+            kind: crate::work::RedLinePauseFailureKind::RequestWrite,
+            cause: "deadline".to_owned(),
+            at: T0 + 2_000,
+            request_id: "req-write-failed".to_owned(),
+        },
+    );
+    let response = snapshot_with_usage_and_controls(
+        &store,
+        &[],
+        &[],
+        T0 + 2_100,
+        &settings::Settings::default(),
+        &crate::red_line::NoUsage,
+        &RedLineRuntimeControls {
+            pause_failures: &failures,
+            settling: &HashMap::new(),
+        },
+    )
+    .unwrap();
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .expect("请求写失败也要能读本次操作摘要");
+    assert_eq!(control.request_id.as_deref(), Some("req-write-failed"));
+    assert_eq!(control.state, "failedToSettle");
+    assert_eq!(control.reason, "暂停没能持久保存");
+    assert!(
+        response
+            .wait
+            .iter()
+            .all(|item| item.kind != "paused" && item.kind != "control"),
+        "写失败不能伪造持久等待项：{:?}",
+        response.wait
+    );
+}
+
+#[test]
+fn runtime_pause_result_write_failure_overrides_projection_only_for_same_request() {
+    let (_directory, store) = open_store();
+    let cwd = Path::new("/tmp/work-line-paused-result-write-failed");
+    let (root, _children) = confirmed_line_graph(&store, cwd, "结果写失败暂停的图", T0);
+    let pause = tasks::RedLinePause {
+        cause: "deadline".to_owned(),
+        at: T0 + 2_000,
+        request_id: Some("req-result-write-failed".to_owned()),
+        result: None,
+    };
+    store
+        .update_red_line(&root.id, |line| {
+            line.deadline_at = Some(T0 + 1_000);
+            line.paused = Some(pause.clone());
+        })
+        .unwrap();
+    let mut failures = HashMap::new();
+    failures.insert(
+        root.id.as_str().to_owned(),
+        crate::work::RedLinePauseFailureFact {
+            kind: crate::work::RedLinePauseFailureKind::ResultWrite,
+            cause: "deadline".to_owned(),
+            at: T0 + 2_000,
+            request_id: "req-result-write-failed".to_owned(),
+        },
+    );
+    // 同一请求的结果写失败优先于运行期收束摘要。
+    let mut settling = HashMap::new();
+    settling.insert(
+        root.id.as_str().to_owned(),
+        "req-result-write-failed".to_owned(),
+    );
+    let response = snapshot_with_usage_and_controls(
+        &store,
+        &[],
+        &[],
+        T0 + 2_100,
+        &settings::Settings::default(),
+        &crate::red_line::NoUsage,
+        &RedLineRuntimeControls {
+            pause_failures: &failures,
+            settling: &settling,
+        },
+    )
+    .unwrap();
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .expect("结果写失败也要保留同一暂停摘要");
+    assert_eq!(
+        control.request_id.as_deref(),
+        Some("req-result-write-failed")
+    );
+    assert_eq!(control.state, "failedToSettle");
+    assert_eq!(control.reason, "暂停结果没能持久保存；收束结果待确认");
+    assert!(
+        response
+            .wait
+            .iter()
+            .all(|item| item.kind != "paused" && item.kind != "control"),
+        "结果写失败不能生成伪持久等待项：{:?}",
+        response.wait
+    );
+
+    // 不同 requestId 的旧失败事实不能覆盖这一条暂停。
+    failures.insert(
+        root.id.as_str().to_owned(),
+        crate::work::RedLinePauseFailureFact {
+            kind: crate::work::RedLinePauseFailureKind::ResultWrite,
+            cause: "deadline".to_owned(),
+            at: T0 + 2_000,
+            request_id: "req-other".to_owned(),
+        },
+    );
+    let response = snapshot_with_usage_and_controls(
+        &store,
+        &[],
+        &[],
+        T0 + 2_100,
+        &settings::Settings::default(),
+        &crate::red_line::NoUsage,
+        &RedLineRuntimeControls {
+            pause_failures: &failures,
+            settling: &settling,
+        },
+    )
+    .unwrap();
+    let control = response
+        .controls
+        .iter()
+        .find(|control| control.root_task_id == root.id.as_str())
+        .unwrap();
+    assert_eq!(
+        control.state, "settling",
+        "不同 requestId 的旧失败事实不能覆盖同一已存请求的收束摘要"
+    );
+    assert_eq!(control.reason, "正在收束本次暂停的在办执行；结果还没保存");
 }
 
 #[test]

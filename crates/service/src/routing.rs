@@ -304,7 +304,7 @@ impl RootHost {
             // task-interrupt：停下这一轮也要任务库和执行者的在跑表。
             Call::TaskInterrupt(request) => match self.task_runtime() {
                 Some(runtime) => runtime
-                    .interrupt_task(&request.task_id)
+                    .interrupt_task(request)
                     .await
                     .map(Response::TaskInterrupt),
                 None => Err(ServiceError::TaskUnavailable(

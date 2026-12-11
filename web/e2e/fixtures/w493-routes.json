@@ -1,0 +1,24 @@
+{
+  "routes": [
+    {
+      "contains": "把刚才那组任务取消掉",
+      "file": "w493-kind-cancel.jsonl",
+      "paceMs": 10
+    },
+    {
+      "contains": "You are Kind",
+      "file": "w493-kind.jsonl",
+      "paceMs": 10
+    },
+    {
+      "contains": "收集三家竞品的公开定价",
+      "file": "w493-thin-c1.jsonl",
+      "paceMs": 20
+    },
+    {
+      "contains": "对照收集交出的对比表复核",
+      "file": "w493-thin-c2.jsonl",
+      "paceMs": 20
+    }
+  ]
+}

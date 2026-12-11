@@ -32,7 +32,7 @@ pub(crate) fn read(
     let store = open_store(data_dir)?;
     let all = store.list().map_err(flow_error)?;
     let now = crate::projects::now_ms();
-    let task_facts = FlowTaskFacts::load(data_dir);
+    let task_facts = FlowTaskFacts::load(data_dir)?;
     let project_facts = ProjectFacts::load(data_dir);
     let roles = RoleFacts::load(data_dir);
     let mut flows = Vec::with_capacity(all.len());
@@ -573,6 +573,20 @@ fn check_issue(
 
 /* ───────────────────────── 从任务推实例、在跑、上次运行 ───────────────────────── */
 
+fn task_facts_unavailable(reason: &str) -> ServiceError {
+    ServiceError::FlowUnavailable(format!("流程关联任务读不出来：{reason}"))
+}
+
+fn task_facts_error(error: tasks::TaskError) -> ServiceError {
+    let reason = match error {
+        tasks::TaskError::Json(_) => "任务行读不出来",
+        tasks::TaskError::Sqlite(_) => "任务库打不开",
+        tasks::TaskError::Io(_) => "任务库文件读不出来",
+        _ => "任务库读不出来",
+    };
+    task_facts_unavailable(reason)
+}
+
 /// 流程页看到的任务事实：只读任务库一次，列表/编辑器/Kind 用同一份派生。
 struct FlowTaskFacts {
     all: BTreeMap<String, tasks::Task>,
@@ -584,13 +598,15 @@ struct FlowTaskFacts {
 }
 
 impl FlowTaskFacts {
-    fn load(data_dir: &Path) -> Option<Self> {
+    fn load(data_dir: &Path) -> Result<Option<Self>, ServiceError> {
         let path = data_dir.join(crate::TASKS_DB_FILE);
-        if !path.exists() {
-            return None;
+        match std::fs::metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(task_facts_unavailable("任务库文件状态读不出来")),
         }
-        let store = tasks::Store::open(path).ok()?;
-        let rows = store.all_tasks().ok()?;
+        let store = tasks::Store::open(&path).map_err(task_facts_error)?;
+        let rows = store.all_tasks().map_err(task_facts_error)?;
         let mut all = BTreeMap::new();
         let mut roots = Vec::new();
         let mut children: BTreeMap<String, Vec<tasks::Task>> = BTreeMap::new();
@@ -624,12 +640,12 @@ impl FlowTaskFacts {
                 _ => {}
             }
         }
-        Some(Self {
+        Ok(Some(Self {
             all,
             roots,
             children,
             step_tasks,
-        })
+        }))
     }
 
     /// 照这个流程跑过的每一轮（已确认的图；取消的已确认图也算一轮，照旧计进用过）。
@@ -667,15 +683,31 @@ impl FlowTaskFacts {
     ) -> FlowInstanceView {
         let empty = Vec::new();
         let children = self.children.get(root.id.as_str()).unwrap_or(&empty);
-        let done = root.cancelled.is_some()
-            || (!children.is_empty()
-                && children
-                    .iter()
-                    .all(|child| step_state(child) == StepState::Done));
+        let child_cancels: BTreeMap<&str, crate::cancellation::CancellationView> = children
+            .iter()
+            .filter_map(|child| {
+                crate::cancellation::view_with(child, |id| self.all.get(id.as_str()).cloned())
+                    .map(|view| (child.id.as_str(), view))
+            })
+            .collect();
+        let root_cancel =
+            crate::cancellation::view_with(root, |id| self.all.get(id.as_str()).cloned());
+        let child_state =
+            |child: &tasks::Task| step_state(child, child_cancels.get(child.id.as_str()));
+        let done = match &root_cancel {
+            Some(view) => view.state == tasks::CancellationSettlementState::Cancelled,
+            None => {
+                root.cancelled.is_some()
+                    || (!children.is_empty()
+                        && children
+                            .iter()
+                            .all(|child| child_state(child) == StepState::Done))
+            }
+        };
         let waiting = !done
             && children
                 .iter()
-                .any(|child| step_state(child) == StepState::Wait);
+                .any(|child| child_state(child) == StepState::Wait);
         let state = if done {
             "done"
         } else if waiting {
@@ -683,10 +715,14 @@ impl FlowTaskFacts {
         } else {
             "run"
         };
-        let state_text = match state {
-            "done" => "已完成".to_owned(),
-            "wait" => "等你".to_owned(),
-            _ => "进行中".to_owned(),
+        let state_text = match &root_cancel {
+            Some(view) => crate::cancellation::state_text(view.state).to_owned(),
+            None if root.cancelled.is_some() => "取消已登记".to_owned(),
+            None => match state {
+                "done" => "已完成".to_owned(),
+                "wait" => "等你".to_owned(),
+                _ => "进行中".to_owned(),
+            },
         };
         let project = root.project_id.as_deref().and_then(|id| projects.get(id));
         let mut node_states = BTreeMap::new();
@@ -700,7 +736,7 @@ impl FlowTaskFacts {
             };
             node_states.insert(
                 step.clone(),
-                match step_state(child) {
+                match child_state(child) {
                     StepState::Done => "done",
                     StepState::Wait => "wait",
                     StepState::Run => "run",
@@ -724,7 +760,7 @@ impl FlowTaskFacts {
                 if !value.steps.contains(step) {
                     continue;
                 }
-                match step_state(child) {
+                match child_state(child) {
                     StepState::Done => {
                         if completed_at(child, now).is_some_and(|at| at >= now - WEEK_MS) {
                             handed += 1;
@@ -833,9 +869,27 @@ enum StepState {
 }
 
 /// 从任务聚合推这一步的状态（不查库；和图根的全关口径一致）。
-fn step_state(task: &tasks::Task) -> StepState {
+fn step_state(
+    task: &tasks::Task,
+    cancellation: Option<&crate::cancellation::CancellationView>,
+) -> StepState {
     if task.cancelled.is_some() {
-        return StepState::Done;
+        return match cancellation.map(|view| view.state) {
+            None | Some(tasks::CancellationSettlementState::Cancelled) => StepState::Done,
+            Some(
+                tasks::CancellationSettlementState::Settling
+                | tasks::CancellationSettlementState::Unconfirmed,
+            ) => {
+                if task
+                    .latest_attempt()
+                    .is_some_and(|attempt| attempt.ended_at.is_none())
+                {
+                    StepState::Run
+                } else {
+                    StepState::Wait
+                }
+            }
+        };
     }
     if !task.missing.is_empty() {
         return StepState::Wait;

@@ -26,8 +26,6 @@ pub(crate) struct SkillCapability {
     bundled: Vec<tools::BundledSkill>,
     /// 插件开关：Office skill 插件关着时整份不进目录。
     plugin_switches: tools::PluginSwitches,
-    /// 每步求值的授权工具名单；None = 不按能力授权收紧。
-    authorized_tools: Option<crate::AuthorizedTools>,
     /// 这一版角色配的 skill 名字；None = 不按名字收窄。
     filter: Option<Vec<String>>,
 }
@@ -55,7 +53,6 @@ impl SkillCapability {
 
     pub(crate) fn new(
         (state, roots, bundled, plugin_switches): Loaded,
-        authorized_tools: Option<crate::AuthorizedTools>,
         filter: Option<Vec<String>>,
     ) -> Self {
         Self {
@@ -63,7 +60,6 @@ impl SkillCapability {
             roots,
             bundled,
             plugin_switches,
-            authorized_tools,
             filter,
         }
     }
@@ -75,27 +71,26 @@ impl SkillCapability {
     }
 
     /// 能力授权允许出现的自带 skill；目录还要按凭证/插件把它们分成可用和缺项两种。
-    fn authorized_bundled(&self) -> Vec<tools::BundledSkill> {
-        let authorized = self.authorized_tools.as_ref().and_then(|source| source());
+    fn authorized_bundled<'a>(
+        &'a self,
+        authorized: Option<&'a std::collections::BTreeSet<String>>,
+    ) -> impl Iterator<Item = tools::BundledSkill> + 'a {
         self.bundled
             .iter()
             .copied()
-            .filter(|skill| self.allowed(skill.name))
-            .filter(|skill| {
-                authorized
-                    .as_ref()
-                    .is_none_or(|names| skill.tools.iter().all(|tool| names.contains(*tool)))
+            .filter(move |skill| self.allowed(skill.name))
+            .filter(move |skill| {
+                authorized.is_none_or(|names| skill.tools.iter().all(|tool| names.contains(*tool)))
             })
-            .collect()
     }
 
     /// 现在能进目录、也能被显式加载的自带 skill：授权、凭证、插件三样都过。
-    fn available_bundled(
-        &self,
-        tool_keys: &std::collections::BTreeSet<tools::ToolKey>,
+    fn available_bundled<'a>(
+        &'a self,
+        tool_keys: &'a std::collections::BTreeSet<tools::ToolKey>,
+        authorized: Option<&'a std::collections::BTreeSet<String>>,
     ) -> Vec<tools::BundledSkill> {
-        self.authorized_bundled()
-            .into_iter()
+        self.authorized_bundled(authorized)
             .filter(|skill| skill.available(tool_keys, &self.plugin_switches))
             .collect()
     }
@@ -116,6 +111,7 @@ impl Capability for SkillCapability {
                 trigger,
                 phase,
                 messages,
+                authorized,
                 ..
             } = event
             else {
@@ -126,9 +122,9 @@ impl Capability for SkillCapability {
             }
             let host = event.host();
             let tool_keys = host.tool_keys();
-            let available = self.available_bundled(&tool_keys);
+            let available = self.available_bundled(&tool_keys, *authorized);
             if *phase == PreStepPhase::FixedBlocks {
-                let authorized = self.authorized_bundled();
+                let authorized = self.authorized_bundled(*authorized).collect::<Vec<_>>();
                 let catalog = self
                     .state
                     .lock()

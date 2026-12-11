@@ -16,10 +16,13 @@ import { acceptMany, getWork } from '@/data/service';
 interface WorkState {
   work: WorkResponse | null;
   loading: boolean;
+  /** 最近一次正式 Work 读失败；有 work 时页面明确标「上次已知」，不当当前。 */
   error: string | null;
   /** 勾选快照：task id → 勾选那一刻看到的报告与版本。 */
   selection: Record<string, WorkPick>;
   accepting: boolean;
+  /** 接受写回执失败；与读失败分开，不冒充快照失联。 */
+  acceptError: string | null;
   receipt: TaskAcceptManyResponse | null;
   refresh: () => Promise<void>;
   togglePick: (pick: WorkPick) => void;
@@ -31,7 +34,7 @@ interface WorkState {
 
 async function acceptPicks(picks: WorkPick[], set: (partial: Partial<WorkState>) => void): Promise<void> {
   if (picks.length === 0) return;
-  set({ accepting: true, error: null });
+  set({ accepting: true, acceptError: null });
   try {
     const receipt = await acceptMany(picks);
     set({ receipt, selection: {}, accepting: false });
@@ -40,7 +43,7 @@ async function acceptPicks(picks: WorkPick[], set: (partial: Partial<WorkState>)
   } catch (error) {
     set({
       accepting: false,
-      error: error instanceof Error ? error.message : String(error),
+      acceptError: error instanceof Error ? error.message : String(error),
     });
   }
 }
@@ -53,6 +56,7 @@ export const useWorkStore = create<WorkState>()((set, get) => ({
   error: null,
   selection: {},
   accepting: false,
+  acceptError: null,
   receipt: null,
   refresh: async () => {
     const sequence = ++refreshSequence;

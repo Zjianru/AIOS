@@ -49,6 +49,97 @@ pub use tool_gate::loaded_skills;
 pub use tool_policy::{DEFAULT_WAIT, NO_WAIT, STOP_AFTER_REPORT};
 pub use warn::{WarningHook, set_warning_hook};
 
+/// 停止哪一轮：由原停止入口在接纳点绑定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopTarget {
+    /// 页面没带目标：绑定接纳点当前在跑的一轮；没在跑就是最后一轮。
+    AdmissionPoint,
+    /// 页面带了它看到的那一轮。
+    Turn(u64),
+}
+
+/// 停这一轮时怎么处理还没送到的用户排队消息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopQueue {
+    /// 照 DSH clear：清掉用户自己排队的消息，程序消息留着。
+    ClearUserMessages,
+    /// 不动排队消息（任务对话停轮）。
+    Keep,
+}
+
+/// 停这一轮的动作范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopMode {
+    /// 原轮还在跑就取消它，再收束它名下的命令。
+    CancelTurn,
+    /// 只收束原轮名下的命令，不取消还在跑的这一轮（报告后保留后台的既有路径）。
+    JobsOnly,
+}
+
+/// 一次按轮停止的结论类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopConclusion {
+    /// 原轮结束记录已提交，本次取消让它以 aborted 收尾，范围内命令都确认结束。
+    Stopped,
+    /// 原轮在本次停止送达前已自行结束；原结局保留。
+    TurnEnded,
+    /// 结算未确认：结束记录未提交、命令未确认或观察缺失。
+    Unconfirmed,
+    /// 没有可停的目标。
+    NoTarget,
+}
+
+/// 一个受管命令的正式收束分类（原 job owner 给出的结果）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnStopJobOutcome {
+    /// 原 job owner 从成功 wait 确认进程已结束。
+    Terminated,
+    /// 未确认：记录读不出、仍在活动或观察失败。
+    Unconfirmed,
+}
+
+/// 一次停止里一个受管命令的身份与结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnStopJobResult {
+    pub id: String,
+    pub outcome: TurnStopJobOutcome,
+}
+
+/// 一次按轮停止的正式结果；页面、任务对话和 CLI 用同一份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnStopResult {
+    /// 接纳点绑定的原轮；没有可停目标时为空。
+    pub turn: Option<u64>,
+    pub conclusion: TurnStopConclusion,
+    /// 本次停止涉及的受管命令；没有命令时为空，由结论说明是否正面确认。
+    pub jobs: Vec<TurnStopJobResult>,
+    /// 本次是否请求了停止动作（取消原轮或停它名下的命令）；旧布尔只表示这个接纳。
+    pub accepted: bool,
+    /// 给页面/终端的固定说明。
+    pub message: String,
+}
+
+/// 接纳点的绑定结果；只由 `request_turn_stop` 产生，交回 `settle_turn_stop` 结算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnStopAdmission {
+    pub(crate) turn: Option<u64>,
+    pub(crate) accepted: bool,
+    pub(crate) cancelling: bool,
+    pub(crate) running_at_admission: bool,
+}
+
+impl TurnStopAdmission {
+    /// 接纳点绑定的原轮；没有可停目标时为空。
+    pub fn turn(&self) -> Option<u64> {
+        self.turn
+    }
+
+    /// 本次是否请求了停止动作；旧布尔只表示这个接纳。
+    pub fn accepted(&self) -> bool {
+        self.accepted
+    }
+}
+
 /// 按 provider/model 覆盖压缩策略（DSH compaction-basic 的 modelPolicies；只覆盖显式给出的字段）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactionModelPolicy {
@@ -169,7 +260,14 @@ pub type CompactionModelFactory =
 pub type CompactionRequestObserver = std::sync::Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// 每步求值的授权工具名单；`None` = 这个会话不按能力授权收紧。
-pub type AuthorizedTools = Arc<dyn Fn() -> Option<BTreeSet<String>> + Send + Sync>;
+///
+/// `Err` = 当前任务的授权读不出来/不能确认；这不是「没有授权」，不能退回基础工具表。
+pub type AuthorizedTools =
+    Arc<dyn Fn() -> Result<BTreeSet<String>, AuthorizationUnavailable> + Send + Sync>;
+
+/// 任务授权不可确认。只表示「这次没读到」，不携带底层错误或路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthorizationUnavailable;
 
 /// 一次工具结果交给服务记运维事件（写被拒）：会话 id、轮号、调用、结果。
 pub type ToolResultHook =
@@ -818,6 +916,24 @@ impl Agent {
             .await
     }
 
+    /// 受管发送：在现有 inbox 异步串行锁内、真实同步持久追加之前调用 `acquire`
+    /// 取短同步许可；许可只在同步提交栈上活到 `SessionStore::append` 完成，
+    /// 不跨 broadcast、SessionEvent hooks 或任何 await。
+    ///
+    /// 许可未获时返回 `SendAdmissionClosed`，不写队列、不发布、不唤醒；同一个
+    /// requestId 已受理仍返回 `Duplicate`，不因本次闭锁变成新投递。
+    pub async fn send_with_request_id_guarded<G>(
+        &self,
+        request_id: &str,
+        message: UserMessage,
+        delivery: Delivery,
+        acquire: impl FnOnce() -> Result<G, AgentError> + Send,
+    ) -> Result<SendAdmission, AgentError> {
+        self.inner
+            .send_with_request_id_guarded(request_id, message, delivery, acquire)
+            .await
+    }
+
     /// 追加一条只属于会话日志的事件（程序写的记忆小卡等）：不投给模型，只落日志/广播。
     pub async fn append_event(&self, kind: session::EventKind) -> Result<(), AgentError> {
         self.inner.append(&[kind]).await
@@ -855,6 +971,27 @@ impl Agent {
         self.inner.cancel().await
     }
 
+    /// 接纳点绑定原轮、按需清掉用户排队消息并请求取消；结算交回 `settle_turn_stop`。
+    ///
+    /// 页面带了看到的轮次时，原轮已变就不拿后继轮顶替。
+    pub async fn request_turn_stop(
+        &self,
+        target: TurnStopTarget,
+        queue: TurnStopQueue,
+        mode: TurnStopMode,
+    ) -> Result<TurnStopAdmission, AgentError> {
+        self.inner.request_turn_stop(target, queue, mode).await
+    }
+
+    /// 有界等原轮结束记录和命令 owner 的正式结果；同一个结论给页面、任务对话和 CLI。
+    pub async fn settle_turn_stop(
+        &self,
+        admission: TurnStopAdmission,
+        jobs_reason: &str,
+    ) -> TurnStopResult {
+        self.inner.settle_turn_stop(admission, jobs_reason).await
+    }
+
     /// 取消当前一轮，但保留输入队列：队列里的消息还在，下一轮照常领取。
     ///
     /// `cause` 写进 turn/end 的 aborted 原因（例如内核钩子 model-disabled）。
@@ -872,9 +1009,9 @@ impl Agent {
         self.inner.background_labels(turn)
     }
 
-    /// 杀掉某一轮起的后台命令。
-    pub async fn kill_turn(&self, turn: u64, reason: &str) {
-        self.inner.kill_turn(turn, reason).await;
+    /// 杀掉某一轮起的后台命令；返回每个已选 job 的身份与正式收束结果。
+    pub async fn kill_turn(&self, turn: u64, reason: &str) -> Vec<(String, tools::JobStopOutcome)> {
+        self.inner.kill_turn(turn, reason).await
     }
 
     /// 报告后保留宿主，命令结束不叫醒模型。
@@ -890,9 +1027,9 @@ impl Agent {
     /// 停掉这个会话还在跑的后台任务：立即停任务时连后台命令一起停（D85）。
     ///
     /// 请求取消后等进程退出（SIGTERM → 宽限期 → SIGKILL）；结算不再投完成通知。
-    /// 返回时这些任务已经不再跑（单个停不下来的留一条警告，不挡住其余任务）。
-    pub async fn stop_background_jobs(&self, reason: &str) {
-        self.inner.stop_background_jobs(reason).await;
+    /// 返回每个已选 job 的身份与正式收束结果；单个停不下来的留一条警告，不挡住其余任务。
+    pub async fn stop_background_jobs(&self, reason: &str) -> Vec<(String, tools::JobStopOutcome)> {
+        self.inner.stop_background_jobs(reason).await
     }
 
     /// 任务结束/停下时收进程组漏掉的 setsid 后代（照 Bun 的跟踪）。
@@ -1013,6 +1150,20 @@ impl Agent {
             .lock()
             .expect("会话 store 锁被毒化")
             .close_writer();
+    }
+
+    /// 停服务收尾后检查：单写者锁是否已经显式放下（收尾结果的一部分）。
+    pub fn session_writer_closed(&self) -> bool {
+        self.inner
+            .store
+            .lock()
+            .expect("会话 store 锁被毒化")
+            .writer_closed()
+    }
+
+    /// 手动压缩是否在飞（收尾结果的一部分；只读原生命周期状态，不等待）。
+    pub fn manual_compaction_in_flight(&self) -> bool {
+        self.inner.manual_compaction_in_flight()
     }
 
     /// 手动压缩（chat 的 /compact，照 DSH command-compact）：空闲时立刻执行，运行中排到

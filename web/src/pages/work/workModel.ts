@@ -6,6 +6,8 @@
 
 import type { TaskFact } from '@/data/generated/TaskFact';
 import type { WaitItem } from '@/data/generated/WaitItem';
+import type { WorkControlFact } from '@/data/generated/WorkControlFact';
+import type { WorkResponse } from '@/data/generated/WorkResponse';
 
 export type BoardColumn = 'queue' | 'doing' | 'wait' | 'done';
 
@@ -28,6 +30,8 @@ export const WAIT_LABEL: Record<string, string> = {
   answer: '有问题要你答',
   judge: '里程碑等你判',
   accept: '结果等你接受',
+  paused: '已暂停',
+  control: '控制结果待确认',
 };
 
 /** 「等你」里每种能点的动作；accept 的按钮在组接受票里加。 */
@@ -37,6 +41,8 @@ export const WAIT_ACTION: Record<string, string | null> = {
   answer: '去答',
   judge: '去判',
   accept: '看交付记录',
+  paused: '去看',
+  control: '去看',
 };
 
 export interface BoardTask {
@@ -61,21 +67,100 @@ export interface BoardModel {
 /**
  * 工作页/项目页/监控共用的项目筛法。
  * projectRef 是 URL 的 p：空 = 全部，personal = 项目为空，其他 = 项目 id。
+ *
+ * 总任务本身不在 Work.tasks 里；绑在总任务上的暂停/控制项按原根归项目，
+ * 普通等待项仍按任务自己的归属筛。根从完整快照的 parent 链算，不用过滤后的
+ * 事实，也不靠图边端点（图里可能有没线的成员）。
  */
+export interface ProjectWork {
+  tasks: TaskFact[];
+  wait: WaitItem[];
+  /** 选具体项目时，暂停/控制摘要可归属的根；不筛选时为 undefined（全部）。 */
+  roots?: Set<string>;
+}
+
 export function filterWorkForProject(
   tasks: TaskFact[],
   wait: WaitItem[],
   projectRef: string | null | undefined,
-): { tasks: TaskFact[]; wait: WaitItem[] } {
+): ProjectWork {
   if (!projectRef) return { tasks, wait };
   const wanted = projectRef === 'personal' ? null : projectRef;
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const roots = new Set<string>();
+  for (const task of tasks) {
+    if ((task.projectId ?? null) === wanted) roots.add(rootOf(byId, task));
+  }
   const visibleTasks = tasks.filter((task) => (task.projectId ?? null) === wanted);
   const visibleIds = new Set(visibleTasks.map((task) => task.id));
   return {
     tasks: visibleTasks,
+    roots,
     // 没绑任务（或绑了还没拿到 taskId）的等你项算个人：全部/个人下显示，选具体项目才藏。
-    wait: wait.filter((item) => (item.taskId ? visibleIds.has(item.taskId) : wanted === null)),
+    wait: wait.filter((item) => {
+      if (!item.taskId) return wanted === null;
+      if (visibleIds.has(item.taskId)) return true;
+      // 只补本次暂停/控制项的同根可见性；其他等待项保持旧口径。
+      return (item.kind === 'paused' || item.kind === 'control') && roots.has(item.taskId);
+    }),
   };
+}
+
+/** 沿完整快照的 parent 链找根；父任务不在快照里（总任务）就是根。 */
+function rootOf(byId: Map<string, TaskFact>, task: TaskFact): string {
+  let current = task;
+  let top = task.id;
+  const seen = new Set<string>([task.id]);
+  while (current.parent) {
+    const parent = byId.get(current.parent);
+    if (!parent) return current.parent;
+    if (seen.has(parent.id)) return top;
+    top = parent.id;
+    seen.add(parent.id);
+    current = parent;
+  }
+  return top;
+}
+
+/** 没有对应等待项的控制摘要（收束中、写失败、旧记录）：只作状态行，不造「等你」项。 */
+function controlsWithoutWait(
+  controls: WorkControlFact[] | undefined,
+  wait: WaitItem[],
+): WorkControlFact[] {
+  return (controls ?? []).filter(
+    (control) =>
+      !wait.some(
+        (item) =>
+          item.taskId === control.rootTaskId &&
+          (item.kind === 'paused' || item.kind === 'control'),
+      ),
+  );
+}
+
+export interface ControlNoteView {
+  control: WorkControlFact;
+  /** 可辨的原任务身份：图标题、单任务标题；都取不到时用根 id。 */
+  title: string;
+}
+
+/**
+ * 共享 Work 快照里的无等待控制摘要，一次选出并带上原任务身份。
+ * roots 是项目筛选下的根；不传 = 全部。只读同一份快照，不另存事实。
+ */
+export function controlNotesWithoutWait(
+  work: WorkResponse | null,
+  roots?: Set<string>,
+): ControlNoteView[] {
+  if (!work) return [];
+  const titles = new Map<string, string>();
+  for (const graph of work.graphs) titles.set(graph.id, graph.title);
+  for (const task of work.tasks) if (!titles.has(task.id)) titles.set(task.id, task.title);
+  return controlsWithoutWait(work.controls, work.wait)
+    .filter((control) => !roots || roots.has(control.rootTaskId))
+    .map((control) => ({
+      control,
+      title: titles.get(control.rootTaskId) ?? control.rootTaskId,
+    }));
 }
 
 export function formatAt(ms: number | null | undefined): string {

@@ -3,6 +3,8 @@
 //! DSH 对照：packages/api/session-controller/src/index.ts 的 prompt/cancel/events/state 方法面；
 //! requestId 幂等对应 DSH prompt 的 requestId（:465 起的 prompt 方法，重复受理不重复插入）。
 
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,6 +66,18 @@ fn sse(body: &str) -> ResponseTemplate {
     ResponseTemplate::new(200)
         .insert_header("content-type", "text/event-stream")
         .set_body_string(body.to_owned())
+}
+
+/// 等模型请求真的到了 provider（外部观察；不拿 turn/start 代签在途请求）。
+async fn wait_for_model_request(server: &MockServer) {
+    // SequenceResponder 收到请求会 poke test_wake；这里等事实变化，不按时间轮询。
+    crate::common::wait_for_async("模型请求没有到", || async {
+        server
+            .received_requests()
+            .await
+            .is_some_and(|requests| !requests.is_empty())
+    })
+    .await;
 }
 
 async fn mount(server: &MockServer, responses: Vec<ResponseTemplate>, expected: u64) {
@@ -238,6 +252,122 @@ fn turn_ends(data_dir: &std::path::Path, id: &SessionId) -> Vec<session::TurnEnd
         .collect()
 }
 
+/// 从 FIFO 读一个 pid：读端是独立子进程，deadline 到就杀掉并等 wait 线程回收，
+/// 不在测试进程里留阻塞的 spawn_blocking/JoinHandle。
+async fn read_fifo_i32_bounded(path: &std::path::Path, deadline: Duration) -> Result<i32, String> {
+    let mut child = Command::new("bash")
+        .args([
+            "-c",
+            "IFS= read -r line < \"$1\"; printf %s \"$line\"",
+            "aios-fifo-reader",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("起 FIFO 读端失败：{error}"))?;
+    let reader_pid = child.id();
+    let mut stdout = child.stdout.take().expect("FIFO 读端 stdout");
+    let mut stderr = child.stderr.take().expect("FIFO 读端 stderr");
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let waiter = std::thread::spawn(move || {
+        let status = child.wait();
+        let _ = done_tx.send(status);
+    });
+    match tokio::time::timeout(deadline, done_rx).await {
+        Ok(Ok(Ok(status))) => {
+            let _ = waiter.join();
+            let mut out = String::new();
+            stdout
+                .read_to_string(&mut out)
+                .map_err(|error| format!("读 FIFO 读端 stdout 失败：{error}"))?;
+            let mut err = String::new();
+            let _ = stderr.read_to_string(&mut err);
+            if !status.success() {
+                return Err(format!("FIFO 读端退出失败（{status}）：{}", err.trim()));
+            }
+            let pid: i32 = out
+                .trim()
+                .parse()
+                .map_err(|_| format!("FIFO 读到的不是 pid：{out:?}"))?;
+            if pid <= 0 {
+                return Err(format!("FIFO 读到的 pid 不合法：{pid}"));
+            }
+            Ok(pid)
+        }
+        Ok(Ok(Err(error))) => {
+            let _ = waiter.join();
+            Err(format!("等 FIFO 读端退出失败：{error}"))
+        }
+        _ => {
+            // 超时或等待通道丢了：杀读端，等 wait 线程真的回收这个子进程。
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg("--")
+                .arg(reader_pid.to_string())
+                .status();
+            let _ = waiter.join();
+            Err(format!(
+                "等不到 FIFO 写入（{}，{}ms）：读端 pid={reader_pid} 已杀并回收",
+                path.display(),
+                deadline.as_millis()
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn fifo_reader_deadline_reaps_reader_and_writer() {
+    let dir = tempfile::tempdir().expect("临时目录");
+    let fifo_path = dir.path().join("pid.fifo");
+    let made = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("起 mkfifo");
+    assert!(made.success(), "mkfifo 应成功：{made:?}");
+
+    // 写端从未打开：读端子进程按 deadline 被杀死并回收。
+    let started = std::time::Instant::now();
+    let no_writer = read_fifo_i32_bounded(&fifo_path, Duration::from_millis(250)).await;
+    let no_writer = no_writer.expect_err("没有写端时必须报 timeout");
+    assert!(
+        no_writer.contains("等不到 FIFO 写入") && no_writer.contains("已杀并回收"),
+        "{no_writer}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+
+    // 写端打开但不写、不关：读端按 deadline 被杀死；对应命令也杀掉并 wait 回收。
+    let mut writer = Command::new("bash")
+        .args([
+            "-c",
+            "exec 3>\"$1\"; while :; do :; done",
+            "aios-fifo-writer",
+        ])
+        .arg(&fifo_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("起 FIFO 写端");
+    let writer_pid = writer.id();
+    let started = std::time::Instant::now();
+    let open_no_close = read_fifo_i32_bounded(&fifo_path, Duration::from_millis(250)).await;
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg("--")
+        .arg(writer_pid.to_string())
+        .status();
+    let writer_status = writer.wait().expect("回收 FIFO 写端");
+    let open_no_close = open_no_close.expect_err("写端不写不关时必须报 timeout");
+    assert!(
+        open_no_close.contains("等不到 FIFO 写入") && open_no_close.contains("已杀并回收"),
+        "{open_no_close}"
+    );
+    assert!(!writer_status.success(), "写端已被杀：{writer_status:?}");
+    assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+}
+
 #[tokio::test]
 async fn send_with_same_request_id_enters_once() {
     let server = MockServer::start().await;
@@ -293,7 +423,7 @@ async fn cancel_interrupts_active_turn() {
     assert!(started.is_ok(), "send 应成功：{started:?}");
     wait_for(&mut events, "turn/start", 1).await;
 
-    let cancelled = service.cancel(CancelRequest {}).await;
+    let cancelled = service.cancel(CancelRequest::default()).await;
     assert!(cancelled.is_ok(), "cancel 应成功：{cancelled:?}");
     assert!(cancelled.unwrap().cancelled, "cancel 要报告已请求取消");
     agent.idle().await;
@@ -303,6 +433,274 @@ async fn cancel_interrupts_active_turn() {
             reason: session::AbortCause::User
         }],
         "取消后这一轮以 aborted 收尾"
+    );
+}
+
+#[tokio::test]
+async fn cancel_returns_a_bound_stopped_receipt() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10))],
+        1,
+    )
+    .await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+
+    service
+        .send(send_request("req-bound-stop", "跑一轮"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "turn/start", 1).await;
+    wait_for_model_request(&server).await;
+
+    let response = service
+        .cancel(CancelRequest { turn: Some(1) })
+        .await
+        .expect("停下这一轮");
+    assert!(response.cancelled, "旧布尔仍只表示接纳");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1), "回执绑定接纳点的原轮");
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::Stopped);
+    assert!(stop.jobs.is_empty(), "这一轮没有在跑的命令");
+    assert!(stop.message.contains("已停下这一轮"), "{}", stop.message);
+    agent.idle().await;
+    assert_eq!(
+        turn_ends(data_dir.path(), &id),
+        vec![session::TurnEndReason::Aborted {
+            reason: session::AbortCause::User
+        }]
+    );
+}
+
+#[tokio::test]
+async fn cancel_without_a_turn_reports_no_target() {
+    let server = MockServer::start().await;
+    mount(&server, Vec::new(), 0).await;
+    let (agent, _data_dir, _id) = setup(&server).await;
+    let service = ServiceHost::new(agent);
+
+    let response = service
+        .cancel(CancelRequest::default())
+        .await
+        .expect("空会话也能接纳取消");
+    assert!(response.cancelled, "旧布尔仍只表示接纳");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, None);
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::NoTarget);
+}
+
+#[tokio::test]
+async fn a_late_cancel_for_an_ended_turn_leaves_the_successor_running() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![
+            sse(FINAL_TEXT_SSE),
+            sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(1)),
+        ],
+        2,
+    )
+    .await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+
+    service
+        .send(send_request("req-first", "第一轮"))
+        .await
+        .unwrap();
+    agent.idle().await;
+    service
+        .send(send_request("req-second", "第二轮"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "turn/start", 2).await;
+
+    let response = service
+        .cancel(CancelRequest { turn: Some(1) })
+        .await
+        .expect("迟到取消");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::TurnEnded);
+    assert!(agent.is_running(), "后继轮不能被迟到取消带走");
+    agent.idle().await;
+    assert_eq!(
+        turn_ends(data_dir.path(), &id),
+        vec![
+            session::TurnEndReason::Completed,
+            session::TurnEndReason::Completed
+        ],
+        "原轮和后继轮都按自己的结局收尾"
+    );
+}
+
+#[tokio::test]
+async fn cancel_reports_unconfirmed_when_the_end_record_cannot_commit() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10))],
+        1,
+    )
+    .await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+    service
+        .send(send_request("req-unconfirmed", "跑一轮"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "turn/start", 1).await;
+    wait_for_model_request(&server).await;
+    // 会话写者被显式放掉（停服务收尾同一接口）：这一轮的结束记录不可能提交。
+    agent.close_session_writer();
+
+    let response = service
+        .cancel(CancelRequest { turn: Some(1) })
+        .await
+        .expect("取消仍要回执");
+    assert!(response.cancelled);
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(
+        stop.settlement,
+        service::TurnStopSettlementView::Unconfirmed
+    );
+    assert_eq!(stop.turn, Some(1));
+    assert!(
+        stop.message.contains("结束记录没有提交"),
+        "{}",
+        stop.message
+    );
+    assert!(
+        turn_ends(data_dir.path(), &id).is_empty(),
+        "没有可核的结束记录"
+    );
+}
+
+#[tokio::test]
+async fn cancel_request_failure_keeps_the_original_error() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        vec![sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10))],
+        1,
+    )
+    .await;
+    let (agent, _data_dir, _id) = setup(&server).await;
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+    service
+        .send(send_request("req-request-fail", "跑一轮"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "turn/start", 1).await;
+    wait_for_model_request(&server).await;
+    // 排队一条用户消息：清队列必须写 splice，才有可失败的请求写入。
+    let queued = service
+        .send(send_request("req-request-fail-queued", "排队的一句"))
+        .await
+        .unwrap();
+    assert!(queued.accepted, "排队消息要受理：{queued:?}");
+    // 会话写者被显式放掉：停止请求自己的写入失败，原错误要回到调用方。
+    agent.close_session_writer();
+    let error = service
+        .cancel(CancelRequest::default())
+        .await
+        .expect_err("请求写不进会话时要回原错误");
+    assert!(
+        matches!(error, service::ServiceError::Agent(_)),
+        "原错误要可观察：{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancel_stops_the_turns_background_command_and_reports_it() {
+    let server = MockServer::start().await;
+    let command = serde_json::json!({
+        "description": "等停止信号",
+        "command": "echo $$ > kind-stop-pid; trap 'echo stopped > kind-stop-done; exit 0' TERM; while :; do :; done",
+        "run_in_background": true
+    })
+    .to_string();
+    // 第二个请求可能还没发出就被取消打断：provider 收到 1 或 2 次都合法。
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::common::SequenceResponder::new(vec![
+            sse(&crate::common::tool_use_sse(
+                1,
+                "call-kind-bg",
+                "bash",
+                &command,
+            )),
+            sse(FINAL_TEXT_SSE).set_delay(Duration::from_secs(10)),
+        ]))
+        .expect(1..=2_u64)
+        .mount(&server)
+        .await;
+    let (agent, data_dir, id) = setup(&server).await;
+    let cwd = agent.cwd().to_path_buf();
+    // setup 的临时 cwd 在装配返回时已经删掉；命令要在一个真实目录里跑。
+    std::fs::create_dir_all(&cwd).expect("重建测试 cwd");
+    let pid_path = cwd.join("kind-stop-pid");
+    // 命令把 shell pid 写进 FIFO：job 登记后读一次，读到即命令已启动，不按间隔查文件。
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(&pid_path)
+        .status()
+        .expect("起 mkfifo");
+    assert!(fifo.success(), "mkfifo 应成功：{fifo:?}");
+    let service = ServiceHost::new(agent.clone());
+    let mut events = service.subscribe_events();
+    service
+        .send(send_request("req-kind-bg", "起一个后台命令"))
+        .await
+        .unwrap();
+    wait_for(&mut events, "job/registered", 1).await;
+    let pid = match read_fifo_i32_bounded(&pid_path, Duration::from_secs(5)).await {
+        Ok(pid) => pid,
+        Err(error) => {
+            // 读端已自行回收；对应这一轮的命令用正式 job 生命周期收掉，不等 harness 杀。
+            let cleaned = agent.kill_turn(1, "FIFO pid 读取失败：测试清理").await;
+            panic!("{error}；清理回执 {cleaned:?}");
+        }
+    };
+    assert!(pid > 0, "后台命令要写出 pid");
+
+    let started = std::time::Instant::now();
+    let response = service
+        .cancel(CancelRequest { turn: Some(1) })
+        .await
+        .expect("停下这一轮");
+    let stop = response.stop.expect("要带按轮回执");
+    assert_eq!(stop.settlement, service::TurnStopSettlementView::Stopped);
+    assert_eq!(stop.turn, Some(1));
+    assert_eq!(stop.jobs.len(), 1, "{stop:?}");
+    assert_eq!(
+        stop.jobs[0].outcome,
+        service::TurnStopJobOutcomeView::Terminated
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "不能等延迟的模型响应：{:?}",
+        started.elapsed()
+    );
+    assert!(
+        !std::process::Command::new("kill")
+            .args(["-0", &format!("-{pid}")])
+            .status()
+            .expect("kill -0")
+            .success(),
+        "这一轮的命令进程组要退出"
+    );
+    agent.idle().await;
+    assert_eq!(
+        turn_ends(data_dir.path(), &id),
+        vec![session::TurnEndReason::Aborted {
+            reason: session::AbortCause::User
+        }]
     );
 }
 
@@ -909,7 +1307,7 @@ async fn status_reports_object_phase_and_pending_questions() {
     let running = service.status(StatusRequest {}).await;
     assert!(running.is_ok(), "运行中 status 也要成功：{running:?}");
     assert!(running.unwrap().running, "运行中 running=true");
-    assert!(service.cancel(CancelRequest {}).await.is_ok());
+    assert!(service.cancel(CancelRequest::default()).await.is_ok());
     agent.idle().await;
 }
 
@@ -1287,7 +1685,7 @@ async fn cancel_keeps_queued_program_messages() {
         .await
         .unwrap();
 
-    service.cancel(CancelRequest {}).await.unwrap();
+    service.cancel(CancelRequest::default()).await.unwrap();
     service
         .send(send_request("req-after", "取消后新话"))
         .await

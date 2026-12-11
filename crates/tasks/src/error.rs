@@ -106,8 +106,17 @@ pub enum TaskError {
     /// T077：已取消任务的所有写入口统一拒绝这句话。
     #[error("这个任务已经取消了；要再做，让 Kind 新派一个。")]
     Cancelled,
+    /// 红线根暂停后，这棵树（含后代）的新 Attempt 准入关闭；根 ID 供上层分流。
+    #[error("红线根 {root} 已暂停，新的 Attempt 准入关闭")]
+    RedLineAdmissionClosed { root: String },
+    /// 真实父链成环是数据错误；准入守卫不兜底成「没有暂停」。
+    #[error("任务 {task} 的真实父链成环（数据错误）")]
+    ParentChainCycle { task: String },
     #[error("这个任务已经关闭了，不能再取消")]
     AlreadyClosed,
+    /// 用户确认后要取消的范围变了：整笔拒绝，不写取消，请重新确认。
+    #[error("要取消的范围已经变了；请重新确认。")]
+    CancelScopeChanged,
     #[error("任务还没有可以接受的结果报告")]
     NoReportToAccept,
     #[error("要求改过了：这份是第 {report} 版要求的结果，没有记接受")]

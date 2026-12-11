@@ -213,6 +213,24 @@ function toolResultEvent(callId, output) {
   );
 }
 
+// —— 红线控制停：按既有 Hook 原因分类，不归成用户停；普通用户停保持原样 ——
+for (const [abort, expected] of [
+  [{ kind: 'user' }, 'user'],
+  [{ kind: 'hook', reason: 'red-line-pause:deadline' }, 'red-line-deadline'],
+  [{ kind: 'hook', reason: 'red-line-pause:cost' }, 'red-line-cost'],
+]) {
+  seq = 0;
+  const views = deriveTurnViews([
+    event('turn/start', {}),
+    userEvent('做一下'),
+    event('turn/end', { reason: { kind: 'aborted', reason: abort } }),
+  ]);
+  assert.equal(views.length, 1);
+  assert.equal(views[0].status, 'interrupted');
+  assert.ok(views[0].stoppedAt, '停下时刻仍在');
+  assert.equal(views[0].stoppedBy, expected);
+}
+
 // —— 只有文字的中断（被屏蔽打断的半截回答）照旧留在回答区，不当成工具前说明 ——
 {
   seq = 0;

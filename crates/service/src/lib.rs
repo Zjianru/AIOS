@@ -90,6 +90,7 @@ pub(crate) mod appointments;
 mod backend_chain;
 mod background_models;
 pub(crate) mod calendar_trigger;
+mod cancellation;
 mod cards;
 mod compact_card;
 mod date_facts;

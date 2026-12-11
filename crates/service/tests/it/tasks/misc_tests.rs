@@ -2,6 +2,66 @@
 
 use super::*;
 
+/// 由真实内核的会话单写者锁等待下游任务第一次报告的正式 Attempt 会话放锁：Python 只打开既有
+/// `.lock`，以阻塞 `LOCK_EX` 等到原写者退出；alarm 是有界失败，不是轮询。
+const SESSION_WRITER_LOCK_WAIT: &str = r#"
+import fcntl
+import signal
+import sys
+
+
+def _alarm(_signum, _frame):
+    sys.stderr.write("会话锁等待超时\n")
+    sys.exit(3)
+
+
+signal.signal(signal.SIGALRM, _alarm)
+signal.alarm(20)
+try:
+    with open(sys.argv[1], "r+b") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+finally:
+    signal.alarm(0)
+"#;
+
+async fn wait_for_session_writer_release(data_dir: &Path, conversation: &tasks::ConversationId) {
+    let id = session::SessionId::parse(conversation.as_str())
+        .expect("下游任务正式 Attempt 会话 id 可解析");
+    let snapshot =
+        session::SessionStore::open_read_only(data_dir, &id).expect("下游任务会话只读快照");
+    let lock_path = snapshot.path().with_extension("lock");
+    assert!(
+        lock_path.is_file(),
+        "下游任务会话锁文件不存在: {}",
+        lock_path.display()
+    );
+    let home = tempfile::tempdir().expect("隔离 HOME");
+    let home_path = home.path().to_path_buf();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("python3")
+            .args(["-I", "-S", "-c", SESSION_WRITER_LOCK_WAIT])
+            .arg(&lock_path)
+            .env("HOME", &home_path)
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .output()
+    })
+    .await
+    .expect("等待锁定进程完成")
+    .expect("启动 python3 锁等待");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "等待下游任务会话写者放锁失败: status={:?}, stdout={stdout:?}, stderr={stderr:?}",
+        output.status
+    );
+}
+
 #[tokio::test]
 async fn a_task_frozen_with_the_eight_tool_list_still_launches() {
     let fixture = Fixture::new().await;
@@ -283,6 +343,14 @@ async fn upstream_new_result_marks_reevaluation_and_continue_checks_again() {
             == Some(ReportState::Ready)
     })
     .await;
+    // 这里只拿到下游任务第一次报告的正式 Attempt 会话 id；报告可见早于会话写者放锁。
+    let first_downstream_conversation = tasks_store(data.path())
+        .task(&downstream.id)
+        .expect("读取 B 任务")
+        .expect("B 任务存在")
+        .latest_attempt()
+        .and_then(|attempt| attempt.conversation.clone())
+        .expect("下游任务正式 Attempt 会话 id");
     // A 第二轮：说话接续，再报一份新结果。
     wait_until("A 第一轮结束", || {
         tasks_store(data.path())
@@ -376,6 +444,9 @@ async fn upstream_new_result_marks_reevaluation_and_continue_checks_again() {
         ),
     );
     router.push_thin_for(downstream.id.as_str(), crate::common::text_sse("好"));
+    // 报告可见不等于会话写者已释放；open_resume 的写者预检会在这里撞 AlreadyOwned。
+    // 用原会话的真实排他锁阻塞等待一次，确认写者让出后再走正向 TaskContinue。
+    wait_for_session_writer_release(data.path(), &first_downstream_conversation).await;
     let continued = host
         .dispatch(Call::TaskContinue(service::TaskContinueRequest {
             task_id: downstream.id.as_str().to_owned(),

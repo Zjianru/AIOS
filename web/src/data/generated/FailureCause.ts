@@ -3,4 +3,4 @@
 /**
  * 失败原因分类：页面失败块按这个分类写文案，不按 code 猜。
  */
-export type FailureCause = "credential" | "model" | "keyring" | "masked";
+export type FailureCause = "credential" | "model" | "keyring" | "masked" | "task-authorization-unavailable";

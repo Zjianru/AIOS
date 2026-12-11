@@ -505,11 +505,19 @@ pub struct SendResponse {
 
 /// 取消当前轮：照 DSH clear 清掉还没领的 next-step 和 next-turn（删除落日志，页面据此把字放回输入框），中止正在跑的这一轮。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, TS)]
-pub struct CancelRequest {}
+#[serde(rename_all = "camelCase")]
+pub struct CancelRequest {
+    /// 页面看到的那一轮；旧调用不带，按接纳点当前在跑的一轮绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct CancelResponse {
     pub cancelled: bool,
+    /// 按轮停止的正式结论；旧服务或没触发停止时不带，旧页忽略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<TurnStopReceiptView>,
 }
 
 /// 一条答案（{id, selected[], custom?}）。
@@ -989,6 +997,15 @@ pub struct TaskModelChoiceView {
     pub effort_source: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCancellationView {
+    /// settling / cancelled / unconfirmed。
+    pub state: String,
+    /// 给用户看的一句当前事实；未确认时带原因。
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskReadHeader {
@@ -1052,6 +1069,9 @@ pub struct TaskReadHeader {
         skip_serializing_if = "Option::is_none"
     )]
     pub cancelled_at: Option<i64>,
+    /// 这次取消的收束结果（收束中 / 未确认 / 已取消）；旧取消记录没有，页面照旧。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellation: Option<TaskCancellationView>,
     /// 所属项目；None = 个人。
     #[serde(default, rename = "projectId", skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
@@ -1316,6 +1336,13 @@ pub struct WorkResponse {
     pub wait: Vec<crate::work::WaitItem>,
     /// 已确认、没取消的任务图；服务算好每条线的 kind/state/program，页面只排和画。
     pub graphs: Vec<crate::work::WorkGraphFact>,
+    /// 每个总任务当前的到线暂停控制摘要；没有为默认空。旧页忽略这个只增字段。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controls: Vec<crate::work::WorkControlFact>,
+    /// 已保存的总任务取消结算摘要；根不在上板 tasks 里，Kind 的 work 读口用这个。
+    /// 旧取消记录没有结算事实时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub root_cancellations: Vec<crate::work::WorkCancellationFact>,
 }
 
 /// 项目视图。code（首字）和颜色由页面按列表顺序算，不进协议/库。
@@ -1447,6 +1474,12 @@ pub struct TaskStopRequest {
 pub struct TaskInterruptRequest {
     #[serde(rename = "taskId")]
     pub task_id: String,
+    /// 页面看到的那一轮；旧调用不带，按接纳点当前在跑的一轮绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    /// 页面看到的 Attempt 序号（第几次）；旧调用不带，按任务库当前 Attempt 绑定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
 }
 
 /// 停下这一轮的结果。没在跑时 interrupted 为 false，message 是固定原因。
@@ -1455,6 +1488,58 @@ pub struct TaskInterruptResponse {
     pub interrupted: bool,
     /// 给页面的固定说明。
     pub message: String,
+    /// 按轮停止的正式结论；旧服务或没触发停止时不带，旧页忽略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<TurnStopReceiptView>,
+}
+
+/// 一轮停止里一个受管命令的正式结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnStopJobView {
+    /// 原 job owner 的作业键。
+    pub id: String,
+    /// 原 owner 的正式收束分类。
+    pub outcome: TurnStopJobOutcomeView,
+}
+
+/// 原 job owner 对一次停止的正式结果；只增枚举值，旧页忽略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnStopJobOutcomeView {
+    /// 原 job owner 从成功 wait 确认进程已结束。
+    Terminated,
+    /// 未确认：记录读不出、仍在活动或观察失败。
+    Unconfirmed,
+}
+
+/// 一轮停止的正式结论；只作附加回执，旧布尔仍只表示接纳。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnStopSettlementView {
+    /// 原轮结束记录已提交，本次取消让它以 aborted 收尾，范围内命令都确认结束。
+    Stopped,
+    /// 原轮在本次停止送达前已自行结束；原结局保留。
+    TurnEnded,
+    /// 结算未确认：结束记录未提交、命令未确认或观察缺失。
+    Unconfirmed,
+    /// 没有可停的目标。
+    NoTarget,
+}
+
+/// 一轮停止的附加回执：目标、结论和本次停掉的命令。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnStopReceiptView {
+    /// 接纳点绑定的原轮；没有可停目标时不带。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    pub settlement: TurnStopSettlementView,
+    /// 给页面/终端的固定说明。
+    pub message: String,
+    /// 本次停止涉及的受管命令；没有命令时为空，由 settlement 说明是否正面确认。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<TurnStopJobView>,
 }
 
 /// 任务对话里说一句。
@@ -1513,6 +1598,8 @@ pub enum FailureCause {
     Keyring,
     /// 模型在设置里被屏蔽：失败块给「换模型」和「去设置」，不重试。
     Masked,
+    /// 当前任务的授权暂时不能确认：这一轮没有继续，页面不说成模型故障。
+    TaskAuthorizationUnavailable,
 }
 
 /// 服务事件：严格来自会话日志事实（seq 连续、type 是日志事件类型、data 是事件字段）。
@@ -2901,6 +2988,11 @@ pub struct ActionFact {
 pub struct ActionDescribeResponse {
     pub action: String,
     pub facts: Vec<ActionFact>,
+    /// 确认身份：预览时由动作算好、原样交回 action-act 的 details（不展示给用户）。
+    /// 旧响应没有这个字段，旧页照读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "Record<string, unknown> | undefined")]
+    pub details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -3530,6 +3622,8 @@ pub struct SkillFileReadView {
 ///   share-delete 五个命令和 share/changed 事件（只带 batchId），Share*View 全是新类型；
 ///   TeamPersonView 加 knowledge（角色当前版资料 id，只增字段）；导入记录写 share.sqlite。
 ///
+/// - 72：FailureCause 加 task-authorization-unavailable（任务记录暂时读不出来时这一轮
+///   以稳定原因失败；不是模型故障，页面不给换模型/重试。只增枚举值，旧页忽略）。
 /// - 71：task-read 可选头部投影——TaskReadRequest 加 view（TaskReadView："header"），
 ///   TaskReadResponse 加 view（只在该投影带）。缺省仍是原完整读（task/events/lastSeq/
 ///   stats/ledger、翻页和错误语义不变）；显式 header 复用同一份 TaskReadHeader 和用量，
@@ -3571,7 +3665,26 @@ pub struct SkillFileReadView {
 ///
 /// 连接上的旧价格乘数后来整条删掉，不升版本：两个请求里的这个字段本来就可省略，旧页再发
 /// 由 serde 当未知字段忽略；响应里少了它，旧页读到 undefined 也不会拿去定价。
-pub const PROTOCOL_VERSION: u64 = 71;
+///
+/// 73：WorkResponse 只增 controls——每个总任务一条到线暂停控制摘要（rootTaskId /
+/// requestId（旧行缺省）/ cause / at / state / reason），默认空，旧页忽略；Kind 的
+/// aios_query(work) 序列化同一份列表。只增字段，不改既有字段和等待排序。
+///
+/// 75：取消总任务图只增可选确认身份与结算——cancel_tasks 的 details 可带 scope
+/// （预览生成的受影响任务身份集合）；action-describe 请求可带 preview，响应加可选
+/// details（原样交给 action-act 回传）；TaskReadHeader 和 Kind 的 TaskFact 加可选
+/// cancellation（state / message：settling、cancelled、unconfirmed）；FlowInstanceView
+/// 用既有 stateText 显示收束中/未确认/已取消。WorkResponse 只增 rootCancellations
+/// （原根 taskId/title + 同一 cancellation state/message：根不在上板 tasks 里，Kind 的
+/// aios_query(work) 序列化同一份；旧取消记录为空，不把根放进看板）。旧输入不带 scope
+/// 仍只走原授权范围，旧取消记录不带结算照读，旧页忽略新字段。
+///
+/// 74：停这一轮只增按轮回执——cancel 请求加可选 turn、task-interrupt 请求加可选 turn/attempt
+/// （页面带上看到的目标，旧调用仍按接纳点绑定），两个响应加可选 stop（TurnStopReceiptView：
+/// turn / settlement（stopped、turn-ended、unconfirmed、no-target）/ message / jobs（id +
+/// terminated 或 unconfirmed））。旧布尔 cancelled / interrupted 仍只表示接纳，旧响应缺 stop
+/// 照读，旧页忽略新字段；其余停止入口和字段含义不变。
+pub const PROTOCOL_VERSION: u64 = 75;
 
 /// 日历读取：不带 appointmentId 读全部；带 week 时额外给那周的计划点。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]

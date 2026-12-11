@@ -4213,6 +4213,7 @@ dependencies = [
  "office",
  "reqwest",
  "ring",
+ "rusqlite",
  "serde",
  "serde_json",
  "session",

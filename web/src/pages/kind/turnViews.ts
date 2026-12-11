@@ -11,7 +11,7 @@ import type { ConfirmCardFact, ConfirmDecision } from './cards/model';
 import { dispatchedTaskIdOf, parseRestartNotice, parseTaskRelay, taskDispatchFactOf } from '../../data/taskResult.ts';
 import { foldedTaskCard } from './taskCardFold.ts';
 import { contextTokens, emptyUsage, mergeUsage, modelLabel, reasoningSpanMs, thinkingSeconds as thinkingSecondsOf } from '../../data/turnUsage.ts';
-import { contextPairFromParts } from './contextFacts';
+import { contextPairFromParts } from './contextFacts.ts';
 
 import type { CanvasViewDoc } from './canvas.ts';
 import { gateVerdictOf, upstreamChangedOf, userRpcIdOf } from './relay.ts';
@@ -131,6 +131,7 @@ function dividerViewOf(
     card: null,
     delivery: null,
     stoppedAt: null,
+    stoppedBy: null,
   };
 }
 
@@ -200,6 +201,7 @@ export function deriveTurnViews(
     answered: AskAnswer[];
     cancelled: number;
     stoppedAt: string | null;
+    stoppedBy: TurnViewData['stoppedBy'];
   }
   const turns = new Map<number, Raw>();
   // 确认卡：提议是出卡工具（propose_action 或 compact_thread）的 tool/call +
@@ -303,6 +305,7 @@ export function deriveTurnViews(
         answered: [],
         cancelled: 0,
         stoppedAt: null,
+        stoppedBy: null,
       };
       turns.set(turn, raw);
     }
@@ -846,7 +849,13 @@ export function deriveTurnViews(
       case 'turn/end': {
         const raw = ensure(turn);
         raw.endedAt = event.time;
-        const reason = data.reason as { kind?: string; error?: { message?: string } } | undefined;
+        const reason = data.reason as
+          | {
+              kind?: string;
+              error?: { message?: string };
+              reason?: { kind?: string; reason?: string };
+            }
+          | undefined;
         switch (reason?.kind) {
           case 'completed':
             raw.status = 'completed';
@@ -857,6 +866,13 @@ export function deriveTurnViews(
             const masked = event.cause === 'masked';
             raw.status = masked ? 'failed' : 'interrupted';
             raw.stoppedAt = clock();
+            const abort =
+              reason.reason?.kind === 'hook' ? reason.reason.reason : undefined;
+            raw.stoppedBy = abort?.startsWith('red-line-pause:deadline')
+              ? 'red-line-deadline'
+              : abort?.startsWith('red-line-pause:cost')
+                ? 'red-line-cost'
+                : 'user';
             for (const tool of raw.tools) {
               if (tool.state === 'running') tool.state = 'stopped';
             }
@@ -881,11 +897,14 @@ export function deriveTurnViews(
             const cause = event.cause ?? 'model';
             raw.failure = {
               cause,
-              // 被屏蔽的说明只有服务端知道（模型名 + 规则）；其余按错误码表写。
+              // 任务授权不可确认：服务端单独归类，页面不按模型错误码猜；
+              // 原因只说「暂时无法确认这项任务的授权」，不带路径/底层错误。
               reason:
-                cause === 'masked'
-                  ? maskedReason(failure?.message)
-                  : modelErrorReason(failure?.code, connectionName),
+                cause === 'task-authorization-unavailable'
+                  ? '暂时无法确认这项任务的授权'
+                  : cause === 'masked'
+                    ? maskedReason(failure?.message)
+                    : modelErrorReason(failure?.code, connectionName),
               code: failure?.code,
             };
             break;
@@ -1051,6 +1070,7 @@ export function deriveTurnViews(
       card: raw.card,
       delivery: null,
       stoppedAt: raw.stoppedAt,
+      stoppedBy: raw.stoppedBy,
     }));
   for (const item of orphanDividers) {
     const id = 'turn-' + String(item.seq + 0.5) + '-compaction-' + String(item.seq);

@@ -465,6 +465,37 @@ pub struct TaskCancellation {
     /// 连带自哪个任务（.3 单项还没用；.4 下游连带填）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<TaskId>,
+    /// 这次确认的范围身份集合（目标 + 未关闭后代 + 依赖下游 + 适用门）；
+    /// 只有用户确认过的取消动作写。旧记录按 None 读，不事后补签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Vec<TaskId>>,
+    /// 本任务这次取消的收束结果；旧记录按 None 读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<CancellationSettlement>,
+}
+
+/// 一次取消的收束结果：只由取消 owner 按原 Attempt/会话/资源的事实写一次。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancellationSettlement {
+    pub state: CancellationSettlementState,
+    pub at: i64,
+    /// 未确认/收束中时的原因；已取消且顺利时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 取消时还在跑的原 Attempt；没有在跑为空。收束只认这一次 Attempt。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<AttemptId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancellationSettlementState {
+    /// 已发停止，原执行还没给正式收束。
+    Settling,
+    /// 受影响的工作已确认不再推进（未启动，或原执行已正式结束）。
+    Cancelled,
+    /// 原执行或资源收束不能确认；不能报已取消。
+    Unconfirmed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -561,13 +592,170 @@ pub struct RedLineSettings {
     pub notified: Vec<String>,
 }
 
-/// 到线暂停的事实（原因 + 时刻）。
+/// 到线暂停的事实（原因 + 时刻 + 请求身份 + 同一操作的收束结果）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RedLinePause {
     /// deadline（硬期限到点）/ cost（花费到上限）。
     pub cause: String,
     pub at: i64,
+    /// 稳定操作 ID：新写必须非空；旧的 cause/at 行没有这个字段，按 None 读，不补签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// 同一操作收束结果；旧行/尚未收束时没有这个字段，按 None 读，不补签。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<RedLinePauseResult>,
+}
+
+/// 到线暂停的同一操作收束结果：控制层只存分类、原因和最小工作身份，不复制资源输出。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedLinePauseResult {
+    /// 本次控制操作的收束分类；Paused 只有全部受管执行都确认没有活动效果才成立。
+    pub outcome: RedLinePauseOutcome,
+    /// 分类的实际依据（含实际缺口），给人读；不写与观察无关的固定提示。
+    pub reason: String,
+    /// 已绑定原工作身份的 owner 结果；最小引用，不含 stdout、命令或执行日志。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<RedLinePauseResource>,
+    /// 本次实际观察到的在办宿主；取不到的事实用 null/Unknown，不写假的 false。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<RedLinePauseHost>,
+    /// 本次实际观察到的程序门检查；没有程序门时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<RedLinePauseGate>,
+    /// 本次实际观察到的里程碑检查；没有里程碑检查时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub milestones: Vec<RedLinePauseMilestone>,
+}
+
+/// 一个在办宿主的本地收尾观察；只记录原工作身份和本地 owner 事实。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedLinePauseHost {
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    /// 实际会话 id；不复制会话日志。
+    pub conversation: String,
+    /// 原宿主是否已确认空闲；未知为 null。
+    #[serde(default)]
+    pub idle: Option<bool>,
+    /// 原会话写者是否已确认关闭；未知为 null。
+    #[serde(default)]
+    pub writer_closed: Option<bool>,
+    /// 收尾时手动压缩状态；取不到时写 Unknown（旧结果没有该字段时为 None）。
+    #[serde(default)]
+    pub compaction: Option<RedLinePauseHostCompaction>,
+}
+
+/// 在办宿主收尾时能看到的手动压缩状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RedLinePauseHostCompaction {
+    Idle,
+    Active,
+    Unknown,
+}
+
+/// 一个程序门检查的最小收束观察；只记录原工作身份和正式报告身份。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedLinePauseGate {
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    /// 原检查命令登记时的 job id；准备中/没找到时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// 原命令的观察分类；`Preparing` 不等于已停。
+    pub command: RedLinePauseGateCommand,
+    /// 原 runner 正式交回的 report id；没有可核报告时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_id: Option<ReportId>,
+    /// 原 runner 有正式判定时才有；候选变了只报告无判定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<GateConclusion>,
+    /// 原 runner 交回结果的确认分类。
+    pub runner: RedLinePauseGateRunner,
+}
+
+/// 原程序门检查命令在本次红线暂停里的观察分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RedLinePauseGateCommand {
+    /// 没有找到同一 Attempt 的原检查登记。
+    NotRunning,
+    /// 找到原检查，但命令作业尚未登记；不能确认已停。
+    Preparing,
+    /// 命令作业已登记，但收束未确认。
+    Unconfirmed,
+    /// 命令作业已由原 job owner 确认终止。
+    Stopped,
+}
+
+/// 原 runner 正式检查结果的确认分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RedLinePauseGateRunner {
+    /// 同一 Attempt 的正式 report 已交回并读回。
+    Confirmed,
+    /// 观察到了原 runner，但正式结果未确认。
+    Unconfirmed,
+    /// 没有取得原 runner 的完成记忆。
+    NotObserved,
+}
+
+/// 一条里程碑检查的最小收束观察；没有 reportId/判定，只保留原 Attempt 的实际终态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedLinePauseMilestone {
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    /// 原检查命令登记时的 job id；准备中/没找到时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    /// 原检查命令的观察分类；`Preparing` 不等于已停。
+    pub command: RedLinePauseGateCommand,
+    /// 原 Attempt 实际持久化的终态；没有可核写入时为空，不造 stopped。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_end: Option<AttemptEnd>,
+}
+
+/// 到线暂停的收束分类（03 篇 5.3 的子集；本阶段只写已发生的分类）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RedLinePauseOutcome {
+    /// 所有受管执行都确认没有活动效果，必要状态已保存。
+    Paused,
+    /// 自动准入已关闭，但有外部动作没有确认终态。
+    PausedWithUnresolvedEffects,
+    /// 终止或观察失败，可能仍在活动。
+    FailedToSettle,
+}
+
+/// 一个受管作业的最小工作身份与 owner 收束结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RedLinePauseResource {
+    pub task_id: TaskId,
+    pub attempt_id: AttemptId,
+    /// 实际会话 id；不复制会话日志。
+    pub conversation: String,
+    /// 作业所属轮次。
+    pub turn: u64,
+    /// 原 job owner 的作业键。
+    pub job_id: String,
+    /// 原 job owner 的正式收束结果。
+    pub owner_result: RedLinePauseOwnerResult,
+}
+
+/// 原 job owner 对本次停止的正式结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RedLinePauseOwnerResult {
+    /// 原 job owner 从成功的 wait 确认进程已结束。
+    Terminated,
+    /// 未确认：记录读不出、仍在活动或观察失败。
+    Unconfirmed,
 }
 
 impl RedLineSettings {

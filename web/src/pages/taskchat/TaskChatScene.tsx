@@ -88,6 +88,10 @@ function acceptanceOf(task: TaskReadHeader): string | null {
   return String(task.report?.attempt ?? task.attempts) + ':' + String(task.reportedAt ?? 0);
 }
 
+/** 旧取消记录没有结算事实：只报登记和原执行未确认，不补签终态。 */
+const LEGACY_CANCELLED_MESSAGE =
+  '取消已登记；原执行未确认，不当作已经停下。要再做，让 Kind 新派一个。';
+
 export function TaskChatScene() {
   const taskId = useRouteStore((state) => state.route.id);
   // 金额和别的页面同一份每任务头部事实。首屏这次挂载不另发窄读：下面那次完整
@@ -127,7 +131,16 @@ export function TaskChatScene() {
     running: boolean;
     downstream: string[];
     reason: string | null;
-  }>({ open: false, title: '', running: false, downstream: [], reason: null });
+    /** 预览时服务端算好的确认身份；点取消时原样交回，范围和预览同源。 */
+    details: Record<string, unknown> | null;
+  }>({
+    open: false,
+    title: '',
+    running: false,
+    downstream: [],
+    reason: null,
+    details: null,
+  });
   const [cancelling, setCancelling] = useState(false);
   const [events, setEvents] = useState<ServiceEvent[]>([]);
   /** 双 Esc 的菜单：任务对话里恢复连文件一起退。 */
@@ -246,6 +259,7 @@ export function TaskChatScene() {
         accepted: sharedHeader.accepted,
         usageWait: sharedHeader.usageWait,
         cancelledAt: sharedHeader.cancelledAt,
+        cancellation: sharedHeader.cancellation,
         line: sharedHeader.line,
         progress: sharedHeader.progress,
       };
@@ -652,9 +666,17 @@ export function TaskChatScene() {
   /** T028.5：停下这一轮（不结束 Attempt、不出卡）；再说一句还是这次 Attempt 接着做。 */
   async function stopTurn() {
     try {
-      const response = await taskInterrupt(taskId);
-      if (!response.interrupted) {
-        toast('这个任务没在跑', { description: response.message });
+      const response = await taskInterrupt(taskId, {
+        turn: runningTurn ?? undefined,
+        attempt: task?.attempts,
+      });
+      const stop = response.stop;
+      if (stop?.settlement === 'unconfirmed') {
+        toast('停下没确认', { description: stop.message });
+      } else if (stop?.settlement === 'turn-ended') {
+        toast('这一轮已经结束', { description: stop.message });
+      } else if (!response.interrupted) {
+        toast('这个任务没在跑', { description: stop?.message ?? response.message });
       }
       await refreshHeader();
     } catch (error) {
@@ -858,6 +880,7 @@ export function TaskChatScene() {
               accepted: header.accepted,
               usageWait: header.usageWait,
               cancelledAt: header.cancelledAt,
+              cancellation: header.cancellation,
               // D175：改执行默认后两条线/做到几成也以任务库为准重拉，不只在打开时取一次。
               line: header.line,
               progress: header.progress,
@@ -952,9 +975,10 @@ export function TaskChatScene() {
   /** 打开产品确认框（D114/原型 CancelTaskDialog）：下游由服务端 describe 按任务图事实给。 */
   async function cancelTask() {
     try {
-      const details = { task_ids: [taskId] };
-      const described = (await actionDescribe('cancel_tasks', details)) as unknown as {
+      const requested = { task_ids: [taskId], preview: true };
+      const described = (await actionDescribe('cancel_tasks', requested)) as unknown as {
         facts: { name: string; value: string }[];
+        details?: Record<string, unknown>;
       };
       const downstreamFact = described.facts.find((fact) => fact.name === '连带下游');
       const blocked = described.facts.find((fact) => /已取消|已关闭|找不到/.test(fact.value));
@@ -969,6 +993,7 @@ export function TaskChatScene() {
             ? downstreamFact.value.split('、').filter(Boolean)
             : [],
         reason: blocked ? blocked.value : null,
+        details: described.details ?? { task_ids: [taskId] },
       });
     } catch (error) {
       toast('没取消', { description: reasonOf(error) });
@@ -979,10 +1004,23 @@ export function TaskChatScene() {
     if (cancelling) return;
     setCancelling(true);
     try {
-      const outcome = (await actionAct('cancel_tasks', { task_ids: [taskId] })) as unknown as {
+      const outcome = (await actionAct(
+        'cancel_tasks',
+        cancelPrompt.details ?? { task_ids: [taskId] },
+      )) as unknown as {
         summary: string;
+        data?: { cancelled?: unknown[] };
       };
-      toast('取消完成', { description: outcome.summary });
+      const cancelledCount = Array.isArray(outcome.data?.cancelled)
+        ? outcome.data.cancelled.length
+        : 0;
+      if (cancelledCount === 0) {
+        // 本次没有新增取消：整条服务 summary 单字段显示，只出现一次「没取消」，
+        // 并原样带出服务已给的既有状态（如「已确认取消」）。
+        toast(outcome.summary);
+      } else {
+        toast('取消已登记', { description: outcome.summary });
+      }
       await refreshHeader();
     } catch (error) {
       toast('没取消', { description: reasonOf(error) });
@@ -1109,6 +1147,8 @@ export function TaskChatScene() {
   }
 
   const program = task.gate && task.gate.commands.length > 0 ? task.gate : null;
+  // 菜单和页脚读同一条取消事实：正式结算按结算说，旧记录只报登记。
+  const cancelledMessage = task.cancellation?.message ?? LEGACY_CANCELLED_MESSAGE;
   return (
     <div className="flex h-full min-h-0 flex-col bg-content" data-pane="task-conversation">
       <div className="shrink-0 border-b border-line px-6 py-3">
@@ -1147,6 +1187,7 @@ export function TaskChatScene() {
               winding={winding}
               program={program !== null}
               cancelled={Boolean(task.cancelledAt)}
+              cancelledNote={cancelledMessage}
               onStopNow={() => void stopNow()}
               onStopAfterReport={() => void stopAfterReport()}
               onCancel={() => void cancelTask()}
@@ -1411,9 +1452,18 @@ export function TaskChatScene() {
       {task.cancelledAt ? (
         <div className="shrink-0 border-t border-line px-6 py-3">
           <div className="mx-auto w-full max-w-[680px]">
-            <p className="text-2 text-ink-3" data-kind="task-cancelled-input">
-              这个任务已经取消了；要再做，让 Kind 新派一个。
+            <p
+              className="text-2 text-ink-3"
+              data-kind="task-cancelled-input"
+              data-state={task.cancellation?.state ?? 'legacy'}
+            >
+              {cancelledMessage}
             </p>
+            {task.cancellation?.state === 'unconfirmed' ? (
+              <p className="mt-1 text-1 text-wait">
+                原执行可能还在跑；没确认前不当作已经停下。刷新或重开服务后再看一次。
+              </p>
+            ) : null}
           </div>
         </div>
       ) : program ? (

@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFile, cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest, type Server } from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ import type { FixtureOptions } from './support/options';
 import { startReplay } from './support/replay';
 import { seedT064Calendar } from './fixtures/t064-seed.mjs';
 import { seedT111ProjectCarries } from './fixtures/t111-seed.mjs';
-import { seedT1106 } from './fixtures/t1106-seed.mjs';
+import { seedT1106, seedT1106Flow } from './fixtures/t1106-seed.mjs';
 import { seedT135Dream } from './fixtures/t135-dream-seed.mjs';
 
 // FIFO 放行：测试先建隔离 FIFO，可取消写端成功写入且退出 0 才算握手。
@@ -458,6 +458,30 @@ export interface KernelFixture {
   close(): Promise<void>;
 }
 
+/**
+ * 正式协议版本的单一来源：serve 启动时 CLI 写进 monitor 的 process-start 记录。
+ * 不读受测 ready 帧，也不在 specs 里另写常量；isolated dataDir 里每个进程一条。
+ */
+export async function processStartProtocolVersion(fixture: { dataDir: string }): Promise<number> {
+  const dir = path.join(fixture.dataDir, 'monitor');
+  const files = (await readdir(dir)).filter((file) => file.endsWith('.jsonl')).sort();
+  for (const file of files) {
+    const text = await readFile(path.join(dir, file), 'utf8');
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      const record = JSON.parse(line) as { attributes?: Record<string, unknown> };
+      const attributes = record.attributes;
+      if (
+        attributes?.['telemetry.op'] === 'process-start' &&
+        typeof attributes.protocolVersion === 'number'
+      ) {
+        return attributes.protocolVersion;
+      }
+    }
+  }
+  throw new Error('monitor 里没有 process-start.protocolVersion：' + fixture.dataDir);
+}
+
 /** 接缝 5：假 DeepSeek 脚本回放 + 真 aios-dev serve（页面也由它同源托管）。 */
 export async function startKernelFixture(
   options: FixtureOptions = {},
@@ -477,6 +501,10 @@ export async function startKernelFixture(
   }
   if (options.t1106) {
     await seedT1106(dataDir);
+  }
+  if (options.w493) {
+    await seedT1106Flow(dataDir);
+    await writeFile(path.join(dataDir, 'notes.md'), '# 项目笔记\n');
   }
   if (options.t135DreamSeed) {
     seedT135Dream(dataDir, { latestFailed: options.t135DreamSeed === 'latest-failed' });
@@ -1339,6 +1367,21 @@ export async function startKernelFixture(
       path.join(dataDir, 'kind-root.json'),
       JSON.stringify({ version: 1, sessionId: legacyId }),
     );
+  }
+  // T058.5：新隔离真服务测试目录。任务库路径用 symlink 指向 store/，root store 经 symlink 打开，
+  // WAL/-shm 落在目标目录并持有 fd；受控期只重命名目标目录，不开生产旁门。
+  if (options.taskDbSymlink) {
+    const dbFile = path.join(dataDir, 'tasks.sqlite');
+    const storeDir = path.join(dataDir, 'store');
+    const target = path.join(storeDir, 'tasks.sqlite');
+    await mkdir(storeDir, { recursive: true });
+    try {
+      await lstat(dbFile);
+      await rename(dbFile, target);
+    } catch {
+      // 没有预置任务库：让 serve 在目标目录新建。
+    }
+    await symlink(target, dbFile);
   }
   const serveArgs = ['serve', '--data-dir', dataDir, '--identity', identityPath, '--web-dist', path.join(repoRoot, 'web/dist')];
   if (options.routeModel) {

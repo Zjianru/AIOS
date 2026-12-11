@@ -187,4 +187,6 @@ export interface TurnViewData {
   delivery: 'sending' | 'unsent' | null;
  /** 停下的时间（status 为 interrupted 时）。 */
   stoppedAt: string | null;
+ /** 谁停的：用户，或红线控制的期限/花费停；普通日志派生的中断按用户停保持原样。 */
+  stoppedBy: 'user' | 'red-line-deadline' | 'red-line-cost' | null;
 }

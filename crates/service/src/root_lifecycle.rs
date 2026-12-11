@@ -370,6 +370,9 @@ impl RootHost {
             if !busy && let Err(error) = runtime.scan_at_boot(&new_boot_id()) {
                 eprintln!("启动扫描失败：{error}");
             }
+            if !busy {
+                runtime.recheck_red_line_pauses_at_startup();
+            }
             runtime.calendar_recover();
             let pump = runtime.start_pump();
             *host.task_pump.lock().expect("task pump 锁被毒化") = Some(pump);
@@ -1494,9 +1497,6 @@ impl RootHost {
                 request.action
             ))
         })?;
-        let details = kind
-            .details(&request.details)
-            .map_err(crate::error::ServiceError::TaskUnavailable)?;
         let events = self.root_session_events().await;
         let session_id = self.info().session_id;
         let env = crate::actions::ActionEnv {
@@ -1504,6 +1504,20 @@ impl RootHost {
             identity: self.options.identity.as_deref(),
             events: &events,
             conversation: session_id.as_deref(),
+        };
+        // 旧页面不带 preview：照旧只描述，不扩范围；新页面显式要一份可回传的确认身份。
+        let preview = request
+            .details
+            .as_object()
+            .and_then(|object| object.get("preview"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let details = if preview {
+            kind.prepare(&request.details, &env)
+                .map_err(crate::error::ServiceError::TaskUnavailable)?
+        } else {
+            kind.details(&request.details)
+                .map_err(crate::error::ServiceError::TaskUnavailable)?
         };
         let facts = kind
             .describe(&details, &env)
@@ -1517,6 +1531,7 @@ impl RootHost {
         Ok(crate::protocol::ActionDescribeResponse {
             action: request.action,
             facts,
+            details: preview.then_some(details),
         })
     }
 

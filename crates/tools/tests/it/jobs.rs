@@ -754,12 +754,13 @@ async fn request_kill_marks_killed_by_model_atomically_on_fast_natural_finish() 
     assert!(requested, "任务在跑时应是 requested");
     // kill 请求之后立刻自然完成：命令自己看到 go 后 exit 0（不依赖 SIGTERM 生效）。
     std::fs::write(dir.path().join("go"), "").unwrap();
-    let read = context
+    let termination = context
         .session()
         .tasks()
         .await_termination(&job_id, std::time::Duration::from_secs(3))
         .await
         .unwrap();
+    let read = termination.read();
     assert_eq!(
         read.view.status,
         tools::JobStatus::Completed,
@@ -820,6 +821,47 @@ async fn operator_kill_still_notifies() {
         fired.ok().as_deref(),
         Some(job_id.as_str()),
         "非模型 kill 的结算仍应投完成通知"
+    );
+}
+
+/// 停止请求把每个已选 job 的身份与正式结果一起交回；终态由原 job owner 的结算结果确认。
+#[cfg(unix)]
+#[tokio::test]
+async fn kill_turn_keeps_each_selected_job_identity_and_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = tempfile::tempdir().unwrap();
+    let context = session_context(dir.path(), data_dir.path(), "sess-stop-outcome");
+    let started = bash(
+        json!({"description": "long", "command": "sleep 30", "run_in_background": true}),
+        &context,
+    )
+    .await;
+    assert!(!started.is_error, "{}", started.content);
+    let job_id = extract_job_id(&started.content);
+
+    let outcomes = context
+        .session()
+        .tasks()
+        .kill_turn(0, Some("测试停".to_owned()))
+        .await;
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0].0, job_id);
+    assert_eq!(
+        outcomes[0].1,
+        tools::JobStopOutcome::Terminated,
+        "已选 job 必须有可区分的正式结果：{outcomes:?}"
+    );
+
+    // 同一 job 的终态由原 owner 的结算结果确认，不从结果列表倒推。
+    let termination = context
+        .session()
+        .tasks()
+        .await_termination(&job_id, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(
+        termination.is_terminated() && termination.read().view.status.is_terminal(),
+        "job 应已由原 owner 确认终态：{termination:?}"
     );
 }
 
@@ -1376,7 +1418,13 @@ async fn kill_turn_stops_only_that_turns_process_group_and_suppresses_wakeup() {
         .tasks()
         .kill_turn(7, Some("测试停".to_owned()))
         .await;
-    assert_eq!(killed, vec![job_id.clone()]);
+    assert_eq!(killed.len(), 1, "{killed:?}");
+    assert_eq!(killed[0].0, job_id);
+    assert_eq!(
+        killed[0].1,
+        tools::JobStopOutcome::Terminated,
+        "kill_turn 要报出真实收束：{killed:?}"
+    );
     assert!(
         context.session().tasks().take_killed_by_model(&job_id),
         "杀掉要抑制完成通知"

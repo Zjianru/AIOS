@@ -72,6 +72,7 @@ export function addUnsentView(
       card: null,
       delivery: 'unsent',
       stoppedAt: null,
+      stoppedBy: null,
     };
     const views = state.views.concat(view).sort(
       (left, right) => Number(left.id.split('-')[1]) - Number(right.id.split('-')[1]),

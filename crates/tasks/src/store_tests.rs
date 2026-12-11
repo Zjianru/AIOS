@@ -2,12 +2,14 @@
 
 use std::path::PathBuf;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 
 use super::{SCHEMA_KEY, Store};
 use crate::{
-    ConversationId, EffectKind, EffectPayload, ModelChoice, ModelSource, ModelSources, NewTask,
-    Task, TaskError, TaskId,
+    AttemptEnd, AttemptId, AttemptTrigger, ConversationId, EffectKind, EffectPayload, ModelChoice,
+    ModelSource, ModelSources, NewGraph, NewSubtask, NewTask, RedLinePause, RedLinePauseOutcome,
+    RedLinePauseOwnerResult, RedLinePauseResource, RedLinePauseResult, Task, TaskError, TaskId,
+    TaskPolicy,
 };
 
 const T0: i64 = 1_700_000_000_000;
@@ -455,4 +457,535 @@ fn an_old_task_row_without_model_sources_reads_as_none() {
     let read = store.task(&task.id).unwrap().unwrap();
     assert!(read.model_sources.is_none());
     assert_eq!(read.model.model, "deepseek-chat");
+}
+
+#[test]
+fn pause_request_keeps_first_identity_without_backfilling_old_rows() {
+    let (directory, store) = open_store();
+    let path = directory.path().join("tasks.sqlite");
+
+    let graph = NewGraph {
+        root: draft(),
+        subtasks: vec![
+            NewSubtask {
+                task: draft(),
+                policy: TaskPolicy {
+                    write_scope: None,
+                    worktree: false,
+                    bash: false,
+                },
+                after: Vec::new(),
+                milestone: false,
+                program_gate: Vec::new(),
+            },
+            NewSubtask {
+                task: draft(),
+                policy: TaskPolicy {
+                    write_scope: None,
+                    worktree: false,
+                    bash: false,
+                },
+                after: vec![0],
+                milestone: false,
+                program_gate: Vec::new(),
+            },
+        ],
+    };
+    let root = store.create_graph(graph, T0).unwrap();
+    let cost_limit = Some(500);
+    let deadline = Some(T0 + 60_000);
+    store
+        .update_red_line(&root.id, |line| {
+            line.cost_limit_cents = cost_limit;
+            line.deadline_at = deadline;
+        })
+        .unwrap();
+
+    // 旧的 cause/at 行没有操作 ID：重存后也不补签。
+    let old = store.create_task(draft(), T0).unwrap();
+    store
+        .update_red_line(&old.id, |line| {
+            line.paused = Some(RedLinePause {
+                cause: "cost".to_owned(),
+                at: T0 + 1,
+                request_id: None,
+                result: None,
+            });
+        })
+        .unwrap();
+    store
+        .update_red_line(&old.id, |line| {
+            line.notified.push("cost:yellow".to_owned());
+        })
+        .unwrap();
+
+    let other = Connection::open(&path).unwrap();
+    let row = |id: &TaskId| -> String {
+        other
+            .query_row(
+                "SELECT value FROM task WHERE id = ?1",
+                params![id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let old_json = row(&old.id);
+    assert!(
+        !old_json.contains("requestId"),
+        "旧行没有被补签操作 ID: {old_json}"
+    );
+    assert!(
+        !old_json.contains("\"result\""),
+        "旧行没有被补签收束结果: {old_json}"
+    );
+    let old_read: Task = serde_json::from_str(&old_json).unwrap();
+    let old_pause = old_read.red_line.paused.unwrap();
+    assert_eq!(old_pause.request_id, None);
+    assert!(old_pause.result.is_none(), "旧行按 None 读收束结果");
+    // 旧行没有请求身份，同一 Store 也不能补签结果。
+    let backfilled = store
+        .record_red_line_pause_result(
+            &old.id,
+            "pause-request-for-old-row",
+            RedLinePauseResult {
+                outcome: RedLinePauseOutcome::Paused,
+                reason: "不应写入".to_owned(),
+                resources: Vec::new(),
+                hosts: Vec::new(),
+                gates: Vec::new(),
+                milestones: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(backfilled.is_none(), "旧行不得补签收束结果");
+
+    // 有父的图成员不是红线根：同样的线也不得创建请求、不得落库。
+    let mut members = store.children(&root.id).unwrap();
+    let member = members.remove(0);
+    store
+        .update_red_line(&member.id, |line| {
+            line.cost_limit_cents = cost_limit;
+            line.deadline_at = deadline;
+        })
+        .unwrap();
+    let member_pause = store
+        .request_red_line_pause(
+            &member.id,
+            "deadline",
+            cost_limit,
+            deadline,
+            "pause-request-member-1",
+            T0 + 20_000,
+        )
+        .unwrap();
+    assert!(member_pause.is_none(), "有父的图成员不得创建暂停请求");
+    let member_stored = store.task(&member.id).unwrap().unwrap();
+    assert!(
+        member_stored.red_line.paused.is_none(),
+        "成员行不得写入暂停"
+    );
+
+    // 通知只在 commit 之后发：回调里从另一条真实连接同步读这次写入。
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(
+        Vec::<(String, Option<RedLinePause>)>::new(),
+    ));
+    let sink = std::sync::Arc::clone(&seen);
+    let watch_path = path.clone();
+    store.set_on_changed(std::sync::Arc::new(move |task_id: &str| {
+        let connection = Connection::open(&watch_path).unwrap();
+        let value: String = connection
+            .query_row(
+                "SELECT value FROM task WHERE id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let task: Task = serde_json::from_str(&value).unwrap();
+        sink.lock()
+            .unwrap()
+            .push((task_id.to_owned(), task.red_line.paused));
+    }));
+
+    let request_at = T0 + 20_000;
+    let pause = store
+        .request_red_line_pause(
+            &root.id,
+            "deadline",
+            cost_limit,
+            deadline,
+            "pause-request-1",
+            request_at,
+        )
+        .unwrap()
+        .expect("第一次暂停请求应当写入");
+    assert_eq!(pause.cause, "deadline");
+    assert_eq!(pause.at, request_at);
+    assert_eq!(pause.request_id.as_deref(), Some("pause-request-1"));
+
+    // 写入的请求身份经另一条真实连接读回。
+    let stored: Task = serde_json::from_str(&row(&root.id)).unwrap();
+    assert_eq!(
+        stored
+            .red_line
+            .paused
+            .as_ref()
+            .and_then(|pause| pause.request_id.as_deref()),
+        Some("pause-request-1")
+    );
+    assert_eq!(
+        stored
+            .red_line
+            .paused
+            .as_ref()
+            .map(|pause| (pause.cause.as_str(), pause.at)),
+        Some(("deadline", request_at))
+    );
+
+    let notified = seen.lock().unwrap();
+    assert_eq!(notified.len(), 1, "写入只发一次 task-changed");
+    assert_eq!(notified[0].0, root.id.as_str());
+    assert_eq!(
+        notified[0]
+            .1
+            .as_ref()
+            .and_then(|pause| pause.request_id.as_deref()),
+        Some("pause-request-1")
+    );
+    drop(notified);
+
+    // 同根重复请求保留第一次；已存在分支不发变更。
+    let again = store
+        .request_red_line_pause(
+            &root.id,
+            "cost",
+            cost_limit,
+            deadline,
+            "pause-request-2",
+            T0 + 30_000,
+        )
+        .unwrap();
+    assert!(again.is_none(), "已暂停的根不再创建请求");
+    assert_eq!(seen.lock().unwrap().len(), 1, "已存在分支不发 task-changed");
+    let stored: Task = serde_json::from_str(&row(&root.id)).unwrap();
+    assert_eq!(
+        stored.red_line.paused.and_then(|pause| pause.request_id),
+        Some("pause-request-1".to_owned()),
+        "保留第一次的操作身份"
+    );
+}
+
+#[test]
+fn pause_request_is_created_for_a_parentless_single_dispatch() {
+    let (directory, store) = open_store();
+    let path = directory.path().join("tasks.sqlite");
+    let task = store.create_task(draft(), T0).unwrap();
+    let cost_limit = Some(500);
+    let deadline = Some(T0 - 1);
+    store
+        .update_red_line(&task.id, |line| {
+            line.cost_limit_cents = cost_limit;
+            line.deadline_at = deadline;
+        })
+        .unwrap();
+
+    let request_at = T0 + 20_000;
+    let pause = store
+        .request_red_line_pause(
+            &task.id,
+            "deadline",
+            cost_limit,
+            deadline,
+            "pause-request-single-1",
+            request_at,
+        )
+        .unwrap()
+        .expect("无父的单派任务应当创建到线暂停请求");
+
+    assert_eq!(pause.cause, "deadline");
+    assert_eq!(pause.at, request_at);
+    assert_eq!(pause.request_id.as_deref(), Some("pause-request-single-1"));
+
+    // 另一条 Store 连接读回同一身份：事实已落库。
+    let other = Store::open(&path).unwrap();
+    let stored = other.task(&task.id).unwrap().unwrap();
+    assert_eq!(stored.red_line.paused, Some(pause));
+}
+
+#[test]
+fn pause_result_without_hosts_reads_as_empty() {
+    let old = serde_json::json!({
+        "outcome": "failedToSettle",
+        "reason": "旧结果没有在办宿主事实",
+        "resources": []
+    });
+    let result: RedLinePauseResult = serde_json::from_value(old).expect("旧结果可读");
+    assert!(result.resources.is_empty());
+    assert!(result.hosts.is_empty(), "旧结果没有 hosts 按空读");
+    assert!(result.gates.is_empty(), "旧结果没有 gates 按空读");
+    assert!(result.milestones.is_empty(), "旧结果没有 milestones 按空读");
+}
+
+#[test]
+fn pause_result_is_saved_only_for_the_same_request_once() {
+    let (directory, store) = open_store();
+    let path = directory.path().join("tasks.sqlite");
+    let task = store.create_task(draft(), T0).unwrap();
+    let deadline = Some(T0);
+    store
+        .update_red_line(&task.id, |line| {
+            line.deadline_at = deadline;
+        })
+        .unwrap();
+    store
+        .request_red_line_pause(
+            &task.id,
+            "deadline",
+            None,
+            deadline,
+            "pause-request-result-1",
+            T0 + 1,
+        )
+        .unwrap()
+        .expect("暂停请求应当写入");
+
+    let result = RedLinePauseResult {
+        outcome: RedLinePauseOutcome::FailedToSettle,
+        reason: "已核到保留后台作业 job-1；其余受管执行尚未纳入同一暂停结果".to_owned(),
+        resources: vec![RedLinePauseResource {
+            task_id: task.id.clone(),
+            attempt_id: AttemptId(1),
+            conversation: "conversation-1".to_owned(),
+            turn: 3,
+            job_id: "job-1".to_owned(),
+            owner_result: RedLinePauseOwnerResult::Terminated,
+        }],
+        hosts: Vec::new(),
+        gates: Vec::new(),
+        milestones: Vec::new(),
+    };
+
+    // 不同请求 ID 不写，也不改原暂停。
+    let wrong = store
+        .record_red_line_pause_result(&task.id, "pause-request-other", result.clone())
+        .unwrap();
+    assert!(wrong.is_none(), "不同请求不得写结果");
+    let unchanged = store.task(&task.id).unwrap().unwrap();
+    assert!(
+        unchanged.red_line.paused.unwrap().result.is_none(),
+        "不同请求改动了原暂停"
+    );
+
+    // 同一请求 ID 写入；另一条真实连接读回同一结果。
+    let saved = store
+        .record_red_line_pause_result(&task.id, "pause-request-result-1", result.clone())
+        .unwrap()
+        .expect("同一请求应当写入结果");
+    assert_eq!(saved.result, Some(result.clone()));
+    let other = Store::open(&path).unwrap();
+    assert_eq!(
+        other.task(&task.id).unwrap().unwrap().red_line.paused,
+        Some(saved)
+    );
+
+    // 同一请求重复写不覆盖第一份结果。
+    let duplicate = RedLinePauseResult {
+        outcome: RedLinePauseOutcome::Paused,
+        reason: "重复结果".to_owned(),
+        resources: Vec::new(),
+        hosts: Vec::new(),
+        gates: Vec::new(),
+        milestones: Vec::new(),
+    };
+    let overwritten = store
+        .record_red_line_pause_result(&task.id, "pause-request-result-1", duplicate)
+        .unwrap();
+    assert!(overwritten.is_none(), "重复结果不得覆盖第一份");
+    assert_eq!(
+        other
+            .task(&task.id)
+            .unwrap()
+            .unwrap()
+            .red_line
+            .paused
+            .unwrap()
+            .result,
+        Some(result)
+    );
+}
+
+#[test]
+fn pause_result_does_not_replace_a_later_pause_request() {
+    let (_directory, store) = open_store();
+    let task = store.create_task(draft(), T0).unwrap();
+    let deadline = Some(T0);
+    store
+        .update_red_line(&task.id, |line| {
+            line.deadline_at = deadline;
+        })
+        .unwrap();
+    store
+        .request_red_line_pause(
+            &task.id,
+            "deadline",
+            None,
+            deadline,
+            "pause-request-before-later",
+            T0 + 1,
+        )
+        .unwrap()
+        .expect("第一笔暂停请求应当写入");
+    // 模拟用户接续后又到线：后来的暂停有新的请求身份。
+    store
+        .update_red_line(&task.id, |line| {
+            line.paused = None;
+            line.resumed_at = None;
+        })
+        .unwrap();
+    let later = store
+        .request_red_line_pause(
+            &task.id,
+            "cost",
+            None,
+            deadline,
+            "pause-request-later",
+            T0 + 2,
+        )
+        .unwrap()
+        .expect("后来的暂停请求应当写入");
+    assert_eq!(later.request_id.as_deref(), Some("pause-request-later"));
+
+    let stale = store
+        .record_red_line_pause_result(
+            &task.id,
+            "pause-request-before-later",
+            RedLinePauseResult {
+                outcome: RedLinePauseOutcome::Paused,
+                reason: "晚到的旧结果".to_owned(),
+                resources: Vec::new(),
+                hosts: Vec::new(),
+                gates: Vec::new(),
+                milestones: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(stale.is_none(), "晚到结果不得写进后来的暂停");
+    let stored = store.task(&task.id).unwrap().unwrap();
+    let stored_pause = stored.red_line.paused.expect("后来的暂停还在");
+    assert_eq!(
+        stored_pause.request_id.as_deref(),
+        Some("pause-request-later")
+    );
+    assert!(stored_pause.result.is_none(), "后来的暂停被旧结果污染");
+}
+
+#[test]
+fn red_line_pause_blocks_attempt_admission_for_graph_members() {
+    let (directory, store) = open_store();
+    let path = directory.path().join("tasks.sqlite");
+
+    let graph = NewGraph {
+        root: draft(),
+        subtasks: vec![
+            NewSubtask {
+                task: draft(),
+                policy: TaskPolicy {
+                    write_scope: None,
+                    worktree: false,
+                    bash: false,
+                },
+                after: Vec::new(),
+                milestone: false,
+                program_gate: Vec::new(),
+            },
+            NewSubtask {
+                task: draft(),
+                policy: TaskPolicy {
+                    write_scope: None,
+                    worktree: false,
+                    bash: false,
+                },
+                after: Vec::new(),
+                milestone: false,
+                program_gate: Vec::new(),
+            },
+        ],
+    };
+    let graph_root = store.create_graph(graph, T0).unwrap();
+    let mut members = store.children(&graph_root.id).unwrap();
+    assert_eq!(members.len(), 2, "图里有两个真实子任务");
+    let continuing = members.remove(0);
+    let pending = members.remove(0);
+
+    // 一个成员已开过 Attempt，并结束成现有允许接续的状态；另一个还没开过。
+    let previous = store.begin_attempt(&continuing.id, T0 + 1).unwrap();
+    store
+        .end_attempt(&continuing.id, previous, T0 + 2, AttemptEnd::Interrupted)
+        .unwrap();
+
+    // 图根的硬期限已到，同一请求把暂停保存到根这一行。
+    let deadline = Some(T0 + 10_000);
+    store
+        .update_red_line(&graph_root.id, |line| {
+            line.deadline_at = deadline;
+        })
+        .unwrap();
+    let pause = store
+        .request_red_line_pause(
+            &graph_root.id,
+            "deadline",
+            None,
+            deadline,
+            "pause-request-graph-admission",
+            T0 + 20_000,
+        )
+        .unwrap()
+        .expect("图根已到硬期限，暂停请求应当写入");
+
+    let pending_before = store.task(&pending.id).unwrap().unwrap();
+    let continuing_before = store.task(&continuing.id).unwrap().unwrap();
+
+    // 两个真实 Attempt 写入点都明确拒绝同一根暂停，并带出根 ID。
+    let pending_error = store.begin_attempt(&pending.id, T0 + 30_000).unwrap_err();
+    assert!(
+        matches!(
+            &pending_error,
+            TaskError::RedLineAdmissionClosed { root } if root.as_str() == graph_root.id.as_str()
+        ),
+        "待开成员要明确拒绝同一根暂停: {pending_error:?}"
+    );
+    let followup_error = store
+        .begin_followup_with_handoffs(
+            &continuing.id,
+            AttemptTrigger::UserMessage,
+            Vec::new(),
+            T0 + 30_000,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &followup_error,
+            TaskError::RedLineAdmissionClosed { root } if root.as_str() == graph_root.id.as_str()
+        ),
+        "可接续成员要明确拒绝同一根暂停: {followup_error:?}"
+    );
+
+    // 无关的无父单派不受这张图的暂停影响，仍能开自己的 Attempt。
+    let unrelated = store.create_task(draft(), T0 + 3).unwrap();
+    store.begin_attempt(&unrelated.id, T0 + 30_000).unwrap();
+
+    // 另一条 Store 连接读回：两个成员的 Attempts 和根的原暂停都没被拒绝路径改写。
+    let other = Store::open(&path).unwrap();
+    assert_eq!(
+        other.task(&pending.id).unwrap().unwrap().runs,
+        pending_before.runs,
+        "待开成员的原 Attempts 不变"
+    );
+    assert_eq!(
+        other.task(&continuing.id).unwrap().unwrap().runs,
+        continuing_before.runs,
+        "可接续成员的原 Attempts 不变"
+    );
+    let stored_root = other.task(&graph_root.id).unwrap().unwrap();
+    assert_eq!(stored_root.red_line.paused, Some(pause), "图根的原暂停不变");
+    assert_eq!(stored_root.red_line.deadline_at, deadline);
 }

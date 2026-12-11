@@ -137,6 +137,7 @@ impl Capability for MemoryCapability {
                     messages,
                     trigger,
                     phase,
+                    ..
                 } => {
                     if trigger.is_some() {
                         return Ok(HookOutcome::Continue);

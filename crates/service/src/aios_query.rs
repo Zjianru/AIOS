@@ -9,7 +9,7 @@
 
 use chrono::{Datelike, Local, TimeZone};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 use tools::{Tool, ToolCall, ToolCondition, ToolContext, ToolFailure, ToolFuture, ToolResult};
@@ -59,6 +59,9 @@ pub struct QueryTool {
     identity: Option<PathBuf>,
     /// 根宿主那一份模型设置缓存；读面和每轮解析共用，计数才对得上。
     model_settings: Arc<crate::model_settings_cache::ModelSettingsCache>,
+    /// 当前根会话同一份任务运行时；work 主题走它的公共快照入口，不另开任务库。
+    /// 弱引用：工具挂在会话上，不反过来保活运行时。
+    task_runtime: Option<Weak<crate::executor::TaskRuntime>>,
     /// 这个装配实际开出的 Kind 工具名单；product 的「能做」逐行跟它走。
     tool_names: Vec<String>,
     parameters: Value,
@@ -74,6 +77,7 @@ impl QueryTool {
             data_dir: data_dir.into(),
             identity,
             model_settings,
+            task_runtime: None,
             tool_names: crate::root::KIND_TOOLS
                 .iter()
                 .map(|name| (*name).to_owned())
@@ -95,6 +99,15 @@ impl QueryTool {
 
     pub fn with_tool_names(mut self, names: Vec<String>) -> Self {
         self.tool_names = names;
+        self
+    }
+
+    /// 注入根会话正在用的同一任务运行时；work 主题只走它。
+    pub fn with_task_runtime(
+        mut self,
+        runtime: Option<Weak<crate::executor::TaskRuntime>>,
+    ) -> Self {
+        self.task_runtime = runtime;
         self
     }
 
@@ -339,29 +352,17 @@ impl QueryTool {
     }
 
     fn work(&self, context: &ToolContext) -> Result<Value, ToolFailure> {
-        let store = tasks::Store::open(self.data_dir.join(crate::TASKS_DB_FILE))
-            .map_err(|error| ToolFailure::plain(format!("任务库读不出来：{error}")))?;
+        let Some(runtime) = self.task_runtime.as_ref().and_then(Weak::upgrade) else {
+            return Err(ToolFailure::plain(
+                "任务运行时不可用，工作快照读不出来".to_owned(),
+            ));
+        };
         let events = context.session_events();
         let pending = crate::work::pending_questions(&events);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
-            .unwrap_or_default();
-        let settings = crate::settings::load(&self.data_dir);
-        let usage = crate::red_line::DiskUsage::new(&self.data_dir);
-        let mut response =
-            crate::work::snapshot_with_usage(&store, &events, &pending, now, &settings, &usage)
-                .map_err(|error| ToolFailure::plain(format!("工作快照读不出来：{error}")))?;
-        // 页面 work_snapshot 还会合并日历暂停的等你项；这里必须走同一个合并，否则件数对不上。
-        let calendar_path = self.data_dir.join("calendar.sqlite");
-        if calendar_path.exists()
-            && let Ok(calendar) = calendar::CalendarStore::open(&calendar_path)
-            && let Ok(waits) = crate::work::calendar_pause_waits(&calendar)
-        {
-            crate::work::merge_waits(&mut response, waits, &store, &settings, &usage, now)
-                .map_err(|error| ToolFailure::plain(format!("等你排序读不出来：{error}")))?;
-        }
-        Ok(project_work(&response, now))
+        let response = runtime
+            .work_snapshot(&events, &pending)
+            .map_err(|error| ToolFailure::plain(format!("工作快照读不出来：{error}")))?;
+        Ok(project_work(&response, response.generated_at))
     }
 
     fn project(&self, project_id: Option<&str>) -> Result<Value, ToolFailure> {
@@ -881,6 +882,8 @@ fn project_work(response: &WorkResponse, now_ms: i64) -> Value {
             "doneThisWeek": done.len(),
         },
         "wait": response.wait.iter().map(project_wait).collect::<Vec<_>>(),
+        "controls": &response.controls,
+        "rootCancellations": &response.root_cancellations,
         "problems": problems,
         "advancing": advancing,
         "queue": queue,
@@ -1039,6 +1042,56 @@ mod tests {
     use super::*;
     use crate::work::WaitItem;
 
+    /// 构造与根会话同一份的 TaskRuntime；工作主题只走它的公共装配。
+    fn runtime_for(data: &Path) -> Arc<crate::executor::TaskRuntime> {
+        let options = crate::root::RootSessionOptions {
+            data_dir: data.to_path_buf(),
+            cwd: data.to_path_buf(),
+            model: model::DeepSeekConfig {
+                provider: "deepseek".to_owned(),
+                base_url: "http://127.0.0.1:1".to_owned(),
+                model: "deepseek-flash".to_owned(),
+                max_tokens: 2048,
+                context_window: model::DEFAULT_CONTEXT_WINDOW,
+                effort: model::Effort::new("high"),
+                tool_update: None,
+                supports_images: false,
+            },
+            config: agent::AgentConfig::default(),
+            credentials: None,
+            identity: None,
+            model_factory: None,
+            append_hook_factory: None,
+            keyring_changed: None,
+            actions: Arc::new(crate::actions::ActionRegistry::empty()),
+            exa_base_url: None,
+            web_listen: None,
+            projects: None,
+            task_runtime: None,
+        };
+        Arc::new(
+            crate::executor::TaskRuntime::new(
+                &options,
+                Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+                Arc::new(std::sync::Mutex::new(None)),
+                Weak::new(),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn query_tool(data: &Path) -> (Arc<crate::executor::TaskRuntime>, QueryTool) {
+        let runtime = runtime_for(data);
+        let tool = QueryTool::new(
+            data,
+            None,
+            Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        )
+        .with_task_runtime(Some(Arc::downgrade(&runtime)));
+        (runtime, tool)
+    }
+
     #[test]
     fn product_can_has_exactly_one_line_per_complete_kind_tool() {
         let full = crate::root::kind_tool_names(true);
@@ -1183,6 +1236,8 @@ mod tests {
             tasks,
             wait: waits,
             graphs: Vec::new(),
+            controls: Vec::new(),
+            root_cancellations: Vec::new(),
         };
         let projected = project_work(&response, response.generated_at);
         let problems: Vec<&str> = projected["problems"]
@@ -1249,24 +1304,10 @@ mod tests {
         let paused = calendar
             .pause_with_reason(&appointment.id, "等你确认下一轮")
             .unwrap();
-        let store = tasks::Store::open(data.path().join("tasks.sqlite")).unwrap();
-        let mut page = crate::work::snapshot(&store, &[], &[], now).unwrap();
-        crate::work::merge_waits(
-            &mut page,
-            crate::work::calendar_pause_waits(&calendar).unwrap(),
-            &store,
-            &crate::settings::Settings::default(),
-            &crate::red_line::NoUsage,
-            now,
-        )
-        .unwrap();
-        assert_eq!(page.wait.len(), 1, "页面会合并日历暂停项");
+        let (runtime, tool) = query_tool(data.path());
+        let page = runtime.work_snapshot(&[], &[]).unwrap();
+        assert_eq!(page.wait.len(), 1, "同一装配会合并日历暂停项");
 
-        let tool = QueryTool::new(
-            data.path(),
-            None,
-            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
-        );
         let context = ToolContext::with_session(
             data.path(),
             Arc::new(tools::ToolSessionState::new(data.path(), "test")),
@@ -1282,6 +1323,25 @@ mod tests {
     }
 
     #[test]
+    fn work_without_runtime_reports_error_instead_of_healthy_empty_snapshot() {
+        let data = tempfile::tempdir().unwrap();
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
+        let context = ToolContext::with_session(
+            data.path(),
+            Arc::new(tools::ToolSessionState::new(data.path(), "test")),
+        );
+        let failure = tool.work(&context).expect_err("无运行时要报错");
+        assert!(
+            failure.message.contains("任务运行时不可用"),
+            "不能回健康空：{failure:?}"
+        );
+    }
+
+    #[test]
     fn work_projection_keeps_page_wait_count_and_no_cancel_or_graph_edges() {
         let response = WorkResponse {
             generated_at: 1_700_000_000_000,
@@ -1291,6 +1351,8 @@ mod tests {
                 wait("confirm", "task-b", "任务乙"),
             ],
             graphs: Vec::new(),
+            controls: Vec::new(),
+            root_cancellations: Vec::new(),
         };
         let projected = project_work(&response, response.generated_at);
         assert_eq!(projected["counts"]["wait"], 2);
@@ -1330,6 +1392,8 @@ mod tests {
             ],
             wait: Vec::new(),
             graphs: Vec::new(),
+            controls: Vec::new(),
+            root_cancellations: Vec::new(),
         };
         let projected = project_work(&response, response.generated_at);
         let ids = |key: &str| -> Vec<String> {
@@ -1497,6 +1561,60 @@ mod tests {
         assert!(
             runs.iter()
                 .all(|run| run["text"].as_str().unwrap_or_default().contains("09:00"))
+        );
+    }
+
+    #[test]
+    fn flow_topic_keeps_healthy_empty_task_store_readable() {
+        let data = tempfile::tempdir().unwrap();
+        let store = flows::FlowStore::open(data.path().join(flows::FLOWS_DB_FILE)).unwrap();
+        store
+            .create(
+                "req-flow-empty",
+                flows::NewFlow {
+                    name: "空库流程".to_owned(),
+                    source_kind: flows::FlowSourceKind::User,
+                    source: "你建的".to_owned(),
+                    graph: flows::starter_graph(),
+                },
+                1_000,
+            )
+            .unwrap();
+        let _tasks = tasks::Store::open(data.path().join(crate::TASKS_DB_FILE)).unwrap();
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
+        let list = tool.flow(None).unwrap();
+        assert_eq!(list["flows"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn flow_topic_reports_task_store_decode_failure() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join(crate::TASKS_DB_FILE);
+        let store = tasks::Store::open(&path).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO task (id, value) VALUES (?1, ?2)",
+            rusqlite::params!["broken-task", "{not-json"],
+        )
+        .unwrap();
+        drop(conn);
+        let tool = QueryTool::new(
+            data.path(),
+            None,
+            std::sync::Arc::new(crate::model_settings_cache::ModelSettingsCache::new()),
+        );
+        let error = tool
+            .flow(None)
+            .expect_err("已有任务库解码失败时不能回空流程");
+        assert!(
+            error.message.contains("流程关联任务读不出来"),
+            "{}",
+            error.message
         );
     }
 

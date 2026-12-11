@@ -53,6 +53,22 @@ impl TaskRuntime {
                 return;
             }
         };
+        // 读到目标之后、停旧宿主或发送之前，先过与启动/接续同一红线准入：
+        // 选择之后可能刚好被暂停；拒绝时原效果、待交输入和原 Attempt 都不动，
+        // 暂停解除后由原队列再领。
+        match self.admission_root(&task.id) {
+            Ok(_) => {}
+            // 读完之后目标才没的：走原有清理路径，不按拒绝处理。
+            Err(TaskError::TaskNotFound(missing)) if missing == task.id.as_str() => {
+                self.finish_or_fail(&claim, Ok(()));
+                return;
+            }
+            Err(TaskError::RedLineAdmissionClosed { .. }) => return,
+            Err(error) => {
+                eprintln!("任务 {task_id} 的投递准入读失败：{error}");
+                return;
+            }
+        }
         let Some(latest) = task.latest_attempt() else {
             self.finish_or_fail(&claim, Ok(()));
             return;
@@ -82,12 +98,14 @@ impl TaskRuntime {
         }
         let mut recovery_attempt = None;
         let mut opened_attempt = None;
+        let mut waiting_usage = None;
         let host = match self.running_for(task_id, attempt.id) {
             Some(running) => running.host,
             // 没在跑：停/结束之后在任务对话里说话，接着原会话开新一轮。
             None => match self.resume_for_delivery(&claim, &task, attempt, mode).await {
                 Some(opened) => {
                     opened_attempt = Some(opened.attempt_id);
+                    waiting_usage = opened.waiting_usage;
                     if matches!(mode, ResumeMode::Interrupted) {
                         recovery_attempt = Some(opened.attempt_id);
                     }
@@ -97,9 +115,18 @@ impl TaskRuntime {
             },
         };
         // ：新开的接续 Attempt 先交最新的上游结果，再送用户的话（顺序由 Steer 队列保证）。
+        let active_attempt_id = opened_attempt.unwrap_or(attempt.id);
         if let Some(attempt_id) = opened_attempt
-            && let Err(error) = self.send_upstream_note(&host, &task, attempt_id).await
+            && let Err(error) = self
+                .send_upstream_note_guarded(&host, &task, attempt_id)
+                .await
         {
+            if matches!(
+                &error,
+                ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+            ) {
+                return;
+            }
             eprintln!("上游结果没送进任务会话：{error}");
         }
         let mut sent = Ok(());
@@ -115,6 +142,12 @@ impl TaskRuntime {
             let mut message = match self.say_message(input) {
                 Ok(message) => message,
                 Err(error) => {
+                    if let Some(attempt_id) = waiting_usage.take() {
+                        best_effort(
+                            "任务对话提前继续后删用量效果",
+                            self.store.clear_usage_wait_for(&task.id, attempt_id),
+                        );
+                    }
                     sent = Err(format!(
                         "输入 {} 的附件没读回来：{error}",
                         input.id.as_str()
@@ -127,15 +160,39 @@ impl TaskRuntime {
                 blocks.insert(0, ContentBlock::text(self.resume_note(&task)));
                 message = UserMessage::new(blocks);
             }
-            if let Err(error) = host
-                .send_message(&request_id, message, DeliveryMode::Steer)
+            match host
+                .send_message_guarded(&request_id, message, DeliveryMode::Steer, || {
+                    self.task_send_permit(&task.id, active_attempt_id, &host)
+                })
                 .await
             {
-                sent = Err(format!(
-                    "输入 {} 没送进任务会话：{error}",
-                    input.id.as_str()
-                ));
-                break;
+                Ok(_) => {
+                    if let Some(attempt_id) = waiting_usage.take() {
+                        best_effort(
+                            "任务对话提前继续后删用量效果",
+                            self.store.clear_usage_wait_for(&task.id, attempt_id),
+                        );
+                    }
+                }
+                Err(error) => {
+                    if matches!(
+                        &error,
+                        ServiceError::Agent(agent::AgentError::SendAdmissionClosed { .. })
+                    ) {
+                        return;
+                    }
+                    if let Some(attempt_id) = waiting_usage.take() {
+                        best_effort(
+                            "任务对话提前继续后删用量效果",
+                            self.store.clear_usage_wait_for(&task.id, attempt_id),
+                        );
+                    }
+                    sent = Err(format!(
+                        "输入 {} 没送进任务会话：{error}",
+                        input.id.as_str()
+                    ));
+                    break;
+                }
             }
         }
         match sent {
@@ -148,6 +205,27 @@ impl TaskRuntime {
                 self.store.fail_effect(&claim, &error, Self::now()),
             ),
         }
+    }
+
+    /// 新开接续 Attempt 的上游结果也走同一次任务发送许可；没有上游结果就不发送。
+    /// 返回是否真发了一条。
+    pub(super) async fn send_upstream_note_guarded(
+        &self,
+        host: &Arc<ServiceHost>,
+        task: &Task,
+        attempt_id: AttemptId,
+    ) -> Result<bool, ServiceError> {
+        let Some(text) = self.upstream_note_text(task) else {
+            return Ok(false);
+        };
+        host.send_message_guarded(
+            &format!("upstream:{}:{}", task.id, attempt_id.0),
+            UserMessage::text(text).as_program("steer"),
+            DeliveryMode::Steer,
+            || self.task_send_permit(&task.id, attempt_id, host),
+        )
+        .await
+        .map(|_| true)
     }
 
     /// Kind 的 task_status：阶段、最近报告全文、Attempt 数；waiting 时向 ThinAgent 要一次。

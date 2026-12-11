@@ -370,12 +370,18 @@ async fn task_chat_while_waiting_deletes_the_usage_effect_when_the_new_attempt_o
         }))
         .await
         .expect("任务对话说话");
-    wait_until("任务对话说话开了新 Attempt", || {
-        store
+    wait_until("任务对话说话完成旧用量效果", || {
+        let attempts = store
             .task(&task.id)
             .ok()
             .flatten()
-            .is_some_and(|task| task.runs.iter().flat_map(|run| run.attempts.iter()).count() > 1)
+            .map(|task| task.runs.iter().flat_map(|run| run.attempts.iter()).count())
+            .unwrap_or(0);
+        attempts > 1
+            && store
+                .pending_effect(EffectKind::UsageResume, &key)
+                .map(|effect| effect.is_none())
+                .unwrap_or(false)
     })
     .await;
     let after = store.task(&task.id).unwrap().unwrap();

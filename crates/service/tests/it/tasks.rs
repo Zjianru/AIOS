@@ -37,6 +37,7 @@ mod accept_tests;
 mod background_compaction_tests;
 mod background_turn_tests;
 mod cancel_entry_tests;
+mod cancel_flow_tests;
 mod capabilities_tests;
 mod checks_tests;
 mod compaction_early_exit_tests;

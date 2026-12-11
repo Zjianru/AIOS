@@ -173,6 +173,8 @@ pub(crate) enum HookEvent<'a> {
         host: &'a dyn LoopAccess,
         /// 这一步 claim 到的 user 消息（skill 的 /name 只扫 source=user 的消息）。
         messages: &'a [Message],
+        /// 本步已确认的任务授权；None 表示宿主不使用任务授权。
+        authorized: Option<&'a std::collections::BTreeSet<String>>,
         /// None = 每步自动检查；Some(Manual) = 手动 /compact 入口（强制压缩）。
         trigger: Option<CompactionTrigger>,
         /// 1c：PreStep 拆两阶段（Inject 在 prune 前；Compact 在 prune 后）。
@@ -406,8 +408,6 @@ pub(crate) struct CapabilityStates {
     pub bundled_skills: Vec<tools::BundledSkill>,
     /// 这一版角色配的 skill 名字；None = 不按名字收窄。
     pub skill_filter: Option<Vec<String>>,
-    /// 每步求值的授权工具名单；None = 不按能力授权收紧。
-    pub authorized_tools: Option<crate::AuthorizedTools>,
     /// 插件开关：Office skill 插件关着时整份不进目录。
     pub plugin_switches: tools::PluginSwitches,
     pub fixed_block: Option<crate::fixed_block::FixedBlockState>,
@@ -422,12 +422,15 @@ pub(crate) struct CapabilityStates {
 /// per-Agent 构造：ZST 能力每 Agent Box 一份，ask 能力持有该 Agent 的 AskState。
 pub(crate) struct CapabilityRegistry {
     capabilities: Vec<Box<dyn Capability>>,
+    /// 手动压缩互斥状态与能力共用；收尾只读这个原生命周期事实。
+    manual_compaction: Arc<AtomicBool>,
 }
 
 impl CapabilityRegistry {
     pub(crate) fn production(states: CapabilityStates) -> Self {
+        let manual_compaction = Arc::new(AtomicBool::new(false));
         let mut capabilities: Vec<Box<dyn Capability>> = vec![
-            Box::new(CompactionCapability::new()),
+            Box::new(CompactionCapability::new(Arc::clone(&manual_compaction))),
             Box::new(PruneCapability),
             Box::new(InstructionsCapability::new((
                 states.instructions,
@@ -446,7 +449,6 @@ impl CapabilityRegistry {
                     states.bundled_skills,
                     states.plugin_switches,
                 ),
-                states.authorized_tools,
                 states.skill_filter,
             )),
             Box::new(TodoCapability),
@@ -469,7 +471,16 @@ impl CapabilityRegistry {
                 dynamic_block,
             )));
         }
-        Self { capabilities }
+        Self {
+            capabilities,
+            manual_compaction,
+        }
+    }
+
+    /// 手动压缩是否在飞（原生命周期互斥状态；收尾只读，不改时序）。
+    pub(crate) fn manual_compaction_in_flight(&self) -> bool {
+        self.manual_compaction
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) async fn answer(
@@ -558,7 +569,10 @@ impl CapabilityRegistry {
 
     #[cfg(test)]
     fn from_capabilities(capabilities: Vec<Box<dyn Capability>>) -> Self {
-        Self { capabilities }
+        Self {
+            capabilities,
+            manual_compaction: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// 按注册顺序派发；首个 Err 短路（之前的功能已执行完，不回滚）。

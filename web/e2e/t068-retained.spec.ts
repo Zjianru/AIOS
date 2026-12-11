@@ -76,7 +76,22 @@ test('T068 报告后后台还在跑：Kind 卡是报告状态，任务页停止�
     expect(taskReads).toBe(baseline);
     await expect(stop).toHaveAttribute('aria-label', '停下后台命令');
     const beforeStop = taskReads;
+    const interrupt = page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/api') &&
+        (response.request().postData() ?? '').includes('"method":"task-interrupt"'),
+    );
     await stop.click();
+    const interrupted = await interrupt;
+    const receipt = (await interrupted.json()) as {
+      interrupted?: boolean;
+      stop?: { turn?: number; settlement?: string; jobs?: { id: string; outcome: string }[] };
+    };
+    expect(receipt.interrupted).toBe(true);
+    expect(receipt.stop?.turn).toBe(1);
+    expect(receipt.stop?.settlement).toBe('turn-ended');
+    expect(receipt.stop?.jobs).toHaveLength(1);
+    expect(receipt.stop?.jobs?.[0]?.outcome).toBe('terminated');
     await expect.poll(() => pgidAlive(pid), { timeout: 5_000 }).toBe(false);
     // task-changed 触发一次重读，不是 10 秒兜底/固定补拉。
     await expect.poll(() => taskReads, { timeout: 5_000 }).toBeGreaterThan(beforeStop);

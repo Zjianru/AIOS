@@ -461,6 +461,7 @@ function applyLiveEvent(event: ServiceEvent): void {
         card: null,
         delivery: null,
         stoppedAt: null,
+        stoppedBy: null,
       };
       const exists = state.views.some((item) => item.id === id);
       const merged = exists
@@ -977,9 +978,27 @@ export const useKindStore = create<KindState>()((set, get) => ({
   stop: () => {
     // 真实取消；页面状态由日志 turn/end(aborted) 驱动（不本地猜）。
     // next-turn 的用户消息由 Agent::cancel 保留，停止不会吞掉已经排队的字。
-    void cancelTurn().catch(() => {
-      toast('停不下来', { description: '连上内核再试；或等这一轮自己结束' });
-    });
+    const turnId = get().streamingTurnId;
+    const turn =
+      turnId !== null && turnId.startsWith('turn-')
+        ? Number(turnId.slice('turn-'.length))
+        : undefined;
+    void cancelTurn(Number.isFinite(turn) ? turn : undefined)
+      .then((response) => {
+        // 原响应给同一份按轮结论；正常停下由日志投影显示，不另弹提示。
+        const stop = response.stop;
+        if (!stop || stop.settlement === 'stopped') return;
+        if (stop.settlement === 'turn-ended') {
+          toast('这一轮已经结束', { description: stop.message });
+        } else if (stop.settlement === 'unconfirmed') {
+          toast('停下没确认', { description: stop.message });
+        } else {
+          toast('没在跑', { description: stop.message });
+        }
+      })
+      .catch(() => {
+        toast('停不下来', { description: '连上内核再试；或等这一轮自己结束' });
+      });
   },
 
   answer: (_turnId, answers) => {

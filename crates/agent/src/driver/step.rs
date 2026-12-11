@@ -69,21 +69,30 @@ pub(super) async fn prepare_step(
             }])
             .await?;
     }
+    // 目录、显式 skill 和工具表共用这一步确认的授权。读失败时跳过注入，
+    // 但已经领取的话仍归这一步，须和失败原因一起留在会话里。
+    let authorized = inner
+        .authorized_tools
+        .as_ref()
+        .map(|source| source())
+        .transpose()
+        .map_err(|_| AgentError::TaskAuthorization);
     let claimed_messages = claimed.clone();
-    // 第一轮顺序：system → 固定块 → 用户话 → 触发记忆 → 程序消息。
-    // 固定块在 claim 到的用户话之前注入；触发记忆/显式 skill/确认卡通知仍走 Inject，
-    // 那时用户话已经落进日志。prune 只挂在 Compaction 挂点，不参与这里。
-    inner
-        .capabilities
-        .dispatch(&HookEvent::PreStep {
-            turn,
-            step,
-            host: inner.as_ref(),
-            messages: &claimed_messages,
-            trigger: None,
-            phase: crate::capabilities::PreStepPhase::FixedBlocks,
-        })
-        .await?;
+    // 正常顺序：system → 固定块 → 用户话 → 触发记忆 → 程序消息。
+    if let Ok(authorized) = &authorized {
+        inner
+            .capabilities
+            .dispatch(&HookEvent::PreStep {
+                turn,
+                step,
+                host: inner.as_ref(),
+                messages: &claimed_messages,
+                authorized: authorized.as_ref(),
+                trigger: None,
+                phase: crate::capabilities::PreStepPhase::FixedBlocks,
+            })
+            .await?;
+    }
     for message in claimed {
         inner
             .append(&[EventKind::UserMessage {
@@ -93,6 +102,7 @@ pub(super) async fn prepare_step(
             }])
             .await?;
     }
+    let authorized = authorized?;
 
     // 用户话之后的触发材料，再派发 Compact（压缩自动检查）。
     inner
@@ -102,6 +112,7 @@ pub(super) async fn prepare_step(
             step,
             host: inner.as_ref(),
             messages: &claimed_messages,
+            authorized: authorized.as_ref(),
             trigger: None,
             phase: crate::capabilities::PreStepPhase::Inject,
         })
@@ -119,6 +130,7 @@ pub(super) async fn prepare_step(
             step,
             host: inner.as_ref(),
             messages: &claimed_messages,
+            authorized: authorized.as_ref(),
             trigger: None,
             phase: crate::capabilities::PreStepPhase::Compact,
         })
@@ -130,7 +142,6 @@ pub(super) async fn prepare_step(
         crate::tool_gate::loaded_skills(store.events(), None)
     };
     let tool_keys = inner.tool_keys.present();
-    let authorized = inner.authorized_tools.as_ref().and_then(|source| source());
     // T046：路由没声明 addition-only（MiniMax 等）时，工具表从第一轮起就是该会话角色 ToolSet 的
     // 全量成员——skill 加载只加载内容、不再改变工具表，前缀（含工具表）全程稳定。技能条件不再筛选
     // 工具，但角色/安全边界在构造期 retain_named 已收窄，这里不会跨边界；执行门禁用同一份全量表，

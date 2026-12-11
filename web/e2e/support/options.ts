@@ -115,6 +115,9 @@ export interface FixtureOptions {
   t1105?: 'recents';
   /// T110.6：用流程。use-flow = 预置项目+一张检查全过的流程，Kind 照图建图、ThinAgent 各报 ready。
   t1106?: 'use-flow';
+  /// W49.3：预置一张流程，Kind 照图建两件（收集先报 ready，复核停在 bash 信号上），
+  /// 用真实任务页取消顶层图并读回 Flow/Task。
+  w493?: boolean;
   /// 单轮回放 propose_action settings_update（看图链），验证 Kind 卡改设置后开着的页面当场变。
   t123SettingsCard?: boolean;
   /// 单轮回放 propose_action set_plugin（Office），验证插件开关读者听 settings/changed。
@@ -165,6 +168,8 @@ export interface FixtureOptions {
  /// ：任务结果卡。前几种跑真 Kind + ThinAgent 两个会话（按请求体路由）；
  /// missing / bad-json 用预写好的根会话日志直接验卡与退回文本。
  /// live：同一个任务脚本放慢帧间隔，供「在跑时打开任务对话」的实时用例观察。
+  /** T058.5：新隔离真服务测试目录：tasks.sqlite 用 symlink 指向 store/，受控期只重命名目标目录。 */
+  taskDbSymlink?: boolean;
   taskResult?:
     | 'ready'
     | 'blocked'
@@ -202,7 +207,7 @@ export interface FixtureOptions {
  /// 拿到真实任务 id 后再生成。
   /** Kind 派写任务，ThinAgent 用 office_create 生成 xlsx。 */
   officeGen?: 'office';
-  t030?: 'write' | 'ask' | 'expand' | 'bash' | 'retained' | 'worktree' | 'nonrepo' | 'typo' | 'scope';
+  t030?: 'write' | 'ask' | 'expand' | 'bash' | 'retained' | 'stop' | 'worktree' | 'nonrepo' | 'typo' | 'scope';
   /** 任务头部投影：写任务跑完后还能用结束后的总结再写一笔摘要用量。 */
   t135TaskHeader?: boolean;
   /** T078.2：Kind kind_react + kind_say 分条/表情回放。 */

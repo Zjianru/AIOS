@@ -204,6 +204,531 @@ fn subtask(cwd: &std::path::Path, title: &str, after: Vec<usize>, gate: bool) ->
 }
 
 #[test]
+fn cancel_scope_includes_unclosed_descendants_and_keeps_delivered_members() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let cwd = PathBuf::from("/tmp/root-scope-cwd");
+    let graph = NewGraph {
+        root: graph_draft(&cwd, "总任务"),
+        subtasks: vec![
+            subtask(&cwd, "已交付", vec![], false),
+            {
+                let mut queued = subtask(&cwd, "排队", vec![], false);
+                queued.policy.write_scope = None;
+                queued
+            },
+            subtask(&cwd, "等交付", vec![0], false),
+        ],
+    };
+    let root = store.create_graph(graph, T0).unwrap();
+    store.confirm_graph(&root.id, T0 + 1).unwrap();
+    let children = store.children(&root.id).unwrap();
+    let delivered = children
+        .iter()
+        .find(|task| task.title == "已交付")
+        .unwrap()
+        .clone();
+    let attempt = store.begin_attempt(&delivered.id, T0 + 2).unwrap();
+    let report = store
+        .record_report(
+            &delivered.id,
+            attempt,
+            NewReport {
+                state: ReportState::Ready,
+                origin: ReportOrigin::Agent,
+                summary: "交好了".to_owned(),
+                question: None,
+                outside: Vec::new(),
+            },
+            T0 + 3,
+        )
+        .unwrap();
+    store.accept(&delivered.id, &report, T0 + 4).unwrap();
+
+    let scope = store
+        .cancel_scope_preview(std::slice::from_ref(&root.id))
+        .unwrap();
+    let titles: Vec<&str> = scope.iter().map(|task| task.title.as_str()).collect();
+    assert!(titles.contains(&"总任务"), "目标是范围的第一项：{titles:?}");
+    assert!(
+        titles.contains(&"排队"),
+        "未关闭的后代要一起取消：{titles:?}"
+    );
+    assert!(
+        titles.contains(&"等交付"),
+        "已交付结果的下游还没关闭，也在取消范围里：{titles:?}"
+    );
+    assert!(
+        !titles.contains(&"已交付"),
+        "已经交付关闭的成员保留，不进取消范围：{titles:?}"
+    );
+}
+
+#[test]
+fn cancel_with_confirmed_scope_records_binding_scope_and_initial_settlement() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let cwd = PathBuf::from("/tmp/root-settle-cwd");
+    let graph = NewGraph {
+        root: graph_draft(&cwd, "总任务"),
+        subtasks: vec![
+            subtask(&cwd, "已交付", vec![], false),
+            subtask(&cwd, "在跑", vec![0], false),
+            {
+                let mut queued = subtask(&cwd, "排队", vec![], false);
+                queued.policy.write_scope = None;
+                queued
+            },
+        ],
+    };
+    let root = store.create_graph(graph, T0).unwrap();
+    store.confirm_graph(&root.id, T0 + 1).unwrap();
+    let children = store.children(&root.id).unwrap();
+    let delivered = children
+        .iter()
+        .find(|task| task.title == "已交付")
+        .unwrap()
+        .clone();
+    let attempt = store.begin_attempt(&delivered.id, T0 + 2).unwrap();
+    let report = store
+        .record_report(
+            &delivered.id,
+            attempt,
+            NewReport {
+                state: ReportState::Ready,
+                origin: ReportOrigin::Agent,
+                summary: "交好了".to_owned(),
+                question: None,
+                outside: Vec::new(),
+            },
+            T0 + 3,
+        )
+        .unwrap();
+    store.accept(&delivered.id, &report, T0 + 4).unwrap();
+    let running = children
+        .iter()
+        .find(|task| task.title == "在跑")
+        .unwrap()
+        .clone();
+    let running_attempt = store.begin_attempt(&running.id, T0 + 5).unwrap();
+    let unrelated = store.create_task(draft(), T0 + 6).unwrap();
+
+    let preview = store
+        .cancel_scope_preview(std::slice::from_ref(&root.id))
+        .unwrap();
+    let preview_ids: Vec<String> = preview
+        .iter()
+        .map(|task| task.id.as_str().to_owned())
+        .collect();
+    assert!(
+        !preview_ids.contains(&unrelated.id.as_str().to_owned()),
+        "无关任务不进取消范围：{preview_ids:?}"
+    );
+    let targets = vec![root.id.clone()];
+    let confirmed: Vec<TaskId> = preview.iter().map(|task| task.id.clone()).collect();
+    let cancelled = store
+        .cancel_with_scope(
+            &targets,
+            &confirmed,
+            CancellationSource::Kind,
+            None,
+            T0 + 10,
+        )
+        .unwrap();
+    let cancelled_ids: Vec<&str> = cancelled.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(cancelled_ids, preview_ids, "执行范围和确认范围同源");
+
+    let stored_root = store.task(&root.id).unwrap().unwrap();
+    let root_cancelled = stored_root.cancelled.unwrap();
+    assert_eq!(
+        root_cancelled.scope.as_ref().map(|scope| {
+            scope
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect::<Vec<_>>()
+        }),
+        Some(preview_ids),
+        "总任务记下这次确认的范围身份集合"
+    );
+    let stored_running = store.task(&running.id).unwrap().unwrap();
+    let running_cancelled = stored_running.cancelled.unwrap();
+    assert_eq!(
+        running_cancelled
+            .settlement
+            .as_ref()
+            .map(|settlement| settlement.state),
+        Some(CancellationSettlementState::Settling),
+        "在跑的成员先记收束中"
+    );
+    assert_eq!(
+        running_cancelled
+            .settlement
+            .as_ref()
+            .and_then(|settlement| settlement.attempt_id),
+        Some(running_attempt),
+        "收束绑定取消时还在跑的原 Attempt"
+    );
+    let queued = children
+        .iter()
+        .find(|task| task.title == "排队")
+        .unwrap()
+        .clone();
+    let stored_queued = store.task(&queued.id).unwrap().unwrap();
+    assert_eq!(
+        stored_queued
+            .cancelled
+            .unwrap()
+            .settlement
+            .map(|settlement| settlement.state),
+        Some(CancellationSettlementState::Cancelled),
+        "没启动的成员没有要停的执行，直接算已取消"
+    );
+    assert_eq!(
+        store.task(&delivered.id).unwrap().unwrap().cancelled,
+        None,
+        "已交付成员保留"
+    );
+    let stored_unrelated = store.task(&unrelated.id).unwrap().unwrap();
+    assert_eq!(stored_unrelated.cancelled, None, "无关任务不跟着这一轮取消");
+    assert!(
+        store
+            .effect_pending(EffectKind::Launch, unrelated.id.as_str())
+            .unwrap(),
+        "无关任务的启动效果保留"
+    );
+}
+
+#[test]
+fn cancel_of_a_reported_attempt_still_starts_settling() {
+    let (_directory, store) = open();
+    let task = task(&store);
+    let attempt = store.begin_attempt(&task.id, T0 + 1).unwrap();
+    store
+        .end_attempt(&task.id, attempt, T0 + 2, AttemptEnd::Reported)
+        .unwrap();
+    let cancelled = store
+        .cancel(&task.id, CancellationSource::User, None, T0 + 10)
+        .unwrap();
+    let settlement = cancelled.settlement.expect("新取消记录要有结算");
+    assert_eq!(
+        settlement.state,
+        CancellationSettlementState::Settling,
+        "报告后仍可能有保留的后台命令；store 不能先按 Attempt 已结束签已取消"
+    );
+    assert_eq!(
+        settlement.attempt_id,
+        Some(attempt),
+        "收束绑定这次原 Attempt"
+    );
+}
+
+#[test]
+fn cancellation_settlement_only_accepts_the_bound_attempt_and_keeps_cancelled_terminal() {
+    let (_directory, store) = open();
+    let task = task(&store);
+    let attempt = store.begin_attempt(&task.id, T0 + 1).unwrap();
+    let cancelled = store
+        .cancel(&task.id, CancellationSource::User, None, T0 + 10)
+        .unwrap();
+    assert_eq!(
+        cancelled
+            .settlement
+            .as_ref()
+            .and_then(|settlement| settlement.attempt_id),
+        Some(attempt)
+    );
+
+    // 后来别的 Attempt 不能借这次取消签收。
+    let later = AttemptId(attempt.0 + 1);
+    assert!(
+        !store
+            .settle_cancellation(
+                &task.id,
+                cancelled.at,
+                later,
+                CancellationSettlementState::Cancelled,
+                Some("别的 Attempt".to_owned()),
+                T0 + 11,
+            )
+            .unwrap(),
+        "不认别的 Attempt 覆写这次取消"
+    );
+    let stored = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        stored
+            .cancelled
+            .unwrap()
+            .settlement
+            .map(|settlement| settlement.state),
+        Some(CancellationSettlementState::Settling),
+        "拒绝后仍是收束中"
+    );
+
+    // 原 Attempt 确认停下才升级为已取消；已取消是终态，后来的未确认/收束中都不能覆写。
+    assert!(
+        store
+            .settle_cancellation(
+                &task.id,
+                cancelled.at,
+                attempt,
+                CancellationSettlementState::Cancelled,
+                None,
+                T0 + 12,
+            )
+            .unwrap()
+    );
+    for state in [
+        CancellationSettlementState::Unconfirmed,
+        CancellationSettlementState::Settling,
+    ] {
+        assert!(
+            !store
+                .settle_cancellation(
+                    &task.id,
+                    cancelled.at,
+                    attempt,
+                    state,
+                    Some("迟到的结算".to_owned()),
+                    T0 + 13,
+                )
+                .unwrap(),
+            "已取消不能再被 {state:?} 覆写"
+        );
+    }
+    let stored = store.task(&task.id).unwrap().unwrap();
+    assert_eq!(
+        stored
+            .cancelled
+            .unwrap()
+            .settlement
+            .map(|settlement| settlement.state),
+        Some(CancellationSettlementState::Cancelled)
+    );
+}
+
+#[test]
+fn cancel_with_confirmed_scope_refuses_a_changed_scope_without_writing() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let cwd = PathBuf::from("/tmp/root-recheck-cwd");
+    let graph = NewGraph {
+        root: graph_draft(&cwd, "总任务"),
+        subtasks: vec![
+            subtask(&cwd, "甲", vec![], false),
+            subtask(&cwd, "乙", vec![0], false),
+        ],
+    };
+    let root = store.create_graph(graph, T0).unwrap();
+    store.confirm_graph(&root.id, T0 + 1).unwrap();
+    let children = store.children(&root.id).unwrap();
+    let first = children
+        .iter()
+        .find(|task| task.title == "甲")
+        .unwrap()
+        .clone();
+    let preview = store
+        .cancel_scope_preview(std::slice::from_ref(&root.id))
+        .unwrap();
+    let confirmed: Vec<TaskId> = preview.iter().map(|task| task.id.clone()).collect();
+
+    // 确认之后甲交付关闭：实际范围变了，不能再按旧身份执行。
+    let attempt = store.begin_attempt(&first.id, T0 + 2).unwrap();
+    let report = store
+        .record_report(
+            &first.id,
+            attempt,
+            NewReport {
+                state: ReportState::Ready,
+                origin: ReportOrigin::Agent,
+                summary: "交好了".to_owned(),
+                question: None,
+                outside: Vec::new(),
+            },
+            T0 + 3,
+        )
+        .unwrap();
+    store.accept(&first.id, &report, T0 + 4).unwrap();
+
+    let error = store
+        .cancel_with_scope(
+            std::slice::from_ref(&root.id),
+            &confirmed,
+            CancellationSource::Kind,
+            None,
+            T0 + 10,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, TaskError::CancelScopeChanged),
+        "范围变了要拒绝：{error}"
+    );
+    for task in [root.clone(), first.clone()] {
+        assert_eq!(
+            store.task(&task.id).unwrap().unwrap().cancelled,
+            None,
+            "拒绝时一条都不写：{}",
+            task.title
+        );
+        assert!(
+            !store
+                .effect_pending(EffectKind::Cancel, task.id.as_str())
+                .unwrap(),
+            "拒绝时不排取消效果：{}",
+            task.title
+        );
+    }
+}
+
+#[test]
+fn cancelled_ancestor_closes_admission_for_preserved_delivered_member() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let cwd = PathBuf::from("/tmp/ancestor-cancel-cwd");
+    let graph = NewGraph {
+        root: graph_draft(&cwd, "总任务"),
+        subtasks: vec![
+            subtask(&cwd, "已交付", vec![], false),
+            subtask(&cwd, "在跑", vec![0], false),
+        ],
+    };
+    let root = store.create_graph(graph, T0).unwrap();
+    store.confirm_graph(&root.id, T0 + 1).unwrap();
+    let children = store.children(&root.id).unwrap();
+    let delivered = children
+        .iter()
+        .find(|task| task.title == "已交付")
+        .unwrap()
+        .clone();
+    let attempt = store.begin_attempt(&delivered.id, T0 + 2).unwrap();
+    let report = store
+        .record_report(
+            &delivered.id,
+            attempt,
+            NewReport {
+                state: ReportState::Ready,
+                origin: ReportOrigin::Agent,
+                summary: "交好了".to_owned(),
+                question: None,
+                outside: Vec::new(),
+            },
+            T0 + 3,
+        )
+        .unwrap();
+    store.accept(&delivered.id, &report, T0 + 4).unwrap();
+    store
+        .end_attempt(&delivered.id, attempt, T0 + 5, AttemptEnd::Reported)
+        .unwrap();
+    let preview = store
+        .cancel_scope_preview(std::slice::from_ref(&root.id))
+        .unwrap();
+    let confirmed: Vec<TaskId> = preview.iter().map(|task| task.id.clone()).collect();
+    store
+        .cancel_with_scope(
+            std::slice::from_ref(&root.id),
+            &confirmed,
+            CancellationSource::User,
+            None,
+            T0 + 10,
+        )
+        .unwrap();
+
+    let message = CANCELLED_MESSAGE;
+    assert_eq!(
+        store
+            .begin_attempt(&delivered.id, T0 + 20)
+            .unwrap_err()
+            .to_string(),
+        message,
+        "已取消祖先下不再开新 Attempt，即使这个成员自己保留着"
+    );
+    assert_eq!(
+        store
+            .say_input(
+                &delivered.id,
+                NewInput {
+                    text: "接着做".to_owned(),
+                    ..NewInput::default()
+                },
+                T0 + 21,
+            )
+            .unwrap_err()
+            .to_string(),
+        message
+    );
+    assert_eq!(
+        store
+            .accept(&delivered.id, &report, T0 + 22)
+            .unwrap_err()
+            .to_string(),
+        message
+    );
+}
+
+#[test]
+fn cancelled_upstream_keeps_late_ready_as_history_without_releasing_downstream() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();
+    let cwd = PathBuf::from("/tmp/late-cancel-cwd");
+    let graph = NewGraph {
+        root: graph_draft(&cwd, "总任务"),
+        subtasks: vec![
+            subtask(&cwd, "上游", vec![], false),
+            subtask(&cwd, "下游", vec![0], false),
+        ],
+    };
+    let root = store.create_graph(graph, T0).unwrap();
+    store.confirm_graph(&root.id, T0 + 1).unwrap();
+    let children = store.children(&root.id).unwrap();
+    let upstream = children
+        .iter()
+        .find(|task| task.title == "上游")
+        .unwrap()
+        .clone();
+    let downstream = children
+        .iter()
+        .find(|task| task.title == "下游")
+        .unwrap()
+        .clone();
+    let attempt = store.begin_attempt(&upstream.id, T0 + 2).unwrap();
+    store
+        .cancel(&upstream.id, CancellationSource::User, None, T0 + 3)
+        .unwrap();
+
+    store
+        .record_report(
+            &upstream.id,
+            attempt,
+            NewReport {
+                state: ReportState::Ready,
+                origin: ReportOrigin::Agent,
+                summary: "取消后才交的 ready".to_owned(),
+                question: None,
+                outside: Vec::new(),
+            },
+            T0 + 4,
+        )
+        .unwrap();
+    let stored = store.task(&upstream.id).unwrap().unwrap();
+    assert_eq!(
+        stored.latest_report().map(|report| report.summary.as_str()),
+        Some("取消后才交的 ready"),
+        "迟到报告留在原历史里"
+    );
+    assert_eq!(store.stage(&upstream.id).unwrap(), Stage::Closed);
+    assert!(
+        !store
+            .effect_pending(EffectKind::Launch, downstream.id.as_str())
+            .unwrap(),
+        "取消后的 ready 不算新交出，不放下游"
+    );
+    assert_eq!(
+        store.task(&downstream.id).unwrap().unwrap().cancelled,
+        None,
+        "单个成员取消不往上/横扫：只动它自己"
+    );
+}
+
+#[test]
 fn cascade_cancels_downstream_recursively_and_their_gates_but_not_the_root_fact() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().join("tasks.sqlite")).unwrap();

@@ -18,11 +18,12 @@ use crate::id::{AttemptId, BootId, ConversationId, InputId, ReportId, TaskId};
 use crate::ledger::{LedgerNote, LedgerNoteCounts, LedgerNoteKind, NewLedgerNote};
 use crate::task::{
     AcceptBatch, AcceptOutcome, Acceptance, Arrangement, Attempt, AttemptEnd, AttemptStop,
-    AttemptTrigger, Cancellation, CancellationReason, CancellationSource, Confirmation,
-    FrozenPolicy, GateCandidate, GateCheckItem, GateCheckVersion, GateChecks, GateConclusion,
-    GateVerdict, Handoff, Input, InputAttachment, InputSource, LeftoverProcess, MilestoneGate,
-    MissingItem, Need, NewGraph, NewInput, NewReport, NewSubtask, NewTask, RedLineSettings, Report,
-    ReportOrigin, ReportState, RequirementVersion, Run, SayOutcome, Task, TaskCancellation,
+    AttemptTrigger, Cancellation, CancellationReason, CancellationSettlement,
+    CancellationSettlementState, CancellationSource, Confirmation, FrozenPolicy, GateCandidate,
+    GateCheckItem, GateCheckVersion, GateChecks, GateConclusion, GateVerdict, Handoff, Input,
+    InputAttachment, InputSource, LeftoverProcess, MilestoneGate, MissingItem, Need, NewGraph,
+    NewInput, NewReport, NewSubtask, NewTask, RedLinePause, RedLinePauseResult, RedLineSettings,
+    Report, ReportOrigin, ReportState, RequirementVersion, Run, SayOutcome, Task, TaskCancellation,
     TaskPolicy, TaskRole, VerdictSource, VersionSource, Worktree, resolve_write_scope,
 };
 
@@ -925,7 +926,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut gate = load_task_required(&transaction, gate_id)?;
-        ensure_not_cancelled(&gate)?;
+        ensure_not_cancelled(&transaction, &gate)?;
         if !gate.is_gate() {
             return Err(TaskError::NotMilestoneGate);
         }
@@ -1085,7 +1086,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut gate = load_task_required(&transaction, gate_id)?;
-        ensure_not_cancelled(&gate)?;
+        ensure_not_cancelled(&transaction, &gate)?;
         if !gate.is_gate() {
             return Err(TaskError::NotMilestoneGate);
         }
@@ -1195,7 +1196,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut gate = load_task_required(&transaction, gate_id)?;
-        ensure_not_cancelled(&gate)?;
+        ensure_not_cancelled(&transaction, &gate)?;
         if !gate.is_gate() {
             return Err(TaskError::NotMilestoneGate);
         }
@@ -1409,7 +1410,7 @@ impl Store {
         if stage_with_graph(&transaction, &task)? == Stage::Closed {
             return Err(TaskError::AlreadyClosed);
         }
-        let cancelled = self.mark_cancelled(&transaction, &mut task, source, from, now)?;
+        let cancelled = self.mark_cancelled(&transaction, &mut task, source, from, now, None)?;
         transaction.commit()?;
         Ok(cancelled)
     }
@@ -1477,6 +1478,115 @@ impl Store {
             .collect())
     }
 
+    /// 取消总任务图时的完整范围：目标、未关闭后代、依赖下游和把关这些任务的门。
+    /// 已交付关闭的成员保留；范围按加载顺序稳定，供确认预览和执行重核共用。
+    pub fn cancel_scope_preview(&self, ids: &[TaskId]) -> Result<Vec<Task>, TaskError> {
+        let conn = self.lock()?;
+        Ok(Self::cancellation_scope_with_descendants(&conn, ids, None)?
+            .into_iter()
+            .map(|(task, _)| task)
+            .collect())
+    }
+
+    fn cancellation_scope_with_descendants(
+        connection: &Connection,
+        ids: &[TaskId],
+        root_from: Option<TaskId>,
+    ) -> Result<Vec<(Task, Option<TaskId>)>, TaskError> {
+        let all = load_all_tasks(connection)?;
+        let by_id: HashMap<&str, &Task> = all.iter().map(|task| (task.id.as_str(), task)).collect();
+        let mut targets = Vec::new();
+        for id in ids {
+            let target = by_id
+                .get(id.as_str())
+                .ok_or_else(|| TaskError::TaskNotFound(id.to_string()))?;
+            if target.cancelled.is_none() && stage_with_graph(connection, target)? == Stage::Closed
+            {
+                return Err(TaskError::AlreadyClosed);
+            }
+            targets.push(*target);
+        }
+        // 后代按真正的 parent 链收，穿过已关闭的中间成员找后面还没关的。
+        let mut descendant_ids: HashSet<String> = targets
+            .iter()
+            .map(|task| task.id.as_str().to_owned())
+            .collect();
+        loop {
+            let mut changed = false;
+            for candidate in &all {
+                let Some(parent) = &candidate.parent else {
+                    continue;
+                };
+                if descendant_ids.contains(parent.as_str())
+                    && descendant_ids.insert(candidate.id.as_str().to_owned())
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut included: Vec<(TaskId, Option<TaskId>)> = Vec::new();
+        let mut included_ids: HashSet<String> = HashSet::new();
+        let mut push = |task: &Task, from: Option<TaskId>| {
+            if task.cancelled.is_some() || !included_ids.insert(task.id.as_str().to_owned()) {
+                return;
+            }
+            included.push((task.id.clone(), from));
+        };
+        for target in &targets {
+            push(target, root_from.clone());
+        }
+        for candidate in &all {
+            if descendant_ids.contains(candidate.id.as_str())
+                && stage_with_graph(connection, candidate).ok() != Some(Stage::Closed)
+            {
+                let from = candidate
+                    .parent
+                    .as_ref()
+                    .map(|parent| TaskId::from(parent.as_str()));
+                push(candidate, from);
+            }
+        }
+        // 依赖下游和门：从已进范围的每个任务沿原 needs 关系继续走；已关闭的不穿过。
+        let mut index = 0;
+        while index < included.len() {
+            let current = included[index].0.clone();
+            index += 1;
+            for candidate in &all {
+                if candidate.cancelled.is_some()
+                    || included_ids.contains(candidate.id.as_str())
+                    || stage_with_graph(connection, candidate).ok() == Some(Stage::Closed)
+                {
+                    continue;
+                }
+                let needs_current = candidate
+                    .needs
+                    .iter()
+                    .any(|need| need.from.as_str() == current.as_str())
+                    || candidate.is_gate()
+                        && candidate
+                            .needs
+                            .first()
+                            .is_some_and(|need| need.from.as_str() == current.as_str());
+                if !needs_current {
+                    continue;
+                }
+                included_ids.insert(candidate.id.as_str().to_owned());
+                included.push((candidate.id.clone(), Some(current.clone())));
+            }
+        }
+        Ok(included
+            .into_iter()
+            .filter_map(|(task_id, from)| {
+                by_id
+                    .get(task_id.as_str())
+                    .map(|task| ((*task).clone(), from))
+            })
+            .collect())
+    }
+
     /// T077.4：沿 needs 递归取消还没关闭的下游，顺手取消把关这些任务的里程碑/程序门。
     /// 目标、下游、门各排一条 cancel 效果；总任务不单独记，阶段仍由子任务派生。
     pub fn cancel_with_downstream(
@@ -1497,11 +1607,110 @@ impl Store {
             if task.id != *id && stage_with_graph(&transaction, &task).ok() == Some(Stage::Closed) {
                 continue;
             }
-            let cancellation = self.mark_cancelled(&transaction, &mut task, source, from, now)?;
+            let cancellation =
+                self.mark_cancelled(&transaction, &mut task, source, from, now, None)?;
             cancellations.push((task.id.clone(), cancellation));
         }
         transaction.commit()?;
         Ok(cancellations)
+    }
+
+    /// 用户确认过范围后执行取消：预览和执行共用同一套范围规则，事务内按实际身份集合
+    /// 重核；范围变了整笔拒绝、一条都不写。目标任务的取消记录带上这次确认的范围。
+    pub fn cancel_with_scope(
+        &self,
+        targets: &[TaskId],
+        confirmed_scope: &[TaskId],
+        source: CancellationSource,
+        from: Option<TaskId>,
+        now: i64,
+    ) -> Result<Vec<(TaskId, TaskCancellation)>, TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let scope = Self::cancellation_scope_with_descendants(&transaction, targets, from.clone())?;
+        let scope_ids: Vec<TaskId> = scope.iter().map(|(task, _)| task.id.clone()).collect();
+        let mut actual: Vec<String> = scope_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let mut expected: Vec<String> = confirmed_scope
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        actual.sort();
+        expected.sort();
+        expected.dedup();
+        if actual != expected {
+            return Err(TaskError::CancelScopeChanged);
+        }
+        let mut cancellations = Vec::new();
+        for (mut task, from) in scope {
+            if task.cancelled.is_some() {
+                continue;
+            }
+            let scope = targets.contains(&task.id).then(|| scope_ids.clone());
+            let cancellation =
+                self.mark_cancelled(&transaction, &mut task, source, from, now, scope)?;
+            cancellations.push((task.id.clone(), cancellation));
+        }
+        transaction.commit()?;
+        Ok(cancellations)
+    }
+
+    /// 取消 owner 写收束结果：只认这一次取消、原取消时间与原 Attempt。
+    ///
+    /// 已取消是终态；未确认只能在后来拿到正式证据时升级为已取消，不重复改写。
+    /// 返回 false 表示不是这次取消/这个 Attempt，或没有必要改。
+    pub fn settle_cancellation(
+        &self,
+        id: &TaskId,
+        cancellation_at: i64,
+        attempt_id: AttemptId,
+        state: CancellationSettlementState,
+        reason: Option<String>,
+        now: i64,
+    ) -> Result<bool, TaskError> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, id)?;
+        let Some(cancelled) = task.cancelled.as_mut() else {
+            transaction.commit()?;
+            return Ok(false);
+        };
+        if cancelled.at != cancellation_at {
+            transaction.commit()?;
+            return Ok(false);
+        }
+        let Some(settlement) = cancelled.settlement.as_ref() else {
+            transaction.commit()?;
+            return Ok(false);
+        };
+        if settlement.attempt_id != Some(attempt_id) {
+            transaction.commit()?;
+            return Ok(false);
+        }
+        match (settlement.state, state) {
+            (CancellationSettlementState::Cancelled, _) => {
+                transaction.commit()?;
+                return Ok(false);
+            }
+            (CancellationSettlementState::Unconfirmed, CancellationSettlementState::Cancelled) => {}
+            (CancellationSettlementState::Unconfirmed, _) => {
+                transaction.commit()?;
+                return Ok(false);
+            }
+            (CancellationSettlementState::Settling, CancellationSettlementState::Settling) => {
+                transaction.commit()?;
+                return Ok(false);
+            }
+            (CancellationSettlementState::Settling, _) => {}
+        }
+        cancelled.settlement = Some(CancellationSettlement {
+            state,
+            at: now,
+            reason,
+            attempt_id: Some(attempt_id),
+        });
+        save_task(Some(self), &transaction, &task)?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     fn mark_cancelled(
@@ -1511,11 +1720,27 @@ impl Store {
         source: CancellationSource,
         from: Option<TaskId>,
         now: i64,
+        scope: Option<Vec<TaskId>>,
     ) -> Result<TaskCancellation, TaskError> {
+        // 只要这个任务有过 Attempt，就可能有报告后保留的受管后台：Attempt 的正式结束
+        // 只能说明那一轮对话结束，不能证明后台命令和宿主已停。先记收束中并绑定原
+        // Attempt，由取消 owner 按原宿主/原 job 的正式结果收束；从未开跑的才没有要停的执行。
+        let attempt = task.latest_attempt().map(|attempt| attempt.id);
+        let settlement = CancellationSettlement {
+            state: match attempt {
+                Some(_) => CancellationSettlementState::Settling,
+                None => CancellationSettlementState::Cancelled,
+            },
+            at: now,
+            reason: None,
+            attempt_id: attempt,
+        };
         let cancelled = TaskCancellation {
             at: now,
             source,
             from,
+            scope,
+            settlement: Some(settlement),
         };
         task.cancelled = Some(cancelled.clone());
         save_task(Some(self), connection, task)?;
@@ -1719,6 +1944,15 @@ impl Store {
         load_task(&conn, id)
     }
 
+    /// 红线准入的同步读口：沿真实 `parent` 链找到无父根；链上任一行已暂停就明确拒绝。
+    ///
+    /// 父链读失败按现有 `TaskError` 原样返回，成环按数据错误拒绝，不兜底成「没有暂停」。
+    pub fn red_line_admission_root(&self, id: &TaskId) -> Result<TaskId, TaskError> {
+        let conn = self.lock()?;
+        let task = load_task_required(&conn, id)?;
+        red_line_admission_root_in(&conn, &task)
+    }
+
     /// 给任务写来源（建触发任务/那一轮派出时调用）；旧任务没有 origin。
     pub fn set_origin(
         &self,
@@ -1866,6 +2100,91 @@ impl Store {
         save_task(Some(self), &transaction, &task)?;
         transaction.commit()?;
         Ok(task)
+    }
+
+    /// 到线暂停请求：条件全部成立才把请求身份一起写进任务这一行。
+    ///
+    /// 条件：目标仍是无父任务（图根或无父单派）、未取消/关闭、有线（两条限额
+    /// 至少一条）；调用方当初观察到的两条限额现在没变；这一行还没有暂停或正向
+    /// 续接记录。变更只在 Immediate 事务里读-改-写，不覆盖已有暂停。返回 Some
+    /// 只表示请求已保存，不表示任何资源已经结束；返回 None 表示没创建（条件
+    /// 不成立或 request id 为空），这一支不写库也不发 task-changed。
+    pub fn request_red_line_pause(
+        &self,
+        id: &TaskId,
+        cause: &str,
+        observed_cost_limit_cents: Option<i64>,
+        observed_deadline_at: Option<i64>,
+        request_id: &str,
+        now: i64,
+    ) -> Result<Option<RedLinePause>, TaskError> {
+        let request_id = request_id.trim();
+        if request_id.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, id)?;
+        // 红线根是没有父任务的那一行：图根与无父单派都要能暂停；有父的图成员
+        // 不单独写请求，沿用图根这一行。
+        if task.parent.is_some()
+            || stage_with_graph(&transaction, &task)? == Stage::Closed
+            || !task.red_line.has_line()
+            || task.red_line.cost_limit_cents != observed_cost_limit_cents
+            || task.red_line.deadline_at != observed_deadline_at
+            || task.red_line.paused.is_some()
+            || task.red_line.resumed_at.is_some()
+        {
+            return Ok(None);
+        }
+        let pause = RedLinePause {
+            cause: cause.to_owned(),
+            at: now,
+            request_id: Some(request_id.to_owned()),
+            result: None,
+        };
+        task.red_line.paused = Some(pause.clone());
+        save_task(None, &transaction, &task)?;
+        transaction.commit()?;
+        drop(conn);
+        self.task_changed(id);
+        Ok(Some(pause))
+    }
+
+    /// 给已保存的到线暂停写同一操作的正式收束结果。
+    ///
+    /// 条件：目标仍是无父红根、暂停仍是同一个非空 request id、这一行还没有结果。
+    /// 变更只在 Immediate 事务里读-改-写；原行其他字段不变；晚到、重复或别的请求
+    /// 不覆盖。返回 Some 只表示这次结果已保存；返回 None 表示条件不成立，这一支
+    /// 不写库也不发 task-changed。旧 {cause,at} 行没有 request id，不补签结果。
+    pub fn record_red_line_pause_result(
+        &self,
+        id: &TaskId,
+        request_id: &str,
+        result: RedLinePauseResult,
+    ) -> Result<Option<RedLinePause>, TaskError> {
+        let request_id = request_id.trim();
+        if request_id.is_empty() {
+            return Ok(None);
+        }
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut task = load_task_required(&transaction, id)?;
+        if task.parent.is_some() {
+            return Ok(None);
+        }
+        let Some(pause) = task.red_line.paused.as_mut() else {
+            return Ok(None);
+        };
+        if pause.request_id.as_deref() != Some(request_id) || pause.result.is_some() {
+            return Ok(None);
+        }
+        pause.result = Some(result);
+        save_task(None, &transaction, &task)?;
+        transaction.commit()?;
+        drop(conn);
+        self.task_changed(id);
+        Ok(task.red_line.paused)
     }
 
     /// D182：给一个任务写说明。request id 幂等：同一个 id 重复发返回原说明、不再改写。
@@ -2045,7 +2364,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
-        ensure_not_cancelled(&task)?;
+        ensure_not_cancelled(&transaction, &task)?;
         let Some(latest) = task.latest_attempt() else {
             return Err(TaskError::AttemptNotFound {
                 task: id.to_string(),
@@ -2135,7 +2454,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
-        ensure_not_cancelled(&task)?;
+        ensure_not_cancelled(&transaction, &task)?;
         let Some(latest) = task.latest_attempt().cloned() else {
             return Err(TaskError::AttemptNotFound {
                 task: id.to_string(),
@@ -2250,6 +2569,40 @@ impl Store {
             |row| row.get(0),
         )
         .map_err(TaskError::from)
+    }
+
+    /// 其它种类（Launch、UsageResume 和 Delivery 各自按自己的准入与队头看）的最近到期时间。
+    pub fn next_effect_due_excluding_launch_usage_and_delivery(
+        &self,
+    ) -> Result<Option<i64>, TaskError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT MIN(due) FROM effect WHERE kind NOT IN (?1, ?2, ?3)",
+            params![
+                EffectKind::Launch.as_str(),
+                EffectKind::UsageResume.as_str(),
+                EffectKind::Delivery.as_str()
+            ],
+            |row| row.get(0),
+        )
+        .map_err(TaskError::from)
+    }
+
+    /// 所有 Launch 效果的键和 due，按 `effect_due` 索引的 (due, seq) 顺序。
+    ///
+    /// 只读键和 due，不解析业务载荷；启动唤醒逐个按同一准入筛。
+    pub fn launch_effect_due_candidates(&self) -> Result<Vec<(String, i64)>, TaskError> {
+        let conn = self.lock()?;
+        let mut statement =
+            conn.prepare("SELECT key, due FROM effect WHERE kind = ?1 ORDER BY due, seq")?;
+        let rows = statement.query_map(params![EffectKind::Launch.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            candidates.push(row?);
+        }
+        Ok(candidates)
     }
 
     pub fn next_effect_due_of(&self, kind: EffectKind) -> Result<Option<i64>, TaskError> {
@@ -2412,11 +2765,12 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
-        ensure_not_cancelled(&task)?;
+        ensure_not_cancelled(&transaction, &task)?;
         // T052：总任务没有执行承载，任何路径都不能给它开 Attempt。
         if task.is_graph_root() {
             return Err(TaskError::GraphRootCannotRun);
         }
+        ensure_red_line_admission_open(&transaction, &task)?;
         if let Some(open) = task
             .runs
             .iter()
@@ -2596,7 +2950,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
-        ensure_not_cancelled(&task)?;
+        ensure_not_cancelled(&transaction, &task)?;
         let input_id = InputId::from(generate_id(&transaction)?);
         task.inputs.push(Input {
             id: input_id.clone(),
@@ -2686,7 +3040,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
-        ensure_not_cancelled(&task)?;
+        ensure_not_cancelled(&transaction, &task)?;
         // 停止标记落下后，到点自动续跑不能再开 Attempt；用户主动接着做不受影响。
         if trigger == AttemptTrigger::UsageResume
             && task
@@ -2696,6 +3050,7 @@ impl Store {
             transaction.commit()?;
             return Ok(None);
         }
+        ensure_red_line_admission_open(&transaction, &task)?;
         let Some(attempt_id) =
             begin_followup_attempt(&mut task, trigger, handoffs, now, allow_after_not_opened)
         else {
@@ -3076,7 +3431,9 @@ impl Store {
         // T052/T053：ready 报告落库的同一个事务里放出该放的下一站：
         // 普通上游放下游；被把关任务放它的门（只记交接）；门报回时按需再放一次门。
         // 效果表键保证崩溃重放恰好一次。
-        let released = if report_state == ReportState::Ready {
+        // 取消后的迟到报告只留在原历史：不再放出下游，也不通知下游重评。
+        let cancelled = cancelled_ancestor(&transaction, &task)?.is_some();
+        let released = if report_state == ReportState::Ready && !cancelled {
             let released = self.release_ready_in(&transaction, &task, &report_id, now)?;
             // T053：这条新可放行结果让已有结果的下游「需重评」时，同事务排一条 relay 给 Kind。
             self.notify_upstream_changed_in(&transaction, &task, &report_id, now)?;
@@ -3220,7 +3577,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
-        ensure_not_cancelled(&task)?;
+        ensure_not_cancelled(&transaction, &task)?;
         let Some(scope) = resolve_write_scope(&task.cwd, Some(write_scope))? else {
             return Err(TaskError::EmptyWriteScope);
         };
@@ -3356,7 +3713,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
-        ensure_not_cancelled(&task)?;
+        ensure_not_cancelled(&transaction, &task)?;
         if effect_pending_in(&transaction, EffectKind::Launch, id.as_str())? {
             return Err(TaskError::RequirementWhileQueued);
         }
@@ -3405,7 +3762,7 @@ impl Store {
         let mut conn = self.lock()?;
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut task = load_task_required(&transaction, id)?;
-        ensure_not_cancelled(&task)?;
+        ensure_not_cancelled(&transaction, &task)?;
         let Some(capabilities) = task.authorized.as_mut() else {
             transaction.commit()?;
             return Ok(task);
@@ -3917,7 +4274,7 @@ fn accept_task(
     report_id: &ReportId,
     now: i64,
 ) -> Result<Acceptance, TaskError> {
-    ensure_not_cancelled(task)?;
+    ensure_not_cancelled(connection, task)?;
     // 同一报告同版本幂等：重复点返回已有接受，不改时间。
     if let Some(existing) = task.acceptance_for(report_id) {
         return Ok(existing.clone());
@@ -4274,11 +4631,69 @@ fn load_task_required(connection: &Connection, id: &TaskId) -> Result<Task, Task
     load_task(connection, id)?.ok_or_else(|| TaskError::TaskNotFound(id.to_string()))
 }
 
-fn ensure_not_cancelled(task: &Task) -> Result<(), TaskError> {
-    if task.cancelled.is_some() {
+/// 取消准入：自己或真实父链上任一任务已取消，就用同一句话拒绝所有写入口。
+///
+/// 只看真正的 `parent` 链，不看兄弟；父链成环是数据错误，不兜底成「没有取消」。
+fn ensure_not_cancelled(connection: &Connection, task: &Task) -> Result<(), TaskError> {
+    if cancelled_ancestor(connection, task)?.is_some() {
         return Err(TaskError::Cancelled);
     }
     Ok(())
+}
+
+/// 这个任务或它的真实父链上有没有已登记的取消；返回最近的那个任务 id。
+fn cancelled_ancestor(connection: &Connection, task: &Task) -> Result<Option<TaskId>, TaskError> {
+    let mut current = task.clone();
+    let mut seen = vec![current.id.clone()];
+    loop {
+        if current.cancelled.is_some() {
+            return Ok(Some(current.id));
+        }
+        let Some(parent) = current.parent.clone() else {
+            return Ok(None);
+        };
+        if seen.contains(&parent) {
+            return Err(TaskError::ParentChainCycle {
+                task: current.id.to_string(),
+            });
+        }
+        seen.push(parent.clone());
+        current = load_task_required(connection, &parent)?;
+    }
+}
+
+/// 红线根暂停后，同一棵树的真实 Attempt 写入点统一关闭准入。
+///
+/// 只看自己和 `parent` 链（真正的父子关系，不看兄弟或无关任务）：任一行已有
+/// `red_line.paused`（旧行没有操作 ID 也算）就返回带根 ID 的明确拒绝，供上层
+/// 和普通失败分流。读失败/不存在按现有 TaskError 原样返回；父链成环是数据
+/// 错误，直接报错，不兜底成「没有暂停」。
+fn ensure_red_line_admission_open(connection: &Connection, task: &Task) -> Result<(), TaskError> {
+    red_line_admission_root_in(connection, task).map(|_| ())
+}
+
+/// 同一条真实父链的统一走法：返回无父根；链上已有暂停或成环就拒绝。
+fn red_line_admission_root_in(connection: &Connection, task: &Task) -> Result<TaskId, TaskError> {
+    let mut current = task.clone();
+    let mut seen = vec![current.id.clone()];
+    loop {
+        if current.red_line.paused.is_some() {
+            return Err(TaskError::RedLineAdmissionClosed {
+                root: current.id.to_string(),
+            });
+        }
+        let Some(parent) = current.parent.clone() else {
+            return Ok(current.id.clone());
+        };
+        if seen.contains(&parent) {
+            return Err(TaskError::ParentChainCycle {
+                task: task.id.to_string(),
+            });
+        }
+        let ancestor = load_task_required(connection, &parent)?;
+        seen.push(parent);
+        current = ancestor;
+    }
 }
 
 fn save_task(store: Option<&Store>, connection: &Connection, task: &Task) -> Result<(), TaskError> {

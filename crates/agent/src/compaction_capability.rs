@@ -15,14 +15,13 @@ use crate::{AgentError, CompactionTrigger};
 
 pub(crate) struct CompactionCapability {
     /// T006.F1：手动压缩互斥（照 command-compact busy；不排队）。
-    manual_compaction: std::sync::atomic::AtomicBool,
+    /// 同一状态由能力注册表持有，收尾只读这个生命周期事实，不改时序。
+    manual_compaction: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl CompactionCapability {
-    pub(crate) fn new() -> Self {
-        Self {
-            manual_compaction: std::sync::atomic::AtomicBool::new(false),
-        }
+    pub(crate) fn new(manual_compaction: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self { manual_compaction }
     }
 }
 
